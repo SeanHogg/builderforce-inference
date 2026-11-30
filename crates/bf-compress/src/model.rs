@@ -13,8 +13,7 @@
 //! optimum-cli onnxruntime quantize --avx2 --onnx_model llmlingua2-onnx/ -o llmlingua2-int8/
 //! ```
 //!
-//! Files land under the same cache dir fastembed uses for the embedding model, in the
-//! hf-hub layout (`models--<org>--<name>/snapshots/<revision>/<file>`).
+//! Files land under `BF_COMPRESS_CACHE_DIR` (default `.bf_cache`), in the hf-hub layout (`models--<org>--<name>/snapshots/<revision>/<file>`).
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
@@ -62,13 +61,18 @@ fn hf_url(repo: &str, revision: &str, file: &str) -> String {
     format!("https://huggingface.co/{repo}/resolve/{revision}/{file}")
 }
 
-/// fastembed's convention: `FASTEMBED_CACHE_DIR`, else `.fastembed_cache`. Our own
-/// `BF_COMPRESS_CACHE_DIR` wins over both. bf-context passes its model cache explicitly.
+/// The cache dir when nothing names one: `.bf_cache` in the working directory.
+pub const DEFAULT_CACHE_DIR: &str = ".bf_cache";
+
+/// `BF_COMPRESS_CACHE_DIR`, else {@link DEFAULT_CACHE_DIR}. bf-context passes its model
+/// cache explicitly. (The removed fastembed crate's `FASTEMBED_CACHE_DIR` /
+/// `.fastembed_cache` convention is no longer read.)
 pub fn default_cache_dir() -> PathBuf {
-    std::env::var_os("BF_COMPRESS_CACHE_DIR")
-        .or_else(|| std::env::var_os("FASTEMBED_CACHE_DIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".fastembed_cache"))
+    cache_dir_from(|k| std::env::var_os(k))
+}
+
+fn cache_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    get("BF_COMPRESS_CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_DIR))
 }
 
 impl Default for ModelSpec {
@@ -204,6 +208,14 @@ fn download(remote: &RemoteFile, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_cache_dir_ignores_the_removed_fastembed_convention() {
+        let only_fastembed = |k: &str| (k == "FASTEMBED_CACHE_DIR").then(|| "/fastembed".into());
+        assert_eq!(cache_dir_from(only_fastembed), PathBuf::from(DEFAULT_CACHE_DIR));
+        let ours = |k: &str| (k == "BF_COMPRESS_CACHE_DIR").then(|| "/ours".into());
+        assert_eq!(cache_dir_from(ours), PathBuf::from("/ours"));
+    }
 
     #[test]
     fn default_spec_is_pinned_and_cached_in_hf_layout() {
