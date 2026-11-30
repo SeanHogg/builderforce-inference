@@ -1,0 +1,11 @@
+[package]
+name = "bfi-prefix"
+description = "The ONE multi-entry, byte-bounded prefix-KV cache: native bfi / bfi-server and the browser/node engine share it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bfi-core = { path = "../bfi-core" }
+bfi-models = { path = "../bfi-models" }

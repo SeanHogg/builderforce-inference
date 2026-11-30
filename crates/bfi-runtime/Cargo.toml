@@ -10,6 +10,7 @@ repository.workspace = true
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }
 bfi-models = { path = "../bfi-models" }
+bfi-prefix = { path = "../bfi-prefix" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

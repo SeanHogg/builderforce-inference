@@ -16,6 +16,7 @@ webgpu = ["bfi-core/webgpu", "bfi-models/webgpu"]
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }
 bfi-models = { path = "../bfi-models" }
+bfi-prefix = { path = "../bfi-prefix" }
 bfi-runtime = { path = "../bfi-runtime" }
 anyhow.workspace = true
 serde_json.workspace = true

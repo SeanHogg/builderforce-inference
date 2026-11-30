@@ -1,4 +1,6 @@
-//! Longest-prefix KV reuse across in-process generate calls.
+//! Longest-prefix KV reuse across in-process generate calls — the ONE prefix-KV cache,
+//! shared by native `bfi` / `bfi-server` (through `bfi-runtime`) and the browser / node
+//! engine (`bfi-engine`).
 //!
 //! An LRU bounded by BYTES (not entry count). Each entry is a token sequence plus the
 //! model state after it. Lookup is O(prompt length): one rolling hash over the prompt,
@@ -24,6 +26,9 @@
 use std::collections::HashMap;
 
 use bfi_core::{Storage, Tensor};
+
+/// Default prefix-cache budget: 1 GiB of cached K/V + recurrent state + logits.
+pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 1 << 30;
 
 /// Prefix-hash probe granularity for rewindable entries.
 pub const BLOCK: usize = 64;
@@ -124,7 +129,7 @@ pub struct PrefixCache {
 
 impl Default for PrefixCache {
     fn default() -> Self {
-        Self::new(super::options::DEFAULT_PREFIX_CACHE_BYTES)
+        Self::new(DEFAULT_PREFIX_CACHE_BYTES)
     }
 }
 
@@ -149,9 +154,13 @@ impl PrefixCache {
         self.forwarded += n as u64;
     }
 
-    #[cfg(test)]
+    /// Cached entries.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn used_bytes(&self) -> usize {
