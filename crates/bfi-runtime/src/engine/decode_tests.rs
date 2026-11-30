@@ -80,6 +80,12 @@ impl Model for Toy {
         values[rule(&history, acc) as usize] = 10.0;
         Ok(Logits { values })
     }
+    /// A stand-in pool: (tokens fed, last token), so a test sees exactly what reached the model.
+    fn embed_last(&self, tokens: &[u32], _pos: &[i32], state: &mut SeqState) -> Result<Vec<f32>> {
+        anyhow::ensure!(state.n + tokens.len() <= state.k[0].shape[0], "toy embed: state smaller than the input");
+        state.n += tokens.len();
+        Ok(vec![tokens.len() as f32, *tokens.last().unwrap() as f32])
+    }
     fn state_layout(&self) -> StateLayout {
         StateLayout {
             n_layer: 1,
@@ -100,7 +106,6 @@ fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
         tokenizer: Tokenizer::from_parts(tokens, Vec::new()),
         _backend: backend,
         prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_BYTES),
-        token_embd: None,
         last_batch_decode_steps: 0,
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },
         spec_stats: SpecStats::default(),
@@ -121,6 +126,20 @@ fn greedy(max_tokens: u32) -> SampleParams {
 }
 
 const PROMPT: [u32; 9] = [1, 2, 3, 4, 1, 2, 3, 4, 1];
+
+#[test]
+fn embed_ids_runs_the_model_pass_on_a_state_sized_to_the_input() {
+    let e = engine(false, None);
+    // The toy's embed_last refuses a state smaller than the input, so this passes only
+    // because the engine sizes the sequence to the ids, not to the toy's 128-token context.
+    assert_eq!(e.embed_ids(&[1, 2, 3]).unwrap(), vec![3.0, 3.0]);
+    assert_eq!(e.embed_ids(&[4]).unwrap(), vec![1.0, 4.0]);
+}
+
+#[test]
+fn embed_ids_refuses_an_empty_input() {
+    assert!(engine(false, None).embed_ids(&[]).is_err());
+}
 
 #[test]
 fn spec_lookup_greedy_matches_plain_decode_kv_state() {

@@ -135,6 +135,19 @@ the conversation so far only prefills the new suffix.
 | `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
 | `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |
 
+### Embeddings: `embed`
+
+`engine.embed(JSON.stringify({ input: "text" | ["text", …] }), signal?)` resolves with the
+OpenAI `embeddings` list (`BfiEmbeddingsResult`). The vector is the model's own hidden
+state: the input's tokens plus the model's end token, the LAST token's state after the
+output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the GGUF).
+`bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
+store's fingerprint from what the engine says. Inputs are cut at 1024 tokens (tail first,
+end token kept). It needs the CPU backend — create the engine with `{ backend: 'cpu' }`;
+a WebGPU engine rejects `engine_error:` because its kernels read back logits only. It
+claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the
+same method.
+
 ### Prefix reuse: `reusedPrefixTokens`
 
 Every `chat` result carries a top-level `reusedPrefixTokens`: how many prompt

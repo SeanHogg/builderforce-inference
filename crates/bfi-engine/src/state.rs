@@ -140,6 +140,16 @@ impl EngineState {
         crate::chat::chat(loaded, request_json, host, on_chunk, stop).await
     }
 
+    /// Run one embeddings request on the claimed model — the [`crate::embed`] loop.
+    pub async fn embed(
+        loaded: &mut Loaded,
+        request_json: &str,
+        host: &impl crate::Host,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, EngineError> {
+        crate::embed::embed(loaded, request_json, host, stop).await
+    }
+
     /// Stream a GGUF onto the claimed device — the [`crate::loader`] path.
     pub async fn load(
         device: &Device,

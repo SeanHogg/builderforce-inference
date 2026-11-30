@@ -88,6 +88,17 @@ impl Session {
         Ok(rows.into_iter().map(|l| l.values).collect())
     }
 
+    /// One embedding for `tokens` (the recipe in [`crate::embed_ids`]) on an EMPTY sequence —
+    /// the cache is rewound first, so a chat's cached prefix is never part of the vector.
+    /// Whatever sequence was cached is gone afterwards: a chat's `begin` re-establishes its
+    /// own (restore or reset) before it feeds anything. Same capacity errors as
+    /// [`Self::forward`].
+    pub fn embed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.rewind(0);
+        self.checked_positions(tokens)?;
+        crate::embed::embed_ids(self.model.as_ref(), tokens, &mut self.state)
+    }
+
     /// The positions `tokens` would occupy, after the capacity and vocab checks.
     fn checked_positions(&self, tokens: &[u32]) -> Result<Vec<i32>> {
         ensure!(!tokens.is_empty(), "forward: empty token list");

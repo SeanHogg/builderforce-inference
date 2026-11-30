@@ -4,7 +4,7 @@
 
 use crate::activity::Activity;
 use crate::compressor::{CompressorState, LazyCompressor};
-use crate::embedder::{EmbedderState, LazyEmbedder};
+use crate::embedder::{EmbedModel, EmbedderState, LazyEmbedder};
 use crate::paths;
 use anyhow::{anyhow, Result};
 use bf_index::watcher::{self, Watch};
@@ -46,7 +46,7 @@ pub struct Health {
 
 impl Registry {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
-        let embedder = LazyEmbedder::new(paths::model_cache(&data_dir));
+        let embedder = LazyEmbedder::new(EmbedModel::from_env());
         let compressor = LazyCompressor::new(paths::model_cache(&data_dir));
         Arc::new(Self {
             data_dir,
@@ -59,7 +59,7 @@ impl Registry {
 
     /// Warm the embedder and resume every persisted workspace, off the caller's thread.
     pub fn start_background(self: &Arc<Self>) {
-        if cfg!(feature = "embeddings") {
+        if self.embedder.configured() {
             let e = self.embedder.clone();
             let _ = std::thread::Builder::new().name("bf-embedder-load".into()).spawn(move || e.warm());
         }
@@ -92,7 +92,7 @@ impl Registry {
             return Ok(e.index.clone());
         }
         let embedder: Option<Arc<dyn Embedder>> =
-            if cfg!(feature = "embeddings") { Some(self.embedder.clone() as Arc<dyn Embedder>) } else { None };
+            if self.embedder.configured() { Some(self.embedder.clone() as Arc<dyn Embedder>) } else { None };
         let index = Arc::new(Index::open(&root, &paths::index_db(&self.data_dir, &root), embedder)?);
         let watch = match watcher::watch(index.clone()) {
             Ok(w) => Some(w),

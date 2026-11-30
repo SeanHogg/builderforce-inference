@@ -100,6 +100,37 @@ fn rewind_reuses_the_cached_prefix() {
 }
 
 #[test]
+fn embed_is_a_unit_vector_of_n_embd_and_ignores_what_was_cached() {
+    let bytes = bonsai_toy(true);
+    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    let a = s.embed(&[1, 5, 9]).unwrap();
+    let len: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((len - 1.0).abs() < 1e-4, "norm {len}");
+    // A chat's cached prefix is never part of the vector: the same input, the same bits.
+    s.forward(&[2, 2, 2, 2]).unwrap();
+    assert_eq!(s.embed(&[1, 5, 9]).unwrap(), a);
+    assert_eq!(s.n_past(), 3);
+    // Different input, different vector.
+    assert_ne!(s.embed(&[1, 5, 10]).unwrap(), a);
+}
+
+#[test]
+fn embed_matches_the_model_pass_and_refuses_an_overflowing_input() {
+    let bytes = bonsai_toy(true);
+    let file = GgufFile::from_bytes("toy.gguf", bytes.clone()).unwrap();
+    let model = load_model(&file, cpu()).unwrap();
+    let mut state = SeqState::allocate(&model.state_layout());
+    let want = crate::embed_ids(model.as_ref(), &[1, 5, 9], &mut state).unwrap();
+    assert_eq!(want.len(), model.n_embd());
+
+    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    assert_eq!(s.embed(&[1, 5, 9]).unwrap(), want);
+    assert!(s.embed(&[]).is_err());
+    let too_long: Vec<u32> = vec![1; 33];
+    assert!(s.embed(&too_long).unwrap_err().to_string().starts_with(CONTEXT_EXCEEDED));
+}
+
+#[test]
 fn rejects_out_of_vocab_tokens_and_other_architectures() {
     let bytes = bonsai_toy(true);
     let mut s = streamed(&bytes, 4096).finish(32).unwrap();

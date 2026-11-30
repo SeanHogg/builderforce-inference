@@ -313,6 +313,29 @@ impl Model for Qwen3Model {
         self.head(&x)
     }
 
+    fn embed_last(
+        &self,
+        tokens: &[u32],
+        pos: &[i32],
+        state: &mut SeqState,
+    ) -> anyhow::Result<Vec<f32>> {
+        let x = self.hidden(tokens, pos, state)?;
+        let last = last_row(&x)?;
+        let normed = self
+            .backend
+            .as_ref()
+            .rms_norm(&last, &self.output_norm, self.cfg.rms_eps)?;
+        let mut v = tutil::as_f32(&normed)?.to_vec();
+        ensure!(
+            v.len() == self.cfg.n_embd,
+            "embed: pooled {} floats, expected n_embd {}",
+            v.len(),
+            self.cfg.n_embd
+        );
+        crate::embed::l2_normalise(&mut v);
+        Ok(v)
+    }
+
     fn state_layout(&self) -> StateLayout {
         StateLayout {
             n_layer: self.cfg.n_layer,

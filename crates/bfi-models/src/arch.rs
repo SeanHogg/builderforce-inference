@@ -55,6 +55,19 @@ pub trait Model: Send + Sync {
             .map(|(&t, &p)| self.forward(&[t], &[p], state))
             .collect()
     }
+    /// One embedding for `tokens`: the LAST token's hidden state after the output norm,
+    /// L2-normalised (`n_embd` floats) — the recipe in [`crate::embed`]. `state` advances by
+    /// `tokens.len()` exactly as [`Model::forward`] does; use [`crate::embed_ids`], which
+    /// starts the sequence empty. The default refuses: an architecture opts in by overriding.
+    fn embed_last(
+        &self,
+        tokens: &[u32],
+        pos: &[i32],
+        state: &mut SeqState,
+    ) -> anyhow::Result<Vec<f32>> {
+        let _ = (tokens, pos, state);
+        anyhow::bail!("architecture '{}' has no embedding pass", self.architecture())
+    }
     fn state_layout(&self) -> StateLayout;
     /// MTP / next-n tensors loaded but not run. Default 0.
     fn mtp_loaded(&self) -> usize {

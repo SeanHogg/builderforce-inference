@@ -15,8 +15,8 @@ compress = ["dep:ort", "dep:ndarray", "dep:tokenizers", "dep:ureq"]
 anyhow.workspace = true
 sha2.workspace = true
 hex.workspace = true
-# Pinned to the exact ONNX Runtime binding fastembed 4.9 already pulls (bf-index embeddings),
-# so a build with both features links ONE runtime, not two.
+# Pinned to one exact ONNX Runtime binding (the one the index's embedder used before the
+# embedder moved to bfi's own engine), so the build stays reproducible.
 ort = { version = "=2.0.0-rc.9", default-features = false, features = ["ndarray", "download-binaries"], optional = true }
 ndarray = { version = "0.16", default-features = false, optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }

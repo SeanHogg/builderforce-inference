@@ -13,7 +13,7 @@ use bfi_models::{Logits, SeqState, Session};
 use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
-use crate::errors::gpu_error;
+use crate::errors::{error, gpu_error};
 use crate::errors::{classify, EngineError, Kind};
 use crate::host::Host;
 
@@ -203,6 +203,25 @@ impl Runner {
                 let rows = s.forward_each(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(rows)
+            }
+        }
+    }
+
+    /// One embedding for `tokens` on an empty sequence (the recipe in `bfi_models::embed`),
+    /// whatever was cached being dropped. CPU only: the GPU-resident model reads back
+    /// logits, not hidden states, so a GPU engine refuses — create the engine with
+    /// `backend: 'cpu'` to embed.
+    pub async fn embed(&mut self, tokens: &[u32], host: &impl Host) -> Result<Vec<f32>, EngineError> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(_) => {
+                let _ = (tokens, host);
+                Err(error(Kind::Engine, "embeddings need the CPU backend: create the engine with backend 'cpu'"))
+            }
+            Self::Cpu(s) => {
+                let vector = s.embed(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+                host.yield_now().await;
+                Ok(vector)
             }
         }
     }

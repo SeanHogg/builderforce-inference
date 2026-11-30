@@ -16,7 +16,9 @@ path = "src/main.rs"
 
 [features]
 default = ["embeddings"]
-embeddings = ["bf-index/embeddings"]
+# The ONE embedding model (Bonsai 4B) on bfi's own engine; see `embedder.rs`. Without it
+# the index is keyword + structure only.
+embeddings = ["dep:bfi-runtime", "dep:bfi-models", "dep:bfi-gguf"]
 # LLMLingua-2 compression (`POST /v1/compress`, `bf-context compress`).
 # Off by default: it adds the ~179 MB model on first use.
 compress = ["dep:bf-compress", "bf-compress/compress"]
@@ -24,6 +26,9 @@ compress = ["dep:bf-compress", "bf-compress/compress"]
 [dependencies]
 bf-index = { path = "../bf-index", default-features = false }
 bf-compress = { path = "../bf-compress", optional = true }
+bfi-runtime = { path = "../bfi-runtime", optional = true }
+bfi-models = { path = "../bfi-models", optional = true }
+bfi-gguf = { path = "../bfi-gguf", optional = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

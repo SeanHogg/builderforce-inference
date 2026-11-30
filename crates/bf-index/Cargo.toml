@@ -6,12 +6,6 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[features]
-default = ["embeddings"]
-# Local ONNX embeddings via fastembed. Without it the index is keyword + structure only,
-# which is still a complete, working index — vectors are an additional ranking signal.
-embeddings = ["dep:fastembed"]
-
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -33,7 +27,6 @@ tree-sitter-ruby.workspace = true
 tree-sitter-php.workspace = true
 tree-sitter-kotlin-ng.workspace = true
 tree-sitter-swift.workspace = true
-fastembed = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -7,6 +7,7 @@
 //! - [`stream`] → [`loader`]: a host's GGUF byte chunks → packed tensors on the backend.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
+//! - [`embed`]: OpenAI `embeddings` → the model's last-token hidden state (CPU backend).
 //! - [`plan`]: `contextFor`, the served-context prediction.
 //! - [`support`]: the capability record's shape (each host probes its own facts).
 //! - [`errors`]: stable message prefixes.
@@ -18,6 +19,7 @@
 mod chat;
 mod device;
 mod draft;
+mod embed;
 mod errors;
 mod host;
 #[cfg(feature = "webgpu")]

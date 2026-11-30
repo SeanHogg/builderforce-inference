@@ -75,6 +75,15 @@ export interface BfiChatResultExtras {
   speculativeDisabled?: 'no_draft_model' | 'recurrent_state';
 }
 
+/** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
+export interface BfiEmbeddingsResult {
+  object: 'list';
+  data: Array<{ object: 'embedding'; index: number; embedding: number[] }>;
+  usage: { prompt_tokens: number; total_tokens: number };
+  /** What a host builds the store's fingerprint from — read, never assumed. */
+  bfi: { dimensions: number; pooling: 'last-token'; normalised: boolean; revision: string };
+}
+
 export interface BfiContextShape {
   layers: number;
   kvHeads: number;
@@ -115,6 +124,10 @@ export declare class BfiEngine {
     options?: BfiLoadOptions,
   ): Promise<BfiModelInfo>;
   chat(requestJson: string, onChunk: (chunkJson: string) => void, signal?: AbortSignal): Promise<string>;
+  /** One OpenAI `embeddings` request (`{ input: string | string[] }`) → the embeddings JSON
+   *  (`BfiEmbeddingsResult`). The model's last-token hidden state, L2-normalised. Needs an engine
+   *  created with `backend: 'cpu'` (a GPU engine rejects `engine_error:`). */
+  embed(requestJson: string, signal?: AbortSignal): Promise<string>;
   unload(): void;
   dispose(): void;
 }

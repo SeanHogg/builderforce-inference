@@ -3,13 +3,22 @@
 
 use anyhow::Result;
 
-/// Identity of the bundled local model. Known before the model loads, because it keys
-/// the stored vectors (a lazily-loaded handle must report it up front).
-pub const LOCAL_MODEL_FINGERPRINT: &str = "fastembed/bge-small-en-v1.5";
+/// The first field of a canonical fingerprint — the same tag builderforce-memory writes.
+pub const FINGERPRINT_TAG: &str = "emb1";
+
+/// The canonical embedding fingerprint, `emb1|vendor|model|revision|dimension|pooling|l2|raw`:
+/// the one format every vector store records (builderforce-memory's
+/// `formatEmbeddingFingerprint` is its TypeScript twin, and both are held to the same
+/// case). A store recording any other string — none, or the `fastembed/bge-small-en-v1.5`
+/// this index wrote before — is stale and is re-embedded, never compared.
+pub fn embedding_fingerprint(vendor: &str, model: &str, revision: &str, dimension: usize, pooling: &str, normalised: bool) -> String {
+    format!("{FINGERPRINT_TAG}|{vendor}|{model}|{revision}|{dimension}|{pooling}|{}", if normalised { "l2" } else { "raw" })
+}
 
 pub trait Embedder: Send + Sync {
-    /// Model identity. Vectors are only comparable within one fingerprint; a change
-    /// invalidates every stored vector rather than mixing two models' spaces.
+    /// Model identity (`embedding_fingerprint`). Vectors are only comparable within one
+    /// fingerprint; a change invalidates every stored vector rather than mixing two
+    /// models' spaces.
     fn fingerprint(&self) -> String;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 }
@@ -47,38 +56,6 @@ pub fn from_blob(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
-#[cfg(feature = "embeddings")]
-pub mod local {
-    //! fastembed (ONNX Runtime, CPU) — BGE-small, 384 dimensions, ~33 MB, downloaded once
-    //! into the app's data directory on first use.
-    use super::Embedder;
-    use anyhow::Result;
-    use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-    use std::path::Path;
-
-    pub struct LocalEmbedder {
-        model: TextEmbedding,
-    }
-
-    impl LocalEmbedder {
-        pub fn load(cache_dir: &Path) -> Result<Self> {
-            let opts = InitOptions::new(EmbeddingModel::BGESmallENV15)
-                .with_cache_dir(cache_dir.to_path_buf())
-                .with_show_download_progress(false);
-            Ok(Self { model: TextEmbedding::try_new(opts)? })
-        }
-    }
-
-    impl Embedder for LocalEmbedder {
-        fn fingerprint(&self) -> String {
-            super::LOCAL_MODEL_FINGERPRINT.into()
-        }
-        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            self.model.embed(texts.to_vec(), Some(32))
-        }
-    }
-}
-
 #[cfg(test)]
 pub mod stub {
     //! Bag-of-terms hashing embedder: deterministic, and texts sharing terms are close.
@@ -110,6 +87,20 @@ pub mod stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_is_the_canonical_string_builderforce_memory_writes() {
+        // The same cases are held in builderforce-memory's tests/embedding-fingerprint.test.ts:
+        // the two repos cannot read each other's files in CI, so each hard-codes them.
+        assert_eq!(
+            embedding_fingerprint("bfi", "bonsai-4b-q1_0", "r1", 2560, "last-token", true),
+            "emb1|bfi|bonsai-4b-q1_0|r1|2560|last-token|l2"
+        );
+        assert_eq!(
+            embedding_fingerprint("cloudflare", "@cf/baai/bge-m3", "r1", 1024, "vendor", false),
+            "emb1|cloudflare|@cf/baai/bge-m3|r1|1024|vendor|raw"
+        );
+    }
 
     #[test]
     fn blob_roundtrip_and_cosine() {

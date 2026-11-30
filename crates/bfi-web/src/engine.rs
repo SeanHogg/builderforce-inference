@@ -81,6 +81,14 @@ export interface BfiChatResultExtras {
    *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
   speculativeDisabled?: "no_draft_model" | "recurrent_state"
 }
+/** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
+export interface BfiEmbeddingsResult {
+  object: "list";
+  data: Array<{ object: "embedding"; index: number; embedding: number[] }>;
+  usage: { prompt_tokens: number; total_tokens: number };
+  /** What a host builds the store's fingerprint from — read, never assumed. */
+  bfi: { dimensions: number; pooling: "last-token"; normalised: boolean; revision: string }
+}
 export interface BfiContextShape {
   layers: number; kvHeads: number; headDim: number; trainedContext: number;
   /** Which backend's rule to apply (default `webgpu`). `cpu`: f32 KV, no buffer cap,
@@ -266,6 +274,29 @@ impl BfiEngine {
             // Stop at the next step on the signal, an unload, or a lost device.
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
             let result = EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop).await;
+            state
+                .borrow_mut()
+                .finish_chat(loaded, result)
+                .map(JsValue::from)
+                .map_err(js_error)
+        })
+    }
+
+    /// OpenAI `embeddings` request JSON (`{ input: string | string[] }`) → the embeddings JSON
+    /// string: the model's last-token hidden state, L2-normalised, with `bfi.dimensions` /
+    /// `bfi.pooling` / `bfi.revision` naming the recipe. Needs an engine created with
+    /// `backend: 'cpu'`; rejects `aborted` on `signal`.
+    #[wasm_bindgen(unchecked_return_type = "Promise<string>")]
+    pub fn embed(
+        &self,
+        #[wasm_bindgen(js_name = requestJson)] request_json: String,
+        #[wasm_bindgen(unchecked_param_type = "AbortSignal")] signal: Option<Object>,
+    ) -> Promise {
+        let state = self.state.clone();
+        future_to_promise(async move {
+            let mut loaded = state.borrow_mut().begin_chat().map_err(js_error)?;
+            let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
+            let result = EngineState::embed(&mut loaded, &request_json, &WebHost, &stop).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)

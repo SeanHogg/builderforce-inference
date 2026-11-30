@@ -1,0 +1,125 @@
+//! `BfiEngine.embed`: one OpenAI `embeddings` request on the loaded model.
+//!
+//! The vector is the model's own hidden state, by the one recipe in `bfi_models::embed`
+//! (the tokens + the end token; the LAST token's state after the output norm; L2). This
+//! module owns only the request and response shapes and the loop over the inputs; the
+//! forward pass is [`Runner::embed`], so the browser and the native engine pool the same
+//! way. It needs the CPU backend: the GPU-resident engine reads back logits only, so an
+//! engine made for embeddings is created with `backend: 'cpu'`.
+//!
+//! Request: `{ "input": "text" | ["text", …] }`. Response: the OpenAI `list` of
+//! `embedding` objects plus `bfi: { dimensions, pooling, normalised, revision }`, which a
+//! host reads to build the store's fingerprint — never a constant of its own.
+
+use bfi_models::{embed_input_ids, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
+use serde_json::{json, Value};
+
+use crate::errors::{error, EngineError, Kind};
+use crate::host::Host;
+use crate::loader::Loaded;
+
+/// The longest input fed to the model, end token included. Embedding cost grows with the
+/// input and a 1-bit 4B model on a CPU is not fast, so a long text is cut at its tail.
+pub const MAX_INPUT_TOKENS: usize = 1024;
+
+/// The request's texts: `input` as one string or a non-empty array of non-empty strings.
+pub fn parse_inputs(request_json: &str) -> Result<Vec<String>, EngineError> {
+    let invalid = |msg: &str| error(Kind::InvalidRequest, msg);
+    let value: Value = serde_json::from_str(request_json).map_err(|e| invalid(&format!("embeddings request is not JSON: {e}")))?;
+    let texts: Vec<String> = match value.get("input") {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| invalid("input must be a string or an array of strings")))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid("input must be a string or an array of strings")),
+    };
+    if texts.is_empty() {
+        return Err(invalid("input is empty"));
+    }
+    if texts.iter().any(|t| t.is_empty()) {
+        return Err(invalid("input holds an empty text"));
+    }
+    Ok(texts)
+}
+
+/// The response JSON for `rows` (one vector per input).
+pub fn response_json(rows: &[Vec<f32>], prompt_tokens: usize) -> Value {
+    json!({
+        "object": "list",
+        "data": rows.iter().enumerate().map(|(index, embedding)| json!({
+            "object": "embedding",
+            "index": index,
+            "embedding": embedding,
+        })).collect::<Vec<_>>(),
+        "model": "bfi",
+        "usage": { "prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens },
+        "bfi": {
+            "dimensions": rows.first().map_or(0, Vec::len),
+            "pooling": EMBED_POOLING,
+            "normalised": EMBED_NORMALISED,
+            "revision": EMBED_RECIPE_REVISION,
+        },
+    })
+}
+
+/// Run one request. `stop` is polled before every input (the host's abort, `unload`, a
+/// lost device). Resolves with the response JSON.
+pub async fn embed(
+    loaded: &mut Loaded,
+    request_json: &str,
+    host: &impl Host,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, EngineError> {
+    let texts = parse_inputs(request_json)?;
+    let cap = MAX_INPUT_TOKENS.min(loaded.model.n_ctx());
+    let eos = loaded.tokenizer.eos();
+    let mut rows = Vec::with_capacity(texts.len());
+    let mut prompt_tokens = 0;
+    for text in &texts {
+        if stop() {
+            return Err(error(Kind::Aborted, ""));
+        }
+        let ids = loaded
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| error(Kind::Engine, format!("tokenize: {e:#}")))?;
+        let ids = embed_input_ids(&ids, eos, cap);
+        prompt_tokens += ids.len();
+        rows.push(loaded.model.embed(&ids, host).await?);
+    }
+    Ok(response_json(&rows, prompt_tokens).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_string_or_an_array_of_strings_is_the_input() {
+        assert_eq!(parse_inputs(r#"{"input":"a"}"#).unwrap(), vec!["a"]);
+        assert_eq!(parse_inputs(r#"{"input":["a","b"]}"#).unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn a_malformed_input_is_an_invalid_request() {
+        for bad in ["not json", "{}", r#"{"input":3}"#, r#"{"input":[]}"#, r#"{"input":["a",3]}"#, r#"{"input":""}"#, r#"{"input":["a",""]}"#] {
+            let err = parse_inputs(bad).unwrap_err();
+            assert_eq!(err.kind, Kind::InvalidRequest, "{bad}");
+            assert!(err.to_string().starts_with("invalid_request: "), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_response_names_the_recipe_a_fingerprint_is_built_from() {
+        let v = response_json(&[vec![0.6, 0.8], vec![1.0, 0.0]], 7);
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][0]["embedding"].as_array().unwrap().len(), 2);
+        assert_eq!(v["usage"]["prompt_tokens"], 7);
+        assert_eq!(v["bfi"]["dimensions"], 2);
+        assert_eq!(v["bfi"]["pooling"], "last-token");
+        assert_eq!(v["bfi"]["normalised"], true);
+        assert_eq!(v["bfi"]["revision"], "r1");
+    }
+}

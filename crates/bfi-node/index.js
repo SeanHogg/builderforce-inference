@@ -166,6 +166,31 @@ function engineClass(native) {
       });
     }
 
+    /** One OpenAI `embeddings` request (`{ input: string | string[] }`) → the embeddings JSON:
+     *  the model's last-token hidden state, L2-normalised, with `bfi.dimensions` / `bfi.pooling`
+     *  / `bfi.revision` naming the recipe. Needs an engine created with `backend: 'cpu'`;
+     *  rejects `aborted` on `signal`. */
+    embed(requestJson, signal) {
+      const engine = this.#engine;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => engine.abort();
+        const settle = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          fn(value);
+        };
+        engine.embed(requestJson, (kind, payload) => {
+          if (settled) return;
+          if (kind === 'done') settle(resolve, payload);
+          else settle(reject, failure(kind, payload));
+        });
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (signal?.aborted) engine.abort();
+      });
+    }
+
     /** Drop the model; a running chat ends `aborted`. */
     unload() {
       this.#engine.unload();

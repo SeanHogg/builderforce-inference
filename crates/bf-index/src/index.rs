@@ -434,6 +434,57 @@ mod tests {
         assert!(hits.iter().any(|h| h.source == Source::Hybrid));
     }
 
+    /// An on-disk index with every chunk embedded, its recorded fingerprint then rewritten
+    /// to `recorded` — what an earlier release left behind.
+    fn stored_index(dir: &Path, db: &Path, recorded: &str) {
+        let idx = Index::open(dir, db, Some(Arc::new(HashEmbedder))).unwrap();
+        idx.scan().unwrap();
+        idx.embed_pending().unwrap();
+        assert_eq!(idx.status().embedded, idx.status().chunks);
+        drop(idx);
+        Store::open(db).unwrap().set_meta("embedder", recorded).unwrap();
+    }
+
+    #[test]
+    fn regression_a_store_with_a_legacy_fingerprint_loads_and_is_re_embedded() {
+        let dir = workspace();
+        let db = dir.path().join("legacy.db");
+        // What this index wrote before the one fingerprint policy.
+        stored_index(dir.path(), &db, "fastembed/bge-small-en-v1.5");
+
+        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
+        assert!(idx.status().chunks > 0, "the chunks load");
+        assert_eq!(idx.status().embedded, 0, "the legacy vectors are dropped, never compared");
+        idx.embed_pending().unwrap();
+        assert_eq!(idx.status().embedded, idx.status().chunks);
+    }
+
+    #[test]
+    fn regression_a_store_with_no_fingerprint_loads_and_is_re_embedded() {
+        let dir = workspace();
+        let db = dir.path().join("none.db");
+        // Built with no embedder at all: no fingerprint was ever recorded.
+        let bare = Index::open(dir.path(), &db, None).unwrap();
+        bare.scan().unwrap();
+        assert_eq!(bare.store.lock().unwrap().meta("embedder").unwrap(), None);
+        drop(bare);
+
+        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
+        assert!(idx.status().chunks > 0);
+        assert_eq!(idx.status().embedded, 0);
+        idx.embed_pending().unwrap();
+        assert_eq!(idx.status().embedded, idx.status().chunks);
+    }
+
+    #[test]
+    fn the_same_fingerprint_keeps_its_vectors() {
+        let dir = workspace();
+        let db = dir.path().join("same.db");
+        stored_index(dir.path(), &db, "test/hash-64");
+        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
+        assert_eq!(idx.status().embedded, idx.status().chunks);
+    }
+
     #[test]
     fn repo_map_ranks_referenced_file_and_caches() {
         let dir = workspace();

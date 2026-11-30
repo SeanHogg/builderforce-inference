@@ -42,6 +42,12 @@ pub enum Command {
         cancel: Arc<AtomicBool>,
         events: Events,
     },
+    /// One OpenAI `embeddings` request (the CPU backend only — see `bfi_engine::embed`).
+    Embed {
+        request_json: String,
+        cancel: Arc<AtomicBool>,
+        events: Events,
+    },
     Unload,
 }
 
@@ -79,7 +85,7 @@ fn run(choice: BackendChoice, commands: Receiver<Command>, ready: Events, shared
     let mut poisoned: Option<String> = None;
     for command in commands {
         let events = match &command {
-            Command::Load { events, .. } | Command::Chat { events, .. } => Some(events.clone()),
+            Command::Load { events, .. } | Command::Chat { events, .. } | Command::Embed { events, .. } => Some(events.clone()),
             Command::Unload => None,
         };
         if let Some(why) = &poisoned {
@@ -150,6 +156,21 @@ fn execute(command: Command, state: &mut EngineState, profile: &HostProfile, sha
             shared.busy.store(false, Ordering::SeqCst);
             match result {
                 Ok(completion) => emit(&events, "done", completion),
+                Err(e) => emit(&events, "error", e.to_string()),
+            }
+        }
+        Command::Embed { request_json, cancel, events } => {
+            let result = state.begin_chat().and_then(|mut loaded| {
+                let stop = || cancel.load(Ordering::SeqCst) || shared.unload.load(Ordering::SeqCst);
+                let answer = block_on(EngineState::embed(&mut loaded, &request_json, &NativeHost, &stop));
+                if shared.unload.load(Ordering::SeqCst) {
+                    state.unload();
+                }
+                state.finish_chat(loaded, answer)
+            });
+            shared.busy.store(false, Ordering::SeqCst);
+            match result {
+                Ok(response) => emit(&events, "done", response),
                 Err(e) => emit(&events, "error", e.to_string()),
             }
         }

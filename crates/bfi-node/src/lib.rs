@@ -191,6 +191,18 @@ impl NativeEngine {
         self.run_claimed(Command::Chat { request_json, cancel, events })
     }
 
+    /// One OpenAI `embeddings` request (`{ input }`) on the loaded model — an engine created
+    /// with `backend: 'cpu'`. `onEvent`: `done` (the embeddings JSON) or `error`. Claims the
+    /// engine like a chat (`busy:` while another command runs), and `abort` ends it.
+    #[napi]
+    pub fn embed(&self, request_json: String, on_event: JsFunction) -> napi::Result<()> {
+        self.claim()?;
+        let events = self.claimed_events(&on_event)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.shared.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+        self.run_claimed(Command::Embed { request_json, cancel, events })
+    }
+
     /// End the running chat at its next step (`aborted`).
     #[napi]
     pub fn abort(&self) {
