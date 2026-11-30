@@ -22,10 +22,20 @@
 //!   them to the used rows — no copy of the data.
 //! - Restore allocates full-capacity K/V and copies the used rows in, plus clones the
 //!   recurrent tensors: the entry stays cached for the next caller.
+//!
+//! PAGED mode (`kvPageTokens` > 0, see [`PrefixCache::with_page_tokens`]): KV-only
+//! sequences are stored as fixed-size pages chained by prefix hash instead — shared pages
+//! are held once, lookup returns the longest run of whole pages, eviction is per leaf
+//! page ([`paged`]). Recurrent-state sequences stay whole snapshots ([`snapshot`]).
 
-use std::collections::HashMap;
+mod paged;
+mod snapshot;
 
-use bfi_core::{Storage, Tensor};
+#[cfg(test)]
+use bfi_core::Tensor;
+
+use paged::PageStore;
+use snapshot::{Entry, Kept, SnapshotStore};
 
 /// Default prefix-cache budget: 1 GiB of cached K/V + recurrent state + logits.
 pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 1 << 30;
@@ -41,88 +51,16 @@ pub struct Hit {
     pub matched: usize,
     /// Tokens to restore. Equals `matched` except when the match ends inside a
     /// rewindable entry at the prompt's end: the logits are only known at the entry's end,
-    /// so one prompt token is left to forward.
+    /// so one prompt token is left to forward. In paged mode it is a whole number of pages.
     pub restore: usize,
-}
-
-/// One K or V layer, kept as its used rows when the storage allows it.
-enum Kept {
-    Rows { shape: Vec<usize>, used: Vec<f32> },
-    Whole(Tensor),
-}
-
-impl Kept {
-    fn bytes(&self) -> usize {
-        match self {
-            Kept::Rows { used, .. } => used.len() * 4,
-            Kept::Whole(t) => tensor_bytes(t),
-        }
-    }
-
-    fn row_len(shape: &[usize]) -> usize {
-        shape.iter().skip(1).product::<usize>().max(1)
-    }
-
-    fn from_owned(t: Tensor, n: usize) -> Self {
-        match t.storage {
-            Storage::F32(mut data) if !t.shape.is_empty() => {
-                data.truncate(n * Self::row_len(&t.shape));
-                data.shrink_to_fit();
-                Kept::Rows { shape: t.shape, used: data }
-            }
-            storage => Kept::Whole(Tensor { shape: t.shape, dtype: t.dtype, storage }),
-        }
-    }
-
-    fn from_borrowed(t: &Tensor, n: usize) -> Self {
-        match &t.storage {
-            Storage::F32(data) if !t.shape.is_empty() => {
-                let used = (n * Self::row_len(&t.shape)).min(data.len());
-                Kept::Rows { shape: t.shape.clone(), used: data[..used].to_vec() }
-            }
-            _ => Kept::Whole(t.clone()),
-        }
-    }
-
-    fn restore(&self) -> Tensor {
-        match self {
-            Kept::Rows { shape, used } => {
-                let mut data = vec![0.0f32; shape.iter().product()];
-                data[..used.len()].copy_from_slice(used);
-                Tensor::f32(shape.clone(), data)
-            }
-            Kept::Whole(t) => t.clone(),
-        }
-    }
-}
-
-fn tensor_bytes(t: &Tensor) -> usize {
-    match &t.storage {
-        Storage::F32(v) => v.len() * 4,
-        Storage::Quant { bytes, .. } => bytes.len(),
-    }
-}
-
-struct Entry {
-    tokens: Vec<u32>,
-    k: Vec<Kept>,
-    v: Vec<Kept>,
-    recurrent: Vec<Option<Tensor>>,
-    logits: Vec<f32>,
-    rewindable: bool,
-    bytes: usize,
-    last_used: u64,
-    /// Prefix hashes this entry is registered under in [`PrefixCache::marks`].
-    marks: Vec<u64>,
+    /// The hit is a run of pages (no logits), not a whole snapshot.
+    pub paged: bool,
 }
 
 pub struct PrefixCache {
-    entries: HashMap<u64, Entry>,
-    /// Prefix hash → entries with that prefix at a block boundary or at their end.
-    marks: HashMap<u64, Vec<u64>>,
+    snap: SnapshotStore,
+    pages: PageStore,
     budget_bytes: usize,
-    used_bytes: usize,
-    next_id: u64,
     tick: u64,
     forwarded: u64,
 }
@@ -134,16 +72,25 @@ impl Default for PrefixCache {
 }
 
 impl PrefixCache {
+    /// Whole-snapshot mode.
     pub fn new(budget_bytes: usize) -> Self {
+        Self::with_page_tokens(budget_bytes, 0)
+    }
+
+    /// `page_tokens` > 0 stores KV-only sequences as pages of that many tokens; 0 is
+    /// [`Self::new`].
+    pub fn with_page_tokens(budget_bytes: usize, page_tokens: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            marks: HashMap::new(),
+            snap: SnapshotStore::default(),
+            pages: PageStore::new(page_tokens),
             budget_bytes,
-            used_bytes: 0,
-            next_id: 0,
             tick: 0,
             forwarded: 0,
         }
+    }
+
+    pub fn page_tokens(&self) -> usize {
+        self.pages.page_tokens
     }
 
     pub fn forwarded(&self) -> u64 {
@@ -154,202 +101,113 @@ impl PrefixCache {
         self.forwarded += n as u64;
     }
 
-    /// Cached entries.
+    /// Cached entries (whole snapshots plus pages).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.snap.len() + self.pages.len()
+    }
+
+    /// Cached pages (paged mode).
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
+    }
+
+    /// Whether an entry of about `bytes` could be cached at all (0 budget = disabled), so a
+    /// caller can skip an expensive state readback the cache would only discard. Paged
+    /// mode caches whatever whole pages fit, so only the budget gates it.
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.budget_bytes > 0 && (self.pages.enabled() || bytes <= self.budget_bytes)
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes
+        self.snap.used_bytes + self.pages.used_bytes
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.marks.clear();
-        self.used_bytes = 0;
+        self.snap.clear();
+        self.pages.clear();
     }
 
     /// The best cached resume point for `ids`, or `None`.
     pub fn lookup(&self, ids: &[u32]) -> Option<Hit> {
-        // Deepest probe first: walk once, remember every (len, entry) the hashes name.
-        let mut probes: Vec<(usize, u64)> = Vec::new();
-        let mut h = HASH_SEED;
-        for (i, &t) in ids.iter().enumerate() {
-            h = mix(h, t);
-            if let Some(list) = self.marks.get(&h) {
-                for &id in list {
-                    probes.push((i + 1, id));
-                }
-            }
+        match (self.snap.lookup(ids), self.pages.lookup(ids)) {
+            (Some(a), Some(b)) => Some(if b.restore > a.restore { b } else { a }),
+            (a, b) => a.or(b),
         }
-        let mut best: Option<(usize, u64)> = None;
-        for &(len, id) in probes.iter().rev() {
-            if best.is_some_and(|(b, _)| b >= len + BLOCK) {
-                break; // nothing shallower can extend past the best match
-            }
-            let Some(e) = self.entries.get(&id) else { continue };
-            if e.tokens.len() < len || e.tokens[..len] != ids[..len] {
-                continue; // hash collision
-            }
-            let matched = if e.rewindable {
-                len + common_prefix(&e.tokens[len..], &ids[len..])
-            } else if len == e.tokens.len() {
-                len
-            } else {
-                continue; // a recurrent state cannot resume mid-entry
-            };
-            if best.map_or(true, |(b, _)| matched > b) {
-                best = Some((matched, id));
-            }
-        }
-        // A share shorter than one block reaches no boundary mark: compare the first
-        // block of every rewindable entry directly (bounded by entries × BLOCK).
-        if best.map_or(true, |(b, _)| b < BLOCK) {
-            for (&id, e) in self.entries.iter().filter(|(_, e)| e.rewindable) {
-                let matched = common_prefix(&e.tokens, ids);
-                if matched > 0 && best.map_or(true, |(b, _)| matched > b) {
-                    best = Some((matched, id));
-                }
-            }
-        }
-        let (matched, id) = best?;
-        let e = &self.entries[&id];
-        let restore = if matched == e.tokens.len() { matched } else { matched.min(ids.len().saturating_sub(1)) };
-        (restore > 0).then_some(Hit { id, matched, restore })
     }
 
-    /// Rebuild the state of `hit` (and its logits when it resumes at the entry's end).
+    /// Rebuild the state of `hit` (and its logits when it resumes at a whole entry's end).
     pub fn restore(&mut self, hit: Hit) -> Option<(bfi_models::SeqState, Option<bfi_models::Logits>)> {
         self.tick += 1;
-        let tick = self.tick;
-        let e = self.entries.get_mut(&hit.id)?;
-        e.last_used = tick;
-        let state = bfi_models::SeqState {
-            n: hit.restore,
-            k: e.k.iter().map(Kept::restore).collect(),
-            v: e.v.iter().map(Kept::restore).collect(),
-            recurrent: e.recurrent.clone(),
-        };
-        let logits = (hit.restore == e.tokens.len()).then(|| bfi_models::Logits { values: e.logits.clone() });
-        Some((state, logits))
+        if hit.paged {
+            return self.pages.restore(hit, self.tick).map(|s| (s, None));
+        }
+        self.snap.restore(hit, self.tick)
     }
 
     /// Cache a state the caller keeps using (copies its used rows).
     pub fn insert_copy(&mut self, tokens: &[u32], state: &bfi_models::SeqState, logits: &bfi_models::Logits) {
-        if tokens.is_empty() || state.n != tokens.len() {
+        if tokens.is_empty() || state.n != tokens.len() || self.insert_paged(tokens, state) {
             return;
         }
         let n = state.n;
-        self.insert_entry(
+        self.insert_whole(Entry::new(
             tokens.to_vec(),
             state.k.iter().map(|t| Kept::from_borrowed(t, n)).collect(),
             state.v.iter().map(|t| Kept::from_borrowed(t, n)).collect(),
             state.recurrent.clone(),
             logits.values.clone(),
-        );
+        ));
     }
 
-    /// Cache a finished sequence's state, taking ownership (no data copy).
+    /// Cache a finished sequence's state, taking ownership (no data copy in whole mode;
+    /// paged mode copies only the pages it does not already hold).
     pub fn insert_owned(&mut self, tokens: Vec<u32>, state: bfi_models::SeqState, logits: bfi_models::Logits) {
-        if tokens.is_empty() || state.n != tokens.len() {
+        if tokens.is_empty() || state.n != tokens.len() || self.insert_paged(&tokens, &state) {
             return;
         }
         let n = state.n;
-        self.insert_entry(
+        self.insert_whole(Entry::new(
             tokens,
             state.k.into_iter().map(|t| Kept::from_owned(t, n)).collect(),
             state.v.into_iter().map(|t| Kept::from_owned(t, n)).collect(),
             state.recurrent,
             logits.values,
-        );
+        ));
     }
 
-    fn insert_entry(
-        &mut self,
-        tokens: Vec<u32>,
-        k: Vec<Kept>,
-        v: Vec<Kept>,
-        recurrent: Vec<Option<Tensor>>,
-        logits: Vec<f32>,
-    ) {
-        let rewindable = recurrent.iter().all(Option::is_none);
-        let bytes = tokens.len() * 4
-            + logits.len() * 4
-            + k.iter().chain(&v).map(Kept::bytes).sum::<usize>()
-            + recurrent.iter().flatten().map(tensor_bytes).sum::<usize>();
-        if bytes > self.budget_bytes {
+    fn insert_whole(&mut self, e: Entry) {
+        if e.bytes > self.budget_bytes {
             return;
         }
-        self.drop_superseded(&tokens, rewindable);
-        while self.used_bytes + bytes > self.budget_bytes {
-            if !self.evict_lru() {
-                break;
-            }
-        }
-
-        // Marks: every BLOCK boundary (rewindable entries resume anywhere) and the end.
-        let mut marks = Vec::new();
-        let mut h = HASH_SEED;
-        for (i, &t) in tokens.iter().enumerate() {
-            h = mix(h, t);
-            let len = i + 1;
-            if len == tokens.len() || (rewindable && len % BLOCK == 0) {
-                marks.push(h);
-            }
-        }
+        self.snap.drop_superseded(&e.tokens, e.rewindable);
+        while self.used_bytes() + e.bytes > self.budget_bytes && self.evict_one(None) {}
         self.tick += 1;
-        let id = self.next_id;
-        self.next_id += 1;
-        for &m in &marks {
-            self.marks.entry(m).or_default().push(id);
-        }
-        self.used_bytes += bytes;
-        self.entries.insert(
-            id,
-            Entry { tokens, k, v, recurrent, logits, rewindable, bytes, last_used: self.tick, marks },
-        );
+        self.snap.insert(e, self.tick);
     }
 
-    /// An identical sequence, or (rewindable) any cached prefix of the new one, is
-    /// redundant once the new entry exists.
-    fn drop_superseded(&mut self, tokens: &[u32], rewindable: bool) {
-        let mut doomed = Vec::new();
-        for (&id, e) in &self.entries {
-            let same = e.tokens.as_slice() == tokens;
-            let covered = rewindable && e.rewindable && tokens.starts_with(&e.tokens);
-            if same || covered {
-                doomed.push(id);
-            }
-        }
-        for id in doomed {
-            self.remove(id);
-        }
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let oldest = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(&id, _)| id);
-        match oldest {
-            Some(id) => {
-                self.remove(id);
+    /// Evict the least recently used whole entry or LEAF page (never `protect`).
+    fn evict_one(&mut self, protect: Option<u64>) -> bool {
+        match (self.snap.oldest(), self.pages.oldest_leaf(protect)) {
+            (None, None) => false,
+            (Some((_, id)), None) => {
+                self.snap.remove(id);
                 true
             }
-            None => false,
-        }
-    }
-
-    fn remove(&mut self, id: u64) {
-        let Some(e) = self.entries.remove(&id) else { return };
-        self.used_bytes -= e.bytes;
-        for m in e.marks {
-            if let Some(list) = self.marks.get_mut(&m) {
-                list.retain(|&x| x != id);
-                if list.is_empty() {
-                    self.marks.remove(&m);
+            (None, Some((_, h))) => {
+                self.pages.remove(h);
+                true
+            }
+            (Some((st, id)), Some((pt, h))) => {
+                if st <= pt {
+                    self.snap.remove(id);
+                } else {
+                    self.pages.remove(h);
                 }
+                true
             }
         }
     }
@@ -357,7 +215,8 @@ impl PrefixCache {
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// Rolling prefix hash: `h(ids[..n+1]) = mix(h(ids[..n]), ids[n])`.
+/// Rolling prefix hash: `h(ids[..n+1]) = mix(h(ids[..n]), ids[n])`. The ONE hash both
+/// stores key on.
 fn mix(h: u64, t: u32) -> u64 {
     (h.rotate_left(5) ^ t as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) ^ 0x9e37_79b9
 }

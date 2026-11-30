@@ -1,7 +1,6 @@
 //! Engine knobs chosen at load time (and toggleable on a loaded engine).
 
-/// Default prefix-cache budget: 1 GiB of cached K/V + recurrent state + logits.
-pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 1 << 30;
+pub use bfi_prefix::DEFAULT_PREFIX_CACHE_BYTES;
 
 /// Prompt-lookup speculative decoding (PRD E4). Drafts come from the context itself, so
 /// there is no draft model: the win is on outputs that copy their input (code edits,

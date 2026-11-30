@@ -240,6 +240,23 @@ impl Gpu {
             .collect())
     }
 
+    /// The first `n_words` storage words of a KV buffer, as raw bit patterns (an f16 cache
+    /// packs two halves per word, so these are NOT numeric values). Copies the used
+    /// prefix into a scratch buffer first, so the readback is `n_words` long — not the
+    /// whole `ctx`-sized cache. Round-trips through [`Gpu::write_kv_words`].
+    pub async fn read_kv_words(&self, kv: &KvBuffer, n_words: usize) -> Result<Vec<f32>, ResidentError> {
+        let scratch = self.empty_f32(n_words);
+        self.copy(&kv.words, 0, &scratch, 0, n_words);
+        self.read_f32(&scratch).await
+    }
+
+    /// Overwrite the first `words.len()` storage words of a KV buffer with raw bit
+    /// patterns read by [`Gpu::read_kv_words`] (from a cache of the same layout).
+    pub fn write_kv_words(&self, kv: &KvBuffer, words: &[f32]) {
+        let src = self.upload_f32(words);
+        self.copy(&src, 0, &kv.words, 0, words.len());
+    }
+
     /// Release pooled device memory that no live handle references (after unload).
     pub fn release_unused(&self) {
         self.client.memory_cleanup();

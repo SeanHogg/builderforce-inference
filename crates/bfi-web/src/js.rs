@@ -3,6 +3,8 @@
 //! dynamically so it needs no `web-sys` features and no `--cfg web_sys_unstable_apis`
 //! for the WebGPU types.
 
+use std::collections::VecDeque;
+
 use bfi_engine::{error, ByteSource, EngineError, Host, Kind};
 use js_sys::{Function, Object, Reflect, Uint8Array};
 use serde_json::Value;
@@ -78,32 +80,52 @@ impl Host for WebHost {
     }
 }
 
-/// The host's `ReadableStream<Uint8Array>`, read chunk by chunk (each copied into wasm
-/// memory, then dropped). [`StreamSource::release`] gives the stream back.
+/// The host's `ReadableStream<Uint8Array>`s, read chunk by chunk (each copied into wasm
+/// memory, then dropped). A load reads one stream per model: the source ends once after
+/// each (the primary's, then a `draftModel`'s — see [`StreamSource::then`]).
+/// [`StreamSource::release`] gives the streams back.
 pub struct StreamSource {
-    reader: JsValue,
+    /// The stream being read first; later ones follow.
+    readers: VecDeque<JsValue>,
 }
 
 impl StreamSource {
     pub fn new(chunks: &Object) -> Result<Self, EngineError> {
+        let mut source = Self { readers: VecDeque::new() };
+        source.then(chunks)?;
+        Ok(source)
+    }
+
+    /// Read `chunks` after the streams already queued (the draft model's bytes).
+    pub fn then(&mut self, chunks: &Object) -> Result<(), EngineError> {
         let reader = call(chunks, "getReader", &[])
             .map_err(|e| error(Kind::LoadFailed, format!("chunks is not a ReadableStream: {e:?}")))?;
-        Ok(Self { reader })
+        self.readers.push_back(reader);
+        Ok(())
     }
 
     pub fn release(&self) {
-        let _ = call(&self.reader, "releaseLock", &[]);
+        for reader in &self.readers {
+            let _ = call(reader, "releaseLock", &[]);
+        }
     }
 }
 
 impl ByteSource for StreamSource {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
-        let read = call(&self.reader, "read", &[])
+        let Some(reader) = self.readers.front() else {
+            return Ok(None);
+        };
+        let read = call(reader, "read", &[])
             .map_err(|e| error(Kind::LoadFailed, format!("reader.read threw: {e:?}")))?;
         let res = JsFuture::from(js_sys::Promise::from(read))
             .await
             .map_err(|e| error(Kind::LoadFailed, format!("stream errored: {e:?}")))?;
         if get(&res, "done").as_bool() == Some(true) {
+            // This stream is finished: hand it back and let the next one start.
+            if let Some(done) = self.readers.pop_front() {
+                let _ = call(&done, "releaseLock", &[]);
+            }
             return Ok(None);
         }
         Ok(Some(Uint8Array::new(&get(&res, "value")).to_vec()))

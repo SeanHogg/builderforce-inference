@@ -177,6 +177,10 @@ pub struct ChatRequest {
     pub tool_choice: Option<Value>,
     #[serde(default)]
     pub response_format: Option<Value>,
+    /// `{ "draftLen": n }`: speculative decoding with the loaded draft model (bfi-engine
+    /// reads it; absent / 0 = plain decode).
+    #[serde(default)]
+    pub speculative: Option<Value>,
 }
 
 /// Everything a generate loop needs from one request.
@@ -308,6 +312,14 @@ pub fn usage_value(prompt_tokens: usize, completion_tokens: usize) -> Value {
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens
     })
+}
+
+/// [`usage_value`] plus OpenAI's `prompt_tokens_details.cached_tokens`: how many prompt
+/// tokens the prefix cache served instead of recomputing.
+pub fn usage_value_cached(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
+    let mut usage = usage_value(prompt_tokens, completion_tokens);
+    usage["prompt_tokens_details"] = json!({ "cached_tokens": cached_tokens });
+    usage
 }
 
 pub fn tool_calls_value(calls: &[ParsedToolCall]) -> Value {

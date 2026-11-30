@@ -67,8 +67,9 @@ pub fn draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u
     Vec::new()
 }
 
+/// The target's judgement of one drafted token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     Accept,
     /// Rejected; the token to emit instead (drawn from the residual distribution).
     Reject(u32),

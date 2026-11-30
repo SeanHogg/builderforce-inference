@@ -80,7 +80,7 @@ pub async fn load(
     // the trained context. A failure is either the probe or the real
     // allocation (inside error scopes) reporting out-of-memory.
     let shape = loader.kv_shape();
-    let kv_f16 = adapter.f16;
+    let kv_f16 = opts.resolve_kv_f16(adapter.f16);
     let planned = served_context(&shape, kv_f16, kv_budget, max_buffer_bytes(adapter));
     let mut model = gpu
         .checked("assemble", || loader.assemble(kv_f16, adapter.max_binding_bytes as u64))
@@ -112,5 +112,5 @@ pub async fn load(
             ),
         ));
     }
-    Ok(Loaded::new(Runner::Gpu(model), tokenizer))
+    Ok(Loaded::new(Runner::Gpu(model), tokenizer, opts.prefix_cache()))
 }

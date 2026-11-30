@@ -81,6 +81,17 @@ mod tests {
         assert_eq!(fused[0].id, 2);
     }
 
+    /// Mirrors `builderforce-memory/packages/memory/tests/fixtures/rrf-fusion.json` (the TypeScript
+    /// `fusion.ts` asserts the same case): k=60, ties by id ascending.
+    #[test]
+    fn rrf_matches_shared_fixture() {
+        let fused = fuse(&[1, 2, 3], &[3, 4], &[], |_| None);
+        let order: Vec<i64> = fused.iter().map(|f| f.id).collect();
+        assert_eq!(order, vec![3, 1, 2, 4]);
+        assert!((fused[0].score - 0.03227).abs() < 1e-4);
+        assert!((fused[1].score - 0.01639).abs() < 1e-4);
+    }
+
     #[test]
     fn source_serializes_in_the_shared_contract_vocabulary() {
         let json = |s: Source| serde_json::to_string(&s).unwrap();

@@ -2,6 +2,7 @@
 
 use super::turn::partial_marker_suffix;
 use super::*;
+use crate::engine::Verdict;
 use crate::tokenize::Tokenizer;
 
 /// Vocab where token id == index; ids 0..=4 are words, 5 is `<|im_end|>`.
@@ -155,4 +156,46 @@ fn partial_marker_holdback() {
     assert_eq!(partial_marker_suffix("abc<tool", &["<tool_call>"]), 5);
     assert_eq!(partial_marker_suffix("abc", &["<tool_call>"]), 0);
     assert_eq!(partial_marker_suffix("xxST", &["STOP"]), 2);
+}
+
+#[test]
+fn regression_usage_reports_cached_prompt_tokens_only_when_set() {
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"temperature":0,"stream_options":{"include_usage":true}}"#);
+    let mut plain = ChatTurn::new(&p, &[1, 2, 3], 100, "c".into(), 0).unwrap();
+    run(&mut plain, &[0, 5]);
+    let done: Value = serde_json::from_str(&plain.completion_json()).unwrap();
+    assert!(done["usage"].get("prompt_tokens_details").is_none(), "hosts without a cache keep the old shape");
+
+    let mut turn = ChatTurn::new(&p, &[1, 2, 3], 100, "c".into(), 0).unwrap();
+    turn.set_cached_tokens(2);
+    let chunks = run(&mut turn, &[0, 5]);
+    let done: Value = serde_json::from_str(&turn.completion_json()).unwrap();
+    assert_eq!(done["usage"]["prompt_tokens"], 3);
+    assert_eq!(done["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+    let usage_chunk = chunks.last().unwrap();
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+}
+
+#[test]
+fn regression_greedy_draft_is_accepted_iff_it_is_the_targets_token() {
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0}"#);
+    let t = tok();
+    let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
+    assert_eq!(turn.judge_draft(&one_hot(2, 8), &[], 2), Verdict::Accept);
+    assert_eq!(turn.judge_draft(&one_hot(2, 8), &[], 3), Verdict::Reject(2), "the replacement is the target's token");
+    // Accepting a token is exactly what `step` does after sampling it.
+    let mut plain = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
+    let (a, _) = plain.step(&one_hot(2, 8), &t, &[]);
+    let (b, _) = turn.accept_token(2, &t);
+    assert_eq!((a, b), (Step::Feed(2), Step::Feed(2)));
+    assert_eq!(plain.generated(), turn.generated());
+}
+
+#[test]
+fn regression_sampled_draft_outside_the_support_is_replaced_from_the_target() {
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":1,"top_k":1}"#);
+    let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
+    for _ in 0..20 {
+        assert_eq!(turn.judge_draft(&one_hot(4, 8), &[], 6), Verdict::Reject(4));
+    }
 }

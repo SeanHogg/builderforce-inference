@@ -5,10 +5,11 @@ use serde_json::{json, Value};
 
 use super::stream_text::StreamText;
 use super::{
-    chunk_value, completion_value, tool_calls_value, usage_value, ChatPlan, Finish, END_OF_TURN_PIECES,
+    chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish, END_OF_TURN_PIECES,
     TOOL_CALL_OPEN,
 };
-use crate::sample::{apply_constraint, sample, SampleParams};
+use crate::engine::{judge, slot_rng, Verdict};
+use crate::sample::{apply_constraint, sample, target, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{parse_tool_calls, ParsedToolCall};
 
@@ -32,6 +33,8 @@ pub struct ChatTurn {
     stream: bool,
     include_usage: bool,
     prompt_tokens: usize,
+    /// Prompt tokens a prefix cache served (`None` = the host does not report it).
+    cached_tokens: Option<usize>,
     max_tokens: usize,
     history: Vec<u32>,
     generated: Vec<u32>,
@@ -43,6 +46,8 @@ pub struct ChatTurn {
     sent_role: bool,
     finish: Option<Finish>,
     tool_calls: Option<Vec<ParsedToolCall>>,
+    /// Uniform draws for [`Self::judge_draft`] (distinct from the sampler's fixed draw).
+    accept_rng: Rng,
 }
 
 impl ChatTurn {
@@ -72,6 +77,7 @@ impl ChatTurn {
             stream: plan.stream,
             include_usage: plan.include_usage,
             prompt_tokens: prompt_ids.len(),
+            cached_tokens: None,
             max_tokens,
             history: prompt_ids.to_vec(),
             generated: Vec::new(),
@@ -80,7 +86,21 @@ impl ChatTurn {
             sent_role: false,
             finish: None,
             tool_calls: None,
+            accept_rng: slot_rng(&plan.params, prompt_ids.len()),
         })
+    }
+
+    /// Report how many prompt tokens a prefix cache served: `usage.prompt_tokens_details.
+    /// cached_tokens` in the completion and the final usage chunk.
+    pub fn set_cached_tokens(&mut self, n: usize) {
+        self.cached_tokens = Some(n);
+    }
+
+    fn usage(&self) -> Value {
+        match self.cached_tokens {
+            Some(c) => usage_value_cached(self.prompt_tokens, self.generated.len(), c),
+            None => usage_value(self.prompt_tokens, self.generated.len()),
+        }
     }
 
     /// Whether [`ChatTurn::step`] needs every token's decoded piece (constrained decode).
@@ -95,13 +115,41 @@ impl ChatTurn {
         if self.finish.is_some() {
             return (Step::Done, Vec::new());
         }
+        let masked = self.masked(logits, pieces);
+        let next = sample(&masked, &self.history, &self.params);
+        self.accept_token(next, tok)
+    }
+
+    /// `logits` with the output constraint (grammar / JSON / tool call) applied.
+    fn masked(&self, logits: &[f32], pieces: &[String]) -> Vec<f32> {
         let mut masked = logits.to_vec();
         if self.needs_pieces() {
             apply_constraint(&mut masked, &self.generated, &self.params, |id| {
                 pieces.get(id as usize).cloned().unwrap_or_default()
             });
         }
-        let next = sample(&masked, &self.history, &self.params);
+        masked
+    }
+
+    /// Speculative decoding: judge the draft model's token `draft` against the distribution
+    /// [`Self::step`] would sample from `logits` (the same constraint, penalties, temperature
+    /// and top-k / top-p / min-p). Greedy: accepted iff it is the argmax. Sampling: the
+    /// standard rejection rule for a deterministic draft — accepted with probability
+    /// p(draft), else the replacement is drawn from p with `draft` removed — so the emitted
+    /// token is distributed exactly as the target's own sample. Feed the token to
+    /// [`Self::accept_token`] (`draft` on `Accept`, the replacement on `Reject`).
+    pub fn judge_draft(&mut self, logits: &[f32], pieces: &[String], draft: u32) -> Verdict {
+        let masked = self.masked(logits, pieces);
+        let (u, u2) = (self.accept_rng.f32(), self.accept_rng.f32());
+        judge(&target(&masked, &self.history, &self.params), draft, u, u2)
+    }
+
+    /// Take `next` as this turn's next token — what [`Self::step`] does once it has sampled
+    /// one: end-of-turn, stop strings, tool calls, the length cap and the chunks to emit.
+    pub fn accept_token(&mut self, next: u32, tok: &Tokenizer) -> (Step, Vec<String>) {
+        if self.finish.is_some() {
+            return (Step::Done, Vec::new());
+        }
         let end_of_turn = tok.eos() == Some(next)
             || tok
                 .decode(&[next])
@@ -167,7 +215,7 @@ impl ChatTurn {
             content,
             self.tool_calls.as_deref(),
             finish.as_str(),
-            usage_value(self.prompt_tokens, self.generated.len()),
+            self.usage(),
         )
         .to_string()
     }
@@ -252,7 +300,7 @@ impl ChatTurn {
                             "created": self.created,
                             "model": self.model,
                             "choices": [],
-                            "usage": usage_value(self.prompt_tokens, self.generated.len())
+                            "usage": self.usage()
                         })
                         .to_string(),
                     );

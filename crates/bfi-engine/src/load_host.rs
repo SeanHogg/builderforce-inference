@@ -84,5 +84,5 @@ pub async fn load(
     let session = loader
         .finish(sink.planned)
         .map_err(|e| classify(Kind::LoadFailed, &e))?;
-    Ok(Loaded::new(Runner::Cpu(session), tokenizer))
+    Ok(Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache()))
 }

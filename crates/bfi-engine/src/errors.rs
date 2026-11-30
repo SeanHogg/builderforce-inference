@@ -29,6 +29,9 @@ pub enum Kind {
     LoadFailed,
     /// CPU backend: packed weights + KV cache would not fit the host's memory ceiling.
     CpuMemoryExceeded,
+    /// A `draftModel` whose vocabulary is not the target's: refused, the engine keeps
+    /// running non-speculatively (reported in `load`'s `draftModel`, never a failed load).
+    DraftMismatch,
     /// Anything else (GPU readback, tokenizer).
     Engine,
 }
@@ -45,6 +48,7 @@ impl Kind {
             Kind::Busy => "busy",
             Kind::LoadFailed => "load_failed",
             Kind::CpuMemoryExceeded => "cpu_memory_exceeded",
+            Kind::DraftMismatch => "draft_vocab_mismatch",
             Kind::Engine => "engine_error",
         }
     }

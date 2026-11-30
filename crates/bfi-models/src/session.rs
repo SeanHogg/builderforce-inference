@@ -47,6 +47,17 @@ impl Session {
         self.state.n
     }
 
+    /// The live sequence state (a prefix cache copies its used rows).
+    pub fn state(&self) -> &SeqState {
+        &self.state
+    }
+
+    /// Replace the sequence with `state` (a prefix-cache restore: same model, so the same
+    /// layout and capacity).
+    pub fn set_state(&mut self, state: SeqState) {
+        self.state = state;
+    }
+
     /// Keep only the first `n` cached tokens. A KV cache rewinds by moving its fill
     /// mark (rows past it are overwritten); a recurrent state cannot, so a model with
     /// recurrent layers restarts from empty when asked to rewind at all.
@@ -64,6 +75,21 @@ impl Session {
     /// Append `tokens` and return the last token's logits (`n_vocab` floats). Errors
     /// with [`CONTEXT_EXCEEDED`] when the cache would overflow.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let pos = self.checked_positions(tokens)?;
+        Ok(self.model.forward(tokens, &pos, &mut self.state)?.values)
+    }
+
+    /// Append `tokens` and return the logits after EVERY one of them (row `i` follows
+    /// `tokens[..=i]`), in one `Model::forward_each` pass — what a speculative verify
+    /// scores a k-token draft with. Same errors as [`Self::forward`].
+    pub fn forward_each(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let pos = self.checked_positions(tokens)?;
+        let rows = self.model.forward_each(tokens, &pos, &mut self.state)?;
+        Ok(rows.into_iter().map(|l| l.values).collect())
+    }
+
+    /// The positions `tokens` would occupy, after the capacity and vocab checks.
+    fn checked_positions(&self, tokens: &[u32]) -> Result<Vec<i32>> {
         ensure!(!tokens.is_empty(), "forward: empty token list");
         ensure!(
             self.state.n + tokens.len() <= self.n_ctx(),
@@ -77,7 +103,6 @@ impl Session {
             anyhow::bail!("token id {bad} >= n_vocab {n_vocab}");
         }
         let start = self.state.n as i32;
-        let pos: Vec<i32> = (start..start + tokens.len() as i32).collect();
-        Ok(self.model.forward(tokens, &pos, &mut self.state)?.values)
+        Ok((start..start + tokens.len() as i32).collect())
     }
 }

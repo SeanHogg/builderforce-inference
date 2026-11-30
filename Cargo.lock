@@ -388,7 +388,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bf-compress"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "hex",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "bf-context"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bf-compress",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bf-index"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "blake3",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "bf-teach"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "accessibility",
  "accessibility-sys",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "bfi"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bfi-core",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-core"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bfi-gguf",
@@ -506,19 +506,20 @@ dependencies = [
 
 [[package]]
 name = "bfi-engine"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bfi-core",
  "bfi-gguf",
  "bfi-models",
+ "bfi-prefix",
  "bfi-runtime",
  "serde_json",
 ]
 
 [[package]]
 name = "bfi-gguf"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "half",
@@ -529,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-models"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bfi-core",
@@ -540,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-node"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "bfi-core",
  "bfi-engine",
@@ -554,13 +555,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bfi-prefix"
+version = "2026.10.14"
+dependencies = [
+ "bfi-core",
+ "bfi-models",
+]
+
+[[package]]
 name = "bfi-runtime"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "bfi-core",
  "bfi-gguf",
  "bfi-models",
+ "bfi-prefix",
  "dirs 5.0.1",
  "fancy-regex",
  "minijinja",
@@ -572,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-server"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "anyhow",
  "axum",
@@ -592,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-web"
-version = "2026.10.12"
+version = "2026.10.14"
 dependencies = [
  "bfi-core",
  "bfi-engine",

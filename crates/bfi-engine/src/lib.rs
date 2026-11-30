@@ -17,6 +17,7 @@
 
 mod chat;
 mod device;
+mod draft;
 mod errors;
 mod host;
 #[cfg(feature = "webgpu")]
@@ -30,9 +31,10 @@ mod stream;
 mod support;
 
 pub use device::{BackendChoice, Device};
+pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};
 pub use host::{Host, HostProfile};
-pub use loader::{LoadOptions, Loaded, ModelInfo};
+pub use loader::{KvDtype, LoadOptions, Loaded, ModelInfo, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};
 pub use plan::context_for;
 pub use state::EngineState;
 pub use stream::ByteSource;

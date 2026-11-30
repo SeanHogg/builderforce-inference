@@ -1,7 +1,6 @@
 //! The generate loop: model loading, KV cache, recurrent state, and token sampling.
 
 mod options;
-mod prefix;
 mod spec;
 
 use std::path::Path;
@@ -14,10 +13,11 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use crate::sample::{apply_constraint, sample, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{parse_tool_calls, ToolChoice};
-use self::prefix::PrefixCache;
+use bfi_prefix::PrefixCache;
 
 pub use self::options::{EngineOptions, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
-pub use self::spec::SpecStats;
+pub use self::spec::{SpecStats, Verdict};
+pub(crate) use self::spec::{judge, slot_rng};
 
 /// Model architecture layout from GGUF header.
 #[derive(Debug, Clone, Default)]

@@ -244,6 +244,13 @@ impl Tokenizer {
         self.tokens.len()
     }
 
+    /// Whether `other` maps the same ids to the same pieces (and agrees on EOS), so token
+    /// ids from one model mean the same thing to the other — what a speculative draft
+    /// model must share with its target.
+    pub fn same_vocab(&self, other: &Tokenizer) -> bool {
+        self.tokens == other.tokens && self.eos_id == other.eos_id
+    }
+
     pub fn chat_template(&self) -> Option<&str> {
         self.chat_template.as_deref()
     }

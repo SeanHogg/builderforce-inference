@@ -26,11 +26,60 @@ export interface BfiCreateOptions {
   backend?: BfiBackend | "auto";
 }
 export interface BfiModelInfo {
-  arch: string; backend: BfiBackend; contextTokens: number; vocab: number; params: number; kvF16: boolean
+  arch: string; backend: BfiBackend; contextTokens: number; vocab: number; params: number; kvF16: boolean;
+  /** Present when `load` was given a `draftModel`: whether speculative decoding can use it. */
+  draftModel?: BfiDraftModelInfo
+}
+/** A `draftModel`'s outcome: loaded, or refused (`refused` starts `draft_vocab_mismatch:` when its
+ *  vocabulary is not the target's, `load_failed:` when its stream was bad). Never a failed load. */
+export type BfiDraftModelInfo =
+  | { loaded: true; arch: string; params: number }
+  | { loaded: false; refused: string };
+/** A second GGUF for speculative decoding: the same source shape `load` takes for the primary. */
+export interface BfiDraftModel {
+  /** The draft's GGUF bytes, read after the primary's. Its tokenizer/vocab must be the target's. */
+  chunks: ReadableStream<Uint8Array>;
+  totalBytes: number
 }
 export interface BfiLoadOptions {
   /** Total KV-cache budget. Default 2 GiB on WebGPU, 512 MiB on the CPU. */
-  kvBudgetBytes?: number
+  kvBudgetBytes?: number;
+  /** Host-memory budget of the shared prefix cache (K/V rows + logits of earlier prompts,
+   *  so a repeated or extended conversation skips its prefill). Default 1 GiB natively,
+   *  256 MiB in wasm (requests above 1 GiB are clamped there). `0` disables reuse. */
+  prefixCacheBudgetBytes?: number;
+  /** KV-cache element type. Overrides the adapter's choice; `f16` on a GPU without
+   *  `shader-f16` falls back to `f32` (no error). The CPU backend's cache is always f32. */
+  kvDtype?: "f16" | "f32";
+  /** Tokens per KV page of the prefix cache. `0` (default) keeps whole snapshots; above 0 a
+   *  KV-only model's cached sequences are fixed-size pages shared between conversations
+   *  (stored once, evicted per page), and `reusedPrefixTokens` is a whole number of pages.
+   *  Recurrent-state models stay whole snapshots. */
+  kvPageTokens?: number;
+  /** A smaller model sharing the target's tokenizer, loaded beside it for speculative decoding
+   *  (`chat` requests then pass `speculative: { draftLen }`). `info.draftModel` reports it. A draft
+   *  with a different vocabulary is refused (`draft_vocab_mismatch:`) and decoding stays plain. */
+  draftModel?: BfiDraftModel
+}
+
+/** `chat()` request fields beyond OpenAI's. */
+export interface BfiChatRequestExtras {
+  /** Speculative decoding: the draft model proposes `draftLen` (1-16) tokens per round and the
+   *  target verifies them in one pass. Greedy output is token-identical to plain decode; with
+   *  `temperature` > 0 the output distribution is the target's. Absent or 0 = plain decode. */
+  speculative?: { draftLen: number }
+}
+
+/** Fields `chat()`'s final completion JSON adds to the OpenAI `chat.completion` shape. */
+export interface BfiChatResultExtras {
+  /** Prompt tokens served from the prefix cache on this call (0 on a miss). Also
+   *  reported as `usage.prompt_tokens_details.cached_tokens`. */
+  reusedPrefixTokens: number;
+  /** Present when speculation ran: draft tokens proposed, and how many the target accepted. */
+  speculative?: { proposed: number; accepted: number };
+  /** Present when the request asked for speculation but it did not run: `no_draft_model`
+   *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
+  speculativeDisabled?: "no_draft_model" | "recurrent_state"
 }
 export interface BfiContextShape {
   layers: number; kvHeads: number; headDim: number; trainedContext: number;
@@ -155,7 +204,19 @@ impl BfiEngine {
         on_progress: Option<Function>,
         #[wasm_bindgen(unchecked_param_type = "BfiLoadOptions")] options: Option<Object>,
     ) -> Promise {
-        let opts = LoadOptions::from_json(options.as_ref().and_then(|o| js::to_json(o)).as_ref());
+        let mut opts = LoadOptions::from_json(options.as_ref().and_then(|o| js::to_json(o)).as_ref());
+        // The draft's bytes are a second stream (a stream does not survive `to_json`); a
+        // `draftModel` without `chunks` is no draft.
+        let draft_chunks: Option<Object> = options
+            .as_ref()
+            .map(|o| js::get(o, "draftModel"))
+            .filter(js::present)
+            .map(|d| js::get(&d, "chunks"))
+            .filter(js::present)
+            .map(Object::from);
+        if draft_chunks.is_none() {
+            opts.draft_model = None;
+        }
         let state = self.state.clone();
         future_to_promise(async move {
             let device = state.borrow_mut().begin_load().map_err(js_error)?;
@@ -164,7 +225,12 @@ impl BfiEngine {
                     let _ = cb.call2(&JsValue::NULL, &JsValue::from_f64(loaded), &JsValue::from_f64(total));
                 }
             };
-            let result = match StreamSource::new(&chunks) {
+            let result = match StreamSource::new(&chunks).and_then(|mut s| {
+                if let Some(d) = &draft_chunks {
+                    s.then(d)?;
+                }
+                Ok(s)
+            }) {
                 Ok(mut source) => {
                     let r = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts).await;
                     source.release();

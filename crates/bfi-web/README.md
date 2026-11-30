@@ -63,7 +63,8 @@ const final = await engine.chat(JSON.stringify({
   messages: [{ role: "user", content: "Hi" }],
   stream: true, max_tokens: 256, temperature: 0.7,
 }), (chunkJson) => console.log(JSON.parse(chunkJson)), ac.signal);
-// final = chat.completion JSON with usage + finish_reason
+// final = chat.completion JSON with usage + finish_reason + reusedPrefixTokens (prompt tokens
+// served from the prefix cache; load option prefixCacheBudgetBytes sizes it, 0 disables; kvDtype: "f16"|"f32")
 
 engine.unload();
 ```
@@ -124,6 +125,62 @@ promptly — host it in a Worker to keep a page responsive.
 The KV cache keeps the previous turn's tokens: a follow-up request that repeats
 the conversation so far only prefills the new suffix.
 
+### `load` options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `kvBudgetBytes` | 2 GiB WebGPU / 512 MiB CPU | total KV-cache budget; sets the served context |
+| `kvDtype` | the adapter's choice | `"f16"` \| `"f32"` KV element type. `f16` on a GPU without `shader-f16` falls back to `f32` (no error); the CPU cache is always f32 |
+| `prefixCacheBudgetBytes` | 1 GiB native / 256 MiB wasm (clamped to 1 GiB there) | host memory of the prefix cache (K/V rows + logits of earlier prompts). `0` disables reuse |
+| `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
+| `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |
+
+### Prefix reuse: `reusedPrefixTokens`
+
+Every `chat` result carries a top-level `reusedPrefixTokens`: how many prompt
+tokens were served from the prefix cache instead of being prefilled (0 on a
+miss, or with `prefixCacheBudgetBytes: 0`). The same number is reported as
+`usage.prompt_tokens_details.cached_tokens`. With `kvPageTokens` above 0 it is
+always a whole number of pages.
+
+### Speculative decoding
+
+Load a small **draft model** beside the target, then ask for it per request:
+
+```ts
+const info = await engine.load(targetRes.body!, targetBytes, onProgress, {
+  draftModel: { chunks: draftRes.body!, totalBytes: draftBytes }, // same source shape as the primary
+});
+// info.draftModel = { loaded: true, arch, params } | { loaded: false, refused: "draft_vocab_mismatch: …" }
+
+const final = JSON.parse(await engine.chat(JSON.stringify({
+  messages: [{ role: "user", content: "Hi" }],
+  temperature: 0,
+  speculative: { draftLen: 4 },          // absent or 0 = plain decode; capped at 16
+}), onChunk));
+// final.speculative = { proposed, accepted }   (present when speculation ran)
+```
+
+- **Algorithm.** Each round the draft proposes `draftLen` tokens greedily; the
+  target scores them in one batched pass and keeps the longest prefix it agrees
+  with, plus its own next token. Both KV caches roll back to the accepted length.
+  Greedy output is **token-identical** to plain decode. With `temperature > 0`
+  the standard rejection rule is used (accept with probability p(draft), else draw
+  from p without the draft token), so the output distribution is the target's.
+- **Vocabulary.** The draft must share the target's tokenizer (same size, same
+  pieces per id). Otherwise `load` still succeeds, `info.draftModel.refused`
+  starts `draft_vocab_mismatch:` and requests run non-speculatively
+  (`speculativeDisabled: "no_draft_model"`).
+- **Streams.** The draft's bytes are read right after the primary's; progress
+  restarts at 0 for the draft. A draft stream that fails to load is also reported
+  as `refused`, never as a failed load.
+- **Recurrent-state models** (qwen35) cannot roll back mid-sequence: speculation
+  is disabled for them (or when the draft is recurrent) and the result carries
+  `speculativeDisabled: "recurrent_state"`.
+- **Speed.** The CPU verify is one batched `forward_each` pass. The WebGPU path
+  currently verifies position by position (its kernels return the last row only),
+  so it is correct but not yet faster than plain decode.
+
 ### Errors
 
 `Error.message` starts with a stable prefix:
@@ -134,6 +191,7 @@ the conversation so far only prefills the new suffix.
 | `cpu_memory_exceeded:` | CPU backend: packed weights + KV cache + working set exceed wasm32's 4 GiB (lower `kvBudgetBytes`) |
 | `unsupported_type:` | a tensor type the WebGPU engine cannot run (names the tensor); WebGPU runs `Q1_0`, `Q8_0`, `F16`, `F32` matrices |
 | `context_exceeded:` | the prompt does not fit the loaded context |
+| `draft_vocab_mismatch:` | reported in `info.draftModel.refused` (not thrown): the `draftModel`'s vocabulary is not the target's |
 | `aborted` | `signal` fired, or `unload()` during `chat` |
 | `invalid_request:` / `not_loaded:` / `busy:` / `load_failed:` / `engine_error:` | malformed request, chat before load, concurrent call, bad/truncated GGUF or architecture other than `qwen3`, other engine failures |
 

@@ -15,9 +15,11 @@ mod loader;
 
 use anyhow::{anyhow, ensure, Result};
 use bfi_core::resident::{DeviceTensor, Gpu, KvBuffer, Weight};
+use bfi_core::Tensor;
 
 use crate::qwen3::{Qwen3Config, ARCH_NAME};
 use crate::session::CONTEXT_EXCEEDED;
+use crate::state::SeqState;
 
 pub use loader::Qwen3ResidentLoader;
 
@@ -131,6 +133,67 @@ impl Qwen3Resident {
     /// Keep only the first `n` cached tokens (prompt-prefix reuse across turns).
     pub fn rewind(&mut self, n: usize) {
         self.n_past = self.n_past.min(n);
+    }
+
+    /// Storage words of `n` KV rows per layer (an f16 cache packs two halves per word).
+    fn kv_words(&self, n: usize) -> Result<usize> {
+        let row = self.cfg.n_head_kv * self.cfg.head_dim;
+        if self.kv_f16 {
+            ensure!(row % 2 == 0, "f16 KV rows must be even ({row} elements)");
+            Ok(n * row / 2)
+        } else {
+            Ok(n * row)
+        }
+    }
+
+    /// Host bytes [`Self::export_kv`] would read back for `n` tokens (K + V, every layer).
+    pub fn kv_snapshot_bytes(&self, n: usize) -> usize {
+        self.kv_words(n).map_or(usize::MAX, |w| 2 * self.k.len() * w * 4)
+    }
+
+    /// Read the live sequence's KV rows back to the host as a [`SeqState`] (for a
+    /// prefix cache). Each layer tensor is `[n_past, words_per_row]` of RAW storage-word
+    /// bit patterns (f16 pairs are packed), so only [`Self::import_kv`] on a cache of the
+    /// same layout can read them. One host sync, `n_past` rows long (not the full context).
+    pub async fn export_kv(&self) -> Result<SeqState> {
+        let n = self.n_past;
+        ensure!(n > 0, "export_kv: the cache is empty");
+        let words = self.kv_words(n)?;
+        let shape = vec![n, words / n];
+        let mut k = Vec::with_capacity(self.k.len());
+        let mut v = Vec::with_capacity(self.v.len());
+        for (kb, vb) in self.k.iter().zip(&self.v) {
+            let kw = self.gpu.read_kv_words(kb, words).await.map_err(|e| anyhow!("{e}"))?;
+            let vw = self.gpu.read_kv_words(vb, words).await.map_err(|e| anyhow!("{e}"))?;
+            k.push(Tensor::f32(shape.clone(), kw));
+            v.push(Tensor::f32(shape.clone(), vw));
+        }
+        let recurrent = vec![None; self.k.len()];
+        Ok(SeqState { n, k, v, recurrent })
+    }
+
+    /// Replace the sequence with the first `state.n` rows of an [`Self::export_kv`] state.
+    pub fn import_kv(&mut self, state: &SeqState) -> Result<()> {
+        let n = state.n;
+        ensure!(n <= self.n_ctx, "import_kv: {n} rows > {} context", self.n_ctx);
+        ensure!(
+            state.k.len() == self.k.len() && state.v.len() == self.v.len(),
+            "import_kv: {} layers, the model has {}",
+            state.k.len(),
+            self.k.len()
+        );
+        let words = self.kv_words(n)?;
+        for (i, (kt, vt)) in state.k.iter().zip(&state.v).enumerate() {
+            let (kd, vd) = (kt.as_f32()?, vt.as_f32()?);
+            ensure!(
+                kd.len() >= words && vd.len() >= words,
+                "import_kv: layer {i} holds fewer than {words} words"
+            );
+            self.gpu.write_kv_words(&self.k[i], &kd[..words]);
+            self.gpu.write_kv_words(&self.v[i], &vd[..words]);
+        }
+        self.n_past = n;
+        Ok(())
     }
 
     /// Append `tokens` to the sequence and return the last token's logits

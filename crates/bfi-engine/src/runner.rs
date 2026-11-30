@@ -9,7 +9,8 @@
 
 #[cfg(feature = "webgpu")]
 use bfi_models::Qwen3Resident;
-use bfi_models::Session;
+use bfi_models::{Logits, SeqState, Session};
+use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
 use crate::errors::gpu_error;
@@ -78,12 +79,83 @@ impl Runner {
             Self::Cpu(s) => s.n_past(),
         }
     }
+    /// Empty the sequence (a recurrent model restarts from a fresh state).
+    pub fn reset(&mut self) {
+        self.rewind(0);
+    }
+
+    /// Keep only the first `n` tokens (the backend's own rewind: KV rows past `n` are
+    /// overwritten). A recurrent model cannot rewind mid-sequence and restarts empty, so
+    /// speculative decoding (which rolls back) never runs on one — see [`Self::is_recurrent`].
     pub fn rewind(&mut self, n: usize) {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.rewind(n),
             Self::Cpu(s) => s.rewind(n),
         }
+    }
+
+    /// Whether the sequence carries recurrent state (qwen35): it cannot roll back a
+    /// rejected speculative suffix.
+    pub fn is_recurrent(&self) -> bool {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(_) => false,
+            Self::Cpu(s) => s.state().recurrent.iter().any(Option::is_some),
+        }
+    }
+
+    /// Resume from a prefix-cache state: the sequence becomes exactly `state` (`state.n`
+    /// tokens).
+    pub fn restore(&mut self, state: SeqState) -> Result<(), EngineError> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(m) => m.import_kv(&state).map_err(|e| classify(Kind::Engine, &e)),
+            Self::Cpu(s) => {
+                s.set_state(state);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether caching the sequence is a host memcpy (CPU), not a GPU readback.
+    pub fn cheap_snapshot(&self) -> bool {
+        matches!(self, Self::Cpu(_))
+    }
+
+    /// Host bytes caching the current `n`-token sequence would copy; `0` where it is a
+    /// cheap host memcpy (the CPU backend). Lets `chat` skip a GPU readback the cache
+    /// would discard.
+    pub fn snapshot_bytes(&self, n: usize) -> usize {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(m) => m.kv_snapshot_bytes(n),
+            Self::Cpu(_) => {
+                let _ = n;
+                0
+            }
+        }
+    }
+
+    /// Cache the current sequence — `tokens` (exactly what the backend holds) and the
+    /// `logits` of their last token — in `cache`. The GPU reads its KV rows back (one
+    /// host sync); the CPU copies its used rows.
+    pub async fn snapshot(
+        &self,
+        cache: &mut PrefixCache,
+        tokens: &[u32],
+        logits: &[f32],
+    ) -> Result<(), EngineError> {
+        let logits = Logits { values: logits.to_vec() };
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(m) => {
+                let state = m.export_kv().await.map_err(|e| classify(Kind::Engine, &e))?;
+                cache.insert_owned(tokens.to_vec(), state, logits);
+            }
+            Self::Cpu(s) => cache.insert_copy(tokens, s.state(), &logits),
+        }
+        Ok(())
     }
     /// Prompt tokens fed between host yields during prefill.
     pub fn prefill_group(&self) -> usize {
@@ -109,6 +181,28 @@ impl Runner {
                 s.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(())
+            }
+        }
+    }
+
+    /// Append `tokens` and return the logits after EVERY one of them (row `i` follows
+    /// `tokens[..=i]`) — a speculative verify. The CPU scores them in one `forward_each`
+    /// pass (batched for qwen3 / qwen35); the GPU runs one forward + readback per token
+    /// (its kernels return the last row only), so a GPU verify is correct but not faster.
+    pub async fn logits_each(&mut self, tokens: &[u32], host: &impl Host) -> Result<Vec<Vec<f32>>, EngineError> {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(_) => {
+                let mut rows = Vec::with_capacity(tokens.len());
+                for &t in tokens {
+                    rows.push(self.logits(&[t], host).await?);
+                }
+                Ok(rows)
+            }
+            Self::Cpu(s) => {
+                let rows = s.forward_each(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+                host.yield_now().await;
+                Ok(rows)
             }
         }
     }

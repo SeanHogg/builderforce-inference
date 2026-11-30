@@ -9,12 +9,17 @@
 
 use std::sync::Arc;
 
-use bfi_runtime::openai::{ChatRequest, ChatTurn, Step};
+use bfi_prefix::PrefixCache;
+use bfi_runtime::openai::{ChatRequest, ChatTurn};
 
+use self::decode::{decode, Generated};
 use crate::errors::{error, EngineError, Kind};
 use crate::host::Host;
 use crate::loader::Loaded;
 use crate::runner::Runner;
+
+mod decode;
+mod speculative;
 
 /// Run one request. `on_chunk` receives each chunk JSON (when `stream: true`); `stop` is
 /// polled before every step (the host's abort, `unload`, a lost device). Resolves with
@@ -52,44 +57,88 @@ pub async fn chat(
         Arc::new(Vec::new())
     };
 
-    // Reuse the KV cache for the prompt prefix the previous turn already fed;
-    // always re-feed at least the last prompt token to get fresh logits.
-    let keep = common_prefix(&loaded.cached, &ids).min(ids.len() - 1);
-    loaded.model.rewind(keep);
-    // A backend that cannot rewind partway (recurrent state) restarts from empty.
-    let keep = loaded.model.n_past();
-    loaded.cached.truncate(keep);
-    let mut logits = prefill(&mut loaded.model, &mut loaded.cached, &ids[keep..], host, stop).await?;
-
-    loop {
-        if stop() {
-            return Err(error(Kind::Aborted, ""));
-        }
-        let (step, chunks) = turn.step(&logits, &loaded.tokenizer, &pieces);
-        for c in chunks {
-            on_chunk(&c)?;
-        }
-        match step {
-            Step::Feed(token) => {
-                logits = loaded.model.logits(&[token], host).await?;
-                loaded.cached.push(token);
-                if stop() {
-                    return Err(error(Kind::Aborted, ""));
-                }
-            }
-            Step::Done => break,
-        }
+    let Prefilled { reused, logits } = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await?;
+    turn.set_cached_tokens(reused);
+    // `held`: every token the backend holds, in order — the prompt, then each fed token.
+    let Generated { held, logits, speculative } = decode(
+        &mut loaded.model,
+        loaded.draft.as_mut().map(|d| &mut d.model),
+        speculative::draft_len(req.speculative.as_ref()),
+        &loaded.tokenizer,
+        &pieces,
+        &mut turn,
+        ids,
+        logits,
+        host,
+        on_chunk,
+        stop,
+    )
+    .await?;
+    debug_assert_eq!(held.len(), loaded.model.n_past());
+    // The finished sequence (prompt + reply): a rewindable entry also serves any shorter
+    // prefix of it, and it supersedes the prompt entry cached above.
+    if loaded.prefix.fits(loaded.model.snapshot_bytes(held.len())) {
+        loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await?;
     }
-    debug_assert_eq!(loaded.cached.len(), loaded.model.n_past());
-    Ok(turn.completion_json())
+    let completion = with_reuse(&turn.completion_json(), reused);
+    Ok(match &speculative {
+        Some(report) => report.apply(&completion),
+        None => completion,
+    })
+}
+
+/// Where a request resumed: the prompt tokens served from the prefix cache, and the
+/// logits of the prompt's last token.
+struct Prefilled {
+    reused: usize,
+    logits: Vec<f32>,
+}
+
+/// Bring `model` to the end of `ids` and return its last token's logits, resuming from
+/// the longest prefix `prefix` holds (rewound for KV-only models; recurrent models only
+/// resume at an entry's exact end — [`PrefixCache`] knows which) and feeding the rest. A
+/// miss starts from an empty sequence. At least the last prompt token is always fed
+/// unless an entry ends exactly there (then its cached logits are used).
+async fn begin(
+    model: &mut Runner,
+    prefix: &mut PrefixCache,
+    ids: &[u32],
+    host: &impl Host,
+    stop: &dyn Fn() -> bool,
+) -> Result<Prefilled, EngineError> {
+    let restored = prefix.lookup(ids).and_then(|h| prefix.restore(h).map(|r| (h, r)));
+    let (mut reused, mut cached_logits) = (0, None);
+    match restored {
+        Some((hit, (state, logits))) => {
+            model.restore(state)?;
+            reused = hit.restore;
+            cached_logits = logits.filter(|_| hit.restore == ids.len()).map(|l| l.values);
+        }
+        None => model.reset(),
+    }
+    if reused == ids.len() && cached_logits.is_none() {
+        // Unreachable by the cache's contract; start over rather than forward nothing.
+        model.reset();
+        reused = 0;
+    }
+    let logits = match cached_logits {
+        Some(l) => l,
+        None => prefill(model, &ids[reused..], host, stop).await?,
+    };
+    // Cache the prompt state too (the native engine does), so an aborted or regenerated
+    // request and a recurrent model — which only resumes at an entry's end — can reuse
+    // it. Only where that is a host memcpy: on the GPU it is a readback, and the
+    // completion entry supersedes it anyway.
+    if reused < ids.len() && model.cheap_snapshot() {
+        model.snapshot(prefix, ids, &logits).await?;
+    }
+    Ok(Prefilled { reused, logits })
 }
 
 /// Feed `prompt` and return its last token's logits. All but the final group are fed
 /// without logits, each followed by a yield; `stop` is checked before every group.
-/// `cached` tracks exactly what reached the KV cache, so an abort leaves it consistent.
 async fn prefill(
     model: &mut Runner,
-    cached: &mut Vec<u32>,
     prompt: &[u32],
     host: &impl Host,
     stop: &dyn Fn() -> bool,
@@ -107,17 +156,24 @@ async fn prefill(
             return Err(error(Kind::Aborted, ""));
         }
         model.prefill(part, host).await?;
-        cached.extend_from_slice(part);
     }
     if stop() {
         return Err(error(Kind::Aborted, ""));
     }
-    let logits = model.logits(last, host).await?;
-    cached.extend_from_slice(last);
-    Ok(logits)
+    model.logits(last, host).await
 }
 
-/// Longest common prefix of the cached ids and a new prompt.
-fn common_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+/// The completion JSON plus a top-level `reusedPrefixTokens`: the prompt tokens this call
+/// served from the prefix cache (0 on a miss).
+fn with_reuse(completion_json: &str, reused: usize) -> String {
+    match serde_json::from_str::<serde_json::Value>(completion_json) {
+        Ok(mut v) => {
+            v["reusedPrefixTokens"] = reused.into();
+            v.to_string()
+        }
+        Err(_) => completion_json.to_string(),
+    }
 }
+
+#[cfg(test)]
+mod tests;
