@@ -1,0 +1,55 @@
+# Dependabot: dependency and action updates.
+#
+# Rust workspace with one Cargo.lock at the root; the Node bindings (crates/bfi-node) and web build
+# (crates/bfi-web) carry their own package.json. Security advisories open fix PRs immediately,
+# outside this schedule and the PR limit. Routine patch/minor updates are batched into one weekly
+# PR per ecosystem; majors stay separate so their changelogs get read.
+
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    # Without this, every push to main re-runs CI on every open Dependabot PR.
+    # Comment "@dependabot rebase" on a PR to rebase it.
+    rebase-strategy: disabled
+    groups:
+      cargo-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: 'deps'
+
+  - package-ecosystem: npm
+    directories:
+      - /crates/bfi-node
+      - /crates/bfi-web
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    rebase-strategy: disabled
+    groups:
+      npm-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: 'deps'
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    rebase-strategy: disabled
+    groups:
+      actions:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: 'ci(deps)'
