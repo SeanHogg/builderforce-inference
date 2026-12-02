@@ -114,7 +114,7 @@ jobs:
         id: vscode-node
         shell: bash
         run: printf 'version=%s\n' "$(tr -d '\r\n' < "$SYNAPSE_BUILD_DIR/vscode/.nvmrc")" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: ${{ steps.vscode-node.outputs.version }}
       - name: Linux build dependencies
