@@ -19,7 +19,7 @@ hex.workspace = true
 # embedder moved to bfi's own engine), so the build stays reproducible.
 ort = { version = "=2.0.0-rc.9", default-features = false, features = ["ndarray", "download-binaries"], optional = true }
 ndarray = { version = "0.16", default-features = false, optional = true }
-tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
 ureq = { workspace = true, optional = true }
 
 [dev-dependencies]
