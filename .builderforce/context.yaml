@@ -1,0 +1,19 @@
+project: builderforce-inference
+files: 240
+languages: ".rs:175, .toml:16, .mjs:13, .md:8, .yml:6, .png:5, .json:5, (none):3"
+subProjects:
+  - (root)
+  - crates/bf-compress
+  - crates/bf-context
+  - crates/bf-index
+  - crates/bf-teach
+  - crates/bfi
+  - crates/bfi-core
+  - crates/bfi-engine
+  - crates/bfi-gguf
+  - crates/bfi-models
+  - crates/bfi-node
+  - crates/bfi-prefix
+  - crates/bfi-runtime
+  - crates/bfi-server
+  - crates/bfi-web
