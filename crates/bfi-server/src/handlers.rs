@@ -660,12 +660,13 @@ fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Resul
 }
 
 fn resolve_model(name: &str) -> PathBuf {
-    let as_path = PathBuf::from(name);
-    if as_path.exists() {
-        as_path
-    } else {
-        model_path(name)
+    let path = model_path(name);
+    if path.exists() {
+        return path;
     }
+    // /v1/models advertises file stems; bfi pull stores the files in repo subdirectories.
+    installed().into_iter().find(|model| model.name == name)
+        .map(|model| model.path).unwrap_or(path)
 }
 
 /// The `{arch}.context_length` GGUF entry advertised by `/api/show`, when present.
