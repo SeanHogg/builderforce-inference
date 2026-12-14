@@ -78,7 +78,7 @@ axum = { version = "0.8", features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "fs", "sync", "time", "signal", "process"] }
 tower-http = { version = "0.6", features = ["cors"] }
 minijinja = "2"
-fancy-regex = "0.14"
+fancy-regex = "0.20"
 rayon = "1"
 inventory = "0.3"
 hex = "0.4"
