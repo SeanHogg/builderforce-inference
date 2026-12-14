@@ -95,7 +95,7 @@ jobs:
           - { os: ubuntu-24.04, platform: linux, arch: x64 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use a short Windows build path
         if: matrix.platform == 'win32'
         shell: pwsh
@@ -287,7 +287,7 @@ jobs:
         run: |
           echo "::error::A build leg did not succeed (build: ${{ needs.build.result }}); ${{ needs.version.outputs.tag }} stays a draft and is not published."
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Publish the release
         shell: bash
         env:
