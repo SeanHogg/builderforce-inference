@@ -17,7 +17,7 @@ sha2.workspace = true
 hex.workspace = true
 # Pinned to one exact ONNX Runtime binding (the one the index's embedder used before the
 # embedder moved to bfi's own engine), so the build stays reproducible.
-ort = { version = "=2.0.0-rc.9", default-features = false, features = ["ndarray", "download-binaries"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["ndarray", "download-binaries"], optional = true }
 ndarray = { version = "0.16", default-features = false, optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 ureq = { workspace = true, optional = true }
