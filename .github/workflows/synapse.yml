@@ -268,7 +268,7 @@ jobs:
           done
       - name: Upload verification installer
         if: ${{ inputs.verify_only }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: synapse-${{ matrix.platform }}-${{ matrix.arch }}
           path: ${{ env.SYNAPSE_BUILD_DIR }}/out/*

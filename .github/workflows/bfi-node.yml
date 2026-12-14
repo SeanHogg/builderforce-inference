@@ -65,7 +65,7 @@ jobs:
       - name: Smoke
         if: matrix.target != 'x86_64-apple-darwin'
         run: node crates/bfi-node/smoke.mjs --backend cpu
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bfi-node-${{ matrix.platform }}
           path: |
