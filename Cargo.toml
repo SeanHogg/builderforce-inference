@@ -67,7 +67,7 @@ tree-sitter-swift = "0.7.3"
 tiny_http = "0.12"
 ureq = { version = "2", features = ["json"] }
 dirs = "5"
-rand = "0.8"
+rand = "0.10"
 tempfile = "3"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 memmap2 = "0.9"
