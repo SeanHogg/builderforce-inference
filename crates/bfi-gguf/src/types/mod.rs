@@ -17,18 +17,23 @@ mod q4_k;
 mod q5_k;
 mod q6_k;
 mod q8_0;
+mod synthetic;
+#[cfg(test)]
+mod test_blocks;
 
 pub use bf16::dequant_bf16;
 pub use f16::dequant_f16;
 pub use f32::dequant_f32;
+pub use k_scale::get_scale_min_k4;
 pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0};
 pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0};
 pub use q1_0::{dequantize_row_q1_0, quantize_row_q1_0, vec_dot_q1_0};
 pub use q4_0::{dequant_q4_0, vec_dot_q4_0};
-pub use q4_k::dequant_q4_k;
-pub use q5_k::dequant_q5_k;
-pub use q6_k::dequant_q6_k;
+pub use q4_k::{dequant_q4_k, vec_dot_q4_k};
+pub use q5_k::{dequant_q5_k, vec_dot_q5_k};
+pub use q6_k::{dequant_q6_k, vec_dot_q6_k};
 pub use q8_0::{dequant_q8_0, vec_dot_q8_0};
+pub use synthetic::{synthetic_blocks, synthetic_floats};
 
 use crate::error::{GgufError, Result};
 
@@ -134,9 +139,30 @@ pub static TYPES: &[GgmlType] = &[
         crate::types::q8_0::dequant_q8_0,
         Some(crate::types::q8_0::vec_dot_q8_0),
     ),
-    t(TYPE_Q4_K, "Q4_K", 256, 144, crate::types::q4_k::dequant_q4_k, None),
-    t(TYPE_Q5_K, "Q5_K", 256, 176, crate::types::q5_k::dequant_q5_k, None),
-    t(TYPE_Q6_K, "Q6_K", 256, 210, crate::types::q6_k::dequant_q6_k, None),
+    t(
+        TYPE_Q4_K,
+        "Q4_K",
+        256,
+        144,
+        crate::types::q4_k::dequant_q4_k,
+        Some(crate::types::q4_k::vec_dot_q4_k),
+    ),
+    t(
+        TYPE_Q5_K,
+        "Q5_K",
+        256,
+        176,
+        crate::types::q5_k::dequant_q5_k,
+        Some(crate::types::q5_k::vec_dot_q5_k),
+    ),
+    t(
+        TYPE_Q6_K,
+        "Q6_K",
+        256,
+        210,
+        crate::types::q6_k::dequant_q6_k,
+        Some(crate::types::q6_k::vec_dot_q6_k),
+    ),
     t(
         TYPE_BF16,
         "BF16",
@@ -223,6 +249,15 @@ mod tests {
                 "Q1_0"
             ]
         );
+    }
+
+    #[test]
+    fn regression_k_quants_dot_without_dequantizing_the_row() {
+        // regression: Q4_K / Q5_K / Q6_K had `vec_dot: None`, so every matmul row
+        // dequantized into a fresh n_in buffer before the dot.
+        for id in [TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K] {
+            assert!(lookup_type(id).unwrap().vec_dot.is_some(), "type {id}");
+        }
     }
 
     #[test]

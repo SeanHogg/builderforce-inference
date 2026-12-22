@@ -76,7 +76,7 @@ pub fn logical_shape(dims: &[u64]) -> Vec<usize> {
 
 pub fn f32_from_le_bytes(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
     ensure!(
-        bytes.len() % 4 == 0,
+        bytes.len().is_multiple_of(4),
         "F32 tensor byte length {} is not a multiple of 4",
         bytes.len()
     );

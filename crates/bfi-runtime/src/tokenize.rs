@@ -88,11 +88,9 @@ impl Tokenizer {
                 .collect(),
             _ => Vec::new(),
         };
-        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
 
-        let mut tok = Self::build(
-            tokens,
-            &merges,
+        Ok(Self {
             bos_id,
             eos_id,
             pad_id,
@@ -101,40 +99,20 @@ impl Tokenizer {
             add_eos,
             pre,
             chat_template,
-        );
-        tok.byte_level = byte_level;
-        tok.specials = specials;
-        Ok(tok)
+            byte_level,
+            specials,
+            ..Self::build(tokens, &merges)
+        })
     }
 
     /// Test / synthetic constructor. `merges` are `"left right"` pairs in rank order.
     pub fn from_parts(tokens: Vec<String>, merges: Vec<String>) -> Self {
-        Self::build(
-            tokens,
-            &merges,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            PreTok::Qwen,
-            None,
-        )
+        Self::build(tokens, &merges)
     }
 
-    fn build(
-        tokens: Vec<String>,
-        merges: &[String],
-        bos_id: Option<u32>,
-        eos_id: Option<u32>,
-        pad_id: Option<u32>,
-        unk_id: Option<u32>,
-        add_bos: bool,
-        add_eos: bool,
-        pre: PreTok,
-        chat_template: Option<String>,
-    ) -> Self {
+    /// The vocab and merge tables, with no special ids, no BOS/EOS insertion, the Qwen
+    /// pre-tokenizer and no chat template ([`Self::from_header`] overrides those).
+    fn build(tokens: Vec<String>, merges: &[String]) -> Self {
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut byte_id = [None; 256];
         for (i, t) in tokens.iter().enumerate() {
@@ -163,14 +141,14 @@ impl Tokenizer {
             tokens,
             token_to_id,
             merges: merge_map,
-            bos_id,
-            eos_id,
-            pad_id,
-            unk_id,
-            add_bos,
-            add_eos,
-            pre,
-            chat_template,
+            bos_id: None,
+            eos_id: None,
+            pad_id: None,
+            unk_id: None,
+            add_bos: false,
+            add_eos: false,
+            pre: PreTok::Qwen,
+            chat_template: None,
             byte_id,
             byte_level: false,
             specials: Vec::new(),

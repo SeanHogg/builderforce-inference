@@ -47,7 +47,7 @@ fn gemv_typed(
     dot: fn(&[u8], &[f32]) -> f32,
 ) -> Result<Vec<f32>> {
     let ty = lookup_type(type_id).context("unknown ggml type")?;
-    if ty.block_elems == 0 || n_in % ty.block_elems != 0 {
+    if ty.block_elems == 0 || !n_in.is_multiple_of(ty.block_elems) {
         bail!(
             "fused gemv: n_in {n_in} is not a multiple of {} block {}",
             ty.name,

@@ -51,3 +51,26 @@ fn q1_0_matmul_on_four_threads_equals_one_thread() {
     assert_eq!(a.len(), n_out * n_tokens);
     assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "threaded result differs");
 }
+
+#[test]
+fn q4_k_matmul_on_four_threads_equals_one_thread() {
+    // The K-quant path (the active SIMD row kernel), decode and prefill shapes.
+    let (n_out, n_in) = (512usize, 1024usize);
+    let bytes = bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, n_out * n_in / 256, 1).unwrap();
+    let cpu = CpuBackend;
+    let weights = cpu.upload_quant(&[n_out, n_in], DType::Q4_K, &bytes).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for n_tokens in [1usize, 3] {
+        let x = cpu.upload_f32(&[n_tokens, n_in], &bfi_gguf::synthetic_floats(n_tokens * n_in, 2)).unwrap();
+        let one = with_sequential(|| cpu.matmul_q(&weights, &x).unwrap());
+        let many = pool.install(|| cpu.matmul_q(&weights, &x).unwrap());
+        let (a, b) = (one.as_f32().unwrap(), many.as_f32().unwrap());
+        assert_eq!(a.len(), n_out * n_tokens);
+        assert!(a.iter().all(|v| v.is_finite()));
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "threaded Q4_K result differs (n_tokens={n_tokens})"
+        );
+    }
+    assert_eq!(pool.current_num_threads(), 4);
+}

@@ -310,11 +310,11 @@ impl Engine {
                 break;
             }
             steps += 1;
-            for i in 0..slots.len() {
-                if slots[i].done {
+            for slot in slots.iter_mut() {
+                if slot.done {
                     continue;
                 }
-                self.step(&mut slots[i], &params)?;
+                self.step(slot, &params)?;
             }
             if steps >= 1_000_000 {
                 break;
@@ -445,7 +445,7 @@ impl Engine {
     /// Append a chosen token under the stop rules. EOS is never appended; a completed
     /// tool call is appended and ends the sequence without forwarding the token.
     fn push_token(&self, slot: &mut GenSlot, tok: u32, params: &SampleParams) -> Pushed {
-        if self.tokenizer.eos().map_or(false, |eos_id| tok == eos_id) {
+        if self.tokenizer.eos() == Some(tok) {
             slot.done = true;
             return Pushed::Eos;
         }

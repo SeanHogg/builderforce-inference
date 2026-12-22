@@ -1,0 +1,33 @@
+# bfi CPU kernel BASELINE (before AI-15 Phase 1 kernel changes), captured 2026-12-22
+#
+# Binary: HEAD e51ecc1 kernels + the generalized `bfi bench-kernel` (bench-only change, made
+# first so every dtype could be timed; kernels / matmul / threads untouched). Built with
+# `cargo build --release -p bfi` and copied aside as bfi-baseline.exe before any kernel edit.
+# simd=scalar is printed by the bench at HEAD (no native SIMD existed); threads=16 is rayon's
+# default (logical CPUs).
+#
+# Machine: AMD Ryzen 7 7735HS (8 cores / 16 logical), 64 GB RAM (67,408,977,920 bytes),
+# Windows 11 Pro 10.0.26300, rustc 1.95.0. NOTE: the machine was under heavy background load
+# (other sessions' tsc/node/VS Code at ~100% total CPU), so single runs vary up to ~2-3x;
+# each config was run 3 times and the MEDIAN is reported, with the 3 raw runs alongside.
+#
+# Command (per dtype/shape, 3 repetitions each):
+#   bfi-baseline.exe bench-kernel --dtype <dt> --n-out <N> --n-in <N> --iters 30 --prefill 64
+# dt in {pq2, ptq1, q1_0, q8_0, q4_k, q5_k, q6_k}; N = 4096 (all) and 5120 (pq2, q1_0).
+# decode = backend matmul_q with 1 token; prefill64 = backend matmul_q with 64 tokens.
+# tok_s = projection: tokens / (48 layers x 7 GEMVs x matmul time), synthetic weights.
+# fused_us = the fused PQ2_0/PTQ1_0 reference GEMV (pq2/ptq1 only).
+
+baseline dtype=pq2 shape=4096x4096 simd=scalar threads=16 decode_us=8159.3 decode_tok_s=0.3648 prefill64_us=543624.9 prefill64_tok_s=0.3504 fused_us=7452.4 runs_decode=[5593.3 8423.0 8159.3] runs_prefill=[527266.8 543624.9 594861.2]
+baseline dtype=pq2 shape=5120x5120 simd=scalar threads=16 decode_us=12671.5 decode_tok_s=0.2349 prefill64_us=823486.3 prefill64_tok_s=0.2313 fused_us=11635.1 runs_decode=[13704.2 12521.1 12671.5] runs_prefill=[840210.4 823486.3 802417.7]
+baseline dtype=ptq1 shape=4096x4096 simd=scalar threads=16 decode_us=8147.4 decode_tok_s=0.3653 prefill64_us=607382.6 prefill64_tok_s=0.3136 fused_us=7696.5 runs_decode=[7875.5 8147.4 13283.5] runs_prefill=[544922.3 610065.1 607382.6]
+baseline dtype=q1_0 shape=4096x4096 simd=scalar threads=16 decode_us=8907.1 decode_tok_s=0.3341 prefill64_us=216148.4 prefill64_tok_s=0.8812 fused_us= runs_decode=[8907.1 8580.1 10990.1] runs_prefill=[210626.9 216148.4 223834.6]
+baseline dtype=q1_0 shape=5120x5120 simd=scalar threads=16 decode_us=30244.8 decode_tok_s=0.0984 prefill64_us=463502.7 prefill64_tok_s=0.4109 fused_us= runs_decode=[13919.9 31975.8 30244.8] runs_prefill=[395163.2 463502.7 519954.3]
+baseline dtype=q8_0 shape=4096x4096 simd=scalar threads=16 decode_us=29915.5 decode_tok_s=0.0995 prefill64_us=461002.2 prefill64_tok_s=0.4132 fused_us= runs_decode=[29915.5 17418.2 37636.4] runs_prefill=[512598.8 414198.1 461002.2]
+baseline dtype=q4_k shape=4096x4096 simd=scalar threads=16 decode_us=13294.5 decode_tok_s=0.2239 prefill64_us=475129.7 prefill64_tok_s=0.4009 fused_us= runs_decode=[13294.5 12227.5 16418.5] runs_prefill=[475129.7 473513.6 510094.9]
+baseline dtype=q5_k shape=4096x4096 simd=scalar threads=16 decode_us=18417.1 decode_tok_s=0.1616 prefill64_us=640999.6 prefill64_tok_s=0.2972 fused_us= runs_decode=[14543.6 18417.1 26752.7] runs_prefill=[650821.0 640999.6 586589.3]
+baseline dtype=q6_k shape=4096x4096 simd=scalar threads=16 decode_us=26920.3 decode_tok_s=0.1106 prefill64_us=613813.6 prefill64_tok_s=0.3103 fused_us= runs_decode=[33287.9 20744.3 26920.3] runs_prefill=[613813.6 673418.0 560049.8]
+
+# End-to-end (bfi bench pp512/tg128): no Qwen3/Bonsai GGUF was installed at baseline time.
+# Qwen3-0.6B-Q4_K_M has since been pulled into a scratch store; the end-to-end baseline is run
+# with this same baseline binary in the interleaved A/B pass (see cpu-kernels-2026-12-22.md).

@@ -79,7 +79,7 @@ every decode step and every 4 prompt tokens, so an `AbortSignal` lands
 promptly — host it in a Worker to keep a page responsive.
 
 - **SIMD**: the `Q1_0` row dot, the f32 dot and attention's `axpy` have wasm
-  SIMD128 paths (`bfi-core/src/simd.rs`), proven bit-identical to lane-order
+  SIMD128 paths (`bfi-core/src/simd/wasm.rs`), proven bit-identical to lane-order
   scalar twins and within float rounding of the sequential reference
   (`wasm-pack test --node crates/bfi-core`).
 - **Threads**: the default artifact is single-threaded (`threads: 1`). A

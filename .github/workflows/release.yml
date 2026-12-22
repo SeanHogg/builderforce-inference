@@ -49,9 +49,19 @@ jobs:
           node crates/bf-teach/tests/experience-contract.mjs "$modules/@seanhogg/builderforce-memory-engine/dist/index.js" --check
       - run: cargo test -p bf-teach --lib --test experience_contract
 
+  # The CPU kernels' NEON table (bfi-core `simd/neon.rs`) only runs on an ARM host: its
+  # tests prove it against the scalar references there.
+  test-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p bfi-core -p bfi-gguf
+
   tag:
     runs-on: ubuntu-22.04
-    needs: test
+    needs: [test, test-aarch64]
     outputs:
       tag: ${{ steps.t.outputs.tag }}
       version: ${{ steps.t.outputs.version }}

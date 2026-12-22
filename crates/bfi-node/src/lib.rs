@@ -5,7 +5,8 @@
 //! - [`thread`]: one engine thread per engine — it owns the model and runs one command
 //!   at a time, so the JS thread never decodes.
 //! - [`support`]: the native capability probe (a wgpu adapter, the machine's RAM) and
-//!   the device opener: native wgpu on Vulkan (Metal on macOS), else the CPU on rayon.
+//!   the device opener: native wgpu on Vulkan (Metal on macOS), else the multi-threaded
+//!   CPU backend (its pool sized by `bfi_core::init_global_pool`).
 //! - [`host`]: the engine thread's clock, executor and the pushed-chunk byte source.
 //!
 //! The JS face is `index.js` — the `BfiEngine` class with `bfi-web`'s contract
@@ -76,6 +77,8 @@ pub fn context_for(shape_json: String) -> f64 {
 #[napi(js_name = "createEngine")]
 pub fn create_engine(backend: Option<String>, on_event: JsFunction) -> napi::Result<NativeEngine> {
     let choice = BackendChoice::parse(backend.as_deref()).map_err(|e| reason(e.to_string()))?;
+    // Size the CPU backend's pool before any kernel runs (no-op after the first call).
+    bfi_core::init_global_pool();
     let shared = Arc::new(Shared::default());
     let commands = thread::spawn(choice, events(&on_event)?, shared.clone())
         .map_err(|e| reason(format!("engine_error: could not start the engine thread: {e}")))?;

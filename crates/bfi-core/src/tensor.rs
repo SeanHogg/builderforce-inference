@@ -47,6 +47,27 @@ pub(crate) fn n_elems_of(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
+/// `(n_tokens, n_out, n_in)` of `matmul_q(weights [.., n_in], x [.., n_in])` — the one
+/// shape check every backend's matmul runs.
+pub(crate) fn matmul_dims(weights: &Tensor, x: &Tensor) -> anyhow::Result<(usize, usize, usize)> {
+    let err = |msg: String| -> anyhow::Error { CoreError::Shape { op: "matmul_q", msg }.into() };
+    if x.shape.is_empty() || weights.shape.is_empty() {
+        return Err(err("empty shape".into()));
+    }
+    let n_in = *x.shape.last().unwrap_or(&0);
+    if n_in == 0 || !x.n_elems().is_multiple_of(n_in) {
+        return Err(err(format!("bad x shape {:?}: n_in 0 or n_elems not divisible by n_in", x.shape)));
+    }
+    let w_in = *weights.shape.last().unwrap_or(&0);
+    if w_in != n_in {
+        return Err(err(format!("weight in-dim {w_in} != x in-dim {n_in}")));
+    }
+    if !weights.n_elems().is_multiple_of(w_in) {
+        return Err(err("weights n_elems not divisible by n_in".into()));
+    }
+    Ok((x.n_elems() / n_in, weights.n_elems() / w_in, n_in))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +96,19 @@ mod tests {
         assert!(t.as_f32().is_err());
         let mut t = t;
         assert!(t.as_f32_mut().is_err());
+    }
+
+    #[test]
+    fn matmul_dims_checks_shapes_once_for_every_backend() {
+        let w = Tensor::f32(vec![3, 4], vec![0.0; 12]);
+        let x = Tensor::f32(vec![2, 4], vec![0.0; 8]);
+        assert_eq!(matmul_dims(&w, &x).unwrap(), (2, 3, 4));
+        let bad = Tensor::f32(vec![2, 5], vec![0.0; 10]);
+        assert!(matmul_dims(&w, &bad).unwrap_err().to_string().contains("in-dim"));
+        let scalar = Tensor::f32(vec![], vec![0.0]);
+        assert!(matmul_dims(&w, &scalar).unwrap_err().to_string().contains("empty shape"));
+        let zero_in = Tensor::f32(vec![0], vec![]);
+        assert!(matmul_dims(&w, &zero_in).is_err());
     }
 
     #[test]

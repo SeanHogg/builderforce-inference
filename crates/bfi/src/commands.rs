@@ -35,7 +35,17 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
             n_in,
             iters,
             dtype,
-        } => crate::bench_kernel::run(gguf, n_out, n_in, iters, &dtype),
+            tokens,
+            prefill,
+        } => crate::bench_kernel::run(crate::bench_kernel::KernelBench {
+            gguf,
+            n_out,
+            n_in,
+            iters,
+            dtype,
+            tokens,
+            prefill,
+        }),
         Commands::ImportOllama { ollama_dir } => cmd_import_ollama(ollama_dir),
     }
 }
@@ -254,17 +264,13 @@ fn cmd_bench(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<(
     let mut engine = Engine::load_with(&path, opts).with_context(|| format!("load {}", path.display()))?;
     let prompt: String = "The ".repeat(pp.max(1));
 
-    let mut pp_params = SampleParams::default();
-    pp_params.max_tokens = 1;
-    pp_params.temperature = 0.0;
+    let pp_params = SampleParams { max_tokens: 1, temperature: 0.0, ..SampleParams::default() };
     let t0 = Instant::now();
     let _ = engine.generate(&prompt, pp_params)?;
     let pp_s = t0.elapsed().as_secs_f64().max(1e-9);
     let pp_ts = pp as f64 / pp_s;
 
-    let mut tg_params = SampleParams::default();
-    tg_params.max_tokens = tg as u32;
-    tg_params.temperature = 0.0;
+    let tg_params = SampleParams { max_tokens: tg as u32, temperature: 0.0, ..SampleParams::default() };
     let t1 = Instant::now();
     let _ = engine.generate("Hi", tg_params)?;
     let tg_s = t1.elapsed().as_secs_f64().max(1e-9);

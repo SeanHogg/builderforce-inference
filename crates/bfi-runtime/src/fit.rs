@@ -216,13 +216,7 @@ fn model_layout(header: &ModelHeader) -> Result<ModelLayout> {
         .get_u64(&format!("{arch}.attention.head_dim"))
         .or_else(|| header.get_u64(&format!("{arch}.attention.key_length")))
         .map(|v| v as usize)
-        .unwrap_or_else(|| {
-            if n_head > 0 {
-                n_embd / n_head
-            } else {
-                0
-            }
-        });
+        .unwrap_or_else(|| n_embd.checked_div(n_head).unwrap_or(0));
 
     let (full_attn_layers, delta_net_layers) = count_layer_kinds(header, arch, n_layer);
 
@@ -300,7 +294,7 @@ fn layer_kind_from_str(s: &str) -> Option<bool> {
 /// qwen35 3+1 hybrid: full iff `(il + 1) % 4 == 0`. Other archs: all full-attn.
 fn default_is_recurrent(arch: &str, il: usize) -> bool {
     if arch == "qwen35" {
-        (il + 1) % 4 != 0
+        !(il + 1).is_multiple_of(4)
     } else {
         false
     }
@@ -333,7 +327,7 @@ fn find_max_ctx(layout: &ModelLayout, weights: u64, budget: u64) -> usize {
     let mut low = 0usize;
     let mut high = MAX_CTX_SEARCH;
     while low < high {
-        let mid = (low + high + 1) / 2;
+        let mid = (low + high).div_ceil(2);
         if need_at(layout, weights, mid) <= budget {
             low = mid;
         } else {

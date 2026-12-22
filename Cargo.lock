@@ -408,6 +408,7 @@ dependencies = [
  "parking_lot",
  "rayon",
  "serde_json",
+ "sysinfo",
  "thiserror 2.0.21",
  "wasm-bindgen-test",
  "wgpu",
@@ -458,7 +459,6 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
- "rayon",
  "serde_json",
  "sysinfo",
 ]

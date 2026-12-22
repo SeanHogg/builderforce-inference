@@ -26,7 +26,7 @@ use anyhow::Context;
 use crate::backend::{Backend, DeviceKind, GatedDeltaParams, RopeParams};
 use crate::cpu::CpuBackend;
 use crate::fused_gemv::{fused_gemv_pq2_0, fused_gemv_ptq1_0, fused_gemv_q1_0};
-use crate::tensor::{Storage, Tensor};
+use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::DType;
 
 #[cfg(any(
@@ -250,26 +250,6 @@ fn open_client(kind: DeviceKind) -> Option<CubeClient> {
     }
 }
 
-fn gemv_dims(weights: &Tensor, x: &Tensor) -> anyhow::Result<(usize, usize, usize)> {
-    if x.shape.is_empty() || weights.shape.is_empty() {
-        anyhow::bail!("matmul_q: empty shape");
-    }
-    let n_in = *x.shape.last().unwrap_or(&0);
-    if n_in == 0 || x.n_elems() % n_in != 0 {
-        anyhow::bail!("matmul_q: bad x shape {:?}", x.shape);
-    }
-    let n_tokens = x.n_elems() / n_in;
-    let w_in = *weights.shape.last().unwrap_or(&0);
-    if w_in != n_in {
-        anyhow::bail!("matmul_q: weight in-dim {w_in} != x in-dim {n_in}");
-    }
-    if weights.n_elems() % w_in != 0 {
-        anyhow::bail!("matmul_q: weights n_elems not divisible by n_in");
-    }
-    let n_out = weights.n_elems() / w_in;
-    Ok((n_tokens, n_out, n_in))
-}
-
 fn quant_bytes(t: &Tensor) -> anyhow::Result<&[u8]> {
     match &t.storage {
         Storage::Quant { bytes, .. } => Ok(bytes),
@@ -379,7 +359,7 @@ impl Backend for GpuBackend {
     }
 
     fn matmul_q(&self, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
-        let (n_tokens, n_out, n_in) = gemv_dims(weights, x)?;
+        let (n_tokens, n_out, n_in) = matmul_dims(weights, x)?;
         let fused = matches!(weights.dtype, DType::PQ2_0 | DType::PTQ1_0 | DType::Q1_0) && n_tokens == 1;
         if fused {
             let x_f = x.as_f32().context("matmul_q x")?;

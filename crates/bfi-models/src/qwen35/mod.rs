@@ -76,7 +76,7 @@ struct Qwen35Model {
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
-    (il + 1) % 4 != 0
+    !(il + 1).is_multiple_of(4)
 }
 
 fn is_linear_kind(s: &str) -> bool {
@@ -137,7 +137,7 @@ impl Architecture for Qwen35Arch {
         ARCH_NAME
     }
 
-    fn from_gguf(
+    fn load_gguf(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
@@ -493,7 +493,7 @@ fn load_layer(
             k_norm: load_weight(file, backend, &format!("{p}.attn_k_norm.weight"))?,
         }
     };
-    Ok(Qwen35Layer {
+    Qwen35Layer {
         attn,
         attn_norm: load_weight(file, backend, &format!("{p}.attn_norm.weight"))?,
         wq: load_weight(file, backend, &format!("{p}.attn_q.weight"))?,
@@ -505,7 +505,7 @@ fn load_layer(
         up: load_weight(file, backend, &format!("{p}.ffn_up.weight"))?,
         down: load_weight(file, backend, &format!("{p}.ffn_down.weight"))?,
     }
-    .checked(cfg, i)?)
+    .checked(cfg, i)
 }
 
 impl Qwen35Layer {

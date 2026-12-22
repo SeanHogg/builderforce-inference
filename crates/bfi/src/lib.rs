@@ -19,5 +19,6 @@ use clap::Parser;
 /// Parse argv and run the selected subcommand.
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    bfi_core::init_global_pool();
     commands::dispatch(cli.cmd)
 }

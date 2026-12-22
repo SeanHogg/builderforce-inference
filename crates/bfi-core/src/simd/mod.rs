@@ -1,0 +1,219 @@
+//! The CPU backend's hot loops — the f32 dot product, `y += w·x`, and the packed row
+//! dots of `Q1_0`, `Q8_0`, `Q4_K` and `Q6_K` — behind one dispatch table per SIMD level.
+//!
+//! The level is chosen ONCE per process ([`level`]): AVX2+FMA on x86_64 when the CPU
+//! has it ([`x86`]), NEON on aarch64 (baseline there, [`neon`]), SIMD128 on wasm32
+//! built with `+simd128` ([`wasm`]), else the scalar references in this file.
+//! `BFI_SIMD=scalar` forces the scalar table natively (A/B timing, debugging).
+//!
+//! Numerics: the scalar table is bit-for-bit what `cpu.rs` ran before this module
+//! grew native SIMD. The SIMD tables reorder (and on x86/NEON fuse) the float sums, so
+//! they agree with the scalar references to float rounding (≤ 1e-5 relative), not bit
+//! for bit — except `axpy`, which is element-wise and stays bit-identical everywhere.
+//! On wasm32 + simd128 the f32 dot and the `Q1_0` row dot equal their lane-order
+//! scalar twins ([`lanes`]) bit for bit, as before. Every table is deterministic, so
+//! results never depend on the thread count.
+
+use std::sync::OnceLock;
+
+use bfi_gguf::{vec_dot_q1_0, TYPE_Q1_0};
+
+mod lanes;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(test)]
+mod tests;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_tests;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+/// `Q1_0` block: f16 scale + 16 bytes of sign bits for 128 weights.
+const Q1_0_BLOCK_BYTES: usize = 18;
+const Q1_0_BLOCK_ELEMS: usize = 128;
+
+/// Which kernel table this process runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimdLevel {
+    Scalar,
+    Simd128,
+    Avx2Fma,
+    Neon,
+}
+
+impl SimdLevel {
+    pub fn name(self) -> &'static str {
+        match self {
+            SimdLevel::Scalar => "scalar",
+            SimdLevel::Simd128 => "simd128",
+            SimdLevel::Avx2Fma => "avx2-fma",
+            SimdLevel::Neon => "neon",
+        }
+    }
+}
+
+/// A packed weight row · f32 activations (`row` = whole blocks of one GGML type).
+pub type RowDot = fn(&[u8], &[f32]) -> f32;
+
+/// One SIMD level's kernels. `rows` is keyed by GGML type id; a type absent from it
+/// runs its registry `vec_dot` (or dequant) block by block.
+pub(crate) struct Kernels {
+    pub level: SimdLevel,
+    pub dot_f32: fn(&[f32], &[f32]) -> f32,
+    pub axpy: fn(&mut [f32], f32, &[f32]),
+    pub rows: &'static [(u32, RowDot)],
+}
+
+static SCALAR: Kernels = Kernels {
+    level: SimdLevel::Scalar,
+    dot_f32: scalar_dot_f32,
+    axpy: scalar_axpy,
+    rows: &[(TYPE_Q1_0, scalar_dot_q1_0_row)],
+};
+
+/// The scalar reference table (what `BFI_SIMD=scalar` selects).
+pub(crate) fn scalar_kernels() -> &'static Kernels {
+    &SCALAR
+}
+
+/// The best table this CPU runs, or the scalar one when `force_scalar`.
+fn select(force_scalar: bool) -> &'static Kernels {
+    if force_scalar {
+        scalar_kernels()
+    } else {
+        best()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn best() -> &'static Kernels {
+    if x86::available() {
+        &x86::KERNELS
+    } else {
+        &SCALAR
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn best() -> &'static Kernels {
+    &neon::KERNELS
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn best() -> &'static Kernels {
+    &wasm::KERNELS
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+fn best() -> &'static Kernels {
+    &SCALAR
+}
+
+/// Whether a `BFI_SIMD` value forces the scalar table.
+fn forces_scalar(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("scalar"))
+}
+
+fn kernels() -> &'static Kernels {
+    static ACTIVE: OnceLock<&'static Kernels> = OnceLock::new();
+    ACTIVE.get_or_init(|| select(forces_scalar(std::env::var("BFI_SIMD").ok().as_deref())))
+}
+
+/// The SIMD level every dispatcher here runs.
+pub fn level() -> SimdLevel {
+    kernels().level
+}
+
+/// `Σ a[i]·b[i]` over the shorter of the two slices.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    (kernels().dot_f32)(a, b)
+}
+
+/// `out[i] += w · x[i]` (attention's value accumulation).
+#[inline]
+pub fn axpy(out: &mut [f32], w: f32, x: &[f32]) {
+    (kernels().axpy)(out, w, x)
+}
+
+/// Dot of one packed `Q1_0` row (`n` blocks of 18 bytes) with `x` (`n · 128` floats),
+/// through the active table (test-only: the matmul reaches it via [`row_dot`]).
+#[cfg(test)]
+fn dot_q1_0_row(row: &[u8], x: &[f32]) -> f32 {
+    row_dot(TYPE_Q1_0).unwrap_or(scalar_dot_q1_0_row)(row, x)
+}
+
+/// The active row kernel for GGML type `type_id`, if this level has one.
+pub fn row_dot(type_id: u32) -> Option<RowDot> {
+    kernels().rows.iter().find(|(id, _)| *id == type_id).map(|&(_, f)| f)
+}
+
+/// Dequantize the whole packed `row` (whole blocks of `ty`) into a per-thread scratch
+/// row (reused, never allocated per call), then ONE active-table `dot_f32` with `x`.
+/// Bit for bit the pre-port row path ("dequant into a row Vec, then dot"); the matmul's
+/// no-`vec_dot` fallback and wasm's K-quant rows both run it.
+pub(crate) fn dequant_dot(ty: &bfi_gguf::GgmlType, row: &[u8], x: &[f32]) -> f32 {
+    thread_local! {
+        static ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    debug_assert_eq!(row.len() % ty.block_bytes, 0);
+    let n = row.len() / ty.block_bytes * ty.block_elems;
+    ROW.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.resize(n, 0.0);
+        bfi_gguf::dequant_tensor(ty, row, &mut buf[..n]).expect("whole blocks");
+        dot_f32(&buf[..n], x)
+    })
+}
+
+/// The sequential reference (what `cpu.rs` computed before this module existed).
+pub(crate) fn scalar_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+pub(crate) fn scalar_axpy(out: &mut [f32], w: f32, x: &[f32]) {
+    for (o, v) in out.iter_mut().zip(x) {
+        *o += w * v;
+    }
+}
+
+/// The sequential reference: bfi-gguf's per-block `vec_dot_q1_0`, summed block by block.
+pub(crate) fn scalar_dot_q1_0_row(row: &[u8], x: &[f32]) -> f32 {
+    debug_assert_eq!(row.len() % Q1_0_BLOCK_BYTES, 0);
+    let mut s = 0.0f32;
+    for (b, blk) in row.chunks_exact(Q1_0_BLOCK_BYTES).enumerate() {
+        s += vec_dot_q1_0(blk, &x[b * Q1_0_BLOCK_ELEMS..(b + 1) * Q1_0_BLOCK_ELEMS]);
+    }
+    s
+}
+
+/// `SIGN_FLIP[byte][k]`: `0` when bit `k` of `byte` is set (weight `+d`), the f32 sign
+/// bit when clear (`-d`). XOR-ing an activation with it is exact negation, so
+/// `Σ (y ^ flip)` is `Σ_set y − Σ_clear y` with no branch.
+#[cfg_attr(
+    not(any(test, target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))),
+    allow(dead_code)
+)]
+static SIGN_FLIP: [[u32; 8]; 256] = build_sign_flip();
+
+const fn build_sign_flip() -> [[u32; 8]; 256] {
+    let mut t = [[0u32; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut k = 0;
+        while k < 8 {
+            if (byte >> k) & 1 == 0 {
+                t[byte][k] = 0x8000_0000;
+            }
+            k += 1;
+        }
+        byte += 1;
+    }
+    t
+}

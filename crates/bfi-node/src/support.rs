@@ -2,8 +2,9 @@
 //!
 //! The GPU facts are bfi-core's native device's — the graphics API CubeCL opens (Vulkan,
 //! Metal on macOS), its limits and `shader-f16` — so the support record and the KV cache
-//! a load allocates describe the same GPU. The CPU facts are the machine's: rayon's
-//! thread count, and the RAM share the CPU backend plans to use.
+//! a load allocates describe the same GPU. The CPU facts are the machine's: the CPU
+//! kernels' SIMD level, the pool's thread count, and the RAM share the CPU backend
+//! plans to use.
 //!
 //! The adapter is probed once per process (an adapter request can take hundreds of
 //! milliseconds, and a probe runs on every picker frame and every local-first turn),
@@ -38,10 +39,11 @@ pub fn probe() -> Support {
     Support {
         webgpu: probe_adapter(),
         cpu: CpuInfo {
-            // bfi-core's explicit SIMD paths are wasm32's; natively the kernels are
-            // auto-vectorized scalar code spread over rayon's pool.
-            simd: false,
-            threads: rayon::current_num_threads() as u32,
+            // bfi-core's runtime-detected kernel table (AVX2+FMA on x86_64, NEON on
+            // aarch64; `BFI_SIMD=scalar` forces scalar), spread over the pool
+            // `init_global_pool` sizes (physical cores, or `BFI_THREADS`).
+            simd: bfi_core::simd_level() != bfi_core::SimdLevel::Scalar,
+            threads: bfi_core::init_global_pool() as u32,
             kv_budget_bytes: profile.cpu_kv_budget_bytes,
             max_memory_bytes: profile.cpu_memory_cap,
             device_memory_bytes: total_memory_bytes().map(|m| m as f64),

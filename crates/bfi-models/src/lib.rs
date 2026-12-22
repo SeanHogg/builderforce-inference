@@ -351,7 +351,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let model = architecture_for("qwen3")
             .unwrap()
-            .from_gguf(&file, backend.clone())
+            .load_gguf(&file, backend.clone())
             .expect("qwen3 from_gguf on synthetic header");
         assert_eq!(model.architecture(), "qwen3");
         assert_eq!(model.n_layer(), 1);
@@ -421,7 +421,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let model = architecture_for("qwen35")
             .unwrap()
-            .from_gguf(&file, backend.clone())
+            .load_gguf(&file, backend.clone())
             .expect("qwen35 from_gguf on synthetic header");
         assert_eq!(model.architecture(), "qwen35");
         assert_eq!(model.n_layer(), 2);
@@ -626,7 +626,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let model = architecture_for("qwen3")
             .unwrap()
-            .from_gguf(&file, backend)
+            .load_gguf(&file, backend)
             .expect("qwen3 loads Q8_0 / Q4_K / Q6_K weights");
         assert_eq!(model.architecture(), "qwen3");
         assert_eq!(model.n_embd(), 8);
@@ -680,7 +680,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let err = match architecture_for("qwen3")
             .unwrap()
-            .from_gguf(&file, backend)
+            .load_gguf(&file, backend)
         {
             Ok(_) => panic!("expected moe load to fail"),
             Err(e) => e.to_string(),

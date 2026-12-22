@@ -164,16 +164,16 @@ impl SnapshotStore {
             } else {
                 continue; // a recurrent state cannot resume mid-entry
             };
-            if best.map_or(true, |(b, _)| matched > b) {
+            if best.is_none_or(|(b, _)| matched > b) {
                 best = Some((matched, id));
             }
         }
         // A share shorter than one block reaches no boundary mark: compare the first
         // block of every rewindable entry directly (bounded by entries × BLOCK).
-        if best.map_or(true, |(b, _)| b < BLOCK) {
+        if best.is_none_or(|(b, _)| b < BLOCK) {
             for (&id, e) in self.entries.iter().filter(|(_, e)| e.rewindable) {
                 let matched = common_prefix(&e.tokens, ids);
-                if matched > 0 && best.map_or(true, |(b, _)| matched > b) {
+                if matched > 0 && best.is_none_or(|(b, _)| matched > b) {
                     best = Some((matched, id));
                 }
             }

@@ -3,9 +3,14 @@ use crate::error::CoreError;
 use crate::tensor::{n_elems_of, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
-use bfi_gguf::{dequant_tensor, lookup_type, GgmlType, TYPE_Q1_0};
+use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::par;
 use crate::simd;
+
+mod matmul;
+
+use crate::tensor::matmul_dims;
+use matmul::{matmul_f32, matmul_quant};
 
 pub struct CpuBackend;
 
@@ -252,9 +257,7 @@ impl Backend for CpuBackend {
                         continue;
                     }
                     let xv = x_f[src_t as usize * channels + c];
-                    let kv = if broadcast {
-                        k_f[k]
-                    } else if kernel.shape.len() == 1 {
+                    let kv = if broadcast || kernel.shape.len() == 1 {
                         k_f[k]
                     } else {
                         k_f[c * k_len + k]
@@ -358,18 +361,18 @@ impl Backend for CpuBackend {
                         continue;
                     }
                     let kv = &k_f[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
-                    scores[s] = dot(qv, kv) * scale;
+                    scores[s] = simd::dot_f32(qv, kv) * scale;
                     if scores[s] > max {
                         max = scores[s];
                     }
                 }
                 let mut sum = 0.0f32;
-                for s in 0..tk {
-                    if scores[s].is_finite() {
-                        scores[s] = (scores[s] - max).exp();
-                        sum += scores[s];
+                for score in scores.iter_mut() {
+                    if score.is_finite() {
+                        *score = (*score - max).exp();
+                        sum += *score;
                     } else {
-                        scores[s] = 0.0;
+                        *score = 0.0;
                     }
                 }
                 if sum > 0.0 {
@@ -463,114 +466,6 @@ fn last_dim(shape: &[usize]) -> anyhow::Result<usize> {
         .last()
         .copied()
         .ok_or_else(|| shape_err("shape", "empty shape"))
-}
-
-fn matmul_dims(weights: &Tensor, x: &Tensor) -> anyhow::Result<(usize, usize, usize)> {
-    if x.shape.is_empty() || weights.shape.is_empty() {
-        return Err(shape_err("matmul_q", "empty shape"));
-    }
-    let n_in = *x.shape.last().unwrap_or(&0);
-    if n_in == 0 {
-        return Err(shape_err("matmul_q", "n_in is 0"));
-    }
-    if x.n_elems() % n_in != 0 {
-        return Err(shape_err("matmul_q", "x n_elems not divisible by n_in"));
-    }
-    let n_tokens = x.n_elems() / n_in;
-    let w_in = *weights.shape.last().unwrap_or(&0);
-    if w_in != n_in {
-        return Err(shape_err(
-            "matmul_q",
-            format!("weight in-dim {w_in} != x in-dim {n_in}"),
-        ));
-    }
-    if weights.n_elems() % w_in != 0 {
-        return Err(shape_err("matmul_q", "weights n_elems not divisible by n_in"));
-    }
-    let n_out = weights.n_elems() / w_in;
-    Ok((n_tokens, n_out, n_in))
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    simd::dot_f32(a, b)
-}
-
-fn matmul_f32(w: &[f32], x: &[f32], out: &mut [f32], n_tokens: usize, n_out: usize, n_in: usize) {
-    if n_tokens <= 1 {
-        let xrow = x;
-        par::for_each_indexed(out, |o, dst| {
-            let wr = &w[o * n_in..(o + 1) * n_in];
-            *dst = dot(wr, xrow);
-        });
-        return;
-    }
-    par::for_each_chunk_indexed(out, n_out, |t, row| {
-        let xr = &x[t * n_in..(t + 1) * n_in];
-        for o in 0..n_out {
-            let wr = &w[o * n_in..(o + 1) * n_in];
-            row[o] = dot(wr, xr);
-        }
-    });
-}
-
-fn matmul_quant(
-    ty: &GgmlType,
-    bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-    n_tokens: usize,
-    n_out: usize,
-    n_in: usize,
-) -> anyhow::Result<()> {
-    if n_in % ty.block_elems != 0 {
-        let mut w = vec![0.0f32; n_out * n_in];
-        dequant_tensor(ty, bytes, &mut w).map_err(|e| anyhow!("{e}"))?;
-        matmul_f32(&w, x, out, n_tokens, n_out, n_in);
-        return Ok(());
-    }
-    let row_blocks = n_in / ty.block_elems;
-    let row_bytes = row_blocks * ty.block_bytes;
-    let cols: Vec<Vec<f32>> = par::range_map(n_out, |o| {
-        let wrow = &bytes[o * row_bytes..(o + 1) * row_bytes];
-        let mut col = vec![0.0f32; n_tokens];
-        for t in 0..n_tokens {
-            let xr = &x[t * n_in..(t + 1) * n_in];
-            col[t] = vec_dot_row(ty, wrow, xr);
-        }
-        col
-    });
-    for o in 0..n_out {
-        for t in 0..n_tokens {
-            out[t * n_out + o] = cols[o][t];
-        }
-    }
-    Ok(())
-}
-
-fn vec_dot_row(ty: &GgmlType, wrow: &[u8], x: &[f32]) -> f32 {
-    // 1-bit Bonsai: the browser engine's CPU hot loop, SIMD128 on wasm (see `simd.rs`).
-    if ty.id == TYPE_Q1_0 {
-        return simd::dot_q1_0_row(wrow, x);
-    }
-    let n_blocks = wrow.len() / ty.block_bytes;
-    if let Some(vd) = ty.vec_dot {
-        let mut s = 0.0f32;
-        for b in 0..n_blocks {
-            let blk = &wrow[b * ty.block_bytes..(b + 1) * ty.block_bytes];
-            let xr = &x[b * ty.block_elems..(b + 1) * ty.block_elems];
-            s += vd(blk, xr);
-        }
-        s
-    } else {
-        let mut tmp = vec![0.0f32; x.len()];
-        for i in 0..n_blocks {
-            (ty.dequant_row)(
-                &wrow[i * ty.block_bytes..(i + 1) * ty.block_bytes],
-                &mut tmp[i * ty.block_elems..(i + 1) * ty.block_elems],
-            );
-        }
-        dot(&tmp, x)
-    }
 }
 
 fn rope_impl(
@@ -745,10 +640,7 @@ fn scalar_at(data: &[f32], t: usize, h: usize, n_tokens: usize, n_heads: usize, 
     if n == n_tokens * n_heads {
         return Ok(data[t * n_heads + h]);
     }
-    if n == n_tokens * n_heads * 1 {
-        return Ok(data[t * n_heads + h]);
-    }
-    if n_heads > 0 && n % (n_tokens * n_heads) == 0 {
+    if n_heads > 0 && n.is_multiple_of(n_tokens * n_heads) {
         let inner = n / (n_tokens * n_heads);
         return Ok(data[(t * n_heads + h) * inner]);
     }

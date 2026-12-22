@@ -108,7 +108,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 
 ### 5.2 `bfi-core`
 - `Tensor { shape, dtype, storage: Storage }` and the `trait Backend`: `alloc`, `upload`, `matmul_q(weights: QTensor, x)`, `rms_norm`, `rope_multi`, `softmax`, `silu`, `swiglu`, `sigmoid`, `softplus`, `l2_norm`, `conv1d_causal` (for `ssm_conv`), `gated_delta_step`, `attention(q,k,v, mask)`, `add`, `mul`, `get_rows`.
-- **The CPU backend is the reference.** It is plain Rust plus `std::simd` / `pulp`, multithreaded with `rayon`. Every GPU kernel is tested against it within tolerance.
+- **The CPU backend is the reference.** It is plain Rust plus `core::arch` kernels (AVX2+FMA on x86_64, NEON on aarch64, SIMD128 on wasm32) chosen once per process from a table (`bfi-core/src/simd/`), each held to a scalar reference within float rounding; `BFI_SIMD=scalar` forces the scalar table. Native K-quant rows use fused `vec_dot`s (no dequantized row). Parity with the pre-port engine is therefore within float tolerance, not bit for bit: 20/20 greedy-token sequences were identical on the Qwen3-0.6B corpus (`docs/bench/cpu-kernels-2026-12-22.md`). wasm32 keeps its dequant + SIMD128 path bit for bit. It is multithreaded with `rayon`, one thread per physical core by default (`BFI_THREADS=<n>`, then `RAYON_NUM_THREADS`, overrides). Every GPU kernel is tested against it within tolerance.
 - **CubeCL backend:**
   - Each kernel is written once with `#[cube]` and compiled to the `wgpu` (Vulkan/Metal/DX12), `cuda` and `hip` runtimes behind cargo features `vulkan`, `cuda`, `rocm`, `metal`.
   - Pin one exact CubeCL version in `[workspace.dependencies]`. Pick the newest release that is at least two weeks old when M1 starts.

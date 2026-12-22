@@ -67,7 +67,7 @@ impl Architecture for Qwen3Arch {
         ARCH_NAME
     }
 
-    fn from_gguf(
+    fn load_gguf(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
@@ -140,7 +140,6 @@ pub(crate) fn assemble(
     }
 
     let output_norm = require("output_norm.weight")?;
-    drop(require);
     let output = take(backend.as_ref(), "output.weight")?;
     if let Some(out) = &output {
         check_in_out(out, cfg.n_embd, cfg.n_vocab, 0, "output")

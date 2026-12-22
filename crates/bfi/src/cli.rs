@@ -98,9 +98,11 @@ pub enum Commands {
         #[command(flatten)]
         engine: EngineFlags,
     },
-    /// Time fused PQ2_0 / PTQ1_0 GEMV and project decode tok/s (PRD M1).
+    /// Time GEMV (decode) and small GEMM (prefill) through the backend for every
+    /// supported weight type, plus the fused PQ2_0 / PTQ1_0 GEMV; project tok/s (PRD M1).
     BenchKernel {
-        /// Optional GGUF. When omitted, synthetic Bonsai-27B hidden=5120 weights.
+        /// Optional GGUF: times every supported 2-D tensor. When omitted, a synthetic
+        /// `--n-out` x `--n-in` matrix of `--dtype` (default Bonsai-27B hidden=5120).
         #[arg(long)]
         gguf: Option<PathBuf>,
         /// Rows of the synthetic matrix (ignored when `--gguf` is set).
@@ -112,9 +114,15 @@ pub enum Commands {
         /// Timed iterations after one warmup.
         #[arg(long, default_value_t = 10)]
         iters: usize,
-        /// Synthetic dtype: `pq2` or `ptq1`.
+        /// Synthetic dtype: `pq2`, `ptq1`, `q1_0`, `q8_0`, `q4_k`, `q5_k` or `q6_k`.
         #[arg(long, default_value = "pq2")]
         dtype: String,
+        /// Activation rows per timed matmul (1 = decode GEMV).
+        #[arg(long, default_value_t = 1)]
+        tokens: usize,
+        /// Also time a prefill-shaped matmul with this many activation rows (e.g. 64).
+        #[arg(long)]
+        prefill: Option<usize>,
     },
     /// Link Ollama blob-store GGUFs into our store (no re-download).
     ImportOllama {
@@ -179,12 +187,16 @@ mod tests {
                 iters,
                 dtype,
                 gguf,
+                tokens,
+                prefill,
             } => {
                 assert_eq!(n_out, 4);
                 assert_eq!(n_in, 128);
                 assert_eq!(iters, 2);
                 assert_eq!(dtype, "ptq1");
                 assert!(gguf.is_none());
+                assert_eq!(tokens, 1, "decode GEMV by default");
+                assert_eq!(prefill, None, "prefill timing is opt-in");
             }
             other => panic!("{other:?}"),
         }
@@ -222,6 +234,26 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn bench_kernel_takes_k_quant_dtypes_tokens_and_prefill() {
+        match parse(&[
+            "bfi", "bench-kernel", "--dtype", "q4_k", "--tokens", "8", "--prefill", "64", "--gguf", "m.gguf",
+        ])
+        .cmd
+        {
+            Commands::BenchKernel { dtype, tokens, prefill, gguf, n_out, n_in, iters } => {
+                assert_eq!(dtype, "q4_k");
+                assert_eq!(tokens, 8);
+                assert_eq!(prefill, Some(64));
+                assert_eq!(gguf, Some(PathBuf::from("m.gguf")));
+                assert_eq!((n_out, n_in, iters), (5120, 5120, 10));
+            }
+            other => panic!("{other:?}"),
+        }
+        let help = help_text(&["bfi", "bench-kernel", "--help"]);
+        assert!(help.contains("--prefill") && help.contains("--tokens") && help.contains("q4_k"), "{help}");
     }
 
     #[test]

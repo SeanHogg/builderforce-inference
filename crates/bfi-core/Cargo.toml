@@ -42,6 +42,10 @@ wgpu = { version = "29", optional = true, default-features = false }
 [target.'cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))'.dependencies]
 rayon.workspace = true
 
+# `par::init_global_pool` sizes the native pool to the physical core count.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sysinfo.workspace = true
+
 # cubecl-common → rand 0.10 → getrandom 0.4, which refuses wasm32-unknown-unknown
 # unless a JS backend is chosen. getrandom 0.4 needs only the `wasm_js` feature
 # (no `getrandom_backend` cfg / rustflags). Acceptable per its README because

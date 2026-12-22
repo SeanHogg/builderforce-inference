@@ -9,7 +9,7 @@ use crate::state::{Logits, SeqState, StateLayout};
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
-    fn from_gguf(
+    fn load_gguf(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
@@ -99,6 +99,6 @@ pub fn load_model(
         let known: Vec<&str> = inventory::iter::<ArchReg>().map(|r| r.0.name()).collect();
         anyhow!("unsupported architecture '{name}'; registered: {known:?}")
     })?;
-    arch.from_gguf(file, backend)
+    arch.load_gguf(file, backend)
         .with_context(|| format!("loading architecture '{name}' from {}", file.path.display()))
 }
