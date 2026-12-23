@@ -1,55 +1,48 @@
 //! Ollama `/api/chat` and `/api/generate`.
 
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use axum::Json;
 use bfi_runtime::{to_chat_messages, SampleParams};
 
-use super::engine::generate;
 use super::requests::{ollama_params, OllamaChatRequest, OllamaGenerateRequest};
-use crate::streaming::{self, ollama_body, Prompt, Wire};
+use super::{answer, Answer};
+use crate::streaming::{ollama_body, OllamaApi, Prompt, Wire};
 use crate::AppState;
 
-pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatRequest>) -> Response {
+pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatRequest>) -> Answer {
     let prompt = Prompt::Chat(to_chat_messages(&req.messages));
-    answer(&state, &req.model, prompt, ollama_params(&req.options), req.stream, Wire::OllamaChat).await
+    ollama(&state, &req.model, prompt, ollama_params(&req.options), req.stream, OllamaApi::Chat).await
 }
 
-pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Response {
+pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Answer {
     let params = ollama_params(&req.options);
-    answer(&state, &req.model, Prompt::Raw(req.prompt), params, req.stream, Wire::OllamaGenerate).await
+    ollama(&state, &req.model, Prompt::Raw(req.prompt), params, req.stream, OllamaApi::Generate).await
 }
 
 /// A live NDJSON stream, or the whole response: the stream's final object with all of
 /// the text and the token counts.
-async fn answer(state: &AppState, model: &str, prompt: Prompt, params: SampleParams, stream: bool, wire: Wire) -> Response {
-    if stream {
-        return streaming::respond(state, model, prompt, params, wire).await;
-    }
-    match generate(state, model, prompt, params).await {
-        Ok(g) => Json(ollama_body(wire, &g.name, &g.text, Some(g.usage))).into_response(),
-        Err(err) => err.into_response(),
-    }
+async fn ollama(state: &AppState, model: &str, prompt: Prompt, params: SampleParams, stream: bool, api: OllamaApi) -> Answer {
+    answer(state, model, prompt, params, stream, Wire::Ollama(api), |g| {
+        Json(ollama_body(api, &g.name, &g.text, Some(g.usage))).into_response()
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
     use serde_json::Value;
 
-    use crate::engine_port::scripted::{post, serving};
+    use crate::test_support::{assert_usage, serving};
 
     #[tokio::test]
     async fn regression_ollama_responses_report_the_real_token_counts() {
         let state = serving(&["Hel", "lo"]);
         let chat = r#"{"messages":[{"role":"user","content":"hi"}],"stream":false}"#;
         for (uri, body, text_at) in [("/api/chat", chat, "/message/content"), ("/api/generate", r#"{"prompt":"hi","stream":false}"#, "/response")] {
-            let (status, body) = post(&state, uri, body).await;
-            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
-            let v: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(v.pointer(text_at).and_then(Value::as_str), Some("Hello"), "{uri}: {body}");
+            let v = assert_usage(&state, uri, body, &[("/prompt_eval_count", 7), ("/eval_count", 2)]).await;
+            assert_eq!(v.pointer(text_at).and_then(Value::as_str), Some("Hello"), "{uri}: {v}");
             assert_eq!(v["done"], true, "{uri}");
-            assert_eq!((v["prompt_eval_count"].as_u64(), v["eval_count"].as_u64()), (Some(7), Some(2)), "{uri}: {body}");
         }
     }
 }

@@ -12,8 +12,14 @@ pub(crate) enum Wire {
     OpenAiChat,
     OpenAiCompletion,
     Anthropic,
-    OllamaChat,
-    OllamaGenerate,
+    Ollama(OllamaApi),
+}
+
+/// Which Ollama route: its objects carry the text in different fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OllamaApi {
+    Chat,
+    Generate,
 }
 
 /// Token counts of a finished generation, for the closing frames and the usage fields.
@@ -29,6 +35,11 @@ impl Usage {
         usage_value(self.prompt_tokens, self.completion_tokens)
     }
 
+    /// OpenAI's `usage` object for a request that only reads (embeddings).
+    pub(crate) fn openai_prompt_only(self) -> Value {
+        json!({ "prompt_tokens": self.prompt_tokens, "total_tokens": self.prompt_tokens })
+    }
+
     /// Anthropic's `usage` object.
     pub(crate) fn anthropic(self) -> Value {
         json!({ "input_tokens": self.prompt_tokens, "output_tokens": self.completion_tokens })
@@ -38,7 +49,7 @@ impl Usage {
 impl Wire {
     pub(crate) fn content_type(self) -> &'static str {
         match self {
-            Wire::OllamaChat | Wire::OllamaGenerate => "application/x-ndjson",
+            Wire::Ollama(_) => "application/x-ndjson",
             _ => "text/event-stream",
         }
     }
@@ -47,25 +58,26 @@ impl Wire {
     /// where the API reports it up front (Anthropic `message_start.usage`).
     pub(crate) fn start(self, model: &str, prompt_tokens: usize) -> String {
         match self {
-            Wire::OpenAiChat => sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "role": "assistant" }), None)),
-            Wire::Anthropic => {
-                let block = json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } });
-                format!("{}{}", anthropic_message_start(model, prompt_tokens), event("content_block_start", &block))
-            }
-            Wire::OpenAiCompletion | Wire::OllamaChat | Wire::OllamaGenerate => String::new(),
+            Wire::OpenAiChat => sse(&chat_chunk(model, json!({ "role": "assistant" }), None)),
+            Wire::Anthropic => format!(
+                "{}{}",
+                anthropic_message_start(model, prompt_tokens),
+                content_block_start(0, &json!({ "type": "text", "text": "" }))
+            ),
+            Wire::OpenAiCompletion | Wire::Ollama(_) => String::new(),
         }
     }
 
     /// One piece of generated text.
     pub(crate) fn text(self, model: &str, text: &str) -> String {
         match self {
-            Wire::OpenAiChat => sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "content": text }), None)),
-            Wire::OpenAiCompletion => sse(&completion_chunk(model, text, None)),
+            Wire::OpenAiChat => sse(&chat_chunk(model, json!({ "content": text }), None)),
+            Wire::OpenAiCompletion => sse(&completion_envelope(model, text, None, None)),
             Wire::Anthropic => event(
                 "content_block_delta",
                 &json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
             ),
-            Wire::OllamaChat | Wire::OllamaGenerate => ndjson(&ollama_body(self, model, text, None)),
+            Wire::Ollama(api) => ndjson(&ollama_body(api, model, text, None)),
         }
     }
 
@@ -73,16 +85,10 @@ impl Wire {
     /// reports them (Anthropic `message_delta.usage`, Ollama's `done` line).
     pub(crate) fn end(self, model: &str, usage: Usage) -> String {
         match self {
-            Wire::OpenAiChat => {
-                format!("{}{}", sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({}), Some("stop"))), sse_done())
-            }
-            Wire::OpenAiCompletion => format!("{}{}", sse(&completion_chunk(model, "", Some("stop"))), sse_done()),
-            Wire::Anthropic => format!(
-                "{}{}",
-                event("content_block_stop", &json!({ "type": "content_block_stop", "index": 0 })),
-                anthropic_message_end("end_turn", usage)
-            ),
-            Wire::OllamaChat | Wire::OllamaGenerate => ndjson(&ollama_body(self, model, "", Some(usage))),
+            Wire::OpenAiChat => format!("{}{}", sse(&chat_chunk(model, json!({}), Some("stop"))), sse_done()),
+            Wire::OpenAiCompletion => format!("{}{}", sse(&completion_envelope(model, "", Some("stop"), None)), sse_done()),
+            Wire::Anthropic => format!("{}{}", content_block_stop(0), anthropic_message_end("end_turn", usage)),
+            Wire::Ollama(api) => ndjson(&ollama_body(api, model, "", Some(usage))),
         }
     }
 
@@ -98,7 +104,7 @@ impl Wire {
     pub(crate) fn error(self, msg: &str) -> String {
         match self {
             Wire::Anthropic => event("error", &json!({ "type": "error", "error": { "type": "api_error", "message": msg } })),
-            Wire::OllamaChat | Wire::OllamaGenerate => ndjson(&json!({ "error": msg })),
+            Wire::Ollama(_) => ndjson(&json!({ "error": msg })),
             Wire::OpenAiChat | Wire::OpenAiCompletion => {
                 format!("{}{}", sse(&json!({ "error": { "message": msg, "type": "server_error" } })), sse_done())
             }
@@ -106,13 +112,40 @@ impl Wire {
     }
 }
 
+/// The id and creation time every OpenAI chat object carries.
+pub(crate) fn chat_id_created() -> (&'static str, u64) {
+    ("chatcmpl-bfi", now_secs())
+}
+
+/// An OpenAI chat stream chunk.
+pub(crate) fn chat_chunk(model: &str, delta: Value, finish: Option<&str>) -> Value {
+    let (id, created) = chat_id_created();
+    chunk_value(id, created, model, delta, finish)
+}
+
+/// An OpenAI text-completion object: a streamed chunk (`usage` None) or the whole
+/// response (with its finish reason and token counts).
+pub(crate) fn completion_envelope(model: &str, text: &str, finish: Option<&str>, usage: Option<Usage>) -> Value {
+    let mut v = json!({
+        "id": "cmpl-bfi",
+        "object": "text_completion",
+        "created": now_secs(),
+        "model": model,
+        "choices": [{ "index": 0, "text": text, "finish_reason": finish }]
+    });
+    if let Some(u) = usage {
+        v["usage"] = u.openai();
+    }
+    v
+}
+
 /// An Ollama chat / generate object: a streamed piece (`usage` None, `done: false`) or the
 /// final one (`done: true` with the token counts) — a whole response is the final one
 /// carrying all of the text.
-pub(crate) fn ollama_body(wire: Wire, model: &str, text: &str, usage: Option<Usage>) -> Value {
-    let mut v = match wire {
-        Wire::OllamaChat => json!({ "model": model, "message": { "role": "assistant", "content": text } }),
-        _ => json!({ "model": model, "response": text }),
+pub(crate) fn ollama_body(api: OllamaApi, model: &str, text: &str, usage: Option<Usage>) -> Value {
+    let mut v = match api {
+        OllamaApi::Chat => json!({ "model": model, "message": { "role": "assistant", "content": text } }),
+        OllamaApi::Generate => json!({ "model": model, "response": text }),
     };
     v["done"] = json!(usage.is_some());
     if let Some(u) = usage {
@@ -137,20 +170,21 @@ pub(crate) fn anthropic_message_start(model: &str, input_tokens: usize) -> Strin
     event("message_start", &json!({ "type": "message_start", "message": anthropic_envelope(model, json!([]), None, usage) }))
 }
 
+/// The Anthropic `content_block_start` event for block `index`.
+pub(crate) fn content_block_start(index: usize, block: &Value) -> String {
+    event("content_block_start", &json!({ "type": "content_block_start", "index": index, "content_block": block }))
+}
+
+/// The Anthropic `content_block_stop` event for block `index`.
+pub(crate) fn content_block_stop(index: usize) -> String {
+    event("content_block_stop", &json!({ "type": "content_block_stop", "index": index }))
+}
+
 /// The Anthropic `message_delta` (stop reason, token counts) and `message_stop` events
 /// that end every stream, text or tool use.
 pub(crate) fn anthropic_message_end(stop_reason: &str, usage: Usage) -> String {
     let delta = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": usage.anthropic() });
     format!("{}{}", event("message_delta", &delta), event("message_stop", &json!({ "type": "message_stop" })))
-}
-
-fn completion_chunk(model: &str, text: &str, finish: Option<&str>) -> Value {
-    json!({
-        "id": "cmpl-bfi",
-        "object": "text_completion",
-        "model": model,
-        "choices": [{ "index": 0, "text": text, "finish_reason": finish }]
-    })
 }
 
 pub(crate) fn sse(v: &Value) -> String {
@@ -174,13 +208,15 @@ pub(crate) fn ndjson(v: &Value) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const WIRES: [Wire; 5] = [Wire::OpenAiChat, Wire::OpenAiCompletion, Wire::Anthropic, Wire::OllamaChat, Wire::OllamaGenerate];
+    const OLLAMA: [OllamaApi; 2] = [OllamaApi::Chat, OllamaApi::Generate];
+    pub(crate) const WIRES: [Wire; 5] =
+        [Wire::OpenAiChat, Wire::OpenAiCompletion, Wire::Anthropic, Wire::Ollama(OLLAMA[0]), Wire::Ollama(OLLAMA[1])];
 
     /// Every frame of `body` parsed: SSE `data:` payloads, or NDJSON lines.
     pub(crate) fn frames(wire: Wire, body: &str) -> Vec<Value> {
         let lines = body.lines().filter(|l| !l.is_empty());
         match wire {
-            Wire::OllamaChat | Wire::OllamaGenerate => lines.map(|l| serde_json::from_str(l).unwrap()).collect(),
+            Wire::Ollama(_) => lines.map(|l| serde_json::from_str(l).unwrap()).collect(),
             _ => lines
                 .filter_map(|l| l.strip_prefix("data: "))
                 .filter(|d| *d != "[DONE]")
@@ -197,8 +233,8 @@ pub(crate) mod tests {
                 Wire::OpenAiChat => f["choices"][0]["delta"]["content"].as_str().map(String::from),
                 Wire::OpenAiCompletion => f["choices"][0]["text"].as_str().map(String::from),
                 Wire::Anthropic => f["delta"]["text"].as_str().map(String::from),
-                Wire::OllamaChat => f["message"]["content"].as_str().map(String::from),
-                Wire::OllamaGenerate => f["response"].as_str().map(String::from),
+                Wire::Ollama(OllamaApi::Chat) => f["message"]["content"].as_str().map(String::from),
+                Wire::Ollama(OllamaApi::Generate) => f["response"].as_str().map(String::from),
             })
             .collect()
     }
@@ -221,7 +257,7 @@ pub(crate) mod tests {
                         assert!(body.contains(&format!("event: {e}\n")), "{e}");
                     }
                 }
-                Wire::OllamaChat | Wire::OllamaGenerate => {
+                Wire::Ollama(_) => {
                     assert_eq!(f.last().unwrap()["done"], true);
                     assert!(f[..f.len() - 1].iter().all(|x| x["done"] == false));
                 }
@@ -237,7 +273,7 @@ pub(crate) mod tests {
             .find(|f| f["type"] == "message_delta")
             .unwrap();
         assert_eq!(delta["usage"], json!({ "input_tokens": 11, "output_tokens": 7 }));
-        for wire in [Wire::OllamaChat, Wire::OllamaGenerate] {
+        for wire in OLLAMA.map(Wire::Ollama) {
             let done = frames(wire, &wire.end("m", usage)).pop().unwrap();
             assert_eq!((done["prompt_eval_count"].as_u64(), done["eval_count"].as_u64()), (Some(11), Some(7)), "{wire:?}");
         }
@@ -253,12 +289,13 @@ pub(crate) mod tests {
     #[test]
     fn regression_an_ollama_whole_response_is_the_final_stream_object_with_all_the_text() {
         let usage = Usage { prompt_tokens: 4, completion_tokens: 2 };
-        for wire in [Wire::OllamaChat, Wire::OllamaGenerate] {
-            let whole = ollama_body(wire, "m", "hi there", Some(usage));
+        for api in OLLAMA {
+            let wire = Wire::Ollama(api);
+            let whole = ollama_body(api, "m", "hi there", Some(usage));
             assert_eq!(text_of(wire, std::slice::from_ref(&whole)), "hi there");
             let mut last = frames(wire, &wire.end("m", usage)).pop().unwrap();
             assert_eq!(text_of(wire, std::slice::from_ref(&last)), "");
-            if wire == Wire::OllamaChat {
+            if api == OllamaApi::Chat {
                 last["message"]["content"] = json!("hi there");
             } else {
                 last["response"] = json!("hi there");
@@ -278,5 +315,20 @@ pub(crate) mod tests {
                 assert!(body.ends_with("data: [DONE]\n\n"));
             }
         }
+    }
+
+    #[test]
+    fn regression_a_completion_chunk_and_the_whole_completion_are_one_envelope() {
+        let usage = Usage { prompt_tokens: 3, completion_tokens: 1 };
+        let chunk = completion_envelope("m", "hi", None, None);
+        let whole = completion_envelope("m", "hi", Some("stop"), Some(usage));
+        for v in [&chunk, &whole] {
+            assert_eq!((v["id"].as_str(), v["object"].as_str(), v["model"].as_str()), (Some("cmpl-bfi"), Some("text_completion"), Some("m")));
+            assert!(v["created"].is_u64(), "{v}");
+            assert_eq!(v["choices"][0]["text"], "hi");
+        }
+        assert!(chunk.get("usage").is_none() && chunk["choices"][0]["finish_reason"].is_null());
+        assert_eq!((&whole["usage"], &whole["choices"][0]["finish_reason"]), (&usage.openai(), &json!("stop")));
+        assert_eq!(Usage { prompt_tokens: 4, completion_tokens: 0 }.openai_prompt_only(), json!({ "prompt_tokens": 4, "total_tokens": 4 }));
     }
 }

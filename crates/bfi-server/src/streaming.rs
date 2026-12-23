@@ -30,8 +30,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use self::wire::{
-    anthropic_envelope, anthropic_message_end, anthropic_message_start, event, ndjson, ollama_body, sse, sse_done, Usage, Wire,
+    anthropic_envelope, anthropic_message_end, anthropic_message_start, chat_chunk, chat_id_created, completion_envelope,
+    content_block_start, content_block_stop, ndjson, ollama_body, sse, sse_done, OllamaApi, Usage, Wire,
 };
+use crate::engine_port::stop_if;
 use crate::handlers::{with_loaded, ApiError};
 use crate::AppState;
 
@@ -71,10 +73,7 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
         with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
             emit.model(&loaded.name);
             let text = prompt.render(loaded.engine.chat_template());
-            loaded
-                .engine
-                .generate_text_events(&text, params, &mut |ev| emit.event(ev))
-                .map_err(|e| ApiError::Generate(e.to_string()))?;
+            loaded.engine.generate_text_events(&text, params, &mut |ev| emit.event(ev))?;
             Ok(loaded.engine.usage())
         })
     })
@@ -142,7 +141,7 @@ impl Emit {
             TextEvent::Prompt(n) => {
                 self.prompt_tokens = n;
                 self.open = self.open && !self.tx.is_closed();
-                self.flow()
+                stop_if(!self.open)
             }
             TextEvent::Text(piece) => self.text(piece),
         }
@@ -154,14 +153,6 @@ impl Emit {
         self.send(frame)
     }
 
-    fn flow(&self) -> ControlFlow<()> {
-        if self.open {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    }
-
     fn send(&mut self, frame: String) -> ControlFlow<()> {
         let frame = match self.started.take() {
             Some(started) => {
@@ -171,7 +162,7 @@ impl Emit {
             None => frame,
         };
         self.open = self.open && deliver(&self.tx, frame, self.deadline);
-        self.flow()
+        stop_if(!self.open)
     }
 
     fn finish(mut self, result: Result<Usage, ApiError>) {

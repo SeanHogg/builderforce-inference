@@ -1,20 +1,12 @@
 use super::*;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
 use tower::ServiceExt;
 use bfi_runtime::SpecLookup;
 
 mod chat;
 
-async fn body_json(res: axum::http::Response<Body>) -> (StatusCode, serde_json::Value) {
-    let status = res.status();
-    let bytes = res.into_body().collect().await.expect("body").to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, v)
-}
-
-use crate::engine_port::scripted::request as send;
+use crate::test_support::{body_json, body_text, request as send};
 
 #[test]
 fn router_builds() {
@@ -197,19 +189,7 @@ async fn pull_ndjson_shape() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(ctype.contains("ndjson"), "{ctype}");
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let body = String::from_utf8(bytes.to_vec()).unwrap();
-    let mut last = None;
-    let mut saw = false;
-    for line in body.lines().filter(|l| !l.is_empty()) {
-        let v: serde_json::Value = serde_json::from_str(line).unwrap();
-        if v.get("total").is_some() && v.get("completed").is_some() {
-            saw = true;
-        }
-        last = v.get("status").and_then(|s| s.as_str()).map(str::to_string);
-    }
-    assert!(saw);
-    assert_eq!(last.as_deref(), Some("success"));
+    crate::test_support::assert_pull_progress(&body_text(res).await);
 }
 
 #[tokio::test]

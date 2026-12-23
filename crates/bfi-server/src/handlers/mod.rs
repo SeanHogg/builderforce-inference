@@ -12,13 +12,21 @@ mod requests;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bfi_runtime::{apply_tools, parse_tool_calls, prepend_tools_block, ChatMessage, ParsedToolCall, SampleParams};
 use serde_json::{json, Value};
+
+use self::engine::{generate, Generated};
+use crate::streaming::{self, Prompt, Usage, Wire};
+use crate::AppState;
 
 pub use self::anthropic::v1_messages;
 pub(crate) use self::engine::{now_secs, with_loaded, ApiError};
 pub use self::models::{api_delete, api_ps, api_pull, api_show, api_tags, v1_models};
 pub use self::ollama::{api_chat, api_generate};
 pub use self::openai::{v1_chat_completions, v1_completions, v1_embeddings};
+
+/// What a handler answers: its response, or the error (in JSON, with its status).
+type Answer = Result<Response, ApiError>;
 
 pub async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "engine": "bfi" }))
@@ -28,12 +36,68 @@ pub async fn api_version() -> Json<Value> {
     Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
+/// A generation's answer: streamed live in `wire` frames when `live`, else generated
+/// whole and written by `finished`.
+async fn answer(
+    state: &AppState,
+    model: &str,
+    prompt: Prompt,
+    params: SampleParams,
+    live: bool,
+    wire: Wire,
+    finished: impl FnOnce(Generated) -> Response,
+) -> Answer {
+    if live {
+        return Ok(streaming::respond(state, model, prompt, params, wire).await);
+    }
+    Ok(finished(generate(state, model, prompt, params).await?))
+}
+
+/// A chat request as the chat APIs share it.
+struct Chat<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage>,
+    params: SampleParams,
+    stream: bool,
+    tools: Option<&'a Value>,
+    tool_choice: Option<&'a Value>,
+}
+
+/// How a chat API writes a finished answer (`model`, `text`, tools on, `usage`): as its
+/// stream all at once (tool calls are only known at the end), or as its JSON body.
+struct ChatWriters {
+    wire: Wire,
+    streamed: fn(&str, &str, bool, Usage) -> Response,
+    whole: fn(&str, &str, bool, Usage) -> Value,
+}
+
+/// Answer a chat request: with its tools offered to the model (constraining the sampler
+/// and described ahead of the messages), streamed live when it asks for a stream and no
+/// tools are on, else generated whole and written by `w`.
+async fn chat_answer(state: &AppState, chat: Chat<'_>, w: ChatWriters) -> Answer {
+    let Chat { model, mut messages, mut params, stream, tools, tool_choice } = chat;
+    let (tools, tools_on) = apply_tools(&mut params, tools, tool_choice).map_err(ApiError::BadRequest)?;
+    prepend_tools_block(&mut messages, &tools, &params.tool_choice);
+    answer(state, model, Prompt::Chat(messages), params, stream && !tools_on, w.wire, |g| {
+        if stream {
+            (w.streamed)(&g.name, &g.text, tools_on, g.usage)
+        } else {
+            Json((w.whole)(&g.name, &g.text, tools_on, g.usage)).into_response()
+        }
+    })
+    .await
+}
+
+/// The tool calls `text` makes, when tools are on and it is one.
+fn tool_calls(text: &str, tools_on: bool) -> Option<Vec<ParsedToolCall>> {
+    if tools_on {
+        parse_tool_calls(text)
+    } else {
+        None
+    }
+}
+
 /// Every non-streamed error body: `{"error": msg}` with its status.
 pub(crate) fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
-}
-
-/// A 400 with `{"error": msg}`.
-fn bad_request(msg: impl Into<String>) -> Response {
-    json_error(StatusCode::BAD_REQUEST, msg)
 }

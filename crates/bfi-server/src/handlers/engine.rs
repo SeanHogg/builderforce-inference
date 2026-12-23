@@ -10,10 +10,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::{list_models, model_path, Engine, InstalledModel, SampleParams};
 
+use crate::engine_port::stop_if;
 use crate::streaming::{Prompt, Usage};
 use crate::{AppState, Inner, Loaded};
 
+/// nginx's "client closed request": nobody is left to read it.
+const CLIENT_CLOSED_REQUEST: u16 = 499;
+
 pub(crate) enum ApiError {
+    /// The request itself is wrong (400).
+    BadRequest(String),
+    /// What the request names does not exist (404).
+    NotFound(String),
     NoModel,
     Generate(String),
     /// The client left before the engine was free; nothing was generated.
@@ -25,18 +33,31 @@ impl ApiError {
     pub(crate) fn message(&self) -> String {
         match self {
             ApiError::NoModel => "no model loaded".into(),
-            ApiError::Generate(msg) => msg.clone(),
+            ApiError::BadRequest(msg) | ApiError::NotFound(msg) | ApiError::Generate(msg) => msg.clone(),
             ApiError::ClientGone => "client closed the request".into(),
         }
     }
 
     fn status(&self) -> StatusCode {
         match self {
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::NoModel => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            // nginx's "client closed request"; nobody is left to read it.
-            ApiError::ClientGone => StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+            ApiError::ClientGone => StatusCode::from_u16(CLIENT_CLOSED_REQUEST).expect("499 is in 100..=999"),
         }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError::Generate(e.to_string())
+    }
+}
+
+impl From<tokio::task::JoinError> for ApiError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        Self::from(anyhow::Error::from(e))
     }
 }
 
@@ -61,6 +82,20 @@ pub(crate) fn with_loaded<T>(
     }
     ensure_loaded(&mut slot, &state.inner, model)?;
     f(slot.as_mut().ok_or(ApiError::NoModel)?)
+}
+
+/// [`with_loaded`] on a blocking thread, for a request that is dropped when its client
+/// hangs up: `f` is told through its [`Gone`], and nothing runs if the client left while
+/// the request waited for the engine.
+async fn run_loaded<T, F>(state: &AppState, model: &str, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Loaded, &Gone) -> Result<T, ApiError> + Send + 'static,
+{
+    let state = state.clone();
+    let model = model.to_string();
+    let (_hang_up, gone) = HangUp::new();
+    tokio::task::spawn_blocking(move || with_loaded(&state, &model, || gone.is_set(), |loaded| f(loaded, &gone))).await?
 }
 
 /// A finished completion: the model that wrote it, its text, its token counts.
@@ -97,11 +132,7 @@ impl Gone {
     }
 
     fn flow(&self) -> ControlFlow<()> {
-        if self.is_set() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        stop_if(self.is_set())
     }
 }
 
@@ -114,47 +145,35 @@ pub(super) async fn generate(
     prompt: Prompt,
     params: SampleParams,
 ) -> Result<Generated, ApiError> {
-    let state = state.clone();
-    let model = model.to_string();
-    let (_hang_up, gone) = HangUp::new();
-    tokio::task::spawn_blocking(move || {
-        with_loaded(&state, &model, || gone.is_set(), |loaded| {
-            let prompt = prompt.render(loaded.engine.chat_template());
-            let text = loaded
-                .engine
-                .generate_events(&prompt, params, &mut |_| gone.flow())
-                .map_err(|e| ApiError::Generate(e.to_string()))?;
-            Ok(Generated { name: loaded.name.clone(), text, usage: loaded.engine.usage() })
-        })
+    run_loaded(state, model, move |loaded, gone| {
+        let prompt = prompt.render(loaded.engine.chat_template());
+        let text = loaded.engine.generate_events(&prompt, params, &mut |_| gone.flow())?;
+        Ok(Generated { name: loaded.name.clone(), text, usage: loaded.engine.usage() })
     })
     .await
-    .map_err(|e| ApiError::Generate(e.to_string()))?
 }
 
-/// One vector per text, the model's name, and the tokens read.
+/// One vector per text, the model's name, and the tokens read. Stops between texts once
+/// the request is dropped.
 pub(super) async fn embed_texts(
     state: &AppState,
     model: String,
     texts: Vec<String>,
 ) -> Result<(String, Vec<Vec<f32>>, usize), ApiError> {
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || {
-        with_loaded(&state, &model, || false, |loaded| {
-            let mut vectors = Vec::with_capacity(texts.len());
-            let mut tokens = 0;
-            for t in &texts {
-                let (v, n) = loaded
-                    .engine
-                    .embed_counted(t)
-                    .map_err(|e| ApiError::Generate(e.to_string()))?;
-                vectors.push(v);
-                tokens += n;
+    run_loaded(state, &model, move |loaded, gone| {
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut tokens = 0;
+        for t in &texts {
+            if gone.is_set() {
+                return Err(ApiError::ClientGone);
             }
-            Ok((loaded.name.clone(), vectors, tokens))
-        })
+            let (v, n) = loaded.engine.embed_counted(t)?;
+            vectors.push(v);
+            tokens += n;
+        }
+        Ok((loaded.name.clone(), vectors, tokens))
     })
     .await
-    .map_err(|e| ApiError::Generate(e.to_string()))?
 }
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {

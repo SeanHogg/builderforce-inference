@@ -3,86 +3,56 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bfi_runtime::openai::{chunk_value, completion_value, tool_calls_value};
-use bfi_runtime::{apply_tools, content_text, parse_tool_calls, prepend_tools_block, to_chat_messages};
+use bfi_runtime::openai::{completion_value, tool_calls_value};
+use bfi_runtime::{content_text, to_chat_messages};
 use serde_json::{json, Value};
 
-use super::bad_request;
+use super::{answer, chat_answer, tool_calls, Answer, ApiError, Chat, ChatWriters};
 use super::constraint::{apply_output_constraint, parse_output_constraint};
-use super::engine::{embed_texts, generate, now_secs};
+use super::engine::embed_texts;
 use super::requests::{sample_params, ChatCompletionRequest, CompletionRequest, EmbeddingsRequest};
-use crate::streaming::{self, sse, sse_done, stream_headers, Prompt, Usage, Wire};
+use crate::streaming::{
+    chat_chunk, chat_id_created, completion_envelope, sse, sse_done, stream_headers, Prompt, Usage, Wire,
+};
 use crate::AppState;
 
 pub async fn v1_embeddings(
     State(state): State<AppState>,
     Json(req): Json<EmbeddingsRequest>,
-) -> Response {
-    let model = req.model.clone();
-    let texts = req.input.texts();
-    match embed_texts(&state, model, texts).await {
-        Ok((name, vectors, tokens)) => Json(openai_embeddings(&name, &vectors, tokens)).into_response(),
-        Err(err) => err.into_response(),
-    }
+) -> Answer {
+    let (name, vectors, tokens) = embed_texts(&state, req.model.clone(), req.input.texts()).await?;
+    Ok(Json(openai_embeddings(&name, &vectors, tokens)).into_response())
 }
 
 pub async fn v1_chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
-) -> Response {
-    let constraint = match parse_output_constraint(
-        req.response_format.as_ref(),
-        req.grammar.as_deref(),
-    ) {
-        Ok(c) => c,
-        Err(msg) => return bad_request(msg),
-    };
-    let model = req.model.clone();
+) -> Answer {
+    let constraint =
+        parse_output_constraint(req.response_format.as_ref(), req.grammar.as_deref()).map_err(ApiError::BadRequest)?;
     let mut params = sample_params(req.max_tokens, req.temperature);
     apply_output_constraint(&mut params, constraint, req.grammar.as_deref());
-    let (tools, tools_on) = match apply_tools(&mut params, req.tools.as_ref(), req.tool_choice.as_ref()) {
-        Ok(v) => v,
-        Err(msg) => return bad_request(msg),
+    let chat = Chat {
+        model: &req.model,
+        messages: to_chat_messages(&req.messages),
+        params,
+        stream: req.stream,
+        tools: req.tools.as_ref(),
+        tool_choice: req.tool_choice.as_ref(),
     };
-    let mut messages = to_chat_messages(&req.messages);
-    prepend_tools_block(&mut messages, &tools, &params.tool_choice);
-    if req.stream && !tools_on {
-        return streaming::respond(&state, &model, Prompt::Chat(messages), params, Wire::OpenAiChat).await;
-    }
-    match generate(&state, &model, Prompt::Chat(messages), params).await {
-        Ok(g) => {
-            if req.stream {
-                sse_chat(&g.name, &g.text, tools_on, g.usage)
-            } else {
-                Json(openai_chat(&g.name, &g.text, tools_on, g.usage)).into_response()
-            }
-        }
-        Err(err) => err.into_response(),
-    }
+    chat_answer(&state, chat, ChatWriters { wire: Wire::OpenAiChat, streamed: sse_chat, whole: openai_chat }).await
 }
 
 pub async fn v1_completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
-) -> Response {
-    let model = req.model.clone();
-    let prompt = content_text(&req.prompt);
+) -> Answer {
+    let prompt = Prompt::Raw(content_text(&req.prompt));
     let params = sample_params(req.max_tokens, req.temperature);
-    if req.stream {
-        return streaming::respond(&state, &model, Prompt::Raw(prompt), params, Wire::OpenAiCompletion).await;
-    }
-    match generate(&state, &model, Prompt::Raw(prompt), params).await {
-        Ok(g) => Json(json!({
-            "id": "cmpl-bfi",
-            "object": "text_completion",
-            "created": now_secs(),
-            "model": g.name,
-            "choices": [{ "text": g.text, "index": 0, "finish_reason": "stop" }],
-            "usage": g.usage.openai()
-        }))
-        .into_response(),
-        Err(err) => err.into_response(),
-    }
+    answer(&state, &req.model, prompt, params, req.stream, Wire::OpenAiCompletion, |g| {
+        Json(completion_envelope(&g.name, &g.text, Some("stop"), Some(g.usage))).into_response()
+    })
+    .await
 }
 
 /// `tokens`: the tokens the embeddings read, all of them prompt tokens.
@@ -101,40 +71,25 @@ fn openai_embeddings(model: &str, vectors: &[Vec<f32>], tokens: usize) -> Value 
             })
             .collect::<Vec<_>>(),
         "model": model,
-        "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+        "usage": Usage { prompt_tokens: tokens, completion_tokens: 0 }.openai_prompt_only(),
     })
 }
 
 fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
-    let calls = if tools_on { parse_tool_calls(text) } else { None };
-    match calls {
-        Some(calls) => completion_value(
-            "chatcmpl-bfi",
-            now_secs(),
-            model,
-            None,
-            Some(&calls),
-            "tool_calls",
-            usage.openai(),
-        ),
-        None => completion_value("chatcmpl-bfi", now_secs(), model, Some(text), None, "stop", usage.openai()),
+    let (id, created) = chat_id_created();
+    match tool_calls(text, tools_on) {
+        Some(calls) => completion_value(id, created, model, None, Some(&calls), "tool_calls", usage.openai()),
+        None => completion_value(id, created, model, Some(text), None, "stop", usage.openai()),
     }
 }
 
 /// A streamed chat answer known only once finished (tools enabled): one tool-calls
 /// chunk, or else the same frames as a live text stream.
 fn sse_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
-    let calls = if tools_on { parse_tool_calls(text) } else { None };
-    let body = match calls {
+    let body = match tool_calls(text, tools_on) {
         Some(calls) => {
-            let chunk = chunk_value(
-                "chatcmpl-bfi",
-                now_secs(),
-                model,
-                json!({ "role": "assistant", "content": null, "tool_calls": tool_calls_value(&calls) }),
-                Some("tool_calls"),
-            );
-            format!("{}{}", sse(&chunk), sse_done())
+            let delta = json!({ "role": "assistant", "content": null, "tool_calls": tool_calls_value(&calls) });
+            format!("{}{}", sse(&chat_chunk(model, delta, Some("tool_calls"))), sse_done())
         }
         None => Wire::OpenAiChat.whole(model, text, usage),
     };
@@ -145,7 +100,7 @@ fn sse_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
 mod tests {
     use super::*;
     use crate::streaming::tests::same_frames_as_a_live_stream;
-    use bfi_runtime::{SampleParams, ToolChoice};
+    use bfi_runtime::{apply_tools, SampleParams, ToolChoice};
 
     #[test]
     fn openai_embeddings_shape() {
@@ -191,25 +146,21 @@ mod tests {
         same_frames_as_a_live_stream(Wire::OpenAiChat, res, "hello", usage).await;
     }
 
+
     #[tokio::test]
     async fn regression_openai_responses_report_the_real_token_counts() {
-        use crate::engine_port::scripted::{post, serving};
+        use crate::test_support::{assert_usage, post, serving};
         let state = serving(&["Hel", "lo"]);
+        let counts = [("/usage/prompt_tokens", 7), ("/usage/completion_tokens", 2)];
         let msgs = r#""messages":[{"role":"user","content":"hi"}]"#;
-        let (status, body) = post(&state, "/v1/chat/completions", &format!("{{{msgs}}}")).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
+        let v = assert_usage(&state, "/v1/chat/completions", &format!("{{{msgs}}}"), &counts).await;
         assert_eq!(v["choices"][0]["message"]["content"], "Hello");
-        assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64()), (Some(7), Some(2)));
-
-        let (_, body) = post(&state, "/v1/completions", r#"{"prompt":"hi"}"#).await;
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64()), (Some(7), Some(2)));
+        let v = assert_usage(&state, "/v1/completions", r#"{"prompt":"hi"}"#, &counts).await;
+        assert_eq!(v["choices"][0]["text"], "Hello");
 
         // The scripted engine reads one token per word.
-        let (_, body) = post(&state, "/v1/embeddings", r#"{"input":["one two","three"]}"#).await;
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((v["usage"]["prompt_tokens"].as_u64(), v["usage"]["total_tokens"].as_u64()), (Some(3), Some(3)));
+        let embedded = [("/usage/prompt_tokens", 3), ("/usage/total_tokens", 3)];
+        assert_usage(&state, "/v1/embeddings", r#"{"input":["one two","three"]}"#, &embedded).await;
 
         // A streamed chat goes through the same engine: its text, then its counts.
         let (_, body) = post(&state, "/v1/chat/completions", &format!("{{{msgs},\"stream\":true}}")).await;

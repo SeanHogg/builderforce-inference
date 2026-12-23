@@ -3,19 +3,18 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bfi_runtime::{apply_tools, content_text, parse_tool_calls, prepend_tools_block, to_chat_messages, ChatMessage};
+use bfi_runtime::{content_text, to_chat_messages, ChatMessage};
 use serde_json::{json, Value};
 
-use super::bad_request;
-use super::engine::generate;
+use super::{chat_answer, tool_calls, Answer, Chat, ChatWriters};
 use super::requests::{sample_params, AnthropicRequest};
 use crate::streaming::{
-    self, anthropic_envelope, anthropic_message_end, anthropic_message_start, event, stream_headers, Prompt, Usage, Wire,
+    anthropic_envelope, anthropic_message_end, anthropic_message_start, content_block_start, content_block_stop, stream_headers,
+    Usage, Wire,
 };
 use crate::AppState;
 
-pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<AnthropicRequest>) -> Response {
-    let model = req.model.clone();
+pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<AnthropicRequest>) -> Answer {
     let mut messages = Vec::new();
     if let Some(system) = req.system.as_ref() {
         let text = content_text(system);
@@ -27,35 +26,26 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
         }
     }
     messages.extend(to_chat_messages(&req.messages));
-    let mut params = sample_params(req.max_tokens, req.temperature);
-    let (tools, tools_on) = match apply_tools(&mut params, req.tools.as_ref(), req.tool_choice.as_ref()) {
-        Ok(v) => v,
-        Err(msg) => return bad_request(msg),
+    let params = sample_params(req.max_tokens, req.temperature);
+    let chat = Chat {
+        model: &req.model,
+        messages,
+        params,
+        stream: req.stream,
+        tools: req.tools.as_ref(),
+        tool_choice: req.tool_choice.as_ref(),
     };
-    prepend_tools_block(&mut messages, &tools, &params.tool_choice);
-    if req.stream && !tools_on {
-        return streaming::respond(&state, &model, Prompt::Chat(messages), params, Wire::Anthropic).await;
-    }
-    match generate(&state, &model, Prompt::Chat(messages), params).await {
-        Ok(g) => {
-            if req.stream {
-                sse_anthropic(&g.name, &g.text, tools_on, g.usage)
-            } else {
-                Json(anthropic_message(&g.name, &g.text, tools_on, g.usage)).into_response()
-            }
-        }
-        Err(err) => err.into_response(),
-    }
+    chat_answer(&state, chat, ChatWriters { wire: Wire::Anthropic, streamed: sse_anthropic, whole: anthropic_message }).await
 }
 
 fn anthropic_message(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
-    if tools_on {
-        if let Some(calls) = parse_tool_calls(text) {
+    match tool_calls(text, tools_on) {
+        Some(calls) => {
             let content: Vec<Value> = calls.iter().map(|c| c.anthropic_json()).collect();
-            return anthropic_envelope(model, json!(content), Some("tool_use"), usage);
+            anthropic_envelope(model, json!(content), Some("tool_use"), usage)
         }
+        None => anthropic_envelope(model, json!([{ "type": "text", "text": text }]), Some("end_turn"), usage),
     }
-    anthropic_envelope(model, json!([{ "type": "text", "text": text }]), Some("end_turn"), usage)
 }
 
 /// Anthropic Messages streaming events (not OpenAI SSE) for an answer known only once
@@ -66,24 +56,17 @@ fn sse_anthropic(model: &str, text: &str, tools_on: bool, usage: Usage) -> Respo
 
 /// Tool-use blocks when the text is a tool call, else the frames of a live text stream.
 fn anthropic_sse_body(model: &str, text: &str, tools_on: bool, usage: Usage) -> String {
-    if tools_on {
-        if let Some(calls) = parse_tool_calls(text) {
-            return anthropic_sse_tool_use(model, &calls, usage);
-        }
+    match tool_calls(text, tools_on) {
+        Some(calls) => anthropic_sse_tool_use(model, &calls, usage),
+        None => Wire::Anthropic.whole(model, text, usage),
     }
-    Wire::Anthropic.whole(model, text, usage)
 }
 
 fn anthropic_sse_tool_use(model: &str, calls: &[bfi_runtime::ParsedToolCall], usage: Usage) -> String {
     let mut body = anthropic_message_start(model, usage.prompt_tokens);
     for (i, c) in calls.iter().enumerate() {
-        let block_start = json!({
-            "type": "content_block_start",
-            "index": i,
-            "content_block": c.anthropic_json()
-        });
-        body.push_str(&event("content_block_start", &block_start));
-        body.push_str(&event("content_block_stop", &json!({ "type": "content_block_stop", "index": i })));
+        body.push_str(&content_block_start(i, &c.anthropic_json()));
+        body.push_str(&content_block_stop(i));
     }
     body.push_str(&anthropic_message_end("tool_use", usage));
     body
@@ -155,13 +138,11 @@ mod tests {
 
     #[tokio::test]
     async fn regression_anthropic_responses_report_the_real_token_counts() {
-        use crate::engine_port::scripted::{post, serving};
+        use crate::test_support::{assert_usage, serving};
         let state = serving(&["Hel", "lo"]);
-        let (status, body) = post(&state, "/v1/messages", r#"{"messages":[{"role":"user","content":"hi"}]}"#).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let v = assert_usage(&state, "/v1/messages", body, &[("/usage/input_tokens", 7), ("/usage/output_tokens", 2)]).await;
         assert_eq!(v["content"][0]["text"], "Hello");
         assert_eq!(v["stop_reason"], "end_turn");
-        assert_eq!((v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()), (Some(7), Some(2)));
     }
 }

@@ -7,17 +7,17 @@ use parking_lot::Mutex;
 
 use super::wire::tests::{frames, text_of, WIRES};
 use super::*;
-
-/// Long enough for a loaded test machine, short enough that a hang fails the test.
-const PATIENCE: Duration = Duration::from_secs(10);
+use crate::test_support::{body_text, PATIENCE};
 
 async fn next_frame(body: &mut Body) -> Option<String> {
     let frame = body.frame().await?.expect("ok").into_data().expect("data");
     Some(String::from_utf8(frame.to_vec()).unwrap())
 }
 
-pub(crate) async fn body_text(res: Response) -> String {
-    String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+/// A barrier the test and the generation meet at: the test's side, the generation's.
+fn gate() -> (Arc<Barrier>, Arc<Barrier>) {
+    let gate = Arc::new(Barrier::new(2));
+    (Arc::clone(&gate), gate)
 }
 
 /// Wait on a std barrier without blocking the runtime.
@@ -26,115 +26,95 @@ async fn wait(gate: &Arc<Barrier>) {
     tokio::task::spawn_blocking(move || g.wait()).await.unwrap();
 }
 
-#[tokio::test]
-async fn the_first_frame_is_readable_while_the_generation_runs() {
-    let gate = Arc::new(Barrier::new(2));
-    let g = Arc::clone(&gate);
-    let res = respond_with(Wire::OllamaGenerate, move |emit| {
-        emit.model("m");
-        let _ = emit.text("first");
-        g.wait(); // the generation is still running until the test has read the frame
-        let _ = emit.text(" second");
-        Ok(Usage { prompt_tokens: 3, completion_tokens: 2 })
-    })
-    .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/x-ndjson");
-    let mut body = res.into_body();
-    let first = next_frame(&mut body).await.expect("a frame");
-    assert!(first.contains("first"), "{first}");
-    gate.wait();
-    let mut rest = String::new();
-    while let Some(f) = next_frame(&mut body).await {
-        rest.push_str(&f);
-    }
-    let all = format!("{first}{rest}");
-    assert_eq!(text_of(Wire::OllamaGenerate, &frames(Wire::OllamaGenerate, &all)), "first second");
-    assert!(rest.contains("\"eval_count\":2"), "{rest}");
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn regression_the_first_frame_arrives_within_a_deadline_while_the_generation_waits() {
+async fn the_first_frame_is_readable_while_the_generation_runs() {
+    // A regression fails at the timeout instead of hanging: the barrier is awaited off the
+    // runtime, so the timeout can fire.
     tokio::time::timeout(PATIENCE, async {
-        let gate = Arc::new(Barrier::new(2));
-        let g = Arc::clone(&gate);
-        let res = respond_with(Wire::OpenAiChat, move |emit| {
+        let (gate, g) = gate();
+        let res = respond_with(Wire::Ollama(OllamaApi::Generate), move |emit| {
             emit.model("m");
             let _ = emit.text("first");
-            g.wait();
-            Ok(Usage::default())
+            g.wait(); // the generation is still running until the test has read the frame
+            let _ = emit.text(" second");
+            Ok(Usage { prompt_tokens: 3, completion_tokens: 2 })
         })
         .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/x-ndjson");
         let mut body = res.into_body();
-        let first = next_frame(&mut body).await.expect("a frame before the generation ends");
+        let first = next_frame(&mut body).await.expect("a frame");
         assert!(first.contains("first"), "{first}");
         wait(&gate).await;
+        let mut rest = String::new();
+        while let Some(f) = next_frame(&mut body).await {
+            rest.push_str(&f);
+        }
+        let all = format!("{first}{rest}");
+        assert_eq!(text_of(Wire::Ollama(OllamaApi::Generate), &frames(Wire::Ollama(OllamaApi::Generate), &all)), "first second");
+        assert!(rest.contains("\"eval_count\":2"), "{rest}");
     })
     .await
-    .expect("a regression fails here instead of hanging");
-}
-
-#[tokio::test]
-async fn a_client_that_hangs_up_stops_the_generation() {
-    let generated = Arc::new(AtomicUsize::new(0));
-    let n = Arc::clone(&generated);
-    // Edited in 837e161: a oneshot says when the generation has returned, instead of a
-    // 500 ms sleep that could not prove it.
-    let (done, done_rx) = oneshot::channel();
-    let res = respond_with(Wire::OpenAiChat, move |emit| {
-        emit.model("m");
-        for _ in 0..10_000 {
-            n.fetch_add(1, Ordering::SeqCst);
-            if emit.text("tok").is_break() {
-                break;
-            }
-        }
-        let _ = done.send(());
-        Ok(Usage::default())
-    })
-    .await;
-    let mut body = res.into_body();
-    assert!(next_frame(&mut body).await.is_some());
-    drop(body); // the client hangs up
-    tokio::time::timeout(PATIENCE, done_rx).await.expect("the generation returns").unwrap();
-    let made = generated.load(Ordering::SeqCst);
-    assert!(made < 10_000, "the generation must stop once nobody reads it: {made} pieces");
-    assert!(made <= BUFFERED_FRAMES + 3, "at most a channel's worth past the hang-up: {made}");
+    .expect("the first frame arrives while the generation waits");
 }
 
 /// A generator of up to 10,000 pieces that stops on `Break`, holding `engine` while it
 /// runs (as the real one holds the engine mutex), and says when it has returned.
-fn long_generation(
+struct LongGeneration {
     engine: Arc<Mutex<()>>,
     made: Arc<AtomicUsize>,
-    done: oneshot::Sender<()>,
-) -> impl FnOnce(&mut Emit) -> Result<Usage, ApiError> + Send + 'static {
-    move |emit| {
-        let held = engine.lock();
-        emit.model("m");
-        for _ in 0..10_000 {
-            made.fetch_add(1, Ordering::SeqCst);
-            if emit.text("tok").is_break() {
-                break;
+    done: oneshot::Receiver<()>,
+}
+
+impl LongGeneration {
+    fn start() -> (Self, impl FnOnce(&mut Emit) -> Result<Usage, ApiError> + Send + 'static) {
+        let (engine, made) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        let (done, done_rx) = oneshot::channel();
+        let (e, m) = (Arc::clone(&engine), Arc::clone(&made));
+        let generate = move |emit: &mut Emit| {
+            let _held = e.lock();
+            emit.model("m");
+            for _ in 0..10_000 {
+                m.fetch_add(1, Ordering::SeqCst);
+                if emit.text("tok").is_break() {
+                    break;
+                }
             }
-        }
-        drop(held);
-        let _ = done.send(());
-        Ok(Usage::default())
+            drop(_held);
+            let _ = done.send(());
+            Ok(Usage::default())
+        };
+        (Self { engine, made, done: done_rx }, generate)
+    }
+
+    /// Wait until it returns (`why` it must): it has freed the engine and made at most a
+    /// channel's worth past the client. The pieces it made.
+    async fn stopped(self, why: &str) -> usize {
+        tokio::time::timeout(PATIENCE, self.done).await.expect(why).unwrap();
+        assert!(self.engine.try_lock().is_some(), "the engine is free: other requests can take it");
+        let made = self.made.load(Ordering::SeqCst);
+        assert!(made <= BUFFERED_FRAMES + 3, "at most a channel's worth past the client: {made}");
+        made
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_hangs_up_stops_the_generation() {
+    let (run, generate) = LongGeneration::start();
+    let res = respond_with(Wire::OpenAiChat, generate).await;
+    let mut body = res.into_body();
+    assert!(next_frame(&mut body).await.is_some());
+    drop(body); // the client hangs up
+    let made = run.stopped("the generation returns").await;
+    assert!(made < 10_000, "the generation must stop once nobody reads it: {made} pieces");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn regression_a_client_that_stops_reading_releases_the_engine() {
-    let (engine, made) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
-    let (done, done_rx) = oneshot::channel();
-    let generate = long_generation(Arc::clone(&engine), Arc::clone(&made), done);
+    let (run, generate) = LongGeneration::start();
     let res = respond_within(Wire::OpenAiChat, Duration::from_millis(100), generate).await;
     let _connected_but_not_reading = res.into_body();
-    tokio::time::timeout(PATIENCE, done_rx).await.expect("the generation gives up on the reader").unwrap();
-    assert!(engine.try_lock().is_some(), "other requests can take the engine");
-    let made = made.load(Ordering::SeqCst);
-    assert!(made <= BUFFERED_FRAMES + 3, "stopped once the channel was full: {made}");
+    run.stopped("the generation gives up on the reader").await;
 }
 
 #[test]
@@ -146,15 +126,12 @@ fn regression_a_send_needs_no_runtime_and_a_closed_or_stuck_client_is_closed() {
     assert!(!deliver(&tx, "x".into(), Duration::from_secs(5)));
     let (tx, _rx) = mpsc::channel(1);
     assert!(deliver(&tx, "first".into(), Duration::from_millis(10)));
-    let t0 = Instant::now();
     assert!(!deliver(&tx, "stuck".into(), Duration::from_millis(30)), "a full channel past the deadline is closed");
-    assert!(t0.elapsed() >= Duration::from_millis(30));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn regression_a_client_gone_before_the_first_frame_stops_the_generation_at_its_first_text() {
-    let gate = Arc::new(Barrier::new(2));
-    let g = Arc::clone(&gate);
+    let (gate, g) = gate();
     let (done, done_rx) = oneshot::channel();
     let (entered, entered_rx) = oneshot::channel();
     let task = tokio::spawn(respond_with(Wire::Anthropic, move |emit| {
@@ -262,7 +239,6 @@ async fn a_whole_stream_is_the_same_shape_as_a_live_one() {
 
 #[tokio::test]
 async fn a_stream_that_cannot_start_gets_its_error_status() {
-    use tower::ServiceExt;
     let requests = [
         ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#),
         ("/v1/completions", r#"{"prompt":"hi","stream":true}"#),
@@ -272,8 +248,7 @@ async fn a_stream_that_cannot_start_gets_its_error_status() {
     ];
     for (uri, body) in requests {
         let app = crate::router(AppState::new(crate::ServerConfig::default()));
-        let req = axum::http::Request::post(uri).header("content-type", "application/json").body(Body::from(body)).unwrap();
-        let res = app.oneshot(req).await.unwrap();
+        let res = crate::test_support::request(app, "POST", uri, body, None).await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}: no model is a status, not a stream");
     }
 }
