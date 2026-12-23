@@ -29,8 +29,11 @@ pub(super) fn softplus_f(x: f32) -> f32 {
 
 /// `row = softmax(row)`: max, then exp and sum, then divide, in that order. A
 /// non-finite score (a masked `-inf`, a NaN) gets weight 0; a row with no finite score
-/// is all zeros. For finite rows this is the textbook op sequence, so every caller (the
-/// backend's softmax, attention) produces the same bits for the same row.
+/// is all zeros. `+inf` is non-finite too: it gets weight 0 and, as the row's max,
+/// sends every finite score to `exp(-inf) = 0`, so a row holding `+inf` is all zeros
+/// (a textbook softmax gives it NaN). A NaN is never the max. For finite rows this is
+/// the textbook op sequence, so every caller (the backend's softmax, attention)
+/// produces the same bits for the same row.
 pub(super) fn softmax_row(row: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for &v in row.iter() {
@@ -97,5 +100,8 @@ mod tests {
         let mut masked = [f32::NEG_INFINITY; 3];
         softmax_row(&mut masked);
         assert_eq!(masked, [0.0; 3], "a fully masked row is all zeros, not NaN");
+        let mut inf = [1.0, f32::INFINITY, 2.0];
+        softmax_row(&mut inf);
+        assert_eq!(inf, [0.0; 3], "+inf weighs 0 and zeroes the finite scores");
     }
 }

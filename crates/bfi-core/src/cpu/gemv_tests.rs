@@ -137,13 +137,6 @@ fn single_thread_and_parallel_fused_calls_agree_bit_for_bit() {
     }
 }
 
-/// `w · x` through a whole-tensor dequant and an f32 dot per row.
-fn dequant_dot(ty_id: u32, bytes: &[u8], x: &[f32], n_out: usize, n_in: usize) -> Vec<f32> {
-    let mut w = vec![0.0f32; n_out * n_in];
-    bfi_gguf::dequant_tensor(lookup_type(ty_id).unwrap(), bytes, &mut w).unwrap();
-    (0..n_out).map(|o| w[o * n_in..(o + 1) * n_in].iter().zip(x).map(|(a, b)| a * b).sum()).collect()
-}
-
 #[test]
 fn the_row_gemv_matches_a_dequantized_dot() {
     // The GPU backend's host fallback (formerly `fused_gemv`): f32 activations, every
@@ -154,7 +147,8 @@ fn the_row_gemv_matches_a_dequantized_dot() {
         let ty = lookup_type(ty_id).unwrap();
         let bytes = synthetic_blocks(ty_id, n_out * n_in / ty.block_elems, 21).unwrap();
         let got = crate::row_gemv(ty_id, &bytes, &x, n_out, n_in).unwrap();
-        let want = dequant_dot(ty_id, &bytes, &x, n_out, n_in);
+        let rb = n_in / ty.block_elems * ty.block_bytes;
+        let want: Vec<f32> = bytes.chunks_exact(rb).map(|row| crate::simd::dequant_dot(ty, row, &x)).collect();
         let err = crate::max_rel_err(&got, &want);
         assert!(err <= 1e-3, "{}: rel err {err}", ty.name);
     }

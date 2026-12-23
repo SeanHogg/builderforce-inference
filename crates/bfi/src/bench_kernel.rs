@@ -75,7 +75,7 @@ fn run_synthetic(
     println!("layers={SYNTH_LAYERS}");
     println!("gemv_per_layer={SYNTH_GEMV_PER_LAYER}");
     if matches!(kind, DType::PQ2_0 | DType::PTQ1_0) {
-        time_fused(kind, &bytes, n_out, n_in, iters)?;
+        time_row_gemv(kind, &bytes, n_out, n_in, iters)?;
     }
     let w = backend.upload_quant(&[n_out, n_in], kind, &bytes)?;
     let per_token = (SYNTH_LAYERS * SYNTH_GEMV_PER_LAYER) as f64;
@@ -97,7 +97,7 @@ fn run_synthetic(
 }
 
 /// The f32 row GEMV (`bfi_core::row_gemv`) on PQ2_0 / PTQ1_0 (`gemv_us` / `gemv_s` / `tok_s`, as in /1).
-fn time_fused(kind: DType, bytes: &[u8], n_out: usize, n_in: usize, iters: usize) -> Result<()> {
+fn time_row_gemv(kind: DType, bytes: &[u8], n_out: usize, n_in: usize, iters: usize) -> Result<()> {
     let x = activations(n_in, 3);
     let gemv = |b: &[u8]| -> Result<Vec<f32>> { row_gemv(kind.ggml_id(), b, &x, n_out, n_in) };
     let _ = gemv(bytes)?;

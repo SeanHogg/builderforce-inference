@@ -8,19 +8,26 @@
 //!   runs every group against that block in register tiles of 8 rows × up to the group
 //!   kernel's `max_tokens` tokens. A task's leftover rows, and shorter prefills, run the
 //!   1-row tiles of up to the tile's `max_tokens` tokens.
+//! - Several weights that read one activation format (gate and up) run in ONE region
+//!   ([`matmul_tiled_fused`]): the activations are quantized once, a task computes its
+//!   rows of every weight and applies the call's [`Epilogue`] to those rows in place.
 //!
 //! Results are written straight into the token-major output (no `[row][token]` buffer
 //! and transpose): each task owns its rows' columns for every token ([`Columns`]).
 //!
 //! The group kernel and the 1-row tile compute the same per-(row, token) float
 //! operations, and a tile computes each token alone, so a token's results are the same
-//! bits on every path, alone or batched, at any thread count.
+//! bits on every path, alone or batched, at any thread count; the epilogues are the
+//! float ops of `add` / `swiglu`, so a fused call equals the composed ops bit for bit.
 //!
 //! The quantized activations and each task's repack live in per-thread reusable
 //! buffers (`crate::scratch`): no allocation per matmul or task.
 
 use std::cell::Cell;
+use std::ops::Range;
 
+use super::gemv::Epilogue;
+use super::silu_f;
 use crate::simd::act::{quantize_rows_into, ActBlock};
 use crate::simd::repack::GROUP_ROWS;
 use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
@@ -29,8 +36,6 @@ use crate::{par, scratch};
 
 /// Most weight rows per prefill task (a multiple of `GROUP_ROWS`).
 const MAX_TASK_ROWS: usize = 64;
-/// Tasks per pool thread a prefill aims for, so a loaded core does not stall the join.
-const TASKS_PER_THREAD: usize = 4;
 /// Activation bytes a task keeps hot per token block (fits L2 beside the repack).
 const TOKEN_BLOCK_BYTES: usize = 128 << 10;
 /// Most repacked bytes one task holds (its groups stay in L2 beside the token block).
@@ -47,7 +52,29 @@ struct Shape {
     n_tokens: usize,
     n_out: usize,
     n_in: usize,
+}
+
+/// One packed weight of a tiled call: its kernels and `n_out` rows of `row_bytes`.
+pub(super) struct Weight<'a> {
+    pub q: &'a QuantDot,
+    pub bytes: &'a [u8],
+    pub row_bytes: usize,
+}
+
+/// A weight resolved for one activation block type `B`.
+struct Operand<'a, B: 'static> {
+    tile: TileFn<B>,
+    tile_max: usize,
+    /// The group kernel, when this call is long enough to repack.
+    group: Option<GroupDot<B>>,
+    bytes: &'a [u8],
     row_bytes: usize,
+}
+
+impl<'a, B> Operand<'a, B> {
+    fn row(&self, o: usize) -> &'a [u8] {
+        &self.bytes[o * self.row_bytes..(o + 1) * self.row_bytes]
+    }
 }
 
 /// `out = x · Wᵀ` (`bytes`: `n_out` packed rows of `row_bytes`) through `q`'s kernels.
@@ -58,67 +85,87 @@ pub(super) fn matmul_tiled(
     out: &mut [f32],
     (n_tokens, n_out, n_in, row_bytes): (usize, usize, usize, usize),
 ) {
-    let s = Shape {
-        n_tokens,
-        n_out,
-        n_in,
-        row_bytes,
-    };
-    let tile_max = tile_width(q.max_tokens);
-    match q.tile {
-        QuantTile::Q8K(tile, group) => matmul_int(tile, tile_max, group, s, bytes, x, out),
-        QuantTile::Q8_0(tile, group) => matmul_int(tile, tile_max, group, s, bytes, x, out),
-    }
+    let ran = matmul_tiled_fused(&[Weight { q, bytes, row_bytes }], x, out, (n_tokens, n_out, n_in), Epilogue::Store);
+    debug_assert!(ran, "one weight reads one activation format");
 }
 
-fn matmul_int<B: ActBlock>(
-    tile: TileFn<B>,
-    tile_max: usize,
-    group: GroupDot<B>,
-    s: Shape,
-    bytes: &[u8],
-    x: &[f32],
-    out: &mut [f32],
-) {
+/// `out = epilogue(x · W₀ᵀ [, x · W₁ᵀ])` in one region, the activations quantized once.
+/// `false` (nothing written) when the weights read different activation formats.
+pub(super) fn matmul_tiled_fused(ws: &[Weight<'_>], x: &[f32], out: &mut [f32], (n_tokens, n_out, n_in): (usize, usize, usize), epilogue: Epilogue<'_>) -> bool {
+    let s = Shape { n_tokens, n_out, n_in };
+    if let Some(ops) = operands(ws, n_tokens, |t| match *t {
+        QuantTile::Q8K(tile, group) => Some((tile, group)),
+        QuantTile::Q8_0(..) => None,
+    }) {
+        matmul_int(&ops, s, x, out, epilogue);
+        return true;
+    }
+    if let Some(ops) = operands(ws, n_tokens, |t| match *t {
+        QuantTile::Q8_0(tile, group) => Some((tile, group)),
+        QuantTile::Q8K(..) => None,
+    }) {
+        matmul_int(&ops, s, x, out, epilogue);
+        return true;
+    }
+    false
+}
+
+/// Every weight's `B` kernels, or `None` when one of them reads another format.
+fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile) -> Option<(TileFn<B>, GroupDot<B>)>) -> Option<Vec<Operand<'a, B>>> {
+    ws.iter()
+        .map(|w| {
+            let (tile, group) = pick(&w.q.tile)?;
+            Some(Operand {
+                tile,
+                tile_max: tile_width(w.q.max_tokens),
+                group: Some(group).filter(|g| n_tokens >= group_min_tokens(g.min_tokens)),
+                bytes: w.bytes,
+                row_bytes: w.row_bytes,
+            })
+        })
+        .collect()
+}
+
+fn matmul_int<B: ActBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
+    // The second weight's products (swiglu's `up`), consumed by the epilogue.
+    let mut second = vec![0.0f32; if ops.len() > 1 { s.n_tokens * s.n_out } else { 0 }];
     scratch::with(B::scratch(), s.n_tokens * stride, B::ZERO, |xs| {
         quantize_rows_into(x, s.n_tokens, s.n_in, xs);
-        let row = |o: usize| &bytes[o * s.row_bytes..(o + 1) * s.row_bytes];
-        let group = Some(group).filter(|g| s.n_tokens >= group_min_tokens(g.min_tokens));
-        let rows = task_rows(s.n_out, par::current_threads());
-        let rows = match group {
-            Some(g) => pack_rows(rows, stride * g.group_bytes),
-            None => rows,
-        };
-        let cols = Columns::new(out, s.n_out);
-        // Tile-only calls (spec-decode verify, small chunks) are decode-sized: they run on
-        // the spinning decode team like the 1-token GEMV, not on rayon, whose wake-up per
-        // call cost more than the matmul on a busy machine. Groups (prefill) stay on rayon.
-        let task = |c: usize| {
-            let (r0, r1) = (c * rows, ((c + 1) * rows).min(s.n_out));
-            let grouped = match group {
-                Some(g) => {
-                    let n = (r1 - r0) / GROUP_ROWS * GROUP_ROWS;
-                    run_groups(g, &row, r0, n, xs, s, &cols);
-                    n
-                }
-                None => 0,
-            };
-            run_tiles(tile, tile_max, &row, r0 + grouped..r1, xs, s, &cols);
-        };
-        let n_tasks = s.n_out.div_ceil(rows);
-        match group {
-            Some(_) => par::for_each_indexed(&mut vec![(); n_tasks], |c, _| task(c)),
-            None => par::for_each_task(par::Pool::Team, (0..n_tasks).collect(), task),
+        let mut rows = task_rows(s.n_out, par::current_threads());
+        for g in ops.iter().filter_map(|op| op.group) {
+            rows = pack_rows(rows, stride * g.group_bytes);
         }
+        let cols = [Columns::new(out, s.n_out), Columns::new(&mut second, s.n_out)];
+        let task = |c: usize| {
+            let r = c * rows..((c + 1) * rows).min(s.n_out);
+            for (op, col) in ops.iter().zip(&cols) {
+                let grouped = match op.group {
+                    Some(g) => {
+                        let n = r.len() / GROUP_ROWS * GROUP_ROWS;
+                        run_groups(g, &|o| op.row(o), r.start, n, xs, s, col);
+                        n
+                    }
+                    None => 0,
+                };
+                run_tiles(op.tile, op.tile_max, &|o| op.row(o), r.start + grouped..r.end, xs, s, col);
+            }
+            match epilogue {
+                Epilogue::Store => {}
+                Epilogue::Add(residual) => cols[0].update(s.n_tokens, r, |at, y| residual[at] + y),
+                Epilogue::SwiGlu => cols[0].update(s.n_tokens, r, |at, g| silu_f(g) * cols[1].read(at)),
+            }
+        };
+        // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
+        // team like the 1-token GEMV and that step's attention; prefill on rayon.
+        par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
     });
 }
 
-/// Rows per prefill task: enough tasks for every thread several times over, at most
-/// [`MAX_TASK_ROWS`], a multiple of `GROUP_ROWS`.
+/// Rows per prefill task: [`par::task_len_for`]'s share, rounded up to whole groups, at
+/// most [`MAX_TASK_ROWS`].
 fn task_rows(n_out: usize, threads: usize) -> usize {
-    let want = n_out.div_ceil(TASKS_PER_THREAD * threads.max(1));
-    want.div_ceil(GROUP_ROWS).clamp(1, MAX_TASK_ROWS / GROUP_ROWS) * GROUP_ROWS
+    par::task_len_for(n_out, 1, threads).div_ceil(GROUP_ROWS).clamp(1, MAX_TASK_ROWS / GROUP_ROWS) * GROUP_ROWS
 }
 
 /// `rows` cut so a task's repack (`per_group` bytes per 8-row group) fits
@@ -220,6 +267,26 @@ impl<'a> Columns<'a> {
             n_out,
             _out: std::marker::PhantomData,
         }
+    }
+
+    /// `out[t][r] = f(t * n_out + r, out[t][r])` for every token and the caller's `rows`.
+    fn update(&self, n_tokens: usize, rows: Range<usize>, f: impl Fn(usize, f32) -> f32) {
+        assert!(rows.end <= self.n_out && n_tokens * self.n_out <= self.len, "column update out of bounds");
+        for t in 0..n_tokens {
+            for at in t * self.n_out + rows.start..t * self.n_out + rows.end {
+                // SAFETY: in bounds (checked above); the rows are the calling task's own.
+                unsafe { *self.ptr.add(at) = f(at, *self.ptr.add(at)) };
+            }
+        }
+    }
+
+    /// `out[at]`, an element of the calling task's own rows (written by that task).
+    #[inline]
+    fn read(&self, at: usize) -> f32 {
+        assert!(at < self.len, "column read out of bounds");
+        // SAFETY: in bounds; the element belongs to the calling task's rows, which no
+        // other thread writes.
+        unsafe { *self.ptr.add(at) }
     }
 
     /// `out[t][r..r + v.len()] = v`. Callers own rows `r..r + v.len()` for every token.

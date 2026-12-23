@@ -57,10 +57,19 @@ pub(super) struct Acts<'a> {
     pub q8_0: &'a [BlockQ8_0],
 }
 
-impl Kernel<'_> {
+impl<'a> Kernel<'a> {
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
         matches!(self, Kernel::Q8_0(..))
+    }
+
+    /// `(type, packed rows, row bytes)` when [`Kernel::dot`] dequantizes the whole row
+    /// and dots it with `x` ([`RowKernel::whole_row_dequant`]).
+    pub(super) fn whole_row_dequant(&self) -> Option<(&'static bfi_gguf::GgmlType, &'a [u8], usize)> {
+        match *self {
+            Kernel::Row(k, w, rb) => k.whole_row_dequant().map(|ty| (ty, w, rb)),
+            _ => None,
+        }
     }
 
     /// Row `o` · the activations.
@@ -151,7 +160,7 @@ fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: Vec<Job
             tasks.push((j, c * rows, job.epilogue, out));
         }
     }
-    par::for_each_task(par::Pool::Team, tasks, |(j, r0, epilogue, out)| {
+    par::for_each_task(par::Pool::for_tokens(1), tasks, |(j, r0, epilogue, out)| {
         let [k0, k1] = &kernels[j];
         let k0 = k0.as_ref().expect("a job has a first weight");
         match epilogue {

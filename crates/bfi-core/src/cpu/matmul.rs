@@ -21,7 +21,10 @@
 use anyhow::anyhow;
 use bfi_gguf::{dequant_tensor, GgmlType};
 
-use super::qmatmul::matmul_tiled;
+use super::gemv::Epilogue;
+use super::ggml_ty;
+use super::qmatmul::{matmul_tiled, matmul_tiled_fused, Weight};
+use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, simd};
 
 pub(super) fn matmul_f32(
@@ -31,9 +34,7 @@ pub(super) fn matmul_f32(
     n_out: usize,
     n_in: usize,
 ) {
-    // A token's row per task; one token (a weight the gemv cannot take, e.g. not whole
-    // blocks) is split into row chunks instead, so it is not single-threaded.
-    let chunk = if out.len() == n_out { par::task_len(n_out, MIN_CHUNK_ROWS) } else { n_out };
+    let chunk = f32_chunk(n_out, out.len(), par::current_threads());
     par::for_each_chunk_indexed(out, chunk, |c, part| {
         let (t, o0) = (c * chunk / n_out.max(1), c * chunk % n_out.max(1));
         let xr = &x[t * n_in..(t + 1) * n_in];
@@ -46,6 +47,17 @@ pub(super) fn matmul_f32(
 
 /// Fewest output rows of a one-token [`matmul_f32`] task.
 const MIN_CHUNK_ROWS: usize = 16;
+
+/// Outputs per [`matmul_f32`] task over `threads`: a token's row each, but one token
+/// (a weight the gemv cannot take, e.g. not whole blocks) is split into row chunks, so
+/// it is not single-threaded.
+fn f32_chunk(n_out: usize, n_outputs: usize, threads: usize) -> usize {
+    if n_outputs == n_out {
+        par::task_len_for(n_out, MIN_CHUNK_ROWS, threads)
+    } else {
+        n_out
+    }
+}
 
 pub(super) fn matmul_quant(
     ty: &'static GgmlType,
@@ -82,6 +94,36 @@ pub(super) fn matmul_quant(
     Ok(())
 }
 
+/// `Backend::matmul_swiglu` (`ws = [gate, up]`) or `matmul_add` (`ws = [w]`) over more
+/// than one token as ONE tiled region with the epilogue applied in place
+/// ([`matmul_tiled_fused`]); `None` when a weight is not on the tiled path (F32, a
+/// type with no integer kernel, rows that are not whole blocks, gate and up reading
+/// different activation formats) or the shapes disagree; the caller then composes.
+pub(super) fn matmul_fused(ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -> anyhow::Result<Option<Vec<f32>>> {
+    let x_f = x.as_f32()?;
+    let mut dims = None;
+    let mut weights = Vec::with_capacity(ws.len());
+    for w in ws {
+        let d = matmul_dims(w, x)?;
+        if dims.is_some_and(|e| e != d) {
+            return Ok(None);
+        }
+        dims = Some(d);
+        let Storage::Quant { ggml_id, bytes, .. } = &w.storage else { return Ok(None) };
+        let ty = ggml_ty(*ggml_id)?;
+        let Some(q) = simd::quant_dot(ty.id).filter(|_| d.2.is_multiple_of(ty.block_elems)) else { return Ok(None) };
+        weights.push(Weight { q, bytes, row_bytes: d.2 / ty.block_elems * ty.block_bytes });
+    }
+    let Some((n_tokens, n_out, n_in)) = dims else { return Ok(None) };
+    if let Epilogue::Add(residual) = epilogue {
+        if residual.len() != n_tokens * n_out {
+            return Ok(None);
+        }
+    }
+    let mut out = vec![0.0f32; n_tokens * n_out];
+    Ok(matmul_tiled_fused(&weights, x_f, &mut out, (n_tokens, n_out, n_in), epilogue).then_some(out))
+}
+
 /// `out[t][o] = cols[o][t]`, token rows in parallel.
 pub(super) fn transpose_into(cols: &[f32], out: &mut [f32], n_tokens: usize, n_out: usize) {
     par::for_each_chunk_indexed(out, n_out, |t, row| {
@@ -112,6 +154,13 @@ impl RowKernel {
             Some(f) => f(row, x),
             None => dot_blocks(self.ty, row, x),
         }
+    }
+
+    /// The type when [`RowKernel::dot`] is "dequantize the whole row, then
+    /// `dot_f32(row, x)`" ([`simd::dequant_dot`]: F16 / BF16, no SIMD or `vec_dot`
+    /// kernel): a caller dotting one row with several `x` may dequantize it once.
+    pub(super) fn whole_row_dequant(&self) -> Option<&'static GgmlType> {
+        (self.simd.is_none() && self.ty.vec_dot.is_none()).then_some(self.ty)
     }
 }
 
@@ -261,10 +310,53 @@ mod tests {
     }
 
     #[test]
+    fn regression_multi_token_swiglu_and_add_run_one_fused_region_with_the_composed_bits() {
+        // regression: past one token `matmul_swiglu` composed two matmuls and a swiglu
+        // pass (`matmul_add` a matmul and an add). One tiled region, the activations
+        // quantized once and the epilogue applied in place, must give the same bits, on
+        // the tiles and on the repacked groups (40 tokens), with gate and up of two
+        // types; gate and up reading different activation formats still compose.
+        use super::Epilogue;
+        use crate::simd::{quant_dot, QuantTile};
+        let reads_q8k = |d: DType| quant_dot(d.ggml_id()).map(|q| matches!(q.tile, QuantTile::Q8K(..)));
+        let b = CpuBackend;
+        let (n_out, n_in) = (40, 512);
+        for (gd, ud) in [
+            (DType::Q4_K, DType::Q4_K),
+            (DType::Q4_K, DType::Q6_K),
+            (DType::Q8_0, DType::Q8_0),
+            (DType::Q1_0, DType::Q1_0),
+            (DType::Q8_0, DType::Q4_K),
+        ] {
+            let (gate, up) = (quant(gd, n_out, n_in, 21), quant(ud, n_out, n_in, 22));
+            let fuses = matches!((reads_q8k(gd), reads_q8k(ud)), (Some(g), Some(u)) if g == u);
+            for n_tokens in [2, 5, 9, 40] {
+                let x = Tensor::f32(vec![n_tokens, n_in], synthetic_floats(n_tokens * n_in, 23));
+                let r = Tensor::f32(vec![n_tokens, n_out], synthetic_floats(n_tokens * n_out, 24));
+                let same = |a: &Tensor, b: &Tensor| {
+                    a.shape == b.shape && a.as_f32().unwrap().iter().zip(b.as_f32().unwrap()).all(|(x, y)| x.to_bits() == y.to_bits())
+                };
+                let swiglu = b.matmul_swiglu(&gate, &up, &x).unwrap();
+                assert!(same(&swiglu, &crate::compose::matmul_swiglu(&b, &gate, &up, &x).unwrap()), "{gd:?}/{ud:?} t={n_tokens} swiglu");
+                let add = b.matmul_add(&gate, &x, &r).unwrap();
+                assert!(same(&add, &crate::compose::matmul_add(&b, &gate, &x, &r).unwrap()), "{gd:?} t={n_tokens} add");
+                let ran = super::matmul_fused(&[&gate, &up], &x, Epilogue::SwiGlu).unwrap().is_some();
+                assert_eq!(ran, fuses, "{gd:?}/{ud:?}: the fused region ran");
+                assert_eq!(super::matmul_fused(&[&gate], &x, Epilogue::Add(r.as_f32().unwrap())).unwrap().is_some(), reads_q8k(gd).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn regression_a_one_token_f32_matmul_splits_its_rows_and_keeps_the_bits() {
         // regression: `matmul_f32` split work by token only, so one token (a weight the
         // gemv cannot take) ran on one thread. Row chunks must give the same bits.
         let (n_out, n_in) = (300, 64);
+        for threads in [2, 8] {
+            let chunk = super::f32_chunk(n_out, n_out, threads);
+            assert!(chunk < n_out && n_out.div_ceil(chunk) >= threads, "{threads} threads: {chunk}-row chunks of {n_out}");
+        }
+        assert_eq!(super::f32_chunk(n_out, 3 * n_out, 8), n_out, "a token's row per task");
         let w = synthetic_floats(n_out * n_in, 1);
         let x = synthetic_floats(n_in, 2);
         let mut par_out = vec![0.0f32; n_out];

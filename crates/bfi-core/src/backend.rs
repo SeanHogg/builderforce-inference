@@ -50,7 +50,8 @@ pub trait Backend: Send + Sync {
     /// `x` is `[n_tokens, n_heads, head_dim]`.
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()>;
     fn rope_multi(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()>;
-    /// Softmax over the last dim.
+    /// Softmax over the last dim. On the CPU a non-finite entry (`±inf`, NaN) weighs 0
+    /// and a row with no finite entry, or holding `+inf`, is all zeros (`cpu::elementwise`).
     fn softmax_inplace(&self, x: &mut Tensor) -> anyhow::Result<()>;
     /// Softmax over the last dim, returning a new tensor (PRD 5.2 `softmax`).
     fn softmax(&self, x: &Tensor) -> anyhow::Result<Tensor> {

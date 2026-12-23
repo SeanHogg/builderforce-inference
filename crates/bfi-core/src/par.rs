@@ -46,16 +46,6 @@ pub fn current_threads() -> usize {
     }
 }
 
-/// `out[i] = f(i, &mut out[i])` over every element.
-pub fn for_each_indexed<T: Send>(out: &mut [T], f: impl Fn(usize, &mut T) + Sync + Send) {
-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    if parallel() {
-        out.par_iter_mut().enumerate().for_each(|(i, v)| f(i, v));
-        return;
-    }
-    out.iter_mut().enumerate().for_each(|(i, v)| f(i, v));
-}
-
 /// `f(chunk_index, chunk)` over `chunk`-sized slices of `out`.
 pub fn for_each_chunk_indexed<T: Send>(
     out: &mut [T],
@@ -70,24 +60,36 @@ pub fn for_each_chunk_indexed<T: Send>(
     out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
 }
 
-/// Which threads run a [`for_each_task`] region. Decode regions use the spinning team,
-/// multi-token (prefill) regions use rayon, so the two thread sets never both spin for
-/// work inside one forward.
+/// Most tokens a forward step may cover and still be decode-sized: a decode, a
+/// spec-decode verify batch, a small chunk. Its regions are short and many, so a rayon
+/// wake-up per region costs more than the work.
+pub const DECODE_MAX_TOKENS: usize = 16;
+
+/// Whether a region over `n_tokens` tokens is decode-sized ([`DECODE_MAX_TOKENS`]).
+/// THE one predicate every [`Pool`] comes from, so the matmuls and the attention of
+/// one forward step always pick the same pool.
+pub fn decode_sized(n_tokens: usize) -> bool {
+    n_tokens <= DECODE_MAX_TOKENS
+}
+
+/// Which threads run a [`for_each_task`] region: the spinning team for a decode-sized
+/// step, rayon for a longer (prefill) one, so the two thread sets never both spin for
+/// work inside one forward. Built only by [`Pool::for_tokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pool {
-    /// The spinning decode team (`crate::team`), natively; rayon elsewhere.
-    Team,
-    Rayon,
+pub struct Pool {
+    team: bool,
 }
 
 impl Pool {
-    /// The pool for a region over `n_tokens` tokens: the team for one (decode).
+    /// The pool for a region of a forward step over `n_tokens` tokens ([`decode_sized`]).
     pub fn for_tokens(n_tokens: usize) -> Self {
-        if n_tokens == 1 {
-            Pool::Team
-        } else {
-            Pool::Rayon
-        }
+        Pool { team: decode_sized(n_tokens) }
+    }
+
+    /// Whether this region runs on the spinning team (`crate::team`; rayon elsewhere).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn is_team(self) -> bool {
+        self.team
     }
 }
 
@@ -97,7 +99,12 @@ pub const TASKS_PER_THREAD: usize = 4;
 /// Items per task when `n` items are split into [`TASKS_PER_THREAD`] tasks per thread,
 /// at least `min` (a task's fixed cost against its work) and at least 1.
 pub fn task_len(n: usize, min: usize) -> usize {
-    n.div_ceil(current_threads() * TASKS_PER_THREAD).max(min).max(1)
+    task_len_for(n, min, current_threads())
+}
+
+/// [`task_len`] for `threads` threads.
+pub fn task_len_for(n: usize, min: usize, threads: usize) -> usize {
+    n.div_ceil(threads.max(1) * TASKS_PER_THREAD).max(min).max(1)
 }
 
 /// `f(task)` for every task, each task its own unit of work (no further splitting), on
@@ -105,7 +112,7 @@ pub fn task_len(n: usize, min: usize) -> usize {
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))]
 pub fn for_each_task<T: Send>(pool: Pool, mut tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
     #[cfg(not(target_arch = "wasm32"))]
-    if parallel() && tasks.len() > 1 && pool == Pool::Team {
+    if parallel() && tasks.len() > 1 && pool.is_team() {
         let slots = TaskSlots(tasks.into_iter().map(|t| std::cell::UnsafeCell::new(Some(t))).collect());
         if crate::team::run(slots.0.len(), &|i| f(slots.take(i).expect("each task runs once"))) {
             return;
@@ -232,10 +239,6 @@ mod tests {
 
     #[test]
     fn shapes_match_sequential() {
-        let mut v = vec![0usize; 10];
-        for_each_indexed(&mut v, |i, x| *x = i * 2);
-        assert_eq!(v, (0..10).map(|i| i * 2).collect::<Vec<_>>());
-
         let mut c = vec![0usize; 6];
         for_each_chunk_indexed(&mut c, 2, |i, ch| ch.fill(i));
         assert_eq!(c, vec![0, 0, 1, 1, 2, 2]);
@@ -280,6 +283,49 @@ mod tests {
         assert!(n >= 1);
         assert_eq!(init_global_pool(), n);
         assert_eq!(rayon::current_num_threads(), n);
+    }
+
+    #[test]
+    fn the_pool_is_the_decode_sized_predicate() {
+        for n in 0..=4 * DECODE_MAX_TOKENS {
+            assert_eq!(Pool::for_tokens(n).is_team(), decode_sized(n), "n={n}");
+        }
+        assert!(Pool::for_tokens(1).is_team());
+        assert!(Pool::for_tokens(5).is_team(), "a spec-decode verify batch is decode-sized");
+        assert!(!Pool::for_tokens(512).is_team());
+        assert_eq!(task_len_for(1024, 1, 8), 32);
+        assert_eq!(task_len_for(10, 16, 8), 16);
+        assert_eq!(task_len_for(0, 0, 0), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn regression_every_region_picks_its_pool_from_its_token_count() {
+        // regression: matmuls of a 2..=8-token step ran on the team while that step's
+        // attention ran on rayon (`n == 1` decided the pool), so both spun. Every
+        // `for_each_task` call site must pass `Pool::for_tokens(<its token count>)`.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sites = 0;
+        let mut stack = vec![src];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("par.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices("par::for_each_task(") {
+                    let args = &text[at + "par::for_each_task(".len()..];
+                    assert!(args.starts_with("par::Pool::for_tokens("), "{}: a region not sized by its tokens", path.display());
+                    sites += 1;
+                }
+            }
+        }
+        assert!(sites >= 3, "gemv, qmatmul and attention regions found: {sites}");
     }
 
     #[test]

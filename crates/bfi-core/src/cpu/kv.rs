@@ -3,7 +3,7 @@
 //! `Backend::kv_store` and read in place by `Backend::attention_cached`.
 //!
 //! A row is converted the same way alone or in a batch, so a prefill of `n` tokens
-//! stores the same bytes as `n` decodes. F32 is lossless; F16 halves and `Q8_0` (ggml's
+//! stores the same bytes as `n` decodes. F32 is lossless; F16 halves and `Q8_0` (the ggml
 //! `block_q8_0` layout: an f16 scale and 32 `i8`) quarters the cache's memory traffic,
 //! at the precision of those formats. A `Q8_0` row is quantized by the activation
 //! quantizer (`simd::act`), so the cache and the matmul activations share one rounding
@@ -76,8 +76,10 @@ fn pack_f16(x: &[f32], out: &mut [u8]) {
     }
 }
 
-/// ggml `block_q8_0` rows: each 32 values quantized by [`BlockQ8_0::quantize`] (the
-/// activation quantizer), its scale stored as f16.
+/// Rows in the ggml `block_q8_0` layout: each 32 values quantized by
+/// [`BlockQ8_0::quantize`] (the activation quantizer, which rounds like ggml's AVX
+/// `quantize_row_q8_0` path, not its `_ref`: `x · (127 / amax)` rounded to nearest, ties
+/// to even), the scale stored as f16.
 fn pack_q8_0(x: &[f32], out: &mut [u8]) {
     for (xs, o) in x.chunks_exact(BlockQ8_0::ELEMS).zip(out.chunks_exact_mut(BLOCK_Q8_0_BYTES)) {
         let b = BlockQ8_0::quantize(xs);
@@ -180,7 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn a_packed_row_is_ggml_block_q8_0() {
+    fn a_packed_row_is_in_the_ggml_block_q8_0_layout() {
+        // The layout (f16 scale, 32 i8) that ggml's dequantizer reads back; the rounding
+        // is the activation quantizer's (ggml's AVX path, not `quantize_row_q8_0_ref`).
         let x: Vec<f32> = (0..32).map(|i| i as f32 - 16.0).collect();
         let mut out = [0u8; BLOCK_Q8_0_BYTES];
         pack_q8_0(&x, &mut out);

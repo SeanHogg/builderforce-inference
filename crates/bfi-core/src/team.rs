@@ -15,9 +15,11 @@
 //! late from an earlier region can never claim a task of the current one. A task that
 //! panics is reported by re-raising its panic on the calling thread.
 //!
-//! **Team tasks must not call rayon**, and multi-token work (prefill) does not run here:
-//! decode regions use the team, prefill regions use rayon (`par::Pool`), so only one
-//! set of threads spins for work at a time. A spinning thread yields its core after
+//! **Team tasks must not call rayon**, and prefill does not run here: every region of a
+//! decode-sized step (a decode, a spec-decode verify batch, a small chunk:
+//! `par::decode_sized`) uses the team, longer steps use rayon (`par::Pool::for_tokens`,
+//! the one place the choice is made), so only one set of threads spins for work at a
+//! time. A spinning thread yields its core after
 //! [`YIELD_AFTER`] checks, so a busy machine gets its cores back between regions.
 
 use std::any::Any;

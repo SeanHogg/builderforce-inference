@@ -18,7 +18,7 @@ mod recurrent;
 mod rope;
 
 use crate::tensor::matmul_dims;
-use matmul::{matmul_f32, matmul_quant};
+use matmul::{matmul_f32, matmul_fused, matmul_quant};
 
 pub struct CpuBackend;
 
@@ -304,14 +304,23 @@ impl Backend for CpuBackend {
     fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
         match gemv::matmul_swiglu(gate, up, x)? {
             Some(out) => Ok(out),
-            None => compose::matmul_swiglu(self, gate, up, x),
+            None => match matmul_fused(&[gate, up], x, gemv::Epilogue::SwiGlu)? {
+                Some(out) => {
+                    let (n_tokens, n_out, _) = matmul_dims(gate, x)?;
+                    Ok(Tensor::f32(vec![n_tokens, n_out], out))
+                }
+                None => compose::matmul_swiglu(self, gate, up, x),
+            },
         }
     }
 
     fn matmul_add(&self, w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::Result<Tensor> {
         match gemv::matmul_add(w, x, residual)? {
             Some(out) => Ok(out),
-            None => compose::matmul_add(self, w, x, residual),
+            None => match matmul_fused(&[w], x, gemv::Epilogue::Add(residual.as_f32()?))? {
+                Some(out) => Ok(Tensor::f32(residual.shape.clone(), out)),
+                None => compose::matmul_add(self, w, x, residual),
+            },
         }
     }
 

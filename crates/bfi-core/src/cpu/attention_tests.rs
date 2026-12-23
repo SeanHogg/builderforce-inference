@@ -1,0 +1,171 @@
+//! Tests of [`super`]: the bits of every unit plan against the former per-head loop.
+
+use super::*;
+use bfi_gguf::synthetic_floats;
+
+/// The former single-threaded copy-then-attend loop, verbatim: the reference the
+/// generic row path must equal bit for bit on F32 K/V.
+fn reference(q: &[f32], k: &[f32], v: &[f32], (tq, hq, d): (usize, usize, usize), (tk, hkv): (usize, usize)) -> Vec<f32> {
+    let reps = hq / hkv;
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut out = vec![0.0f32; tq * hq * d];
+    for i in 0..tq * hq {
+        let (t, h) = (i / hq, i % hq);
+        let hkv_i = h / reps;
+        let qv = &q[(t * hq + h) * d..(t * hq + h) * d + d];
+        let qpos = if tq == tk { t } else { tk.saturating_sub(tq) + t };
+        let mut scores = vec![0.0f32; tk];
+        let mut max = f32::NEG_INFINITY;
+        for s in 0..tk {
+            if s > qpos {
+                scores[s] = f32::NEG_INFINITY;
+                continue;
+            }
+            let kv = &k[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
+            scores[s] = simd::dot_f32(qv, kv) * scale;
+            max = max.max(scores[s]);
+        }
+        let mut sum = 0.0f32;
+        for sc in scores.iter_mut() {
+            if sc.is_finite() {
+                *sc = (*sc - max).exp();
+                sum += *sc;
+            } else {
+                *sc = 0.0;
+            }
+        }
+        for sc in scores.iter_mut() {
+            *sc /= sum;
+        }
+        let ov = &mut out[i * d..(i + 1) * d];
+        for (s, &w) in scores.iter().enumerate() {
+            if w != 0.0 {
+                simd::axpy(ov, w, &v[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d]);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn regression_parallel_rows_equal_the_sequential_loop_bit_for_bit() {
+    // regression: attention ran single-threaded over (head, token), then over
+    // copied K/V with `dot_f32(q, k)`; the parallel in-place rows (`dot(k, q)`) must
+    // produce the same bits, for prefill (tq == tk) and decode-like (tq < tk) shapes.
+    // Group sizes 1 (MHA), 2, 3 and 8 (MQA); the last shape spans many tasks.
+    for (tq, hq, d, tk, hkv) in [(7, 4, 16, 7, 2), (1, 4, 16, 9, 2), (3, 6, 32, 11, 2), (5, 4, 16, 5, 4), (2, 8, 32, 9, 1), (8, 8, 64, 512, 4)] {
+        let q = synthetic_floats(tq * hq * d, 1);
+        let k = synthetic_floats(tk * hkv * d, 2);
+        let v = synthetic_floats(tk * hkv * d, 3);
+        let par_out = attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true);
+        let seq_out = par::with_sequential(|| attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true));
+        let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+        assert_eq!(par_out.len(), tq * hq * d);
+        for ((a, b), c) in par_out.iter().zip(&seq_out).zip(&want) {
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert_eq!(a.to_bits(), c.to_bits(), "tq={tq} tk={tk}");
+        }
+    }
+}
+
+#[test]
+fn regression_an_f32_head_wider_than_512_attends() {
+    // regression: the V row buffer was a 512-float stack array sliced `[..d]` for
+    // every V format, so F32 attention (exempt from the quantized-cache limit)
+    // panicked at d > 512.
+    let (tq, hq, d, tk, hkv) = (2, 2, 576, 5, 1);
+    let q = synthetic_floats(tq * hq * d, 4);
+    let k = synthetic_floats(tk * hkv * d, 5);
+    let v = synthetic_floats(tk * hkv * d, 6);
+    let got = attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true);
+    let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+/// `attention_rows` on a `threads`-thread pool (natively), so a split really happens
+/// even when the test runner has one thread.
+fn on_threads(threads: usize, f: impl FnOnce() -> Vec<f32> + Send) -> Vec<f32> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        f()
+    }
+}
+
+#[test]
+fn a_decode_with_two_kv_heads_splits_its_groups_and_keeps_the_bits() {
+    // One token, 16 query heads over 2 K/V heads: 2 groups, fewer than the threads,
+    // so each group's 8 query rows are split across units; every row must still be
+    // the reference's, at any thread count.
+    let (tq, hq, d, tk, hkv) = (1, 16, 64, 37, 2);
+    for threads in [4, 8] {
+        let plan = Plan::new((tq, hq / hkv, tk, hkv), threads);
+        assert!(plan.rows < hq / hkv, "{threads} threads: the groups are split ({plan:?})");
+    }
+    assert_eq!(Plan::new((tq, hq / hkv, tk, hkv), 2).rows, hq / hkv, "a group per thread: whole groups");
+    let q = synthetic_floats(tq * hq * d, 7);
+    let k = synthetic_floats(tk * hkv * d, 8);
+    let v = synthetic_floats(tk * hkv * d, 9);
+    let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+    for got in [
+        on_threads(4, || attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+        par::with_sequential(|| attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+    ] {
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn regression_a_verify_batch_reads_each_kv_row_once_and_keeps_the_bits() {
+    // regression: a unit was one (token, K/V head), so a 5-token spec-decode verify
+    // read every K/V row 5 times (attention cost 4x its one-token time). The tokens
+    // of a decode-sized step now share one unit per K/V head (below the score
+    // budget), with each row's causal horizon of its own.
+    assert_eq!(Plan::new((5, 4, 4096, 8), 8), Plan { tokens: 5, rows: 4 });
+    assert_eq!(Plan::new((5, 4, 1 << 16, 8), 8).tokens, 1, "the score budget caps a unit at a long context");
+    assert_eq!(Plan::new((512, 4, 512, 8), 8).tokens, MAX_UNIT_TOKENS);
+    assert_eq!(Plan::new((20, 4, 64, 8), 8).tokens, 10, "blocks are evened out");
+    for (tq, hq, d, tk, hkv) in [(5, 16, 32, 40, 4), (5, 8, 32, 5, 2), (20, 4, 16, 64, 2)] {
+        let q = synthetic_floats(tq * hq * d, 10);
+        let k = synthetic_floats(tk * hkv * d, 11);
+        let v = synthetic_floats(tk * hkv * d, 12);
+        let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+        for got in [
+            on_threads(3, || attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+            par::with_sequential(|| attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+        ] {
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tq={tq} tk={tk}");
+        }
+    }
+}
+
+#[test]
+fn regression_f16_keys_are_dequantized_once_per_unit_and_keep_the_bits() {
+    // regression: an F16 key row went through the row kernel once per query row
+    // (`dequant_dot`: dequantize, then `dot_f32(row, q)`), `reps` conversions per
+    // row. Dequantizing it once per unit and running the same `dot_f32(row, q)` must
+    // give the same bits: equal to F32 attention over the dequantized values.
+    let (hq, d, tk, hkv) = (8, 64, 23, 2);
+    let k = synthetic_floats(tk * hkv * d, 13);
+    let v = synthetic_floats(tk * hkv * d, 14);
+    let f16 = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|&v| bfi_gguf::f32_to_f16(v).to_le_bytes()).collect() };
+    let (kb, vb) = (f16(&k), f16(&v));
+    let ty = bfi_gguf::lookup_type(bfi_gguf::TYPE_F16).unwrap();
+    let widen = |b: &[u8]| {
+        let mut out = vec![0.0f32; tk * hkv * d];
+        dequant_tensor(ty, b, &mut out).unwrap();
+        out
+    };
+    let (kf, vf) = (widen(&kb), widen(&vb));
+    let keys = Kernel::packed(bfi_gguf::TYPE_F16, &kb, d).unwrap().unwrap();
+    assert!(keys.whole_row_dequant().is_some(), "F16 keys take the dequantize-once path");
+    let values = Values::Packed { ty, bytes: &vb, row_bytes: 2 * d };
+    for tq in [1, 5] {
+        let q = synthetic_floats(tq * hq * d, 15 + tq as u32);
+        let want = attention_rows(&q, &kf, &vf, (tq, hq, d), (tk, hkv), true);
+        let got = on_threads(4, || attend(&q, keys, values, (tq, hq, d), (tk, hkv), true));
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tq={tq}");
+    }
+}
