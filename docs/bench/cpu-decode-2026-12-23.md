@@ -43,9 +43,9 @@ What changed (all kept):
 1. **One decode matvec path, `cpu/gemv.rs`.** A one-token `matmul_q` and the new fused ops (`Backend::matmul_many`, `matmul_swiglu`, `matmul_add`) quantize the activation **once** per needed format (Q8_K and/or Q8_0). They then run every weight of the call (q+k+v, or gate+up) as **one** parallel region of row chunks, and apply the epilogue in the same task: store, `+ residual`, or `silu(g)·u`. The multi-token path in `matmul.rs`/`qmatmul.rs` no longer has a 1-token branch. In `qmatmul.rs` (KERNELS' file) I removed only its `n_tokens <= 1` decode branch.
 2. **Models use them** (`qwen3.rs`, `qwen35/mod.rs`): QKV is one region, gate+up+SiLU·mul is one, and o-proj+residual and down+residual are one each. The residual clones and the separate swiglu/add ops are gone.
 3. **rope** (`cpu/rope.rs`) builds one `(sin, cos)` table per token (scratch, reused across calls) instead of `powf`/`sin_cos` per head. Bit-identical to the old loop (regression test vs a verbatim copy of it).
-4. **A persistent spinning team** (`team.rs`, used by `par::for_each_task`) for the decode regions. Its workers spin for 2 ms between regions and then park. While spinning they `yield_now` after every 2048 spins, and so does the owner waiting for a region to finish, so a loaded machine is not starved. Tasks are claimed from one `epoch | index` atomic word. A nested or concurrent caller is refused and falls back to rayon. Oversubscription is avoided by choosing a pool per call (`par::Pool::for_tokens`): one-token (decode) regions run on the team, and multi-token (prefill) regions run on rayon only. So the two pools never run the same layer, and team tasks must not call rayon (documented in `team.rs`). A task's panic is re-raised on the caller with the task's own payload.
+4. **A persistent spinning team** (`team.rs`, used by `par::for_each_task`) for the decode regions. Its workers spin for 2 ms between regions and then park. While spinning they `yield_now` after every 2048 spins, and so does the owner waiting for a region to finish, so a loaded machine is not starved. Tasks are claimed from one `epoch | index` atomic word. A nested or concurrent caller is refused and falls back to rayon. Oversubscription is avoided by choosing the pool per forward step from one predicate, `par::decode_sized(n_tokens)` (at most `DECODE_MAX_TOKENS = 16` tokens; `Pool::for_tokens` is the only constructor). Every region of a decode, a spec-decode verify batch or a small chunk runs on the team: the gemv, the tiled matmuls and the attention. Longer (prefill) steps run on rayon only. So the two pools never run the same step, and team tasks must not call rayon (documented in `team.rs`). Before 31ab4bf, tile-only matmuls of a 2..=8-token step were on the team (76c9c5e) while that step's attention was on rayon. A task's panic is re-raised on the caller with the task's own payload.
 5. **elementwise `map`/`zip_map` only split above 32 Ki elements** (`par::MIN_PAR_ELEMS`). Decode vectors (1–6 Ki) run serially instead of paying a fork-join.
-6. **Attention reads the KV cache in place** (`Backend::attention_cached`): no per-token prefix copy. It is parallel over (token, KV-head group) tasks on the team.
+6. **Attention reads the KV cache in place** (`Backend::attention_cached`): no per-token prefix copy. Since 31ab4bf a task is one unit of (K/V head, block of query tokens, chunk of that head's query heads), sized by `attention::Plan`, so a verify batch reads each K/V row once per block instead of once per token. Each row keeps its own causal horizon. The units run on the step's pool.
 7. **The LM head goes through gemv** (one region, Q8_K activation once), and `tutil::logit_rows` moves the logits Vec instead of copying a row.
 
 Numerics: the one-token gemv path quantizes the activation with the same quantizer as the multi-token path. It calls the same per-row dot kernel and applies the same float epilogue (store, `+ residual`, `silu(g)·u`) in the same order. What the tests check, in `cpu/gemv_tests.rs`:
@@ -202,10 +202,69 @@ The Bonsai pp512 drop was checked with a three-way rerun that added `bfi-r05` (4
 
 The medians match, so the first set's Bonsai drop was load, not a regression from moving prefill regions to rayon.
 
+## Re-review fixes (31ab4bf, 81dbad6)
+
+What changed:
+- **One pool predicate** (`par::decode_sized`, `Pool::for_tokens`). The gemv, the tiled matmuls (`qmatmul.rs`) and the attention take their pool from it. A source-scan test asserts that every `par::for_each_task` call outside `par.rs` builds its pool with `Pool::for_tokens`.
+- **qmatmul task rows** come from `par::task_len_for`, rounded to `GROUP_ROWS`, so the duplicated `TASKS_PER_THREAD` is gone.
+- **Attention units** (`attention::Plan`) batch a verify's query tokens per K/V head. F16 keys are dequantized once per unit into per-thread scratch, then dotted with `dot_f32`. That gives the same bits as `dequant_dot` (bit-exact test).
+- **Past one token, `matmul_swiglu` / `matmul_add` run one fused tiled region** (`qmatmul::matmul_tiled_fused`). Its epilogue is applied per task, and the bits match the composed path (test over Q4_K/Q4_K, Q4_K/Q6_K, Q8_0/Q8_0, Q1_0/Q1_0 and Q8_0/Q4_K at t = 2, 5, 9 and 40).
+- **The fit** (`bfi-runtime/src/fit.rs`) sizes the KV cache as `layers × 2 × ctx × kv_cache::row_bytes(dtype, hkv, d)` in the load's KV type. `RECURRENT_STATE_BYTES` and `ACTIVATION_BYTES` are named constants. `crates/bfi/src/fit.rs` only prints the breakdown and has no second sizing.
+
+Hot-spot measurements (8 threads):
+
+`matmul_swiglu`, 4B FFN shape (Q4_K, [9728, 2560]), fused vs composed, interleaved in one process (ignored test `time_fused_vs_composed_swiglu`), medians:
+
+| t | fused | composed |
+|---|---|---|
+| 2 | 5144 µs | 9739 µs |
+| 5 | 8446 µs | 9495 µs |
+| 8 | 11831 µs | 14309 µs |
+
+Attention microbench, Qwen3-4B shape (32 query heads over 8 K/V heads of 128). It is the ignored test `time_decode_attention`, run on two bfi-core test binaries: old = 25dfd57, new = 31ab4bf. Each round runs one binary after the other. Medians are in µs; r1 and r2 are rounds. Selected rows:
+
+| context, KV | tq | old r1 | new r1 | new r2 |
+|---|---|---|---|---|
+| 70, f32 | 1 | 263 | 86 | 79 |
+| 70, f32 | 5 | 3833 | 357 | 277 |
+| 70, f16 | 5 | 7163 | 1149 | 937 |
+| 512, f32 | 5 | 1531 | 2519 | 1894 |
+| 512, f32 | 8 | 2459 | 4602 | 3029 |
+| 512, f16 | 8 | 46722 | 8286 | 7434 |
+| 512, q8_0 | 5 | 5281 | 2625 | 2473 |
+| 4096, f32 | 1 | 9844 | 7190 | 6665 |
+| 4096, f32 | 5 | 110130 | 15621 | 17496 |
+| 4096, f16 | 8 | 321540 | 97699 | 55285 |
+| 4096, q8_0 | 1 | 5313 | 15776 | 5692 |
+
+- The new t=5 verify costs 2.2–2.6× its t=1 at 4096 and 3.5–4.2× at 70. Before, it cost 11× and 15×, because the old path ran t>1 on rayon with one task per token and K/V head, and every token re-read the head's K/V rows.
+- The 4096 q8_0 t=1 outlier in new r1 is not in r2.
+- **512 f32 at t=5/8 is slower in both new rounds (1.2–1.9×).** At 8 K/V heads and 8 threads the plan makes 8 units, against the old path's 40–64 tasks. On a loaded machine a single straggling unit then sets the time.
+- A plan with more units per thread is open. It would re-read K/V per head chunk, so it only pays when K/V fits in cache, and it has not been measured.
+
+`verify_profile` on the 4B (prompt 64, `vp-vb` = 25dfd57 vs `vp-vn` = 31ab4bf, 5 interleaved reps, load 75–99 %). Medians in ms, old → new:
+
+| t | forward_each | attention_cached | matmul_swiglu |
+|---|---|---|---|
+| 1 | 349 → 348 | 7.5 → 9.4 | — |
+| 2 | — | 44.3 → 45.7 | 190.6 → 189.5 |
+| 5 | 839 → 935 | 58.8 → 74.3 | 354.7 → 379.1 |
+| 8 | 1106 → 1039 | — | — |
+
+The ranges overlap at every t: at 75–99 % load the in-model phases do not resolve the microbench differences. The per-op microbenches above are the evidence. A quiet rerun of `verify_profile` is needed before an end-to-end claim.
+
+Checks (on 81dbad6, `git archive` tree):
+- `cargo test -p bfi-core --lib`: 109 passed, 0 failed, 1 ignored. bfi-models and bfi-runtime lib and integration suites: all ok. `-p bfi-models --features webgpu` import_kv test: ok.
+- `cargo clippy -p bfi-core -p bfi-gguf -p bfi -p bfi-models -p bfi-runtime -- -D warnings`: clean. `--tests --examples` for bfi-core/bfi-models/bfi-runtime: clean.
+- `cargo clippy -p bfi-core --target aarch64-unknown-linux-gnu --tests -- -D warnings`: clean.
+- `cargo clippy -p bfi-core --target wasm32-unknown-unknown -- -D warnings`, plain and `+simd128`: clean.
+- `cargo check -p bfi-node`: clean. `cargo check --workspace --tests`: clean.
+
 ## Open
 
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
 - q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.
 - `bfi-prefix` snapshot import/export of a quantized CPU state is WORKLOAD's file and was not changed here.
+- Attention at a short context (512, f32) on 8 K/V heads: 8 units on 8 threads loses slack (see the re-review microbench); more, smaller units are unmeasured.
 - f16 KV needs a hardware widening path (F16C `vcvtph2ps`) to be worth using on x86.

@@ -348,6 +348,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn time_fused_vs_composed_swiglu() {
+        // Qwen3-4B's FFN (gate/up [9728, 2560] Q4_K) at spec-decode verify widths:
+        // the fused region vs two matmuls + swiglu, interleaved in one process.
+        let (n_out, n_in) = (9728, 2560);
+        let (gate, up) = (quant(DType::Q4_K, n_out, n_in, 31), quant(DType::Q4_K, n_out, n_in, 32));
+        let b = CpuBackend;
+        for n_tokens in [2usize, 5, 8] {
+            let x = Tensor::f32(vec![n_tokens, n_in], synthetic_floats(n_tokens * n_in, 33));
+            let time = |f: &dyn Fn() -> Tensor| {
+                let t0 = std::time::Instant::now();
+                for _ in 0..10 {
+                    std::hint::black_box(f());
+                }
+                t0.elapsed().as_secs_f64() * 1e6 / 10.0
+            };
+            let (mut fused, mut composed) = (Vec::new(), Vec::new());
+            for _ in 0..7 {
+                fused.push(time(&|| b.matmul_swiglu(&gate, &up, &x).unwrap()));
+                composed.push(time(&|| crate::compose::matmul_swiglu(&b, &gate, &up, &x).unwrap()));
+            }
+            fused.sort_by(f64::total_cmp);
+            composed.sort_by(f64::total_cmp);
+            eprintln!("t={n_tokens}: fused median {:.0} us, composed median {:.0} us", fused[3], composed[3]);
+        }
+    }
+
+    #[test]
     fn regression_a_one_token_f32_matmul_splits_its_rows_and_keeps_the_bits() {
         // regression: `matmul_f32` split work by token only, so one token (a weight the
         // gemv cannot take) ran on one thread. Row chunks must give the same bits.
