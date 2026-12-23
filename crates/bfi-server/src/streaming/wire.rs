@@ -31,23 +31,24 @@ impl Wire {
         }
     }
 
-    /// Frames before the first text.
-    pub(crate) fn start(self, model: &str) -> String {
+    /// Frames before the first text. `prompt_tokens` is the processed prompt's length,
+    /// where the API reports it up front (Anthropic `message_start.usage`).
+    pub(crate) fn start(self, model: &str, prompt_tokens: usize) -> String {
         match self {
             Wire::OpenAiChat => sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "role": "assistant" }), None)),
             Wire::Anthropic => {
-                let start = json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_bfi", "type": "message", "role": "assistant", "model": model,
-                        "content": [], "stop_reason": null, "usage": { "input_tokens": 0, "output_tokens": 0 }
-                    }
-                });
                 let block = json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } });
-                format!("{}{}", event("message_start", &start), event("content_block_start", &block))
+                format!("{}{}", anthropic_message_start(model, prompt_tokens), event("content_block_start", &block))
             }
             Wire::OpenAiCompletion | Wire::OllamaChat | Wire::OllamaGenerate => String::new(),
         }
+    }
+
+    /// A whole stream at once: start, the finished text, end. A request whose text is
+    /// only known at the end (tools enabled, no tool call) streams this same shape.
+    pub(crate) fn whole(self, model: &str, text: &str, usage: Usage) -> String {
+        let piece = if text.is_empty() { String::new() } else { self.text(model, text) };
+        format!("{}{piece}{}", self.start(model, usage.prompt_tokens), self.end(model, usage))
     }
 
     /// One piece of generated text.
@@ -110,6 +111,18 @@ impl Wire {
     }
 }
 
+/// The Anthropic `message_start` event, shared by text and tool-use streams.
+pub(crate) fn anthropic_message_start(model: &str, input_tokens: usize) -> String {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_bfi", "type": "message", "role": "assistant", "model": model,
+            "content": [], "stop_reason": null, "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
+        }
+    });
+    event("message_start", &start)
+}
+
 fn completion_chunk(model: &str, text: &str, finish: Option<&str>) -> Value {
     json!({
         "id": "cmpl-bfi",
@@ -123,7 +136,7 @@ fn sse(v: &Value) -> String {
     format!("data: {v}\n\n")
 }
 
-fn event(name: &str, v: &Value) -> String {
+pub(crate) fn event(name: &str, v: &Value) -> String {
     format!("event: {name}\ndata: {v}\n\n")
 }
 
@@ -168,7 +181,7 @@ pub(crate) mod tests {
     fn every_wire_frames_pieces_a_client_reassembles() {
         let usage = Usage { prompt_tokens: 11, completion_tokens: 7 };
         for wire in WIRES {
-            let body = format!("{}{}{}{}", wire.start("m"), wire.text("m", "Hel"), wire.text("m", "lo \"x\""), wire.end("m", usage));
+            let body = format!("{}{}{}{}", wire.start("m", 11), wire.text("m", "Hel"), wire.text("m", "lo \"x\""), wire.end("m", usage));
             let f = frames(wire, &body);
             assert_eq!(text_of(wire, &f), "Hello \"x\"", "{wire:?}");
             match wire {
@@ -197,6 +210,8 @@ pub(crate) mod tests {
             .find(|f| f["type"] == "message_delta")
             .unwrap();
         assert_eq!(delta["usage"], json!({ "input_tokens": 11, "output_tokens": 7 }));
+        let start = frames(Wire::Anthropic, &Wire::Anthropic.start("m", 11)).remove(0);
+        assert_eq!(start["message"]["usage"], json!({ "input_tokens": 11, "output_tokens": 0 }), "known by the first frame");
         for wire in [Wire::OllamaChat, Wire::OllamaGenerate] {
             let done = frames(wire, &wire.end("m", usage)).pop().unwrap();
             assert_eq!((done["prompt_eval_count"].as_u64(), done["eval_count"].as_u64()), (Some(11), Some(7)), "{wire:?}");
