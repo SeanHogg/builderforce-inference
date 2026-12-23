@@ -20,7 +20,7 @@ use bfi_gguf::unpack_scale_min_k4;
 use super::f16_at;
 use super::idot::I8Dot;
 use crate::simd::act::BlockQ8K;
-use crate::simd::tile::{k_fold, k_fold_merged, k_round, tile_blocks};
+use crate::simd::tile::{k_fold, k_fold_merged, k_round, kernel_blocks};
 
 use bfi_gguf::{BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES};
 
@@ -82,7 +82,7 @@ unsafe fn q45_tile<D: I8Dot, const HIGH: bool, const T: usize>(
     out: &mut [f32],
     block_bytes: usize,
 ) {
-    let nb = tile_blocks(row, block_bytes, 1, xs, stride, T);
+    let nb = kernel_blocks("tile", row, block_bytes, 1, xs, stride, T);
     let qs_off = if HIGH { 48 } else { 16 };
     // SAFETY (whole body): every load is inside the block / activation (offsets noted);
     // the caller guarantees `D`.
@@ -158,7 +158,7 @@ pub(super) unsafe fn q6_k_tile<D: I8Dot, const T: usize>(
     stride: usize,
     out: &mut [f32],
 ) {
-    let nb = tile_blocks(row, BLOCK_Q6_K_BYTES, 1, xs, stride, T);
+    let nb = kernel_blocks("tile", row, BLOCK_Q6_K_BYTES, 1, xs, stride, T);
     // SAFETY (whole body): loads inside the block / activation (offsets noted); the
     // caller guarantees `D`.
     unsafe {

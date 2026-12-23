@@ -25,7 +25,7 @@ use bfi_gguf::unpack_scale_min_k4;
 use super::q8::hsum_i32;
 use super::{f16_at, load32};
 use crate::simd::act::BlockQ8K;
-use crate::simd::tile::{k_fold, k_fold_merged, k_round, tile_blocks};
+use crate::simd::tile::{k_fold, k_fold_merged, k_round, kernel_blocks};
 
 use bfi_gguf::{BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES};
 
@@ -54,7 +54,8 @@ fn dot_scaled(u: __m256i, s: __m256i, scale: __m256i) -> __m256i {
 
 /// `Q4_K` and `Q5_K`: 32-weight sub-blocks with 6-bit scales and mins, `m = −dmin`;
 /// `HIGH` adds the fifth bits from the block's 32 `qh` bytes at offset 16.
-#[inline(always)]
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
 fn q45_tile<const HIGH: bool, const T: usize>(
     row: &[u8],
     xs: &[BlockQ8K],
@@ -62,9 +63,10 @@ fn q45_tile<const HIGH: bool, const T: usize>(
     out: &mut [f32],
     block_bytes: usize,
 ) {
-    let nb = tile_blocks(row, block_bytes, 1, xs, stride, T);
+    let nb = kernel_blocks("tile", row, block_bytes, 1, xs, stride, T);
     let qs_off = if HIGH { 48 } else { 16 };
-    // SAFETY (whole body): the callers below are `avx2,fma,f16c` functions.
+    // SAFETY (whole body): every load is inside the block / activation (offsets noted);
+    // the CPU features are this function's own `target_feature`.
     unsafe {
         let m4 = _mm256_set1_epi8(0x0F);
         let mut acc = [0.0f64; T];
@@ -138,7 +140,7 @@ pub(super) fn q6_k_tile<const T: usize>(
     stride: usize,
     out: &mut [f32],
 ) {
-    let nb = tile_blocks(row, BLOCK_Q6_K_BYTES, 1, xs, stride, T);
+    let nb = kernel_blocks("tile", row, BLOCK_Q6_K_BYTES, 1, xs, stride, T);
     let m4 = _mm256_set1_epi8(0x0F);
     let m2 = _mm256_set1_epi8(0x03);
     let mut acc = [0.0f64; T];

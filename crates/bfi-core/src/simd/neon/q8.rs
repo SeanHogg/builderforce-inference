@@ -17,7 +17,7 @@ use core::arch::aarch64::*;
 use super::f16_at;
 use super::idot::I8Dot;
 use crate::simd::act::BlockQ8_0;
-use crate::simd::tile::tile_blocks;
+use crate::simd::tile::kernel_blocks;
 
 use bfi_gguf::{
     BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES, BLOCK_Q8_0_BYTES, QK8_0,
@@ -62,7 +62,7 @@ pub(super) unsafe fn codes_tile<C: Codes, D: I8Dot, const T: usize>(
     stride: usize,
     out: &mut [f32],
 ) {
-    let nb = tile_blocks(row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
+    let nb = kernel_blocks("tile", row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
     let mut acc = [0.0f32; T];
     let mut w = [vdupq_n_s8(0); MAX_HALVES];
     for b in 0..nb {

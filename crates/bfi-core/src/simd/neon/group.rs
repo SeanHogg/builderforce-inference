@@ -20,7 +20,7 @@ use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::repack::{
     GROUP_BLOCK_BYTES, GROUP_ROWS, K_A, K_B, K_D, K_GROUP_BYTES, K_M, K_Q,
 };
-use crate::simd::tile::{group_blocks, MAX_TILE_TOKENS};
+use crate::simd::tile::{kernel_blocks, MAX_TILE_TOKENS};
 
 /// 4 bytes at `p` in every 32-bit lane. SAFETY (caller): 4 readable bytes at `p`.
 #[inline(always)]
@@ -56,7 +56,7 @@ pub(super) unsafe fn q8_group<D: I8Dot, const T: usize>(
     stride: usize,
     out: &mut [[f32; GROUP_ROWS]],
 ) {
-    let nb = group_blocks(packed, GROUP_BLOCK_BYTES, xs, stride, T);
+    let nb = kernel_blocks("group", packed, GROUP_BLOCK_BYTES, 1, xs, stride, T);
     let (mut lo, mut hi) = ([vdupq_n_f32(0.0); T], [vdupq_n_f32(0.0); T]);
     // SAFETY (whole body): every offset is inside its 288-byte group block or 32-byte
     // activation block (noted); the caller guarantees `D`.
@@ -115,7 +115,7 @@ pub(super) unsafe fn k_group<D: I8Dot, const MERGE: bool, const T: usize>(
     stride: usize,
     out: &mut [[f32; GROUP_ROWS]],
 ) {
-    let nb = group_blocks(packed, K_GROUP_BYTES, xs, stride, T);
+    let nb = kernel_blocks("group", packed, K_GROUP_BYTES, 1, xs, stride, T);
     // Each row's accumulator in f64 (`tile::k_fold`): rows 2q, 2q + 1 in `acc[t][q]`.
     let mut acc = [[vdupq_n_f64(0.0); 4]; T];
     // SAFETY (whole body): every offset is inside its 2880-byte group block, 256-byte

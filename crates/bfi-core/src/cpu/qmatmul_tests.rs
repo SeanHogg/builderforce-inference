@@ -93,3 +93,59 @@ fn prefill_matches_the_f32_product_of_the_effective_activations() {
     }
     assert!(scalar_kernels().tiles.is_empty());
 }
+
+/// The decode path's result for one token: the active 1-token tile per row over that
+/// token's own activations (stride `n_in / ELEMS`), as `gemv` runs it.
+fn decode<B: ActBlock>(tile: TileFn<B>, w: &[u8], x: &[f32], n_out: usize, n_in: usize, row_bytes: usize) -> Vec<f32> {
+    let xs = crate::simd::act::quantize_rows::<B>(x, 1, n_in);
+    (0..n_out)
+        .map(|o| {
+            let mut v = [0.0f32];
+            tile(&w[o * row_bytes..(o + 1) * row_bytes], &xs, n_in / B::ELEMS, &mut v);
+            v[0]
+        })
+        .collect()
+}
+
+#[test]
+fn regression_prefill_equals_the_decode_tile_at_any_thread_count() {
+    // regression: the task split depends on the pool's thread count (`task_rows`), and
+    // groups vs leftover tiles move with it; every split must give each token the bits
+    // of its own decode tile.
+    let (n_out, n_in) = (77, 512);
+    for id in TYPES {
+        let Some(q) = quant_dot(id) else { continue };
+        let ty = lookup_type(id).unwrap();
+        let row_bytes = n_in / ty.block_elems * ty.block_bytes;
+        let w = synthetic_blocks(id, n_out * n_in / ty.block_elems, 11).unwrap();
+        for n_tokens in [5, 40] {
+            let x = synthetic_floats(n_tokens * n_in, 12 + n_tokens as u32);
+            let pool = run(q, &w, &x, n_tokens, n_out, n_in, row_bytes);
+            let alone = crate::par::with_sequential(|| run(q, &w, &x, n_tokens, n_out, n_in, row_bytes));
+            assert!(
+                pool.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{} n={n_tokens}: pool and single-thread prefill differ",
+                ty.name
+            );
+            for t in 0..n_tokens {
+                let xt = &x[t * n_in..(t + 1) * n_in];
+                let want = match q.tile {
+                    QuantTile::Q8K(f, _) => decode(f, &w, xt, n_out, n_in, row_bytes),
+                    QuantTile::Q8_0(f, _) => decode(f, &w, xt, n_out, n_in, row_bytes),
+                };
+                for (o, (a, b)) in pool[t * n_out..(t + 1) * n_out].iter().zip(&want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{} n={n_tokens} t={t} row {o}: {a} vs decode {b}", ty.name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_task_repack_stays_within_the_pack_budget() {
+    assert_eq!(pack_rows(64, 11_520), 64, "n_in 1024 Q4_K: 64 rows fit");
+    let wide = 32 * 2880; // n_in 8192 Q4_K: 92 KB per 8-row group
+    let r = pack_rows(64, wide);
+    assert!(r.is_multiple_of(GROUP_ROWS) && r / GROUP_ROWS * wide <= MAX_PACK_BYTES, "{r}");
+    assert_eq!(pack_rows(64, MAX_PACK_BYTES * 4), GROUP_ROWS, "at least one group");
+}

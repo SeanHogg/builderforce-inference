@@ -43,6 +43,10 @@ mod neon;
 mod tests;
 #[cfg(test)]
 mod tile_tests;
+#[cfg(test)]
+// The table checks run where an integer table exists (x86_64, aarch64).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+mod saturation_tests;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 #[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]

@@ -16,7 +16,7 @@ use core::arch::x86_64::*;
 
 use super::{f16_at, load32};
 use crate::simd::act::BlockQ8_0;
-use crate::simd::tile::tile_blocks;
+use crate::simd::tile::kernel_blocks;
 
 use bfi_gguf::{
     BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES, BLOCK_Q8_0_BYTES, QK8_0,
@@ -69,7 +69,7 @@ pub(super) fn codes_tile<C: Codes, const T: usize>(
     stride: usize,
     out: &mut [f32],
 ) {
-    let nb = tile_blocks(row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
+    let nb = kernel_blocks("tile", row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
     let mut acc = [0.0f32; T];
     let mut w = [_mm256_setzero_si256(); MAX_SUBS];
     for b in 0..nb {

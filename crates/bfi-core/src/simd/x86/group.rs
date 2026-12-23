@@ -24,7 +24,7 @@ use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::repack::{
     GROUP_BLOCK_BYTES, GROUP_ROWS, K_A, K_B, K_D, K_GROUP_BYTES, K_M, K_Q,
 };
-use crate::simd::tile::group_blocks;
+use crate::simd::tile::kernel_blocks;
 
 /// 4 bytes at `p` broadcast to every 32-bit lane. SAFETY (caller): 4 readable bytes.
 #[inline]
@@ -41,7 +41,7 @@ pub(super) fn q8_group<const SMALL: bool, const T: usize>(
     stride: usize,
     out: &mut [[f32; GROUP_ROWS]],
 ) {
-    let nb = group_blocks(packed, GROUP_BLOCK_BYTES, xs, stride, T);
+    let nb = kernel_blocks("group", packed, GROUP_BLOCK_BYTES, 1, xs, stride, T);
     let ones = _mm256_set1_epi16(1);
     let mut acc = [_mm256_setzero_ps(); T];
     for b in 0..nb {
@@ -83,7 +83,7 @@ pub(super) fn k_group<const SUM4: bool, const MERGE: bool, const T: usize>(
     stride: usize,
     out: &mut [[f32; GROUP_ROWS]],
 ) {
-    let nb = group_blocks(packed, K_GROUP_BYTES, xs, stride, T);
+    let nb = kernel_blocks("group", packed, K_GROUP_BYTES, 1, xs, stride, T);
     // Each row's accumulator in f64 (`tile::k_fold`): rows 0..4, 4..8.
     let mut acc = [[_mm256_setzero_pd(); 2]; T];
     for b in 0..nb {

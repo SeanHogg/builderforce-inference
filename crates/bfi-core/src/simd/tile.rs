@@ -1,8 +1,11 @@
-//! The shared shape of every integer tile kernel ([`super::TileFn`]): the const-generic
-//! width dispatch ([`tile_dispatch!`]) and the bounds check ([`tile_blocks`]), written
-//! once for every architecture.
+//! The shared shape of every integer kernel, written once for every architecture:
+//! - the tile and group table ([`quant_table!`]), which owns the type mapping;
+//! - the const-generic width dispatch ([`width_dispatch!`]);
+//! - the bounds check ([`kernel_blocks`]);
+//! - the K-quant epilogue ([`k_fold`]);
+//! - the two tuning knobs (`BFI_TILE_TOKENS`, `BFI_GROUP_MIN_TOKENS`).
 
-/// Widest tile any kernel instantiates ([`tile_dispatch!`]).
+/// Widest tile any kernel instantiates ([`width_dispatch!`]).
 pub(crate) const MAX_TILE_TOKENS: usize = 8;
 
 /// The tile width a matmul uses for an entry whose kernel takes up to `max_tokens`:
@@ -24,70 +27,92 @@ fn parse_tile_cap(value: Option<&str>) -> usize {
         .unwrap_or(MAX_TILE_TOKENS)
 }
 
-/// `fn $name(row, xs, stride, out)`: a [`super::TileFn`] over the const-generic kernel
-/// `$kernel::<[$g,] T>` for `T = out.len()` (1..=[`MAX_TILE_TOKENS`]). The kernels are
-/// `#[target_feature]` / `unsafe`; the table holding the entry is only installed once
-/// its features were detected, which is the SAFETY of the call.
+/// Fewest tokens for which a matmul repacks into groups: the entry's measured
+/// `min_tokens`, unless `BFI_GROUP_MIN_TOKENS` (an integer ≥ 1, read once per process)
+/// overrides it for every type. This is an A/B and tuning knob: a huge value forces the
+/// 1-row tiles only, and 1 forces groups. Results do not depend on it (the group and
+/// the tile give the same bits).
+pub(crate) fn group_min_tokens(min_tokens: usize) -> usize {
+    use std::sync::OnceLock;
+    static FORCED: OnceLock<Option<usize>> = OnceLock::new();
+    FORCED
+        .get_or_init(|| parse_group_min(std::env::var("BFI_GROUP_MIN_TOKENS").ok().as_deref()))
+        .unwrap_or(min_tokens)
+}
+
+/// `BFI_GROUP_MIN_TOKENS` as an override: an integer ≥ 1, else none.
+fn parse_group_min(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+}
+
+/// `fn $name(…, out)` over the const-generic kernel `$kernel::<[$g,]* T>` for
+/// `T = out.len()` (1..=[`MAX_TILE_TOKENS`]):
+/// - `tile`: a [`super::TileFn`] `(row, xs, stride, out: &mut [f32])`;
+/// - `group`: a [`super::GroupFn`] `(packed, xs, stride, out: &mut [[f32; 8]])`.
+///
+/// The kernels are `#[target_feature]` / `unsafe`. The table holding the entry is only
+/// installed once its features were detected, which is the SAFETY of the call.
 #[allow(unused_macros)]
-macro_rules! tile_dispatch {
-    ($name:ident, $blk:ty, $kernel:ident $(, $g:ty)?) => {
-        fn $name(row: &[u8], xs: &[$blk], stride: usize, out: &mut [f32]) {
+macro_rules! width_dispatch {
+    (tile $name:ident, $blk:ty, $kernel:ident $(, $g:tt)*) => {
+        width_dispatch!(@fn $name, $kernel, [$($g),*], "tile", [u8], $blk, f32);
+    };
+    (group $name:ident, $blk:ty, $kernel:ident $(, $g:tt)*) => {
+        width_dispatch!(@fn $name, $kernel, [$($g),*], "group", [u8], $blk,
+            [f32; $crate::simd::repack::GROUP_ROWS]);
+    };
+    (@fn $name:ident, $kernel:ident, [$($g:tt),*], $what:literal, $w:ty, $blk:ty, $out:ty) => {
+        fn $name(w: &$w, xs: &[$blk], stride: usize, out: &mut [$out]) {
             // SAFETY: see the macro doc — this entry's table runs only where its target
             // features are present; the kernel checks every slice bound itself.
             unsafe {
                 match out.len() {
-                    1 => $kernel::<$($g,)? 1>(row, xs, stride, out),
-                    2 => $kernel::<$($g,)? 2>(row, xs, stride, out),
-                    3 => $kernel::<$($g,)? 3>(row, xs, stride, out),
-                    4 => $kernel::<$($g,)? 4>(row, xs, stride, out),
-                    5 => $kernel::<$($g,)? 5>(row, xs, stride, out),
-                    6 => $kernel::<$($g,)? 6>(row, xs, stride, out),
-                    7 => $kernel::<$($g,)? 7>(row, xs, stride, out),
-                    8 => $kernel::<$($g,)? 8>(row, xs, stride, out),
-                    n => panic!("tile of {n} tokens (1..={})", $crate::simd::tile::MAX_TILE_TOKENS),
+                    1 => $kernel::<$($g,)* 1>(w, xs, stride, out),
+                    2 => $kernel::<$($g,)* 2>(w, xs, stride, out),
+                    3 => $kernel::<$($g,)* 3>(w, xs, stride, out),
+                    4 => $kernel::<$($g,)* 4>(w, xs, stride, out),
+                    5 => $kernel::<$($g,)* 5>(w, xs, stride, out),
+                    6 => $kernel::<$($g,)* 6>(w, xs, stride, out),
+                    7 => $kernel::<$($g,)* 7>(w, xs, stride, out),
+                    8 => $kernel::<$($g,)* 8>(w, xs, stride, out),
+                    n => panic!(
+                        concat!($what, " of {} tokens (1..={})"),
+                        n,
+                        $crate::simd::tile::MAX_TILE_TOKENS
+                    ),
                 }
             }
         }
     };
 }
 
-/// `fn $name(packed, xs, stride, out)`: a [`super::GroupFn`] over the const-generic
-/// group kernel `$kernel::<[$g,]* T>` for `T = out.len()` (1..=[`MAX_TILE_TOKENS`]).
-/// SAFETY as [`tile_dispatch!`].
+/// The [`super::QuantDot`] table of the seven tiled types. Each architecture passes
+/// only its kernels, in the order `Q8_0, Q1_0, PQ2_0, PTQ1_0, Q4_K, Q5_K, Q6_K`:
+/// - `tiles`: the 1-row tiles;
+/// - `groups`: the group kernels;
+/// - `widths`: `(1-row tile width, K-quant tile width, group width)`.
+///
+/// This macro owns the rest of each type's mapping, written once: its activation format,
+/// repack, group block bytes and measured group threshold.
 #[allow(unused_macros)]
-macro_rules! group_dispatch {
-    ($name:ident, $blk:ty, $kernel:ident $(, $g:tt)*) => {
-        fn $name(
-            packed: &[u8],
-            xs: &[$blk],
-            stride: usize,
-            out: &mut [[f32; $crate::simd::repack::GROUP_ROWS]],
-        ) {
-            // SAFETY: see `tile_dispatch!` — the table runs only where its target
-            // features are present; the kernel checks every slice bound itself.
-            unsafe {
-                match out.len() {
-                    1 => $kernel::<$($g,)* 1>(packed, xs, stride, out),
-                    2 => $kernel::<$($g,)* 2>(packed, xs, stride, out),
-                    3 => $kernel::<$($g,)* 3>(packed, xs, stride, out),
-                    4 => $kernel::<$($g,)* 4>(packed, xs, stride, out),
-                    5 => $kernel::<$($g,)* 5>(packed, xs, stride, out),
-                    6 => $kernel::<$($g,)* 6>(packed, xs, stride, out),
-                    7 => $kernel::<$($g,)* 7>(packed, xs, stride, out),
-                    8 => $kernel::<$($g,)* 8>(packed, xs, stride, out),
-                    n => panic!("group of {n} tokens (1..={})", $crate::simd::tile::MAX_TILE_TOKENS),
-                }
-            }
-        }
-    };
-}
-
-/// One [`super::QuantDot`] table entry: the type, its activation format (`Q8K` /
-/// `Q8_0`), the tile and its widest width, then the group's repack, kernel, bytes per
-/// activation block, fewest prefill tokens and widest width.
-#[allow(unused_macros)]
-macro_rules! quant_entry {
-    ($id:expr, $fmt:ident, $tile:expr, $tile_max:expr, $repack:expr, $group:expr,
+macro_rules! quant_table {
+    (tiles: [$q8:expr, $q1:expr, $pq2:expr, $ptq1:expr, $q4k:expr, $q5k:expr, $q6k:expr $(,)?],
+     groups: [$gq8:expr, $gq1:expr, $gpq2:expr, $gptq1:expr, $gq4k:expr, $gq5k:expr, $gq6k:expr $(,)?],
+     widths: ($tile:expr, $k_tile:expr, $group:expr)) => {{
+        use $crate::simd::repack as r;
+        &[
+            quant_table!(@e bfi_gguf::TYPE_Q8_0, Q8_0, $q8, $tile, r::repack_q8_0, $gq8, r::GROUP_BLOCK_BYTES, r::Q8_0_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_Q1_0, Q8_0, $q1, $tile, r::repack_q1_0, $gq1, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_PQ2_0, Q8_0, $pq2, $tile, r::repack_pq2_0, $gpq2, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_PTQ1_0, Q8_0, $ptq1, $tile, r::repack_ptq1_0, $gptq1, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_Q4_K, Q8K, $q4k, $k_tile, r::repack_q4_k, $gq4k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_Q5_K, Q8K, $q5k, $k_tile, r::repack_q5_k, $gq5k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_Q6_K, Q8K, $q6k, $k_tile, r::repack_q6_k, $gq6k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
+        ]
+    }};
+    (@e $id:expr, $fmt:ident, $tile:expr, $tile_max:expr, $repack:expr, $group:expr,
      $group_bytes:expr, $min_tokens:expr, $group_max:expr) => {
         $crate::simd::QuantDot {
             type_id: $id,
@@ -106,58 +131,32 @@ macro_rules! quant_entry {
     };
 }
 
-/// Check a group call's shape and return its activation-block count: `packed` is whole
-/// `group_bytes` group blocks (one per activation block), token `t`'s blocks start at
-/// `xs[t·stride]`, and `tokens` results are wanted.
+/// Check a kernel call's shape and return its weight block count. `what` (`"tile"` /
+/// `"group"`) names the kernel in the panic. `w` is whole `block_bytes` blocks; token
+/// `t`'s `blocks · per_block` activation blocks start at `xs[t·stride]`; `tokens`
+/// results are wanted. A group block covers one activation block (`per_block = 1`).
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(dead_code)
 )]
 #[inline]
-pub(crate) fn group_blocks<B>(
-    packed: &[u8],
-    group_bytes: usize,
-    xs: &[B],
-    stride: usize,
-    tokens: usize,
-) -> usize {
-    let nb = packed.len() / group_bytes;
-    assert!(
-        packed.len() == nb * group_bytes
-            && stride >= nb
-            && (1..=MAX_TILE_TOKENS).contains(&tokens)
-            && xs.len() >= (tokens - 1) * stride + nb,
-        "group shape: {} B packed ({group_bytes} B blocks), {} act blocks, stride {stride}, {tokens} tokens",
-        packed.len(),
-        xs.len()
-    );
-    nb
-}
-
-/// Check a tile call's shape and return the weight row's block count: `row` is whole
-/// `block_bytes` blocks, token `t`'s `blocks · per_block` activation blocks start at
-/// `xs[t·stride]`, and `tokens` results are wanted.
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-#[inline]
-pub(crate) fn tile_blocks<B>(
-    row: &[u8],
+pub(crate) fn kernel_blocks<B>(
+    what: &str,
+    w: &[u8],
     block_bytes: usize,
     per_block: usize,
     xs: &[B],
     stride: usize,
     tokens: usize,
 ) -> usize {
-    let nb = row.len() / block_bytes;
+    let nb = w.len() / block_bytes;
     assert!(
-        row.len() == nb * block_bytes
+        w.len() == nb * block_bytes
             && stride >= nb * per_block
             && (1..=MAX_TILE_TOKENS).contains(&tokens)
             && xs.len() >= (tokens - 1) * stride + nb * per_block,
-        "tile shape: row {} B ({block_bytes} B blocks), {} act blocks, stride {stride}, {tokens} tokens",
-        row.len(),
+        "{what} shape: {} B of weights ({block_bytes} B blocks), {} act blocks, stride {stride}, {tokens} tokens",
+        w.len(),
         xs.len()
     );
     nb
@@ -214,5 +213,15 @@ mod tests {
         assert_eq!(parse_tile_cap(Some("9")), MAX_TILE_TOKENS);
         assert_eq!(parse_tile_cap(Some("wide")), MAX_TILE_TOKENS);
         assert!(tile_width(4) <= 4 && tile_width(4) >= 1);
+    }
+
+    #[test]
+    fn the_group_threshold_override_takes_only_a_positive_integer() {
+        assert_eq!(parse_group_min(None), None);
+        assert_eq!(parse_group_min(Some("1")), Some(1));
+        assert_eq!(parse_group_min(Some(" 9999 ")), Some(9999));
+        assert_eq!(parse_group_min(Some("0")), None);
+        assert_eq!(parse_group_min(Some("-3")), None);
+        assert_eq!(parse_group_min(Some("many")), None);
     }
 }

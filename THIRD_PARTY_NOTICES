@@ -9,10 +9,10 @@ MIT-licensed, and their notices are reproduced in full as that license requires.
 Files that port from them (crates/):
 - bfi-core/src/simd/act.rs            ggml block_q8_K / block_q8_0 layout and rounding (ggml)
 - bfi-core/src/simd/x86/q8.rs         Q8_0 / Q1_0 / PQ2_0 / PTQ1_0 integer dots (ggml)
-- bfi-core/src/simd/x86/kquant.rs     Q4_K / Q5_K / Q6_K integer dots (ggml)
+- bfi-core/src/simd/x86/kquant.rs     Q4_K / Q5_K / Q6_K integer dots (ggml), multi-token tiles (ik_llama.cpp)
 - bfi-core/src/simd/x86/group.rs      8-row interleaved GEMM tiles (ik_llama.cpp _r8 kernels)
 - bfi-core/src/simd/neon/q8.rs        as x86/q8.rs, NEON (ggml)
-- bfi-core/src/simd/neon/kquant.rs    as x86/kquant.rs, NEON (ggml)
+- bfi-core/src/simd/neon/kquant.rs    as x86/kquant.rs, NEON (ggml, ik_llama.cpp)
 - bfi-core/src/simd/neon/group.rs     as x86/group.rs, NEON (ik_llama.cpp)
 - bfi-core/src/simd/repack.rs         q8_0_r8 / q4_k_r8-style 8-row interleaved repacks (ik_llama.cpp)
 - bfi-gguf/src/types/codes.rs         per-block signed codes and K-quant unpacking (ggml)

@@ -11,10 +11,7 @@
 
 use core::arch::x86_64::*;
 
-use bfi_gguf::{TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
-
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::repack::*;
 use super::{Kernels, SimdLevel};
 
 mod float;
@@ -43,15 +40,11 @@ pub(super) static KERNELS: Kernels = Kernels {
     dot_f32,
     axpy,
     rows: &[],
-    tiles: &[
-        quant_entry!(TYPE_Q8_0, Q8_0, tile_q8_0, TILE_TOKENS, repack_q8_0, group_q8, GROUP_BLOCK_BYTES, Q8_0_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_Q1_0, Q8_0, tile_q1_0, TILE_TOKENS, repack_q1_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_PQ2_0, Q8_0, tile_pq2_0, TILE_TOKENS, repack_pq2_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_PTQ1_0, Q8_0, tile_ptq1_0, TILE_TOKENS, repack_ptq1_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_Q4_K, Q8K, tile_q4_k, TILE_TOKENS, repack_q4_k, group_k_sum4, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_Q5_K, Q8K, tile_q5_k, TILE_TOKENS, repack_q5_k, group_k_sum4, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
-        quant_entry!(TYPE_Q6_K, Q8K, tile_q6_k, TILE_TOKENS, repack_q6_k, group_k, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
-    ],
+    tiles: quant_table!(
+        tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
+        groups: [group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k],
+        widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS)
+    ),
 };
 
 // Safe entry points for the table. SAFETY (all): the table is only installed, and the
@@ -64,17 +57,17 @@ fn axpy(out: &mut [f32], w: f32, x: &[f32]) {
     // SAFETY: see above — AVX2 + FMA + F16C are present.
     unsafe { float::axpy_avx2(out, w, x) }
 }
-tile_dispatch!(tile_q8_0, BlockQ8_0, codes_tile, Q8_0);
-tile_dispatch!(tile_q1_0, BlockQ8_0, codes_tile, Q1_0);
-tile_dispatch!(tile_pq2_0, BlockQ8_0, codes_tile, Pq2_0);
-tile_dispatch!(tile_ptq1_0, BlockQ8_0, codes_tile, Ptq1_0);
-tile_dispatch!(tile_q4_k, BlockQ8K, q4_k_tile);
-tile_dispatch!(tile_q5_k, BlockQ8K, q5_k_tile);
-tile_dispatch!(tile_q6_k, BlockQ8K, q6_k_tile);
-group_dispatch!(group_q8, BlockQ8_0, q8_group, false);
-group_dispatch!(group_q8_small, BlockQ8_0, q8_group, true);
-group_dispatch!(group_k, BlockQ8K, k_group, false, true);
-group_dispatch!(group_k_sum4, BlockQ8K, k_group, true, false);
+width_dispatch!(tile tile_q8_0, BlockQ8_0, codes_tile, Q8_0);
+width_dispatch!(tile tile_q1_0, BlockQ8_0, codes_tile, Q1_0);
+width_dispatch!(tile tile_pq2_0, BlockQ8_0, codes_tile, Pq2_0);
+width_dispatch!(tile tile_ptq1_0, BlockQ8_0, codes_tile, Ptq1_0);
+width_dispatch!(tile tile_q4_k, BlockQ8K, q4_k_tile);
+width_dispatch!(tile tile_q5_k, BlockQ8K, q5_k_tile);
+width_dispatch!(tile tile_q6_k, BlockQ8K, q6_k_tile);
+width_dispatch!(group group_q8, BlockQ8_0, q8_group, false);
+width_dispatch!(group group_q8_small, BlockQ8_0, q8_group, true);
+width_dispatch!(group group_k, BlockQ8K, k_group, false, true);
+width_dispatch!(group group_k_sum4, BlockQ8K, k_group, true, false);
 
 /// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
 #[inline]
@@ -122,6 +115,15 @@ mod tests {
             return;
         }
         assert_tiles_match_reference(&KERNELS);
+    }
+
+    #[test]
+    fn avx2_kernels_are_exact_on_saturated_blocks() {
+        if !available() {
+            skip_note("AVX2+FMA+F16C not detected; x86 saturation tests skipped");
+            return;
+        }
+        super::super::saturation_tests::assert_saturated_blocks_are_exact(&KERNELS);
     }
 
     #[test]

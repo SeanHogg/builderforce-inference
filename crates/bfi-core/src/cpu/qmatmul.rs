@@ -23,7 +23,7 @@ use std::cell::Cell;
 
 use crate::simd::act::{quantize_rows_into, ActBlock};
 use crate::simd::repack::GROUP_ROWS;
-use crate::simd::tile::MAX_TILE_TOKENS;
+use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
 use crate::simd::{tile_width, GroupDot, QuantDot, QuantTile, TileFn};
 use crate::{par, scratch};
 
@@ -33,6 +33,8 @@ const MAX_TASK_ROWS: usize = 64;
 const TASKS_PER_THREAD: usize = 4;
 /// Activation bytes a task keeps hot per token block (fits L2 beside the repack).
 const TOKEN_BLOCK_BYTES: usize = 128 << 10;
+/// Most repacked bytes one task holds (its groups stay in L2 beside the token block).
+const MAX_PACK_BYTES: usize = 256 << 10;
 
 thread_local! {
     /// One task's repacked groups.
@@ -82,8 +84,12 @@ fn matmul_int<B: ActBlock>(
     scratch::with(B::scratch(), s.n_tokens * stride, B::ZERO, |xs| {
         quantize_rows_into(x, s.n_tokens, s.n_in, xs);
         let row = |o: usize| &bytes[o * s.row_bytes..(o + 1) * s.row_bytes];
-        let group = Some(group).filter(|g| s.n_tokens >= g.min_tokens);
+        let group = Some(group).filter(|g| s.n_tokens >= group_min_tokens(g.min_tokens));
         let rows = task_rows(s.n_out, par::current_threads());
+        let rows = match group {
+            Some(g) => pack_rows(rows, stride * g.group_bytes),
+            None => rows,
+        };
         let cols = Columns::new(out, s.n_out);
         let mut tasks = vec![(); s.n_out.div_ceil(rows)];
         par::for_each_indexed(&mut tasks, |c, _| {
@@ -106,6 +112,14 @@ fn matmul_int<B: ActBlock>(
 fn task_rows(n_out: usize, threads: usize) -> usize {
     let want = n_out.div_ceil(TASKS_PER_THREAD * threads.max(1));
     want.div_ceil(GROUP_ROWS).clamp(1, MAX_TASK_ROWS / GROUP_ROWS) * GROUP_ROWS
+}
+
+/// `rows` cut so a task's repack (`per_group` bytes per 8-row group) fits
+/// [`MAX_PACK_BYTES`]: a multiple of `GROUP_ROWS`, at least one group. Wide rows
+/// (n_in = 8192 `Q4_K`: 92 KB a group) would otherwise spill a 64-row task out of L2.
+fn pack_rows(rows: usize, per_group: usize) -> usize {
+    let groups = (MAX_PACK_BYTES / per_group.max(1)).max(1);
+    rows.min(groups * GROUP_ROWS)
 }
 
 /// Tokens per block whose activations (`row_bytes` each) stay hot while every group of
