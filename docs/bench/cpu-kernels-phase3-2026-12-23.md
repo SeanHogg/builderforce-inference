@@ -195,4 +195,3 @@ Repack cost was 0.9–1.1 ns/weight for K and 1.3 for Q8_0. `-C target-cpu=nativ
 - Q8_0 prefill: the group kernel was already in base, so Q8_0's kernel time did not change; ik is about 1.8× ahead e2e.
 - The NEON `vmull` table (no dotprod) is untested for speed; its widths and group thresholds follow the sdot data.
 - The repack is at most 17–27 % of a pp512 call (upper bound under 100 % load, above). Isolate it on a quiet machine, then decide on a load-time repack.
-- wasm32 `--all-targets` clippy fails in `crates/bfi-core/tests/threads.rs` (rayon is not a wasm dependency; the file predates this work). The wasm lib and lib tests are clean.
