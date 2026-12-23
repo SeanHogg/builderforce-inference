@@ -190,8 +190,36 @@ Repack cost was 0.9–1.1 ns/weight for K and 1.3 for Q8_0. `-C target-cpu=nativ
 - The remaining prefill gap is mostly outside the matmuls (attention, rope, norms, element-wise; see the profile).
 - Absolute numbers sit below the 2026-12-22 baseline (bfi 73 / llama.cpp 185 / ik 166 on Q4_K_M) because load was much higher this time. Only the interleaved ratios are comparable.
 
+## Spec-decode verify cost (Qwen3-4B Q4_K_M, `forward_each` at t tokens)
+
+The workload bench measured a 5-token verify at about 5.7 single-token decode steps. A scratch harness (a copy of `bfi-models/examples/decode_profile.rs` that times `forward_each` at t = 1/2/4/5/8 after a 64-token prompt, rewinding between calls, with the same per-op timer) splits that time. 8 threads, 5 reps per t, per-round medians, binaries interleaved: `head` = de43cce, `h3` = de43cce + 76c9c5e.
+
+| round (load %) | t=2 | t=4 | t=5 | t=8 (× t=1) |
+|---|---|---|---|---|
+| head (39) | 1.43 | 1.58 | **1.77** | 2.53 |
+| head (51) | 1.32 | 1.49 | **1.71** | 2.55 |
+| head (100) | 2.82 | 2.06 | 4.70 | 4.48 |
+| h3 (62) | 1.25 | 1.39 | **1.76** | 2.57 |
+| h3 (63) | 2.43 | 3.08 | 4.63 | 11.17 |
+| h3 (61) | 1.25 | 1.53 | **1.89** | 2.62 |
+
+- **At moderate load, a 5-token verify already costs 1.7–1.9× a 1-token forward on both binaries, inside the ≤ 2× target.** It goes to 4.6–4.7× only in rounds at or near 100 % load, where every op is time-sliced. The 5.7× from the workload bench is therefore not the forward pass at quiet load. It is either that bench's load, or cost outside `forward_each`: the verify loop, KV rewind and snapshot, and the per-row logits work over 5 × 151936 floats, all in `bfi-runtime` and not timed here.
+- Inside `forward_each` at t=5 (head, median ms per call, versus t=1), matmuls are about 90 % of the timed ops:
+  - gate+up `matmul_swiglu` Q4_K 9728×2560: 166 (93 at t=1, 1.8×);
+  - the other matmuls: 230 (140, 1.6×);
+  - `attention_cached`: 18 (4.5, **4.0×**);
+  - rms_norm + rope + outside the backend: 14 (3.9).
+- The matmuls already reach the T-wide tile: t ≤ threshold goes `matmul_tiled` → `run_tiles` with T = t (x86 width 8), activations quantized once per call. Each weight block is unpacked once for every token. Per token, a Q4_K block still costs 8 `maddubs`/`madd` plus two horizontal sums and the f64 fold, so the kernel is compute-bound and scales 2.5× from t=1 to t=5. In bench-kernel 9728×2560 at load 26–28 % (7 rounds, median µs): Q4_K 702 → 1790, Q6_K 1211 → 2197 (1.8×).
+- **Change (76c9c5e):** tile-only calls now run on the spinning decode team instead of rayon, as the 1-token GEMV already does. Each rayon region parks and wakes its workers, which is costly under contention. bench-kernel 4096×2560, t=5, 8 threads, 7 rounds, median µs:
+  - at 99–100 % load: Q4_K 8822 → 4478, Q6_K 16562 → 4318;
+  - at load 26–28 % (9728×2560): Q4_K 1868 → 1790, Q6_K 2348 → 2197 (≈ 4–6 %, within the spread).
+  - At model level the two binaries are indistinguishable at moderate load (table above). Same kernels, so the results are the same bits.
+- A cheaper per-token reduction was tried and dropped: four tokens' horizontal sums at once through `hadd`. It is exact (integer adds), but single-thread bench-kernel was not faster (Q4_K t=5 best-of-5: 5836 µs vs 4482 µs).
+- **Outside this workstream:** `attention_cached` scales 4× from t=1 to t=5 (DECODE agent, `cpu/kv.rs` / `cpu/attention.rs`). For t > 1, `matmul_swiglu` composes two matmuls plus a separate swiglu (`cpu.rs`, `compose`). At t=1 the GEMV fuses them into one region.
+
 ## Open
 
+- A verify batch's Q4_K tile is compute-bound per token (above). Going further needs the 8-row group kernel at small t without a per-call repack, which means a load-time interleaved layout (more weight memory), or AVX-VNNI on CPUs that have it.
 - Q8_0 prefill: the group kernel was already in base, so Q8_0's kernel time did not change; ik is about 1.8× ahead e2e.
 - The NEON `vmull` table (no dotprod) is untested for speed; its widths and group thresholds follow the sdot data.
 - The repack is at most 17–27 % of a pp512 call (upper bound under 100 % load, above). Isolate it on a quiet machine, then decide on a load-time repack.
