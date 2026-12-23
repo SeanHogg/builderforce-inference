@@ -20,6 +20,7 @@ use tower_http::cors::CorsLayer;
 
 mod discovery;
 mod handlers;
+mod streaming;
 
 pub use discovery::{
     discovery_path, publish_discovery, publish_discovery_to, read, withdraw_discovery, Discovery,
@@ -473,7 +474,7 @@ mod tests {
         let res = send(app, "GET", "/api/version", "", None).await;
         let (status, v) = body_json(res).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(v["version"].as_str().unwrap().len() > 0);
+        assert!(!v["version"].as_str().unwrap().is_empty());
     }
 
     #[tokio::test]

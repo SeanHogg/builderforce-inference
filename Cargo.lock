@@ -499,6 +499,7 @@ dependencies = [
  "bfi-gguf",
  "bfi-runtime",
  "dirs 5.0.1",
+ "futures-core",
  "http-body-util",
  "parking_lot",
  "rand 0.8.8",

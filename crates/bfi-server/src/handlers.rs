@@ -9,11 +9,12 @@ use axum::Json;
 use bfi_runtime::openai::{chunk_value, completion_value, tool_calls_value, usage_value};
 use bfi_runtime::{
     apply_tools, content_text, list_models, model_path, parse_tool_calls, prepend_tools_block,
-    render_prompt, to_chat_messages, ChatMessage, Engine, InstalledModel, SampleParams,
+    to_chat_messages, ChatMessage, Engine, InstalledModel, SampleParams,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::streaming::{self, Prompt, Wire};
 use crate::{AppState, Inner, Loaded};
 
 pub async fn health() -> Json<Value> {
@@ -309,7 +310,10 @@ pub async fn v1_chat_completions(
     };
     let mut messages = to_chat_messages(&req.messages);
     prepend_tools_block(&mut messages, &tools, &params.tool_choice);
-    match generate_chat(&state, &model, &messages, params).await {
+    if req.stream && !tools_on {
+        return streaming::respond(&state, &model, Prompt::Chat(messages), params, Wire::OpenAiChat).await;
+    }
+    match generate(&state, &model, Prompt::Chat(messages), params).await {
         Ok((name, text)) => {
             if req.stream {
                 sse_chat(&name, &text, tools_on)
@@ -328,22 +332,19 @@ pub async fn v1_completions(
     let model = req.model.clone();
     let prompt = content_text(&req.prompt);
     let params = sample_params(req.max_tokens, req.temperature);
-    match generate_raw(&state, &model, prompt, params).await {
-        Ok((name, text)) => {
-            if req.stream {
-                sse_completion(&name, &text)
-            } else {
-                Json(json!({
-                    "id": "cmpl-bfi",
-                    "object": "text_completion",
-                    "created": now_secs(),
-                    "model": name,
-                    "choices": [{ "text": text, "index": 0, "finish_reason": "stop" }],
-                    "usage": dummy_usage()
-                }))
-                .into_response()
-            }
-        }
+    if req.stream {
+        return streaming::respond(&state, &model, Prompt::Raw(prompt), params, Wire::OpenAiCompletion).await;
+    }
+    match generate(&state, &model, Prompt::Raw(prompt), params).await {
+        Ok((name, text)) => Json(json!({
+            "id": "cmpl-bfi",
+            "object": "text_completion",
+            "created": now_secs(),
+            "model": name,
+            "choices": [{ "text": text, "index": 0, "finish_reason": "stop" }],
+            "usage": dummy_usage()
+        }))
+        .into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -373,7 +374,10 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
         }
     };
     prepend_tools_block(&mut messages, &tools, &params.tool_choice);
-    match generate_chat(&state, &model, &messages, params).await {
+    if req.stream && !tools_on {
+        return streaming::respond(&state, &model, Prompt::Chat(messages), params, Wire::Anthropic).await;
+    }
+    match generate(&state, &model, Prompt::Chat(messages), params).await {
         Ok((name, text)) => {
             if req.stream {
                 sse_anthropic(&name, &text, tools_on)
@@ -389,31 +393,16 @@ pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatR
     let model = req.model.clone();
     let messages = to_chat_messages(&req.messages);
     let params = ollama_params(&req.options);
-    match generate_chat(&state, &model, &messages, params).await {
-        Ok((name, text)) => {
-            if req.stream {
-                let body = format!(
-                    "{}\n{}\n",
-                    json!({ "model": name, "message": { "role": "assistant", "content": text }, "done": false }),
-                    json!({ "model": name, "message": { "role": "assistant", "content": "" }, "done": true })
-                );
-                (
-                    [
-                        (header::CONTENT_TYPE, "application/x-ndjson"),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    body,
-                )
-                    .into_response()
-            } else {
-                Json(json!({
-                    "model": name,
-                    "message": { "role": "assistant", "content": text },
-                    "done": true
-                }))
-                .into_response()
-            }
-        }
+    if req.stream {
+        return streaming::respond(&state, &model, Prompt::Chat(messages), params, Wire::OllamaChat).await;
+    }
+    match generate(&state, &model, Prompt::Chat(messages), params).await {
+        Ok((name, text)) => Json(json!({
+            "model": name,
+            "message": { "role": "assistant", "content": text },
+            "done": true
+        }))
+        .into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -421,31 +410,16 @@ pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatR
 pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Response {
     let model = req.model.clone();
     let params = ollama_params(&req.options);
-    match generate_raw(&state, &model, req.prompt, params).await {
-        Ok((name, text)) => {
-            if req.stream {
-                let body = format!(
-                    "{}\n{}\n",
-                    json!({ "model": name, "response": text, "done": false }),
-                    json!({ "model": name, "response": "", "done": true })
-                );
-                (
-                    [
-                        (header::CONTENT_TYPE, "application/x-ndjson"),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    body,
-                )
-                    .into_response()
-            } else {
-                Json(json!({
-                    "model": name,
-                    "response": text,
-                    "done": true
-                }))
-                .into_response()
-            }
-        }
+    if req.stream {
+        return streaming::respond(&state, &model, Prompt::Raw(req.prompt), params, Wire::OllamaGenerate).await;
+    }
+    match generate(&state, &model, Prompt::Raw(req.prompt), params).await {
+        Ok((name, text)) => Json(json!({
+            "model": name,
+            "response": text,
+            "done": true
+        }))
+        .into_response(),
         Err(err) => err.into_response(),
     }
 }
@@ -533,7 +507,7 @@ pub async fn api_delete(Json(req): Json<ModelNameRequest>) -> Response {
     StatusCode::OK.into_response()
 }
 
-enum ApiError {
+pub(crate) enum ApiError {
     NoModel,
     Generate(String),
 }
@@ -555,34 +529,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn generate_chat(
+/// The whole completion of `prompt` on the loaded engine (non-streamed requests, and
+/// streamed ones with tools enabled).
+async fn generate(
     state: &AppState,
     model: &str,
-    messages: &[ChatMessage],
-    params: SampleParams,
-) -> Result<(String, String), ApiError> {
-    let state = state.clone();
-    let model = model.to_string();
-    let messages = messages.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let mut slot = state.inner.engine.lock();
-        ensure_loaded(&mut slot, &state.inner, &model)?;
-        let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
-        let prompt = render_prompt(loaded.engine.chat_template(), &messages);
-        let text = loaded
-            .engine
-            .generate(&prompt, params)
-            .map_err(|e| ApiError::Generate(e.to_string()))?;
-        Ok((loaded.name.clone(), text))
-    })
-    .await
-    .map_err(|e| ApiError::Generate(e.to_string()))?
-}
-
-async fn generate_raw(
-    state: &AppState,
-    model: &str,
-    prompt: String,
+    prompt: Prompt,
     params: SampleParams,
 ) -> Result<(String, String), ApiError> {
     let state = state.clone();
@@ -591,6 +543,7 @@ async fn generate_raw(
         let mut slot = state.inner.engine.lock();
         ensure_loaded(&mut slot, &state.inner, &model)?;
         let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
+        let prompt = prompt.render(loaded.engine.chat_template());
         let text = loaded
             .engine
             .generate(&prompt, params)
@@ -625,7 +578,7 @@ async fn embed_texts(
     .map_err(|e| ApiError::Generate(e.to_string()))?
 }
 
-fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
+pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
     let configured = inner.model_path.as_deref();
     if let Some(loaded) = slot.as_ref() {
         if configured.is_some() {
@@ -719,7 +672,7 @@ fn dummy_usage() -> Value {
     usage_value(0, 0)
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -799,24 +752,6 @@ fn sse_chat(model: &str, text: &str, tools_on: bool) -> Response {
         ),
         None => chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "content": text }), None),
     };
-    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-    (
-        [
-            (header::CONTENT_TYPE, "text/event-stream"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-fn sse_completion(model: &str, text: &str) -> Response {
-    let chunk = json!({
-        "id": "cmpl-bfi",
-        "object": "text_completion",
-        "model": model,
-        "choices": [{ "index": 0, "text": text, "finish_reason": null }]
-    });
     let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
     (
         [
