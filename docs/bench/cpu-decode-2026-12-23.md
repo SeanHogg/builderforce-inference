@@ -428,7 +428,7 @@ Checks at the fourth re-review fixes:
   - At ctx 70 and 512 the rows stay cached and the hint gained nothing, hence the floor.
   - The `PREFETCH_MIN_KEYS` threshold is evaluated once per unit; evaluating it per key cost 2–5 % on short F32 verify steps. The `if prefetch` branch and the `s + PREFETCH_KEYS >= end` check still run on every key.
   - The hint has an effect only on x86_64 (`_mm_prefetch`); on aarch64 and wasm `prefetch_ahead` is a no-op.
-  - Quantized keys (for example Q8_0, the `(_, None)` arm) prefetch V but not K: that path was never timed with the hint, so it was left out rather than added unmeasured.
+  - Keys read through `keys.dot` (not whole-row dequantized; the `(_, None)` arm) prefetch V but not K. That path was never timed with the hint, so it was left out rather than added unmeasured. Whole-row dequantized keys, F16 included, do prefetch K.
 - **A decode's pieces are already in unit order, and each is its own unit.** They run as the tasks' units without the sort and group pass.
 - **A one-piece unit (every unit of a decode) accumulates V into its own slice.** It no longer builds a `flat_map` over pieces for every key. Gathering the rows into a `Vec` per unit instead was tried and measured 1.04× at ctx 70 and 1.10× on short verify steps, so multi-piece units keep the per-key walk.
 - **Tried and dropped: more units per thread at t=1** (splitting each group's query heads). 2 or 4 units a thread measured 1.1–1.9× slower at every context, because the K/V re-reads cost more than the balance gains.
@@ -463,23 +463,22 @@ Each build is a `git archive` export with its own target dir. All runs are `veri
   - **BAL** and **CAL**: B and C built with `-C llvm-args=-align-loops=64`.
 - Run 4 also timed **E**: B with each key loop written twice, so a unit that does not prefetch has no per-key branch.
 
-| run | rounds | load % | forward A (ms) | B/A | C/A | `attention_cached` B/A | `attention_cached` C/A | others |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 9 | 7.9–13.0 | 181.89 | 1.024, 4/9 | 0.994, 5/9 | 1.019, 3/9 | 1.026, 4/9 | |
-| 2 | 12 | 8.1–12.1 | 180.13 | 1.001, 6/12 | 1.009, 4/12 | 1.034, 3/12 | 1.028, 4/12 | forward D/A 1.010, 3/12. BAL/CAL 1.012, 4/12 |
-| 3 | 12 | 9.0–21.6 | 185.47 | 1.000, 6/12 | 1.001, 6/12 | 1.020, 4/12 | 0.993, 7/12 | |
-| 4 | 12 | 8.0–17.3 | 182.84 | 0.985, 8/12 | 0.992, 7/12 | 0.987, 8/12 | 0.975, 9/12 | forward E/A 0.984, 7/12. Attention E/A 0.999, 6/12 |
-| pooled | 45 | | | **0.996, 24/45** | **1.002, 22/45** | **1.017, 18/45** | **0.992, 24/45** | |
+| run | rounds | load % | forward A (ms) | B/A | C/A | B/C | `attention_cached` B/A | `attention_cached` C/A | `attention_cached` B/C | others |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 9 | 7.9–13.0 | 181.89 | 1.024, 4/9 | 0.994, 5/9 | 1.026, 2/9 | 1.019, 3/9 | 1.026, 4/9 | 1.032, 2/9 | |
+| 2 | 12 | 8.1–12.1 | 180.13 | 1.001, 6/12 | 1.009, 4/12 | 1.003, 5/12 | 1.034, 3/12 | 1.028, 4/12 | 1.005, 5/12 | D/A: forward 1.010, 3/12; attention 0.990, 7/12. BAL/CAL forward 1.012, 4/12 |
+| 3 | 12 | 9.0–21.6 | 185.47 | 1.000, 6/12 | 1.001, 6/12 | 1.019, 3/12 | 1.020, 4/12 | 0.993, 7/12 | 1.041, 3/12 | |
+| 4 | 12 | 8.0–17.3 | 182.84 | 0.985, 8/12 | 0.992, 7/12 | 0.996, 7/12 | 0.987, 8/12 | 0.975, 9/12 | 1.001, 6/12 | E/A: forward 0.984, 7/12; attention 0.999, 6/12 |
+| pooled | 45 | | | **0.996, 24/45** | **1.002, 22/45** | **1.009, 17/45** | **1.017, 18/45** | **0.992, 24/45** | **1.017, 16/45** | |
 
 **What the runs show:**
-- **The forward gap is gone and is not attention.** Over the 45 rounds, e785847's forward is at or below 25dfd57's in 24 of 45 rounds (median ratio 0.996). C, with the old attention code, sits at 22/45 (1.002).
-  - The single runs swing from 1.024 to 0.985 for B, and from 0.992 to 1.009 for C. Either sign shows up in either build.
-  - All of this is inside the ±6.5 % spread that two builds of identical bfi-core code showed on in-model attention (third re-review). The forward spread between near-identical builds there was 179.0–183.4 ms, about ±1.2 %.
-  - The earlier 3 % (2/8) result did not reproduce.
-- **The `attention_cached` op leans slower in B.** The medians are 1.017 against A (18/45, one-sided sign-test p ≈ 0.12) and 1.017 against C (16/45, p ≈ 0.04). That is about 0.05 ms of a 182 ms token, and it also sits inside the identical-code spread.
+- **No forward gap is resolvable over 45 rounds** (B/A 0.996, 24/45). The earlier 3 % sits within build/layout spread: per-run forward B/A ranged 0.985–1.024, and C/A ranged 0.992–1.009. C has 25dfd57's attention code and pools at 1.002, 22/45. The earlier 3 % (2/8) result did not reproduce.
+- **The `attention_cached` op leans slower in B.** The per-round medians are 1.017 against A (18/45, one-sided sign-test p ≈ 0.12) and 1.017 against C (16/45, p ≈ 0.04). That is about 0.05 ms of a 182 ms token.
+  - This is one of several comparisons made (C, D, E, BAL/CAL), so p ≈ 0.04 is not significant once multiple comparisons are accounted for.
+  - It sits inside the ±6.5 % spread that two builds of identical bfi-core code showed on this op (third re-review).
   - C, whose attention code equals A's, ranged from 0.975 to 1.028 against A across the runs.
   - The microbench, which times the kernel alone with warm caches, has e785847 at 0.93× at ctx 70 F32.
-- **Removing the per-key `prefetch` branch (E) did not help:** attention 0.999 against A, where B was at 0.987 in the same run. The change was not kept. D's 0.990 attention in run 2 did not carry over.
+- **Removing the per-key `prefetch` branch (E) did not help:** attention 0.999 against A, where B was at 0.987 in the same run. The change was not kept. D (the hint compiled out) had attention 0.990 against A in run 2. E removes the same per-key branch, and that 0.990 did not carry over to E in run 4.
 - **Loop alignment (BAL/CAL) did not separate B from C either:** forward 1.012, 4/12.
 
 **bf-teach.** `engine.rs` was 486 lines. Moving code only, replay went to `engine/replay.rs` (199 lines), and `locate` / `window_for` / `Located` to `engine/replay/locate.rs` (42). `engine.rs` is now 265. The bf-teach tests are unchanged and pass: 23 + 2.
@@ -495,7 +494,7 @@ Checks at e785847:
 
 ## Open
 
-- **The `attention_cached` op at t=1 in the model** leans about 1.7 % slower in e785847 than in 25dfd57 or C (16–18 of 45 rounds, inside the identical-code spread). The forward pass is not slower: 24/45 rounds, median 0.996. No cause was found. Removing the per-key prefetch branch did not change it.
+- **The `attention_cached` op at t=1 in the model** leans about 1.7 % slower in e785847 than in 25dfd57 (18/45 rounds, p ≈ 0.12) or C (16/45, p ≈ 0.04). That is one of several comparisons (C, D, E, BAL/CAL), so it is not significant once multiple comparisons are accounted for, and it sits inside the op's identical-code spread. The forward pass is not slower: 24/45 rounds, median 0.996. No cause was found. Removing the per-key prefetch branch did not change it.
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
 - q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.

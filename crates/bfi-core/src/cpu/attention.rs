@@ -251,8 +251,9 @@ fn attend_unit(
                         }
                     }),
                     (_, None) => {
-                        // No K prefetch here (quantized keys, e.g. Q8_0): this path was never
-                        // timed with the hint, so it is left out rather than added unmeasured.
+                        // No K prefetch here (keys read through `keys.dot`, not whole-row dequantized):
+                        // this path was never timed with the hint, so it is left out rather than added
+                        // unmeasured.
                         for (keys_seen, r0) in key_runs(rows) {
                             for s in keys_seen {
                                 for r in r0..n_rows {
