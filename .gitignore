@@ -7,3 +7,6 @@ node_modules/
 
 # Synapse build workspace (upstream checkout + outputs)
 app/.build/
+
+# Runtime log written by local llama runs
+llama.log

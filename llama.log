@@ -1,2 +1,0 @@
-[1798000428] llama_init_from_gpt_params: setting dry_penalty_last_n to ctx_size = 4096
-[1798000428] warming up the model with an empty run
