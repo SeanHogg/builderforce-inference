@@ -5,13 +5,16 @@
 
 use std::collections::HashMap;
 
-use bfi_core::{Storage, Tensor};
+use bfi_core::{DType, Storage, Tensor};
 
 use crate::{common_prefix, mix, Hit, BLOCK, HASH_SEED};
 
 /// One K or V layer, kept as its used rows when the storage allows it.
 pub(crate) enum Kept {
     Rows { shape: Vec<usize>, used: Vec<f32> },
+    /// The used rows of a packed KV cache (f16, q8_0: `BFI_KV_TYPE`). Each (position,
+    /// head) row is packed on its own, so the first `n` positions are a prefix of bytes.
+    Packed { shape: [usize; 3], dtype: DType, used: Vec<u8> },
     Whole(Tensor),
 }
 
@@ -19,6 +22,7 @@ impl Kept {
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Kept::Rows { used, .. } => used.len() * 4,
+            Kept::Packed { used, .. } => used.len(),
             Kept::Whole(t) => tensor_bytes(t),
         }
     }
@@ -29,34 +33,53 @@ impl Kept {
     }
 
     pub(crate) fn from_owned(t: Tensor, n: usize) -> Self {
-        match t.storage {
-            Storage::F32(mut data) if !t.shape.is_empty() => {
+        let packed = Self::packed_shape(&t);
+        match (t.storage, packed) {
+            (Storage::F32(mut data), _) if !t.shape.is_empty() => {
                 data.truncate(n * Self::row_len(&t.shape));
                 data.shrink_to_fit();
                 Kept::Rows { shape: t.shape, used: data }
             }
-            storage => Kept::Whole(Tensor { shape: t.shape, dtype: t.dtype, storage }),
+            (Storage::Quant { mut bytes, .. }, Some(shape)) => {
+                bytes.truncate(n * (bytes.len() / shape[0]));
+                bytes.shrink_to_fit();
+                Kept::Packed { shape, dtype: t.dtype, used: bytes }
+            }
+            (storage, _) => Kept::Whole(Tensor { shape: t.shape, dtype: t.dtype, storage }),
         }
     }
 
     pub(crate) fn from_borrowed(t: &Tensor, n: usize) -> Self {
-        match (&t.storage, Self::used_rows(t, n)) {
-            (Storage::F32(data), Some(used)) => Kept::Rows { shape: t.shape.clone(), used: data[..used].to_vec() },
+        match (&t.storage, Self::packed_shape(t), Self::kept_bytes(t, n)) {
+            (Storage::F32(data), _, Some(b)) => Kept::Rows { shape: t.shape.clone(), used: data[..b / 4].to_vec() },
+            (Storage::Quant { bytes, .. }, Some(shape), Some(b)) => {
+                Kept::Packed { shape, dtype: t.dtype, used: bytes[..b].to_vec() }
+            }
             _ => Kept::Whole(t.clone()),
         }
     }
 
-    /// The f32 elements `from_borrowed(t, n)` keeps as rows, or `None` when it keeps `t` whole.
-    fn used_rows(t: &Tensor, n: usize) -> Option<usize> {
+    /// `[n_ctx, n_head_kv, head_dim]` of a packed KV cache whose rows can be sliced: a
+    /// format `bfi_models::kv_cache::zeroed` allocates, a whole number of bytes per position.
+    fn packed_shape(t: &Tensor) -> Option<[usize; 3]> {
+        let Storage::Quant { bytes, .. } = &t.storage else { return None };
+        let shape: [usize; 3] = t.shape.as_slice().try_into().ok()?;
+        let packs = matches!(t.dtype, DType::F16 | DType::Q8_0) && shape[0] > 0 && bytes.len() % shape[0] == 0;
+        packs.then_some(shape)
+    }
+
+    /// Bytes `from_borrowed(t, n)` keeps as rows, or `None` when it keeps `t` whole.
+    fn kept_bytes(t: &Tensor, n: usize) -> Option<usize> {
         match &t.storage {
-            Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len())),
-            _ => None,
+            Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len()) * 4),
+            Storage::Quant { bytes, .. } => Self::packed_shape(t).map(|s| (n * (bytes.len() / s[0])).min(bytes.len())),
+            Storage::F32(_) => None,
         }
     }
 
     /// [`Self::bytes`] of `Self::from_borrowed(t, n)`, without the copy.
     pub(crate) fn borrowed_bytes(t: &Tensor, n: usize) -> usize {
-        Self::used_rows(t, n).map_or_else(|| tensor_bytes(t), |used| used * 4)
+        Self::kept_bytes(t, n).unwrap_or_else(|| tensor_bytes(t))
     }
 
     /// Whether `t` holds `n` plain f32 rows that [`Self::rows_of`] can slice.
@@ -76,18 +99,25 @@ impl Kept {
         }
     }
 
-    fn restore(&self) -> Tensor {
+    pub(crate) fn restore(&self) -> Tensor {
         match self {
             Kept::Rows { shape, used } => {
                 let mut data = vec![0.0f32; shape.iter().product()];
                 data[..used.len()].copy_from_slice(used);
                 Tensor::f32(shape.clone(), data)
             }
+            Kept::Packed { shape, dtype, used } => {
+                // The same allocation a fresh sequence gets, with the kept rows laid back.
+                let mut t = bfi_models::kv_cache::zeroed(*shape, *dtype);
+                if let Storage::Quant { bytes, .. } = &mut t.storage {
+                    bytes[..used.len()].copy_from_slice(used);
+                }
+                t
+            }
             Kept::Whole(t) => t.clone(),
         }
     }
 }
-
 /// What [`Entry::new`] would count for an entry copied from `state`'s first `n` rows,
 /// computed without copying (so an entry that cannot fit costs nothing).
 pub(crate) fn borrowed_entry_bytes(tokens: usize, state: &bfi_models::SeqState, n: usize, logits: usize) -> usize {
@@ -274,3 +304,6 @@ impl SnapshotStore {
         }
     }
 }
+
+#[cfg(test)]
+mod packed_tests;
