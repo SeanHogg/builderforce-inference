@@ -38,10 +38,10 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: win32-x64
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             platform: darwin-arm64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             platform: darwin-x64
           - os: ubuntu-22.04
