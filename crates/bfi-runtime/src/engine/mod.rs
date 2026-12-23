@@ -21,6 +21,7 @@ use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 use self::draft::{DraftModel, DraftTarget};
+pub use self::generate::TextEvent;
 pub use self::options::{EngineOptions, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
 use self::spec::Proposer;
 pub use self::spec::{SpecStats, Verdict};

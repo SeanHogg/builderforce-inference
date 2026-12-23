@@ -10,9 +10,24 @@ use crate::openai::stream_text::StreamText;
 use crate::sample::SampleParams;
 use crate::tokenize::Tokenizer;
 
-/// Called with each token appended to the output (and the tokenizer that decodes it).
-/// `Break` ends the generation there (a client that hung up).
-type Report<'a> = dyn FnMut(&Tokenizer, u32) -> ControlFlow<()> + 'a;
+/// What a generation reports as it goes, to [`Engine::generate_text_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEvent<'a> {
+    /// The prompt is processed: its length in tokens. Sent once, before any text.
+    Prompt(usize),
+    /// A piece of the completion no later token can change.
+    Text(&'a str),
+}
+
+/// What the decode loop reports internally: the processed prompt, then each token
+/// appended to the output (with the tokenizer that decodes it). `Break` ends the
+/// generation there (a client that hung up).
+enum Progress<'t> {
+    Prompt(usize),
+    Token(&'t Tokenizer, u32),
+}
+
+type Report<'a> = dyn FnMut(Progress<'_>) -> ControlFlow<()> + 'a;
 
 impl Engine {
     /// Run generation: encode, decode loop with sampling.
@@ -50,7 +65,10 @@ impl Engine {
         params: SampleParams,
         mut on_token: impl FnMut(u32) -> ControlFlow<()>,
     ) -> Result<String> {
-        self.generate_reporting(prompt, &params, &mut |_, t| on_token(t))
+        self.generate_reporting(prompt, &params, &mut |p| match p {
+            Progress::Prompt(_) => ControlFlow::Continue(()),
+            Progress::Token(_, t) => on_token(t),
+        })
     }
 
     /// [`Self::generate_stream`] as text: `on_text` receives each piece of the completion
@@ -62,13 +80,35 @@ impl Engine {
         params: SampleParams,
         mut on_text: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String> {
+        self.generate_text_events(prompt, params, |e| match e {
+            TextEvent::Prompt(_) => ControlFlow::Continue(()),
+            TextEvent::Text(s) => on_text(s),
+        })
+    }
+
+    /// [`Self::generate_text_stream`], also told the prompt's token count once it is
+    /// processed ([`TextEvent::Prompt`], before any text). `Break` there stops the
+    /// generation before its first decode step.
+    pub fn generate_text_events(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        mut on: impl FnMut(TextEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<String> {
         let mut text = StreamText::default();
         let (mut sent, mut stopped) = (0, false);
-        let out = self.generate_reporting(prompt, &params, &mut |tokenizer, t| {
+        let out = self.generate_reporting(prompt, &params, &mut |p| {
+            let (tokenizer, t) = match p {
+                Progress::Prompt(n) => {
+                    stopped = on(TextEvent::Prompt(n)).is_break();
+                    return if stopped { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
+                }
+                Progress::Token(tokenizer, t) => (tokenizer, t),
+            };
             text.push(tokenizer, t);
             let stable = text.stable_len();
             if stable > sent {
-                let flow = on_text(&text.as_str()[sent..stable]);
+                let flow = on(TextEvent::Text(&text.as_str()[sent..stable]));
                 sent = stable;
                 stopped = flow.is_break();
                 return flow;
@@ -76,7 +116,7 @@ impl Engine {
             ControlFlow::Continue(())
         })?;
         if !stopped && text.as_str().len() > sent {
-            let _ = on_text(&text.as_str()[sent..]);
+            let _ = on(TextEvent::Text(&text.as_str()[sent..]));
         }
         Ok(out)
     }
@@ -91,7 +131,7 @@ impl Engine {
             ..SampleParams::default()
         };
         let mut slot = self.prefill(prompt, &params, false)?;
-        let decoded = self.decode_reporting(&mut slot, &params, &mut |_, _| ControlFlow::Continue(()));
+        let decoded = self.decode_reporting(&mut slot, &params, &mut |_| ControlFlow::Continue(()));
         let last_logits = slot.logits.values.clone();
         let token_ids = self.finish_after(slot, decoded)?;
         self.last_generated = token_ids.len();
@@ -102,6 +142,9 @@ impl Engine {
     fn generate_reporting(&mut self, prompt: &str, params: &SampleParams, on_token: &mut Report<'_>) -> Result<String> {
         let mut slot = self.prefill(prompt, params, false)?;
         self.last_prompt = slot.prompt_len;
+        if on_token(Progress::Prompt(slot.prompt_len)).is_break() {
+            slot.done = true;
+        }
         let decoded = self.decode_reporting(&mut slot, params, on_token);
         let generated = self.finish_after(slot, decoded)?;
         self.last_generated = generated.len();
@@ -117,7 +160,7 @@ impl Engine {
             slot.pending = Some(first);
             if self.tokenizer.eos() != Some(first) {
                 reported = 1;
-                if on_token(&self.tokenizer, first).is_break() {
+                if on_token(Progress::Token(&self.tokenizer, first)).is_break() {
                     slot.done = true;
                 }
             }
@@ -126,7 +169,7 @@ impl Engine {
             self.step(slot, params)?;
             let generated = &slot.all_ids[slot.prompt_len..];
             for &t in &generated[reported.min(generated.len())..] {
-                if on_token(&self.tokenizer, t).is_break() {
+                if on_token(Progress::Token(&self.tokenizer, t)).is_break() {
                     slot.done = true;
                     break;
                 }

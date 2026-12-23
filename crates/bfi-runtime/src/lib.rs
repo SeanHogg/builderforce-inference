@@ -20,8 +20,8 @@ mod tools;
 pub use chat::{apply_chat_template, chatml_prompt, render_prompt, render_template, ChatMessage};
 pub use draft_sync::{check_draft_vocab, resync_keep};
 pub use engine::{
-    mix_decode, run_queued, Engine, EngineOptions, GreedyTrace, SpecDraft, SpecLookup, SpecStats, Verdict,
-    DEFAULT_PREFIX_CACHE_BYTES,
+    mix_decode, run_queued, Engine, EngineOptions, GreedyTrace, SpecDraft, SpecLookup, SpecStats, TextEvent,
+    Verdict, DEFAULT_PREFIX_CACHE_BYTES,
 };
 pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
