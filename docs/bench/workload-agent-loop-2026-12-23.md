@@ -119,36 +119,44 @@ Both SHA-256s equal the files' Hugging Face LFS ids.
 - judging the drafted rows (masking, argmax / acceptance, the accept loop);
 - the rollback.
 
-`bfi bench` prints the per-pass split. Same command, 3 rounds, run by `scripts/spec-phases.ps1`. Plain and speculative decode are interleaved per prompt in one process.
+`bfi bench` prints the split. Same command, 3 rounds, run by `scripts/spec-phases.ps1`. Each round is the bench's own A/B: plain and speculative decode are interleaved per prompt in one process. Since 15b000a the phase line separates the two units:
+- per **verify pass**: forward_each + judge + rollback;
+- per **proposal**: the draft's steps.
 
-Provenance (`results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M-980f289/provenance.txt`):
-- the script builds `bfi` itself from `git archive` of HEAD, so uncommitted work in the checkout cannot reach the binary;
-- HEAD was 980f289, and the bfi.exe SHA-256 was `93ce15eb…a1d9104a`;
-- the checkout's `git status --porcelain` and a `git diff HEAD` hash are recorded too: that is what the build left out (a peer's uncommitted `matmul.rs`, docs).
+The counts are printed side by side. A proposal that drafts nothing (the draft runs out of budget) is still a proposal, so there is one more proposal than verify passes (120 against 119).
+
+Provenance (`results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M-15b000a/provenance.txt`, written by the script itself):
+- the script builds `bfi` from `git archive` of HEAD, so uncommitted work in the checkout cannot reach the binary;
+- HEAD was 15b000a (the script's own commit), and the bfi.exe SHA-256 was `bd1602b4…c988d0088`;
+- the checkout's `git status --porcelain`, and the SHA-256 of the raw `git diff HEAD` bytes (`0bcbd3cf…fb378f29b`), are recorded too. That is what the build left out: peers' uncommitted bfi-core / bfi-models / `fit` work.
 
 The figures:
 - "Load" is the median whole-machine CPU over the round, sampled every 5 s, and it includes the benchmark itself.
-- With the benchmark stopped (60 s before and 60 s after the rounds, in `load.txt`), the machine read 93.7–95.7 % (median 94.6) before the rounds and 9.9–60.3 % (median 37.2) after them. That load is other work on the machine, and it varied.
+- With the benchmark stopped (60 s before and 60 s after the rounds, in `load.txt`), the machine read 21.2–28.7 % (median 25.2) before the rounds and 8.5–28.0 % (median 11.3) after them.
 - The ratio column is each round's own ratio. Its median row is **the median of those per-round ratios**, not the ratio of the median tok/s columns.
-- The per-pass phase figures **include the priming passes**, as the acceptance counts do: each prompt is primed once before it is timed.
+- The phase figures **include the priming passes**, as the acceptance counts do: each prompt is primed once before it is timed.
 
-| round | load % (median) | plain tok/s | with draft tok/s | ratio | per pass: propose | forward_each (plain steps) | judge | rollback |
+| round | load % (median) | plain tok/s | with draft tok/s | ratio | per verify pass: forward_each (plain steps) | judge | rollback | per proposal: propose |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 99.6 | 2.78 | 3.92 | 1.41× | 237.5 ms | 612.0 ms (1.70) | 0.56 ms | 0.00 ms |
-| 2 | 73.6 | 5.11 | 6.95 | 1.36× | 150.0 ms | 314.8 ms (1.61) | 0.58 ms | 0.00 ms |
-| 3 | 75.0 | 4.74 | 6.79 | 1.43× | 151.1 ms | 325.1 ms (1.54) | 0.61 ms | 0.00 ms |
-| median | | 4.74 | 6.79 | **1.41×** (of per-round ratios) | | **1.61** | | |
+| 1 | 90.4 | 4.15 | 5.84 | 1.41× | 377.1 ms (1.56) | 0.62 ms | 0.00 ms | 174.2 ms |
+| 2 | 91.0 | 4.49 | 5.98 | 1.33× | 369.3 ms (1.66) | 0.67 ms | 0.00 ms | 168.9 ms |
+| 3 | 88.7 | 4.17 | 6.34 | 1.52× | 350.7 ms (1.46) | 0.69 ms | 0.00 ms | 159.1 ms |
+| median | | 4.17 | 5.98 | **1.41×** (of per-round ratios) | **1.56** | | | |
 
-Acceptance was 58.6 % (270/461 over 119 passes) and the greedy output was identical in every round.
+Acceptance was 58.6 % (270/461 over 119 verify passes and 120 proposals), and the greedy output was identical in every round.
 
-An earlier run of these 3 rounds was built at c2c91f8 from the shared checkout, not from a clean export. It gave 1.21× / 1.31× / 1.32× (median of per-round ratios 1.31×), forward_each 1.68–1.86 plain steps, and judge plus rollback ≤ 0.85 ms. Its evidence is in `results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M/`, without provenance. The reading below holds for both runs.
+Earlier runs of these 3 rounds:
+- at 980f289, clean export, 74–100 % load: 1.41× / 1.36× / 1.43× (median 1.41×), with the propose time divided by verify passes rather than by proposals. Evidence is in `results/…-980f289/`, copied there from that script's output folder.
+- at c2c91f8, built from the shared checkout: 1.21× / 1.31× / 1.32× (median 1.31×). Evidence is in `results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M/`, without provenance.
+
+The reading below holds for all three runs.
 
 Reading:
-- **Outside `forward_each`, nothing is worth fixing.** Judging and rollback together take at most 0.61 ms of a 465–850 ms pass, under 0.15 %. The rest of each pass is model forwards.
-- **The draft's four steps are measured.** They cost 0.66, 0.77 and 0.72 of a plain 4B step (propose ÷ (1/plain tok/s)). That backs the earlier unmeasured estimate of 0.8.
+- **Outside `forward_each`, nothing is worth fixing.** Judging and rollback together take at most 0.69 ms of a 351–378 ms verify pass, under 0.2 %. The rest is model forwards.
+- **The draft's four steps are measured.** Per proposal, they cost 0.72, 0.76 and 0.66 of a plain 4B step (propose ÷ (1/plain tok/s)). That backs the earlier unmeasured estimate of 0.8.
 - **The 5-token `forward_each` costs 1.5–1.7 plain steps**, not the ~5.7 inferred above.
-- With the verify-batching kernels, **a 0.6B draft speeds up the 4B target 1.41× (median of 3 per-round ratios, 1.36–1.43×)**. The earlier 0.50× came from an un-batched verify pass, at c20f4e2.
-- The remaining lever is the propose share, about 30 % of a pass. It is the draft model's own decode speed. A smaller k when acceptance is low, or a faster draft forward, would cut it.
+- With the verify-batching kernels, **a 0.6B draft speeds up the 4B target 1.41× (median of 3 per-round ratios, 1.33–1.52×)**. The earlier 0.50× came from an un-batched verify pass, at c20f4e2.
+- The remaining lever is the propose share, about 30 % of a verify cycle (propose + verify pass). It is the draft model's own decode speed. A smaller k when acceptance is low, or a faster draft forward, would cut it.
 
 ### (b2) Same-size pair (mechanics check)
 What was measured: Qwen3-0.6B Q8_0 as the target and Qwen3-0.6B Q4_K_M as the draft, both on disk. That is a **same-size pair**: the draft costs about as much as the target, so no engine is expected to gain. This run checks the mechanics (acceptance, overhead, exactness) across engines, not the speed-up.
@@ -191,11 +199,11 @@ Supported by this data:
 
 Not supported (the data contradicts them):
 - "bfi has lower agent-loop TTFT than llama.cpp / ik". With their prompt caches on, llama.cpp is 2.4× and ik 5.2× faster in steady state; cold, both are about 3.9× faster. **llama.cpp's prompt cache gives the same TTFT benefit.**
-- Any speculative-decoding speed-up claim against other engines: they could not be measured on the 4B pair under the load at the time. At c20f4e2, bfi's draft decoding ran at 0.50× plain decode. After the verify-batching kernels (31ab4bf), it runs at **1.41×** plain decode on the same pair (median of 3 per-round ratios, (b1, rerun), built at 980f289 from a clean export). That claim is about bfi against itself, at 74–100 % machine load.
+- Any speculative-decoding speed-up claim against other engines: they could not be measured on the 4B pair under the load at the time. At c20f4e2, bfi's draft decoding ran at 0.50× plain decode. After the verify-batching kernels (31ab4bf), it runs at **1.41×** plain decode on the same pair (median of 3 per-round ratios, (b1, rerun), built at 15b000a from a clean export; also 1.41× at 980f289). That claim is about bfi against itself, at 89–91 % median machine load during the rounds (25 % idle before, 11 % after).
 
 ## Follow-ups
 
-- ~~Make a small-batch forward cheaper per token than decode.~~ Done by the kernels workstream (31ab4bf): a 5-token verify is now 1.5–1.7 plain steps, and the draft pays 1.41× ((b1, rerun)). Still to do: run the llama.cpp/ik rows on an idle machine: `scripts/spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `scripts/stats-spec.mjs`. `llama-spec.mjs` uses non-streamed requests, so a request over 300 s hits Node's fetch timeout; under heavy load, lower `-N` or stream.
+- ~~Make a small-batch forward cheaper per token than decode.~~ Done by the kernels workstream (31ab4bf): a 5-token verify is now 1.5–1.7 plain steps, and the draft pays 1.41× ((b1, rerun), at 15b000a). Still to do: run the llama.cpp/ik rows on an idle machine: `scripts/spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `scripts/stats-spec.mjs`. `llama-spec.mjs` uses non-streamed requests, so a request over 300 s hits Node's fetch timeout; under heavy load, lower `-N` or stream.
 - bfi's TTFT and decode at 2k+ context are dominated by the forward pass (attention over the cached keys), which is decode-workstream scope.
 - `bfi-prefix` restore copies the used rows into a fresh full-capacity buffer on every hit (about 0.1 ms per token for 0.6B).
 - ~~`bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns.~~ Fixed (INF-G021, c20f4e2): every dialect now streams text as it is generated (`Engine::generate_text_stream`). Measured with `scripts/stream-ttft.mjs` against `bfi serve` on Qwen3-0.6B Q4_K_M, 48 tokens, warm: first text after 54–204 ms, against 1.4–2.8 s for the whole response (OpenAI chat 204 / 1504 ms, completions 66 / 2789, Anthropic messages 76 / 1502, Ollama chat 62 / 1420, Ollama generate 54 / 2565). Requests with tools enabled are still answered whole, because a tool call is only known once it has been parsed.
@@ -206,4 +214,4 @@ Everything needed to rerun or re-read the numbers is in [`workload-2026-12-23/`]
 
 - `scripts/`: `agent-round.ps1` and `spec-round.ps1` (one round of each benchmark; set `BFI_BENCH_DIR` to a folder with `models\`, `llamacpp\` and `ik\`), `llama-agent.mjs` and `llama-spec.mjs` (the llama-server clients), `stats-agent.mjs` and `stats-spec.mjs` (the medians in the tables), `dl-ranges.sh` (the resumable ranged downloader), and `stream-ttft.mjs` (the streaming check).
 - `results/agent-Qwen3-0.6B-Q4_K_M/` and `results/spec-Qwen3-0.6B-Q8_0-Qwen3-0.6B-Q4_K_M/`: the per-round bfi tables (`bfi-r*.md`), the llama-server request results (`*.jsonl`), the round loads (`load.txt`), and the exact agent prompts (`prompts.json`). Server logs and model files are not included.
-- `results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M/`: the three `bfi bench` outputs of (b1, rerun), with the per-pass phase lines (`bfi-r*.txt`), and the load samples with the round boundaries (`load.txt`). Produced by `scripts/spec-phases.ps1`.
+- `results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M-<sha>/`: the three `bfi bench` outputs of (b1, rerun) per build (15b000a is current; 980f289 and the sha-less c2c91f8 run are earlier), with `provenance.txt`, with the per-pass phase lines (`bfi-r*.txt`), and the load samples with the round boundaries (`load.txt`). Produced by `scripts/spec-phases.ps1`.

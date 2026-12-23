@@ -1,0 +1,26 @@
+built from: git archive 15b000a907cb923cbb436e1654743c9bf5f8ff04 (clean tree, cargo build --release -p bfi)
+bfi.exe sha256: bd1602b4560df2f95d64a77754d290036ac22c62fa73bced8dc2220c988d0088
+git rev-parse HEAD: 15b000a907cb923cbb436e1654743c9bf5f8ff04
+checkout git diff HEAD sha256 (raw bytes, not in the build): 0bcbd3cf2619d46f099907f227e72d088ed026dd879dc87e9691673fb378f29b
+checkout git status --porcelain (not in the build):
+ M crates/bfi-core/src/cpu/attention.rs
+ M crates/bfi-core/src/cpu/attention_tests.rs
+ M crates/bfi-core/src/cpu/kv.rs
+ M crates/bfi-core/src/cpu/matmul.rs
+ M crates/bfi-core/src/gpu.rs
+ M crates/bfi-models/src/lib.rs
+ M crates/bfi-models/src/lib_tests.rs
+ M crates/bfi-models/src/qwen3.rs
+ M crates/bfi-models/src/qwen35/load.rs
+ M crates/bfi-models/src/qwen35/mod.rs
+ M crates/bfi-models/src/qwen3_stream.rs
+ M crates/bfi-models/src/tutil.rs
+ M crates/bfi-runtime/src/fit.rs
+ M llama.log
+?? crates/bfi-core/src/cpu/matmul_tests.rs
+?? crates/bfi-core/src/gpu_probe.rs
+?? crates/bfi-models/src/layer_kinds.rs
+?? crates/bfi-models/src/lib_qwen35_tests.rs
+?? crates/bfi-models/src/qwen3/
+?? crates/bfi-models/src/weights.rs
+?? crates/bfi-runtime/src/fit/
