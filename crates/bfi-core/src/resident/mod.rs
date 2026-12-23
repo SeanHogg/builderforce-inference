@@ -184,7 +184,7 @@ impl Gpu {
             });
         }
         let words = bytes.len().div_ceil(4);
-        let handle = if bytes.len() % 4 == 0 {
+        let handle = if bytes.len().is_multiple_of(4) {
             self.client.create_from_slice(bytes)
         } else {
             let mut padded = Vec::with_capacity(words * 4);

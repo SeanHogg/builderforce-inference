@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// What `locate` found: the target's window and element, each when found.
+type Located = (Option<Box<dyn crate::platform::Window>>, Option<Box<dyn crate::platform::Element>>);
+
 const WINDOW_WAIT: Duration = Duration::from_secs(20);
 const ELEMENT_WAIT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(400);
@@ -386,7 +389,7 @@ impl Runner<'_> {
     fn locate(
         &mut self,
         target: &ElementRef,
-    ) -> std::result::Result<(Option<Box<dyn crate::platform::Window>>, Option<Box<dyn crate::platform::Element>>), Stop> {
+    ) -> std::result::Result<Located, Stop> {
         let mut found = (None, None);
         self.wait_for(ELEMENT_WAIT, |r| {
             let win = r.window_for(target);

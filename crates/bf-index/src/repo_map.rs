@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 /// Rough chars-per-token for code; the map is trimmed to `max_tokens * CHARS_PER_TOKEN`.
 const CHARS_PER_TOKEN: usize = 4;
+
+/// One file in the map: path, focused?, rank, and its symbols with their in-degree.
+type FileEntry<'a> = (&'a str, bool, f64, Vec<(&'a SymbolRow, f64)>);
 const MAX_SYMBOLS_PER_FILE: usize = 8;
 /// Query words shorter than this never name a file (`a`, `fix`, `the`).
 const MIN_QUERY_STEM: usize = 4;
@@ -39,7 +42,7 @@ pub fn render(rows: &GraphRows, opts: &RepoMapOptions) -> String {
         let degree = graph.index_of(&s.path).map(|i| graph.symbol_in_degree(i, &s.name)).unwrap_or(0.0);
         by_file.entry(s.path.as_str()).or_default().push((s, degree));
     }
-    let mut files: Vec<(&str, bool, f64, Vec<(&SymbolRow, f64)>)> = by_file
+    let mut files: Vec<FileEntry> = by_file
         .into_iter()
         .map(|(path, mut syms)| {
             syms.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.line.cmp(&b.0.line)));
@@ -252,8 +255,10 @@ mod tests {
 
     #[test]
     fn budget_respected() {
-        let mut rows = GraphRows::default();
-        rows.symbols = (0..50).map(|i| sym(&format!("f{i}"), &format!("dir/file{i}.ts"))).collect();
+        let rows = GraphRows {
+            symbols: (0..50).map(|i| sym(&format!("f{i}"), &format!("dir/file{i}.ts"))).collect(),
+            ..Default::default()
+        };
         let tiny = render(&rows, &RepoMapOptions { max_tokens: 64, ..Default::default() });
         assert!(tiny.len() <= 64 * CHARS_PER_TOKEN + 80);
         assert!(tiny.contains("more files"));
@@ -261,8 +266,10 @@ mod tests {
 
     #[test]
     fn focus_ranks_first() {
-        let mut rows = GraphRows::default();
-        rows.symbols = vec![sym("core", "a/core.ts"), sym("leaf", "b/leaf.ts")];
+        let mut rows = GraphRows {
+            symbols: vec![sym("core", "a/core.ts"), sym("leaf", "b/leaf.ts")],
+            ..Default::default()
+        };
         let users: Vec<String> = (0..20).map(|i| format!("a/u{i}.ts")).collect();
         uses(&mut rows, &users, "core", "a/core.ts");
         let focus = vec!["b/".to_string()];
@@ -272,15 +279,17 @@ mod tests {
 
     #[test]
     fn query_names_lift_files() {
-        let mut rows = GraphRows::default();
-        rows.symbols = vec![
-            sym("alpha", "src/alpha.ts"),
-            sym("billingTotals", "src/money.ts"),
-            sym("zeta", "src/store.ts"),
-            sym("omega", "src/omega.ts"),
-        ];
-        // alpha and omega are both referenced once; money/store not at all.
-        rows.refs = vec![rf("x.ts", "alpha", "src/alpha.ts"), rf("y.ts", "omega", "src/omega.ts")];
+        let rows = GraphRows {
+            symbols: vec![
+                sym("alpha", "src/alpha.ts"),
+                sym("billingTotals", "src/money.ts"),
+                sym("zeta", "src/store.ts"),
+                sym("omega", "src/omega.ts"),
+            ],
+            // alpha and omega are both referenced once; money/store not at all.
+            refs: vec![rf("x.ts", "alpha", "src/alpha.ts"), rf("y.ts", "omega", "src/omega.ts")],
+            ..Default::default()
+        };
         let plain = render(&rows, &RepoMapOptions { max_tokens: 1000, ..Default::default() });
         assert!(pos(&plain, "src/alpha.ts") < pos(&plain, "src/store.ts"));
 

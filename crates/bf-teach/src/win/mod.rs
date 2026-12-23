@@ -63,7 +63,7 @@ impl Platform for WinPlatform {
             Err(_) => return crate::model::ElementRef::default(),
         };
         let win = uia.window_of(&el.0);
-        let win_pid = uia::pid(&el.0).and_then(|p| procs::name_of(p));
+        let win_pid = uia::pid(&el.0).and_then(procs::name_of);
         let (px, py) = click.unwrap_or_else(|| uia::centre(&el.0));
         let (wx, wy) = win.as_ref().map(|w| (w.rect.get_left(), w.rect.get_top())).unwrap_or((0, 0));
         crate::model::ElementRef {

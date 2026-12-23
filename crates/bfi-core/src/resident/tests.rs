@@ -256,7 +256,7 @@ fn swiglu_add_copy_match_cpu() {
         assert!((sum[i] - (a[i] + b[i])).abs() < 1e-6);
     }
 
-    let dst = g.upload_f32(&vec![0.0; 10]);
+    let dst = g.upload_f32(&[0.0; 10]);
     g.copy(&gb, 290, &dst, 2, 5);
     let c = read(&g, &dst);
     assert_eq!(&c[2..7], &b[290..295]);
@@ -278,7 +278,7 @@ fn checked_runs_work_and_a_lost_device_refuses() {
     g.health.mark_lost("Unknown: test".into());
     let clone = g.clone();
     assert_eq!(clone.lost().as_deref(), Some("Unknown: test"), "clones share the flag");
-    let err = block_on(clone.checked("upload", || ())).err().expect("lost");
+    let err = block_on(clone.checked("upload", || ())).expect_err("lost");
     assert!(matches!(err, ResidentError::DeviceLost(_)), "{err}");
     assert!(matches!(block_on(clone.drain()), Err(ResidentError::DeviceLost(_))));
     assert!(shared.lost().is_none(), "the shared device is untouched");

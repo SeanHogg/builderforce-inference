@@ -83,7 +83,7 @@ pub fn error(kind: Kind, msg: impl Display) -> EngineError {
 
 /// Inner messages already carrying the prefix (e.g. `context_exceeded: …` from
 /// bfi-models / bfi-runtime) are not doubled.
-fn strip_prefix<'a>(kind: Kind, msg: &'a str) -> &'a str {
+fn strip_prefix(kind: Kind, msg: &str) -> &str {
     msg.strip_prefix(kind.prefix())
         .and_then(|r| r.strip_prefix(':'))
         .map(str::trim_start)

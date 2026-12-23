@@ -112,5 +112,5 @@ pub async fn load(
             ),
         ));
     }
-    Ok(Loaded::new(Runner::Gpu(model), tokenizer, opts.prefix_cache()))
+    Ok(Loaded::new(Runner::Gpu(Box::new(model)), tokenizer, opts.prefix_cache()))
 }

@@ -139,6 +139,6 @@ fn resident_vs_cpu(kv_f16: bool, tol: f32, max_binding: u64) {
     let err = max_rel_err(&got, want_step.as_slice());
     assert!(err <= tol, "decode logits rel err {err}");
 
-    let over = model.forward(&vec![1u32; 32]).err().unwrap().to_string();
+    let over = model.forward(&[1u32; 32]).err().unwrap().to_string();
     assert!(over.starts_with(CONTEXT_EXCEEDED), "{over}");
 }

@@ -139,7 +139,7 @@ impl Qwen3Resident {
     fn kv_words(&self, n: usize) -> Result<usize> {
         let row = self.cfg.n_head_kv * self.cfg.head_dim;
         if self.kv_f16 {
-            ensure!(row % 2 == 0, "f16 KV rows must be even ({row} elements)");
+            ensure!(row.is_multiple_of(2), "f16 KV rows must be even ({row} elements)");
             Ok(n * row / 2)
         } else {
             Ok(n * row)

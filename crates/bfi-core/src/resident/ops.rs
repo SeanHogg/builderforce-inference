@@ -146,7 +146,7 @@ impl Gpu {
             self.copy(src, 0, &kv.words, dst_off, n);
             return;
         }
-        debug_assert!(dst_off % 2 == 0 && n % 2 == 0, "f16 KV rows must be even");
+        debug_assert!(dst_off.is_multiple_of(2) && n.is_multiple_of(2), "f16 KV rows must be even");
         let n_words = (n / 2) as u32;
         unsafe {
             ops::pack_f16::launch_unchecked::<R>(

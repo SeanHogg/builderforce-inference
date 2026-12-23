@@ -24,7 +24,7 @@ pub const CPU_PREFILL_YIELD_TOKENS: usize = 4;
 
 pub enum Runner {
     #[cfg(feature = "webgpu")]
-    Gpu(Qwen3Resident),
+    Gpu(Box<Qwen3Resident>),
     Cpu(Session),
 }
 
