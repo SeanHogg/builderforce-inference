@@ -27,6 +27,10 @@ const SPIN: Duration = Duration::from_millis(2);
 
 type Job = dyn Fn(usize) + Sync;
 
+/// Task-index bits of a closed region: above every region's `n_tasks`, so nothing in
+/// it can be claimed.
+const CLOSED: u64 = 0xffff_ffff;
+
 struct Shared {
     /// `epoch << 32 | next task index` of the current region.
     word: AtomicU64,
@@ -116,10 +120,10 @@ fn worker(s: &Shared, w: usize) {
 fn claim_and_run(s: &Shared, epoch: u64) {
     let n = s.n_tasks.load(Acquire) as u64;
     let mut cur = s.word.load(Acquire);
-    while cur >> 32 == epoch && (cur & 0xffff_ffff) < n {
+    while cur >> 32 == epoch && (cur & CLOSED) < n {
         match s.word.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
             Ok(_) => {
-                let i = (cur & 0xffff_ffff) as usize;
+                let i = (cur & CLOSED) as usize;
                 // SAFETY: the claim succeeded, so region `epoch` is live: its owner wrote
                 // `job` before publishing it (Release / Acquire on `word`) and does not
                 // write it again before this task is counted done (see `Shared`).
@@ -149,6 +153,11 @@ pub(crate) fn run(n_tasks: usize, job: &(dyn Fn(usize) + Sync)) -> bool {
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
     let s = &*team.shared;
+    assert!(n_tasks < CLOSED as usize, "a region holds fewer than 2^32 - 1 tasks");
+    // Close the previous region before `n_tasks` changes: a worker late from it still
+    // holds its epoch, and with the new (larger) `n_tasks` it could otherwise claim an
+    // index past the old region's end, running a task of this region twice.
+    s.word.fetch_or(CLOSED, SeqCst);
     *epoch = epoch.wrapping_add(1).max(1);
     let e = u64::from(*epoch);
     // SAFETY: the lifetime is erased for the workers; this function does not return
@@ -207,6 +216,27 @@ mod tests {
                 }
             }
             assert!(hits.iter().all(|h| h.load(Relaxed) == 50), "n={n}");
+        }
+    }
+
+    /// Regression: a worker late from a small region read the next (larger) region's
+    /// `n_tasks` while the word still held the small region's epoch, claimed an index
+    /// past the small region's end and ran a task of the large region twice (the
+    /// golden greedy test panicked with "each task runs once").
+    #[test]
+    fn regression_a_small_region_followed_by_a_large_one_runs_each_task_once() {
+        let hits: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
+        for round in 0..4000 {
+            let n = if round % 2 == 0 { 1 } else { 64 };
+            hits.iter().for_each(|h| h.store(0, Relaxed));
+            let job = |i: usize| {
+                hits[i].fetch_add(1, Relaxed);
+            };
+            if !run_on_team(n, &job) {
+                return;
+            }
+            assert!(hits[..n].iter().all(|h| h.load(Relaxed) == 1), "round {round}: a task ran twice or not at all");
+            assert!(hits[n..].iter().all(|h| h.load(Relaxed) == 0), "round {round}: an index past n ran");
         }
     }
 
