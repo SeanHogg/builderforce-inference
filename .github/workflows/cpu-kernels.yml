@@ -34,7 +34,7 @@ jobs:
         run: grep -m1 -i '^features' /proc/cpuinfo
       - run: cargo test -p bfi-core -p bfi-gguf
       # Group-threshold data for the NEON tables (AI-15): tile-only (BFI_GROUP_MIN_TOKENS huge)
-      # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4/8/16/32 tokens, synthetic 3072x1024
+      # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4 to 64 tokens, synthetic 3072x1024
       # weights (no model download). Five interleaved rounds; the median of each is printed
       # with group/tile (< 1 means the group path wins at that batch).
       - name: Group-threshold bench (median of 5 interleaved rounds)
@@ -44,7 +44,7 @@ jobs:
           rm -f group-bench.txt
           for r in 1 2 3 4 5; do
             for d in q8_0 q1_0 pq2 ptq1 q4_k q5_k q6_k; do
-              for t in 4 8 16 32; do
+              for t in 4 8 12 16 24 32 48 64; do
                 for g in 1000000 1; do
                   BFI_GROUP_MIN_TOKENS=$g ./target/release/bfi bench-kernel --dtype $d --n-out 3072 --n-in 1024 \
                     --tokens $t --iters 20 \
