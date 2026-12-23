@@ -20,6 +20,8 @@
 //! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
 //! The draft model rolls itself back on its next proposal.
 
+use std::time::Instant;
+
 use anyhow::Result;
 
 use super::options::SpecLookup;
@@ -52,6 +54,13 @@ pub struct SpecStats {
     pub drafted: u64,
     /// Drafted tokens the target accepted.
     pub accepted: u64,
+    /// Where a verify pass spends its time, in nanoseconds summed over the passes: the
+    /// proposal (draft model steps or n-gram lookup), the target's `forward_each`, judging
+    /// the drafted tokens against its rows, and rolling back the rejected suffix.
+    pub propose_ns: u64,
+    pub verify_ns: u64,
+    pub judge_ns: u64,
+    pub rollback_ns: u64,
 }
 
 impl SpecStats {
@@ -137,7 +146,9 @@ impl Engine {
         let remaining = slot.max_tokens.saturating_sub(slot.all_ids.len() - slot.prompt_len);
         let room = self.model.n_ctx().saturating_sub(n0 + 1);
         let k = how.draft_len().min(remaining).min(room);
+        let clock = Instant::now();
         let drafted = self.propose(&slot.all_ids, k, how)?;
+        let proposed = clock.elapsed();
         if drafted.is_empty() {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);
@@ -154,9 +165,12 @@ impl Engine {
             .iter()
             .any(Option::is_some)
             .then(|| slot.state.recurrent.clone());
+        let clock = Instant::now();
         let mut rows = self.model.forward_each(&tokens, &pos, &mut slot.state)?;
+        let verified = clock.elapsed();
         self.spec_stats.verify_passes += 1;
         self.spec_stats.drafted += drafted.len() as u64;
+        let clock = Instant::now();
 
         // rows[i] = logits after tokens[..=i], i.e. the target for drafted[i].
         let mut accepted = 0usize;
@@ -185,7 +199,9 @@ impl Engine {
             }
         }
         self.spec_stats.accepted += accepted as u64;
+        let judged = clock.elapsed();
 
+        let clock = Instant::now();
         let keep = n0 + 1 + accepted;
         if keep < slot.state.n {
             match recurrent_snapshot {
@@ -198,6 +214,11 @@ impl Engine {
             }
         }
         slot.logits = rows.swap_remove(accepted);
+        let st = &mut self.spec_stats;
+        st.propose_ns += proposed.as_nanos() as u64;
+        st.verify_ns += verified.as_nanos() as u64;
+        st.judge_ns += judged.as_nanos() as u64;
+        st.rollback_ns += clock.elapsed().as_nanos() as u64;
         if !slot.done {
             slot.pending = correction;
         }
@@ -286,7 +307,7 @@ mod tests {
 
     #[test]
     fn acceptance_rate() {
-        let s = SpecStats { verify_passes: 2, drafted: 8, accepted: 6 };
+        let s = SpecStats { verify_passes: 2, drafted: 8, accepted: 6, ..SpecStats::default() };
         assert!((s.acceptance() - 0.75).abs() < 1e-12);
         assert_eq!(SpecStats::default().acceptance(), 0.0);
     }

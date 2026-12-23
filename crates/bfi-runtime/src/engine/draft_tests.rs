@@ -56,6 +56,17 @@ fn draft_rejections_roll_back_a_recurrent_target() {
 }
 
 #[test]
+fn verify_passes_record_where_their_time_goes() {
+    let mut e = with_draft(true, 3, 4);
+    let _ = run(&mut e, &PROMPT, &greedy(40));
+    let st = e.spec_stats();
+    assert!(st.verify_passes > 0);
+    assert!(st.propose_ns > 0 && st.verify_ns > 0, "the draft steps and the target pass are timed: {st:?}");
+    e.reset_spec_stats();
+    assert_eq!(e.spec_stats(), SpecStats::default());
+}
+
+#[test]
 fn draft_respects_max_tokens_and_context() {
     for max in [1u32, 2, 3, 5, 9] {
         let mut e = with_draft(false, 3, 8);

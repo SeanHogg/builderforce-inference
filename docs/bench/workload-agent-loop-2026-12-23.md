@@ -107,9 +107,35 @@ Both SHA-256s equal the files' Hugging Face LFS ids.
 | 3 | 99.6 | 3.57 | 1.78 | 0.50× | 58.6 % | identical |
 | median | | 3.27 | 1.70 | **0.50×** | | |
 
-**On bfi, a 0.6B draft makes a 4B target about 2× slower.** Exactness holds: the output is identical in every round, and acceptance is the same in every round because greedy decoding is deterministic. Each verify pass keeps 270 / 119 = 2.3 drafted tokens plus the target's own token, so 3.3 tokens per pass. Four 0.6B draft steps cost roughly 0.8 of a 4B step (an unmeasured estimate, scaled from the two models' parameter counts; the draft's own step time was not timed in these rounds). On that estimate, to come out at 0.5×, one 5-token `forward_each` of the 4B target must cost about 5.7 single-token steps. So **bfi's small-batch forward is no cheaper per token than decode**: it does not amortise the weight reads over the 5 rows. Until it does, speculative decoding cannot pay off in bfi at any acceptance rate. This is kernel / forward-pass scope (qmatmul at t = 2–8), not speculation scope.
+**At c20f4e2, a 0.6B draft made a 4B target about 2× slower on bfi.** The rerun below, with the phases timed, supersedes this paragraph's inference. Exactness holds: the output is identical in every round, and acceptance is the same in every round because greedy decoding is deterministic. Each verify pass keeps 270 / 119 = 2.3 drafted tokens plus the target's own token, so 3.3 tokens per pass. Four 0.6B draft steps cost roughly 0.8 of a 4B step (an unmeasured estimate, scaled from the two models' parameter counts; the draft's own step time was not timed in these rounds). On that estimate, to come out at 0.5×, one 5-token `forward_each` of the 4B target must cost about 5.7 single-token steps. So **bfi's small-batch forward is no cheaper per token than decode**: it does not amortise the weight reads over the 5 rows. Until it does, speculative decoding cannot pay off in bfi at any acceptance rate. This is kernel / forward-pass scope (qmatmul at t = 2–8), not speculation scope.
 
 **llama.cpp and ik were not measured on this pair.** The machine was saturated (99–100 % CPU) by work outside this benchmark: a long-running GLM-4.7-Flash llama-server and another agent's benchmark server. llama.cpp's plain decode slowed sharply on the second prompt (about 0.35 tok/s, read off the server log during the run; that log was not kept, so the figure is not backed by committed evidence), and the client's 300 s request timeout cut the round short. Only one prompt's result survives (`llamacpp-plain-partial.jsonl`: 2.52 tok/s). No cross-engine claim is made for the 4B pair.
+
+### (b1, rerun) Where a verify pass spends its time
+
+`SpecStats` now times each verify pass in four parts:
+- the proposal (the draft model's steps);
+- the target's `forward_each`;
+- judging the drafted rows (masking, argmax / acceptance, the accept loop);
+- the rollback.
+
+`bfi bench` prints the per-pass split. This was the same command, 3 rounds, run by `scripts/spec-phases.ps1`. It was built at bfi c2c91f8 from the shared checkout, which held the kernels agent's then-uncommitted verify-batching work, committed afterwards as 31ab4bf. Plain and speculative decode are interleaved per prompt in one process. "Load" is the median whole-machine CPU over the round, sampled every 5 s, and includes the benchmark itself. With the benchmark stopped, the machine still read 93–99 %.
+
+| round | load % (median) | plain tok/s | with draft tok/s | ratio | per pass: propose | forward_each (plain steps) | judge | rollback |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 99.2 | 3.84 | 4.66 | 1.21× | 205.6 ms | 484.4 ms (1.86) | 0.80 ms | 0.01 ms |
+| 2 | 99.8 | 3.47 | 4.55 | 1.31× | 211.9 ms | 493.7 ms (1.71) | 0.84 ms | 0.01 ms |
+| 3 | 74.6 | 5.12 | 6.75 | 1.32× | 151.4 ms | 327.5 ms (1.68) | 0.64 ms | 0.00 ms |
+| median | | 3.84 | 4.66 | **1.31×** | | **1.71** | | |
+
+Acceptance was 58.6 % (270/461 over 119 passes) and the greedy output was identical in every round.
+
+Reading:
+- **Outside `forward_each`, nothing is worth fixing.** Judging and rollback together are under 0.2 % of a pass: at most 0.84 + 0.01 ms out of 480–706 ms. The rest of each pass is model forwards.
+- **The draft's four steps are now measured.** They cost 0.79, 0.74 and 0.78 of a plain 4B step (propose ÷ (1/plain tok/s)). That backs the earlier unmeasured 0.8 estimate.
+- **The 5-token `forward_each` costs 1.7–1.9 plain steps**, not the ~5.7 inferred above. This matches the kernels agent's direct measurement at moderate load.
+- With the verify-batching kernels, **a 0.6B draft speeds up the 4B target 1.31× (median of 3)**. The earlier 0.50× came from an un-batched verify pass, at c20f4e2.
+- The remaining lever is the propose share, about 30 % of a pass. It is the draft model's own decode speed. A smaller k when acceptance is low, or a faster draft forward, would cut it.
 
 ### (b2) Same-size pair (mechanics check)
 What was measured: Qwen3-0.6B Q8_0 as the target and Qwen3-0.6B Q4_K_M as the draft, both on disk. That is a **same-size pair**: the draft costs about as much as the target, so no engine is expected to gain. This run checks the mechanics (acceptance, overhead, exactness) across engines, not the speed-up.
@@ -152,11 +178,11 @@ Supported by this data:
 
 Not supported (the data contradicts them):
 - "bfi has lower agent-loop TTFT than llama.cpp / ik". With their prompt caches on, llama.cpp is 2.4× and ik 5.2× faster in steady state; cold, both are about 3.9× faster. **llama.cpp's prompt cache gives the same TTFT benefit.**
-- Any speculative-decoding speed-up claim. With a 4B target, bfi's draft decoding runs at **0.50×** plain decode (median of 3 rounds), because its 5-token verify pass costs about as much as 5 decode steps. The other engines could not be measured on that pair under the load at the time.
+- Any speculative-decoding speed-up claim against other engines: they could not be measured on the 4B pair under the load at the time. At c20f4e2, bfi's draft decoding ran at 0.50× plain decode. After the verify-batching kernels (31ab4bf), it runs at **1.31×** plain decode on the same pair (median of 3 rounds, (b1, rerun)). That claim is about bfi against itself, at 75–100 % machine load.
 
 ## Follow-ups
 
-- **Make a small-batch forward cheaper per token than decode** (qmatmul for t = 2–8 rows should read each weight block once for all rows). Until then, draft speculation costs bfi 2× on a 4B target. Then rerun (b1) and run the llama.cpp/ik rows on an idle machine: `scripts/spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `scripts/stats-spec.mjs`. `llama-spec.mjs` uses non-streamed requests, so a request over 300 s hits Node's fetch timeout; under heavy load, lower `-N` or stream.
+- ~~Make a small-batch forward cheaper per token than decode.~~ Done by the kernels workstream (31ab4bf): a 5-token verify is now 1.7–1.9 plain steps, and the draft pays 1.31× ((b1, rerun)). Still to do: run the llama.cpp/ik rows on an idle machine: `scripts/spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `scripts/stats-spec.mjs`. `llama-spec.mjs` uses non-streamed requests, so a request over 300 s hits Node's fetch timeout; under heavy load, lower `-N` or stream.
 - bfi's TTFT and decode at 2k+ context are dominated by the forward pass (attention over the cached keys), which is decode-workstream scope.
 - `bfi-prefix` restore copies the used rows into a fresh full-capacity buffer on every hit (about 0.1 ms per token for 0.6B).
 - ~~`bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns.~~ Fixed (INF-G021, c20f4e2): every dialect now streams text as it is generated (`Engine::generate_text_stream`). Measured with `scripts/stream-ttft.mjs` against `bfi serve` on Qwen3-0.6B Q4_K_M, 48 tokens, warm: first text after 54–204 ms, against 1.4–2.8 s for the whole response (OpenAI chat 204 / 1504 ms, completions 66 / 2789, Anthropic messages 76 / 1502, Ollama chat 62 / 1420, Ollama generate 54 / 2565). Requests with tools enabled are still answered whole, because a tool call is only known once it has been parsed.
@@ -167,3 +193,4 @@ Everything needed to rerun or re-read the numbers is in [`workload-2026-12-23/`]
 
 - `scripts/`: `agent-round.ps1` and `spec-round.ps1` (one round of each benchmark; set `BFI_BENCH_DIR` to a folder with `models\`, `llamacpp\` and `ik\`), `llama-agent.mjs` and `llama-spec.mjs` (the llama-server clients), `stats-agent.mjs` and `stats-spec.mjs` (the medians in the tables), `dl-ranges.sh` (the resumable ranged downloader), and `stream-ttft.mjs` (the streaming check).
 - `results/agent-Qwen3-0.6B-Q4_K_M/` and `results/spec-Qwen3-0.6B-Q8_0-Qwen3-0.6B-Q4_K_M/`: the per-round bfi tables (`bfi-r*.md`), the llama-server request results (`*.jsonl`), the round loads (`load.txt`), and the exact agent prompts (`prompts.json`). Server logs and model files are not included.
+- `results/spec-phases-Qwen3-4B-Q4_K_M-Qwen3-0.6B-Q4_K_M/`: the three `bfi bench` outputs of (b1, rerun), with the per-pass phase lines (`bfi-r*.txt`), and the load samples with the round boundaries (`load.txt`). Produced by `scripts/spec-phases.ps1`.

@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams};
+use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams, SpecStats};
 
 use crate::cli::EngineFlags;
 use crate::commands::{engine_options, resolve_local_model};
@@ -149,7 +149,24 @@ fn compare(
         st.verify_passes,
         if identical { "identical" } else { "DIFFERS" }
     );
+    println!("{label}: {}", phase_line(&st, 1.0 / plain_ts.max(1e-9)));
     Ok(())
+}
+
+/// Where a verify pass's time goes, per pass, and the target's `forward_each` in plain
+/// decode steps (`plain_step_s` seconds each).
+fn phase_line(st: &SpecStats, plain_step_s: f64) -> String {
+    let passes = st.verify_passes.max(1) as f64;
+    let ms = |ns: u64| ns as f64 / passes / 1e6;
+    let total = ms(st.propose_ns) + ms(st.verify_ns) + ms(st.judge_ns) + ms(st.rollback_ns);
+    format!(
+        "per verify pass {total:.2} ms = propose {:.2} + forward_each {:.2} ({:.2} plain steps) + judge {:.2} + rollback {:.2}",
+        ms(st.propose_ns),
+        ms(st.verify_ns),
+        ms(st.verify_ns) / 1e3 / plain_step_s.max(1e-12),
+        ms(st.judge_ns),
+        ms(st.rollback_ns),
+    )
 }
 
 #[cfg(test)]
@@ -169,6 +186,17 @@ mod tests {
         }
         assert_ne!(prompts[0], prompts[1]);
         assert!(ordinary_prompts(None).iter().all(|p| !p.contains("<|im_start|>")), "no template, no ChatML");
+    }
+
+    #[test]
+    fn the_phase_line_is_per_pass_and_counts_forward_each_in_plain_steps() {
+        let ms = 1_000_000;
+        let st = SpecStats { verify_passes: 2, propose_ns: 8 * ms, verify_ns: 40 * ms, judge_ns: 2 * ms, rollback_ns: 0, ..SpecStats::default() };
+        let line = phase_line(&st, 0.010);
+        assert_eq!(
+            line,
+            "per verify pass 25.00 ms = propose 4.00 + forward_each 20.00 (2.00 plain steps) + judge 1.00 + rollback 0.00"
+        );
     }
 
     #[test]
