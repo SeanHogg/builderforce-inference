@@ -4,6 +4,7 @@ mod batch;
 mod draft;
 mod generate;
 mod options;
+mod prefill;
 mod spec;
 
 use std::borrow::Cow;
@@ -21,7 +22,7 @@ use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 use self::draft::{DraftModel, DraftTarget};
-pub use self::generate::TextEvent;
+pub use self::generate::{TextEvent, TokenEvent};
 pub use self::options::{EngineOptions, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
 use self::spec::Proposer;
 pub use self::spec::{SpecStats, Verdict};
@@ -154,76 +155,6 @@ impl Engine {
         self.prefix_cache.used_bytes()
     }
 
-    /// Encode and prefill `prompt`; `share` caches the prompt state right away for other
-    /// sequences of the same batch.
-    fn prefill(&mut self, prompt: &str, params: &SampleParams, share: bool) -> Result<GenSlot> {
-        let ids = self.tokenizer.encode(prompt, true)?;
-        self.prefill_ids(ids, params, share)
-    }
-
-    fn prefill_ids(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool) -> Result<GenSlot> {
-        let prompt_len = ids.len();
-        let all_ids = ids.clone();
-
-        let max_tokens = if params.max_tokens == 0 {
-            self.model.n_ctx().saturating_sub(prompt_len)
-        } else {
-            params.max_tokens as usize
-        };
-
-        let hit = self.prefix_cache.lookup(&ids);
-        let restored = hit.and_then(|h| self.prefix_cache.restore(h).map(|r| (h, r)));
-        let (state, logits, cached) = match restored {
-            Some((h, (state, Some(logits)))) if h.restore == ids.len() => {
-                self.prefix_cache.note_forward(0);
-                (state, logits, h.matched)
-            }
-            Some((h, (mut state, _))) => {
-                let rest = &ids[h.restore..];
-                let pos: Vec<i32> = (h.restore as i32..ids.len() as i32).collect();
-                self.prefix_cache.note_forward(rest.len());
-                let logits = self.model.forward(rest, &pos, &mut state)?;
-                (state, logits, h.matched)
-            }
-            None => {
-                let layout = self.model.state_layout();
-                let mut state = bfi_models::SeqState::allocate(&layout);
-                let pos: Vec<i32> = (0..ids.len() as i32).collect();
-                self.prefix_cache.note_forward(ids.len());
-                let logits = self.model.forward(&ids, &pos, &mut state)?;
-                (state, logits, 0)
-            }
-        };
-
-        // The finished sequence is cached, without a copy, in `finish`; for a KV-only state
-        // that entry also serves this prompt by rewinding, so copying the prompt state now
-        // would only add its copy to the time to first token. It is copied when a
-        // concurrent sequence of the same batch could reuse it (`share`), or when the state
-        // cannot rewind (the completion entry would not serve the prompt), unless an entry
-        // already covers the whole prompt.
-        let cached_now = cached < ids.len() && (share || !state.is_rewindable());
-        if cached_now {
-            self.prefix_cache.insert_copy(&ids, &state, &logits);
-        }
-        // Kept for `finish_after`, which caches the prompt when the decode fails. The copy
-        // costs about 40 us for a 151,936-token vocabulary (measured: 40.8-44.0 us per clone
-        // of 593 KiB, release, this machine), under 0.1 % of the fastest TTFT measured here
-        // (54 ms over HTTP), so it is not deferred to the failing step.
-        let prompt_logits = (cached < ids.len() && !cached_now).then(|| logits.clone());
-
-        Ok(GenSlot {
-            all_ids,
-            prompt_len,
-            state,
-            logits,
-            done: max_tokens == 0,
-            max_tokens,
-            pending: None,
-            prompt_logits,
-            rng: spec::slot_rng(params, prompt_len),
-        })
-    }
-
     /// One decode step, speculative when a draft model or prompt lookup is on.
     fn step(&mut self, slot: &mut GenSlot, params: &SampleParams) -> Result<()> {
         self.step_as(slot, params, self.proposer())
@@ -328,9 +259,14 @@ impl Engine {
     /// `bfi_models::embed` (the tokens + the end token, the LAST token's state after the
     /// output norm, L2-normalised — `n_embd` floats). The input is cut to the context.
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.embed_counted(text)?.0)
+    }
+
+    /// [`Self::embed`] and the number of tokens it read (for usage counts).
+    pub fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
         let ids = self.tokenizer.encode(text, false)?;
         let ids = bfi_models::embed_input_ids(&ids, self.tokenizer.eos(), self.model.n_ctx());
-        self.embed_ids(&ids)
+        Ok((self.embed_ids(&ids)?, ids.len()))
     }
 
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to

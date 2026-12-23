@@ -149,6 +149,8 @@ impl Engine {
         let clock = Instant::now();
         let drafted = self.propose(&slot.all_ids, k, how)?;
         let proposed = clock.elapsed();
+        // A proposal that found nothing still cost its time (a draft model's resync).
+        self.spec_stats.propose_ns += proposed.as_nanos() as u64;
         if drafted.is_empty() {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);
@@ -215,7 +217,6 @@ impl Engine {
         }
         slot.logits = rows.swap_remove(accepted);
         let st = &mut self.spec_stats;
-        st.propose_ns += proposed.as_nanos() as u64;
         st.verify_ns += verified.as_nanos() as u64;
         st.judge_ns += judged.as_nanos() as u64;
         st.rollback_ns += clock.elapsed().as_nanos() as u64;

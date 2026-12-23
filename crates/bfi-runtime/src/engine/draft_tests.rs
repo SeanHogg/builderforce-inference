@@ -248,9 +248,7 @@ fn regression_a_failed_generation_still_caches_its_prompt() {
 
 #[test]
 fn a_stream_that_says_break_stops_the_generation_and_still_caches_it() {
-    let makers: [fn() -> Engine; 2] = [|| engine(false, None), || with_draft(false, 3, 4)];
-    for make in makers {
-        let mut e = make();
+    for mut e in [engine(false, None), with_draft(false, 3, 4)] {
         let mut pieces = 0;
         let text = e
             .generate_text_stream("bcdebcdeb", greedy(100), |_| {
@@ -264,14 +262,30 @@ fn a_stream_that_says_break_stops_the_generation_and_still_caches_it() {
         let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
         assert!(e.prefix_cache.lookup(&ids).is_some(), "the stopped sequence is cached like a finished one");
         assert_eq!(e.last_prompt_tokens(), ids.len());
+    }
+}
 
-        // The stopped engine answers the next request exactly as a fresh one, reusing the
-        // cached prompt instead of forwarding it again.
+/// The plain engine and the one with a draft model, fresh.
+const MAKERS: [fn() -> Engine; 2] = [|| engine(false, None), || with_draft(false, 3, 4)];
+
+#[test]
+fn regression_a_stopped_generation_leaves_the_engine_as_a_finished_one_would() {
+    for make in MAKERS {
+        let mut e = make();
+        let mut pieces = 0;
+        let _ = e
+            .generate_text_stream("bcdebcdeb", greedy(100), |_| {
+                pieces += 1;
+                if pieces == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            })
+            .unwrap();
+        // The next request is answered exactly as a fresh engine answers it, reusing the
+        // cached prompt: the cached entry is the longer stopped sequence, rewound to the
+        // prompt with one token forwarded for its logits (as
+        // `completion_is_cached_and_resumes_the_next_prompt`).
         let before = e.forwarded_tokens();
         let again = e.generate("bcdebcdeb", greedy(12)).unwrap();
         assert_eq!(again, make().generate("bcdebcdeb", greedy(12)).unwrap());
-        // The cached entry is the longer stopped sequence: it is rewound to the prompt,
-        // forwarding one token for its logits (as `completion_is_cached_and_resumes_the_next_prompt`).
         assert_eq!(e.forwarded_tokens() - before, 1, "the cached prompt was reused, not prefilled again");
     }
 }
@@ -296,21 +310,64 @@ fn text_events_report_the_prompt_length_before_any_text() {
 }
 
 #[test]
-fn a_break_on_the_prompt_event_decodes_nothing() {
-    let mut e = engine(false, None);
-    let mut texts = 0;
-    let out = e
-        .generate_text_events("bcdebcdeb", greedy(20), |ev| match ev {
-            TextEvent::Prompt(_) => ControlFlow::Break(()),
-            TextEvent::Text(_) => {
-                texts += 1;
+fn regression_a_break_on_the_prompt_event_decodes_nothing() {
+    for make in MAKERS {
+        let mut e = make();
+        let mut texts = 0;
+        let out = e
+            .generate_text_events("bcdebcdeb", greedy(20), |ev| match ev {
+                TextEvent::Prompt(_) => ControlFlow::Break(()),
+                TextEvent::Text(_) => {
+                    texts += 1;
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!((out.as_str(), texts, e.last_generated_tokens()), ("", 0, 0));
+        // The processed prompt is cached whole, with its logits: the next request forwards nothing.
+        let before = e.forwarded_tokens();
+        let again = e.generate("bcdebcdeb", greedy(12)).unwrap();
+        assert_eq!(e.forwarded_tokens() - before, 0, "the prompt was reused");
+        assert_eq!(again, make().generate("bcdebcdeb", greedy(12)).unwrap());
+    }
+}
+
+#[test]
+fn regression_token_events_report_the_prompt_and_a_break_there_decodes_nothing() {
+    for make in MAKERS {
+        let mut e = make();
+        let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
+        let mut seen = Vec::new();
+        let out = e
+            .generate_events("bcdebcdeb", greedy(20), |ev| {
+                seen.push(ev);
                 ControlFlow::Continue(())
-            }
-        })
-        .unwrap();
-    assert_eq!((out.as_str(), texts, e.last_generated_tokens()), ("", 0, 0));
-    let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
-    assert!(e.prefix_cache.lookup(&ids).is_some(), "the processed prompt is still cached");
+            })
+            .unwrap();
+        assert_eq!(seen[0], TokenEvent::Prompt(ids.len()));
+        let tokens: Vec<u32> = seen[1..].iter().map(|ev| match ev {
+            TokenEvent::Token(t) => *t,
+            TokenEvent::Prompt(_) => panic!("one prompt event, first"),
+        }).collect();
+        assert_eq!(e.tokenizer().decode(&tokens).unwrap(), out);
+
+        let mut fresh = make();
+        let stopped = fresh.generate_events("bcdebcdeb", greedy(20), |ev| match ev {
+            TokenEvent::Prompt(_) => ControlFlow::Break(()),
+            TokenEvent::Token(_) => panic!("no token after a break on the prompt"),
+        });
+        assert_eq!(stopped.unwrap(), "");
+    }
+}
+
+#[test]
+fn regression_a_greedy_trace_matches_greedy_generation() {
+    let mut e = engine(false, None);
+    let trace = e.generate_greedy_trace("bcdebcdeb", 16).unwrap();
+    let mut plain = engine(false, None);
+    assert_eq!(trace.text, plain.generate("bcdebcdeb", greedy(16)).unwrap());
+    assert_eq!(trace.token_ids.len(), plain.last_generated_tokens());
+    assert_eq!(trace.last_logits.len(), e.n_vocab());
 }
 
 #[test]

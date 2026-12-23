@@ -10,6 +10,15 @@ use crate::openai::stream_text::StreamText;
 use crate::sample::SampleParams;
 use crate::tokenize::Tokenizer;
 
+/// What a generation reports as it goes, to [`Engine::generate_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenEvent {
+    /// The prompt is processed: its length in tokens. Sent once, before any token.
+    Prompt(usize),
+    /// A token appended to the output.
+    Token(u32),
+}
+
 /// What a generation reports as it goes, to [`Engine::generate_text_events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEvent<'a> {
@@ -65,9 +74,24 @@ impl Engine {
         params: SampleParams,
         mut on_token: impl FnMut(u32) -> ControlFlow<()>,
     ) -> Result<String> {
+        self.generate_events(prompt, params, |e| match e {
+            TokenEvent::Prompt(_) => ControlFlow::Continue(()),
+            TokenEvent::Token(t) => on_token(t),
+        })
+    }
+
+    /// [`Self::generate_stream`], also told the prompt's token count once it is processed
+    /// ([`TokenEvent::Prompt`], before any token). `Break` there stops the generation
+    /// before its first decode step.
+    pub fn generate_events(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        mut on: impl FnMut(TokenEvent) -> ControlFlow<()>,
+    ) -> Result<String> {
         self.generate_reporting(prompt, &params, &mut |p| match p {
-            Progress::Prompt(_) => ControlFlow::Continue(()),
-            Progress::Token(_, t) => on_token(t),
+            Progress::Prompt(n) => on(TokenEvent::Prompt(n)),
+            Progress::Token(_, t) => on(TokenEvent::Token(t)),
         })
     }
 
@@ -130,25 +154,39 @@ impl Engine {
             top_p: 1.0,
             ..SampleParams::default()
         };
-        let mut slot = self.prefill(prompt, &params, false)?;
-        let decoded = self.decode_reporting(&mut slot, &params, &mut |_| ControlFlow::Continue(()));
-        let last_logits = slot.logits.values.clone();
-        let token_ids = self.finish_after(slot, decoded)?;
-        self.last_generated = token_ids.len();
+        let mut last_logits = Vec::new();
+        let token_ids = self.run(prompt, &params, Some(&mut last_logits), &mut |_| ControlFlow::Continue(()))?;
         let text = self.tokenizer.decode(&token_ids)?;
         Ok(GreedyTrace { token_ids, text, last_logits })
     }
 
     fn generate_reporting(&mut self, prompt: &str, params: &SampleParams, on_token: &mut Report<'_>) -> Result<String> {
+        let generated = self.run(prompt, params, None, on_token)?;
+        self.tokenizer.decode(&generated)
+    }
+
+    /// The one prompt → decode → finish path: prefill, report the prompt, decode while the
+    /// reports say `Continue`, cache, count. `last_logits` receives the logits after the
+    /// last step. Returns the generated ids.
+    fn run(
+        &mut self,
+        prompt: &str,
+        params: &SampleParams,
+        last_logits: Option<&mut Vec<f32>>,
+        on_token: &mut Report<'_>,
+    ) -> Result<Vec<u32>> {
         let mut slot = self.prefill(prompt, params, false)?;
         self.last_prompt = slot.prompt_len;
         if on_token(Progress::Prompt(slot.prompt_len)).is_break() {
             slot.done = true;
         }
         let decoded = self.decode_reporting(&mut slot, params, on_token);
+        if let Some(out) = last_logits {
+            *out = slot.logits.values.clone();
+        }
         let generated = self.finish_after(slot, decoded)?;
         self.last_generated = generated.len();
-        self.tokenizer.decode(&generated)
+        Ok(generated)
     }
 
     /// Decode `slot` to the end, reporting each appended token, or until a report says
