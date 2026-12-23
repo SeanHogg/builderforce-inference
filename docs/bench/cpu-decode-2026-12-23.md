@@ -420,9 +420,67 @@ Checks at the fourth re-review fixes:
 - The bfi-core webgpu tests `resident_matches_cpu_qwen3_prompt_then_decode_f32_kv` and `small_binding_shrinks_prefill_chunk_not_results` fail on this machine's GPU with prompt logits rel err 0.00689, over their tolerance.
 - They fail identically at 5bff36a, 25dfd57, f814176 and 6583583, so they predate this workstream.
 
+## Fourth re-review: t=1 attention (e785847) and the bf-teach split (7df029b)
+
+**t=1 attention.** At a decode the plan already has the old units: one K/V head and all its query heads each, one per thread. Three changes leave the bits unchanged; the bit-exact tests pass, and `regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits` is new.
+- **Prefetch 4 keys ahead.** One F32 K/V head's consecutive key rows are `hkv × d × 4` bytes apart: 4 KiB for 8 heads of 128, a new page per key. The hardware prefetcher does not cross pages. The K and V rows `PREFETCH_KEYS = 4` keys ahead are now hinted into L1, for units that see `PREFETCH_MIN_KEYS = 1024` keys or more.
+  - Distance 4, 8 and 16 at ctx 4096 measured 0.80, 0.83 and 0.82× the time without.
+  - At ctx 70 and 512 the rows stay cached and the hint gained nothing, hence the floor.
+  - The decision is taken once per unit, not per key; per key it cost 2–5 % on short F32 verify steps.
+- **A decode's pieces are already in unit order, and each is its own unit.** They run as the tasks' units without the sort and group pass.
+- **A one-piece unit (every unit of a decode) accumulates V into its own slice.** It no longer builds a `flat_map` over pieces for every key. Gathering the rows into a `Vec` per unit instead was tried and measured 1.04× at ctx 70 and 1.10× on short verify steps, so multi-piece units keep the per-key walk.
+- **Tried and dropped: more units per thread at t=1** (splitting each group's query heads). 2 or 4 units a thread measured 1.1–1.9× slower at every context, because the K/V re-reads cost more than the balance gains.
+
+**Microbench.**
+- Setup: `time_decode_attention` at tq=1, Qwen3-4B shape, `RAYON_NUM_THREADS=8`.
+- Builds: old = 25dfd57 with the timing test patched in; new = e785847.
+- 10 rounds with the order reversed on even rounds; load 6.5–19.8 %.
+- A sign test across rounds gives the one-sided p-values: 8/10 ≈ 0.055, 9/10 ≈ 0.011, 10/10 ≈ 0.001.
+
+| context, KV | old (µs) | new (µs) | median per-round new/old | rounds new ≤ old |
+|---|---|---|---|---|
+| 70, f32 | 45 | 41 | 0.93 | 8/10 |
+| 70, f16 | 886 | 361 | 0.41 | 10/10 |
+| 512, f32 | 292 | 269 | 0.91 | 9/10 |
+| 512, f16 | 6433 | 2578 | 0.41 | 10/10 |
+| 4096, f32 | 3876 | 3087 | 0.78 | 10/10 |
+| 4096, f16 | 46531 | 18806 | 0.40 | 10/10 |
+
+- The same run on 148b66a's code (the baseline before these changes) was 4/10 at 512 f32 and 5/10 at 4096 f32.
+- **Verify steps did not regress.** Against the previous HEAD at tq = 5 and 8, ctx 70 and 512, F32, over 10 rounds, the per-round ratio was 0.98–0.99, with new ≤ head in 5–8 of 10 rounds.
+- **The noise floor.** Two builds of identical attention code (148b66a and the previous HEAD) differ by up to ±6 % per cell over 6 rounds.
+
+**In the model.** `verify_profile` at t=1, 8 rounds, order alternated, load 8.8–16.1 %. 25dfd57 against e785847:
+
+| op | old (ms) | new (ms) | rounds new ≤ old |
+|---|---|---|---|
+| forward | 183.9 | 190.0 | 2/8 |
+| `attention_cached` | 2.87 | 2.98 | 2/8 |
+| `matmul_swiglu` | 68.65 | 71.11 | — |
+| `matmul_add` | 61.65 | 64.25 | — |
+
+- The matmuls' t=1 code is unchanged since 25dfd57, yet they are just as slower.
+- On 1 thread (4 rounds) new is faster: forward 336.7 → 318.4 ms, attention 6.48 → 5.93, `matmul_swiglu` 128.4 → 123.4.
+- So the in-model loss at 8 threads is a thread-interaction effect, not the attention code. It is listed under Open.
+
+**bf-teach.** `engine.rs` was 486 lines. Moving code only, replay went to `engine/replay.rs` (199 lines), and `locate` / `window_for` / `Located` to `engine/replay/locate.rs` (42). `engine.rs` is now 265. The bf-teach tests are unchanged and pass: 23 + 2.
+
+Checks at e785847:
+- `cargo test -p bfi-core -p bfi-models -p bfi-runtime -p bfi-engine -p bf-teach`: all pass. That is bfi-core 113, bfi-models 55, bfi-runtime 42, bfi-engine 115 and bf-teach 23, plus the small suites.
+- Clippy with `-D warnings`, all clean:
+  - `cargo clippy --workspace --all-targets`
+  - bfi-core vulkan `--all-targets`
+  - bfi-models webgpu `--all-targets`
+  - aarch64 `--tests`, and wasm32 plain and `+simd128`
+- `cargo check -p bfi-node`: clean.
+
 ## Open
 
-- **Decode at t=1** is within about 1–2 % of 25dfd57 at 8 threads, leaning about 1 % slower in 3 of 4 runs (see the third re-review). The resolution needed to find a cause is below what `verify_profile` gives between two builds.
+- **Decode at t=1 in the model, at 8 threads, is about 3 % slower than 25dfd57, though every kernel it calls is faster.**
+  - Measured: `verify_profile`, 8 alternated rounds, forward 183.9 → 190.0 ms, new ≤ old in 2/8 rounds.
+  - The matmul kernels, unchanged at t=1 since 25dfd57, are just as slower: `matmul_swiglu` +3.6 %, `matmul_add` +4.2 %.
+  - On 1 thread new is 5.5 % faster (336.7 → 318.4 ms), and the attention microbench is faster in every cell (see the fourth re-review).
+  - So the loss is in how the threads interact, not in kernel code. Every t=1 region runs on the team, or inline, in both builds. The cause is not found.
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
 - q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.
