@@ -39,6 +39,12 @@ pub(super) fn best() -> &'static Kernels {
 const K_TILE_TOKENS: usize = 4;
 const TILE_TOKENS: usize = 8;
 const GROUP_TOKENS: usize = 4;
+/// Fewest prefill tokens for which repacking a group beats the 1-row tiles, per type in
+/// table order (`Q8_0, Q1_0, PQ2_0, PTQ1_0, Q4_K, Q5_K, Q6_K`): the first batch where
+/// group+repack measured faster than tile-only on the ARM CI runner (sdot table,
+/// `BFI_GROUP_MIN_TOKENS`, 3072x1024, see docs/bench/cpu-kernels-phase3-2026-12-23.md).
+/// The vmull table shares them; it was not measured separately.
+const GROUP_MIN_TOKENS: [usize; 7] = [12, 48, 64, 64, 32, 24, 12];
 
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Neon,
@@ -48,7 +54,8 @@ pub(super) static KERNELS: Kernels = Kernels {
     tiles: quant_table!(
         tiles: [mull_q8_0, mull_q1_0, mull_pq2_0, mull_ptq1_0, mull_q4_k, mull_q5_k, mull_q6_k],
         groups: [mull_gq8, mull_gq8, mull_gq8, mull_gq8, mull_gk, mull_gk, mull_gk6],
-        widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS)
+        widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
+        min_tokens: GROUP_MIN_TOKENS
     ),
 };
 
@@ -60,7 +67,8 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
     tiles: quant_table!(
         tiles: [sdot_q8_0, sdot_q1_0, sdot_pq2_0, sdot_ptq1_0, sdot_q4_k, sdot_q5_k, sdot_q6_k],
         groups: [sdot_gq8, sdot_gq8, sdot_gq8, sdot_gq8, sdot_gk, sdot_gk, sdot_gk6],
-        widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS)
+        widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
+        min_tokens: GROUP_MIN_TOKENS
     ),
 };
 

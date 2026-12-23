@@ -118,7 +118,8 @@ fn regression_prefill_equals_the_decode_tile_at_any_thread_count() {
         let ty = lookup_type(id).unwrap();
         let row_bytes = n_in / ty.block_elems * ty.block_bytes;
         let w = synthetic_blocks(id, n_out * n_in / ty.block_elems, 11).unwrap();
-        for n_tokens in [5, 40] {
+        // 96 is past every type's group threshold on every table; 5 is below all of them.
+        for n_tokens in [5, 96] {
             let x = synthetic_floats(n_tokens * n_in, 12 + n_tokens as u32);
             let pool = run(q, &w, &x, n_tokens, n_out, n_in, row_bytes);
             let alone = crate::par::with_sequential(|| run(q, &w, &x, n_tokens, n_out, n_in, row_bytes));
@@ -148,4 +149,18 @@ fn a_task_repack_stays_within_the_pack_budget() {
     let r = pack_rows(64, wide);
     assert!(r.is_multiple_of(GROUP_ROWS) && r / GROUP_ROWS * wide <= MAX_PACK_BYTES, "{r}");
     assert_eq!(pack_rows(64, MAX_PACK_BYTES * 4), GROUP_ROWS, "at least one group");
+}
+
+#[test]
+fn regression_spec_decode_verify_batches_stay_on_the_tiles() {
+    // regression: group thresholds of 3-5 tokens made spec-decode verify batches and
+    // small chunked prefills repack a group per task; measured, the tiles win there.
+    for id in TYPES {
+        let Some(q) = quant_dot(id) else { continue };
+        let min = match &q.tile {
+            QuantTile::Q8K(_, g) => g.min_tokens,
+            QuantTile::Q8_0(_, g) => g.min_tokens,
+        };
+        assert!(min > 8, "{}: group threshold {min}", lookup_type(id).unwrap().name);
+    }
 }

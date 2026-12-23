@@ -92,24 +92,27 @@ macro_rules! width_dispatch {
 /// only its kernels, in the order `Q8_0, Q1_0, PQ2_0, PTQ1_0, Q4_K, Q5_K, Q6_K`:
 /// - `tiles`: the 1-row tiles;
 /// - `groups`: the group kernels;
-/// - `widths`: `(1-row tile width, K-quant tile width, group width)`.
+/// - `widths`: `(1-row tile width, K-quant tile width, group width)`;
+/// - `min_tokens`: a `[usize; 7]` of each type's group threshold, measured on that
+///   architecture.
 ///
 /// This macro owns the rest of each type's mapping, written once: its activation format,
-/// repack, group block bytes and measured group threshold.
+/// repack and group block bytes.
 #[allow(unused_macros)]
 macro_rules! quant_table {
     (tiles: [$q8:expr, $q1:expr, $pq2:expr, $ptq1:expr, $q4k:expr, $q5k:expr, $q6k:expr $(,)?],
      groups: [$gq8:expr, $gq1:expr, $gpq2:expr, $gptq1:expr, $gq4k:expr, $gq5k:expr, $gq6k:expr $(,)?],
-     widths: ($tile:expr, $k_tile:expr, $group:expr)) => {{
+     widths: ($tile:expr, $k_tile:expr, $group:expr),
+     min_tokens: $m:expr) => {{
         use $crate::simd::repack as r;
         &[
-            quant_table!(@e bfi_gguf::TYPE_Q8_0, Q8_0, $q8, $tile, r::repack_q8_0, $gq8, r::GROUP_BLOCK_BYTES, r::Q8_0_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_Q1_0, Q8_0, $q1, $tile, r::repack_q1_0, $gq1, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_PQ2_0, Q8_0, $pq2, $tile, r::repack_pq2_0, $gpq2, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_PTQ1_0, Q8_0, $ptq1, $tile, r::repack_ptq1_0, $gptq1, r::GROUP_BLOCK_BYTES, r::LOWBIT_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_Q4_K, Q8K, $q4k, $k_tile, r::repack_q4_k, $gq4k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_Q5_K, Q8K, $q5k, $k_tile, r::repack_q5_k, $gq5k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
-            quant_table!(@e bfi_gguf::TYPE_Q6_K, Q8K, $q6k, $k_tile, r::repack_q6_k, $gq6k, r::K_GROUP_BYTES, r::K_GROUP_MIN_TOKENS, $group),
+            quant_table!(@e bfi_gguf::TYPE_Q8_0, Q8_0, $q8, $tile, r::repack_q8_0, $gq8, r::GROUP_BLOCK_BYTES, $m[0], $group),
+            quant_table!(@e bfi_gguf::TYPE_Q1_0, Q8_0, $q1, $tile, r::repack_q1_0, $gq1, r::GROUP_BLOCK_BYTES, $m[1], $group),
+            quant_table!(@e bfi_gguf::TYPE_PQ2_0, Q8_0, $pq2, $tile, r::repack_pq2_0, $gpq2, r::GROUP_BLOCK_BYTES, $m[2], $group),
+            quant_table!(@e bfi_gguf::TYPE_PTQ1_0, Q8_0, $ptq1, $tile, r::repack_ptq1_0, $gptq1, r::GROUP_BLOCK_BYTES, $m[3], $group),
+            quant_table!(@e bfi_gguf::TYPE_Q4_K, Q8K, $q4k, $k_tile, r::repack_q4_k, $gq4k, r::K_GROUP_BYTES, $m[4], $group),
+            quant_table!(@e bfi_gguf::TYPE_Q5_K, Q8K, $q5k, $k_tile, r::repack_q5_k, $gq5k, r::K_GROUP_BYTES, $m[5], $group),
+            quant_table!(@e bfi_gguf::TYPE_Q6_K, Q8K, $q6k, $k_tile, r::repack_q6_k, $gq6k, r::K_GROUP_BYTES, $m[6], $group),
         ]
     }};
     (@e $id:expr, $fmt:ident, $tile:expr, $tile_max:expr, $repack:expr, $group:expr,

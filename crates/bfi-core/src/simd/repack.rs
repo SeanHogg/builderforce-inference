@@ -52,13 +52,6 @@ pub const K_Q: usize = K_B + (QK_K / 32) * 2 * 2 * GROUP_ROWS;
 /// Bytes per k group block (8 rows × 256 weights).
 pub const K_GROUP_BYTES: usize = K_Q + QK_K * GROUP_ROWS;
 
-/// Fewest prefill tokens for which repacking a `Q8_0` group beats the 1-row tiles.
-pub const Q8_0_GROUP_MIN_TOKENS: usize = 3;
-/// The same for the 1-, 2- and ternary-bit formats.
-pub const LOWBIT_GROUP_MIN_TOKENS: usize = 5;
-/// The same for the K-quants.
-pub const K_GROUP_MIN_TOKENS: usize = 4;
-
 /// Rewrite exactly [`GROUP_ROWS`] equal-length rows into `out` (whole group blocks).
 pub type RepackFn = fn(rows: &[&[u8]], out: &mut [u8]);
 

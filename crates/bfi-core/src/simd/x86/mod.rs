@@ -34,6 +34,11 @@ pub(super) fn available() -> bool {
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
 const TILE_TOKENS: usize = 8;
 const GROUP_TOKENS: usize = 4;
+/// Fewest prefill tokens for which repacking a group beats the 1-row tiles, per type in
+/// table order (`Q8_0, Q1_0, PQ2_0, PTQ1_0, Q4_K, Q5_K, Q6_K`): the first batch where
+/// group+repack measured faster than tile-only (`BFI_GROUP_MIN_TOKENS`, 3072x1024, see
+/// docs/bench/cpu-kernels-phase3-2026-12-23.md).
+const GROUP_MIN_TOKENS: [usize; 7] = [16, 32, 24, 32, 64, 32, 24];
 
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Avx2Fma,
@@ -43,7 +48,8 @@ pub(super) static KERNELS: Kernels = Kernels {
     tiles: quant_table!(
         tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
         groups: [group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k],
-        widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS)
+        widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
+        min_tokens: GROUP_MIN_TOKENS
     ),
 };
 
