@@ -4,7 +4,34 @@ use crate::DType;
 #[derive(Clone, Debug)]
 pub enum Storage {
     F32(Vec<f32>),
-    Quant { ggml_id: u32, bytes: Vec<u8> },
+    /// `pin` is declared before `bytes`, so a lock is released before its buffer is freed.
+    Quant { ggml_id: u32, pin: Pin, bytes: Vec<u8> },
+}
+
+/// The page lock on a resident weight copy (`bfi_gguf::MlockGuard`, `BFI_MLOCK`), if
+/// one was taken: released when the storage drops. A clone owns a new, unlocked buffer,
+/// so it clones to no lock.
+#[derive(Debug, Default)]
+pub struct Pin(Option<bfi_gguf::MlockGuard>);
+
+impl Pin {
+    /// No lock.
+    pub const NONE: Pin = Pin(None);
+
+    pub fn new(guard: Option<bfi_gguf::MlockGuard>) -> Self {
+        Self(guard)
+    }
+
+    /// Bytes of whole pages held locked.
+    pub fn locked_len(&self) -> usize {
+        self.0.as_ref().map_or(0, bfi_gguf::MlockGuard::locked_len)
+    }
+}
+
+impl Clone for Pin {
+    fn clone(&self) -> Self {
+        Pin::NONE
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,12 +109,28 @@ mod tests {
     }
 
     #[test]
+    fn a_cloned_pin_holds_no_lock_and_a_pin_releases_its_lock_on_drop() {
+        let buf = vec![3u8; 1 << 16];
+        let Ok(guard) = bfi_gguf::lock_resident(&buf) else {
+            return; // a refused lock (RLIMIT_MEMLOCK) leaves nothing to release
+        };
+        let pin = Pin::new(Some(guard));
+        assert!(pin.locked_len() > 0);
+        assert_eq!(pin.clone().locked_len(), 0, "a clone owns a new, unlocked buffer");
+        let before = bfi_gguf::mlock_report().released_bytes;
+        let n = pin.locked_len() as u64;
+        drop(pin);
+        assert!(bfi_gguf::mlock_report().released_bytes >= before + n);
+    }
+
+    #[test]
     fn quant_storage_is_not_f32() {
         let t = Tensor {
             shape: vec![128],
             dtype: DType::PTQ1_0,
             storage: Storage::Quant {
                 ggml_id: DType::PTQ1_0.ggml_id(),
+                pin: Pin::NONE,
                 bytes: vec![0u8; 28],
             },
         };

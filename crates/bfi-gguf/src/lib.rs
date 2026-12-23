@@ -20,7 +20,9 @@ pub mod writer;
 pub use error::{GgufError, Result};
 pub use f16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use file::GgufFile;
-pub use mlock::{lock_if_requested, lock_resident, mlock_report, mlock_requested, set_mlock, MlockReport};
+pub use mlock::{
+    lock_if_requested, lock_resident, mlock_report, mlock_requested, set_mlock, MlockGuard, MlockReport,
+};
 pub use source::ByteSource;
 pub use stream::{StreamedTensor, TensorStream};
 pub use header::{
@@ -279,7 +281,7 @@ mod tests {
     impl Read for CapRead<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.pos >= self.allow {
-                return Err(io::Error::new(io::ErrorKind::Other, "read past header"));
+                return Err(io::Error::other("read past header"));
             }
             let n = buf
                 .len()

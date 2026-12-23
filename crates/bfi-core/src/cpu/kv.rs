@@ -53,8 +53,8 @@ pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyh
     let keys = match &k.storage {
         Storage::F32(data) => Keys::Rows(Kernel::F32(&data[..used * d], d)),
         Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
-        Storage::Quant { ggml_id: TYPE_F16, bytes } => Keys::F16(bytes),
-        Storage::Quant { ggml_id, bytes } => match Kernel::packed(*ggml_id, bytes, d)? {
+        Storage::Quant { ggml_id: TYPE_F16, bytes, .. } => Keys::F16(bytes),
+        Storage::Quant { ggml_id, bytes, .. } => match Kernel::packed(*ggml_id, bytes, d)? {
             Some(kernel) => Keys::Rows(kernel),
             None => bail!("attention_cached: head dim {d} is not whole {:?} blocks", k.dtype),
         },
@@ -62,8 +62,8 @@ pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyh
     let values = match &v.storage {
         Storage::F32(data) => Values::F32(&data[..used * d]),
         Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
-        Storage::Quant { ggml_id: TYPE_F16, bytes } => Values::F16(bytes),
-        Storage::Quant { ggml_id, bytes } => {
+        Storage::Quant { ggml_id: TYPE_F16, bytes, .. } => Values::F16(bytes),
+        Storage::Quant { ggml_id, bytes, .. } => {
             let ty = ggml_ty(*ggml_id)?;
             ensure!(d.is_multiple_of(ty.block_elems), "attention_cached: V head dim {d} is not whole {:?} blocks", v.dtype);
             Values::Packed { ty, bytes, row_bytes: d / ty.block_elems * ty.block_bytes }

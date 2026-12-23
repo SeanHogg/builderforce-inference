@@ -1,6 +1,6 @@
 use crate::backend::{Backend, GatedDeltaParams, RopeParams};
 use crate::error::CoreError;
-use crate::tensor::{n_elems_of, Storage, Tensor};
+use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
@@ -37,6 +37,7 @@ impl Backend for CpuBackend {
             dtype,
             storage: Storage::Quant {
                 ggml_id: dtype.ggml_id(),
+                pin: Pin::NONE,
                 bytes: vec![0u8; n],
             },
         })
@@ -66,12 +67,13 @@ impl Backend for CpuBackend {
         }
         // The resident copy is what decode reads: lock it when asked (`BFI_MLOCK`).
         let resident = bytes.to_vec();
-        bfi_gguf::lock_if_requested(&resident);
+        let pin = Pin::new(bfi_gguf::lock_if_requested(&resident));
         Ok(Tensor {
             shape: shape.to_vec(),
             dtype,
             storage: Storage::Quant {
                 ggml_id: dtype.ggml_id(),
+                pin,
                 bytes: resident,
             },
         })
@@ -80,7 +82,7 @@ impl Backend for CpuBackend {
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {
         match &t.storage {
             Storage::F32(v) => Ok(Tensor::f32(t.shape.clone(), v.clone())),
-            Storage::Quant { ggml_id, bytes } => {
+            Storage::Quant { ggml_id, bytes, .. } => {
                 let ty = ggml_ty(*ggml_id)?;
                 let n = t.n_elems();
                 let mut out = vec![0.0f32; n];
@@ -100,7 +102,7 @@ impl Backend for CpuBackend {
         let mut out = vec![0.0f32; n_tokens * n_out];
         match &weights.storage {
             Storage::F32(w) => matmul_f32(w, x_f, &mut out, n_out, n_in),
-            Storage::Quant { ggml_id, bytes } => {
+            Storage::Quant { ggml_id, bytes, .. } => {
                 let ty = ggml_ty(*ggml_id)?;
                 matmul_quant(ty, bytes, x_f, &mut out, n_tokens, n_out, n_in)?;
             }
@@ -291,7 +293,7 @@ impl Backend for CpuBackend {
                         .copy_from_slice(&w[i * n_embd..(i + 1) * n_embd]);
                 }
             }
-            Storage::Quant { ggml_id, bytes } => {
+            Storage::Quant { ggml_id, bytes, .. } => {
                 let ty = ggml_ty(*ggml_id)?;
                 let row_bytes = ty
                     .bytes_for_elems(n_embd as u64)

@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use bfi_core::{DType, Storage, Tensor};
+use bfi_core::{DType, Pin, Storage, Tensor};
 
 /// The dtype `BFI_KV_TYPE` names, F32 when unset or unrecognised.
 pub fn kv_dtype() -> DType {
@@ -33,7 +33,7 @@ pub fn zeroed(shape: [usize; 3], dtype: DType) -> Tensor {
         DType::Q8_0 if shape[2].is_multiple_of(32) => n / 32 * 34,
         _ => return Tensor::f32(shape.to_vec(), vec![0.0; n]),
     };
-    Tensor { shape: shape.to_vec(), dtype, storage: Storage::Quant { ggml_id: dtype.ggml_id(), bytes: vec![0; bytes] } }
+    Tensor { shape: shape.to_vec(), dtype, storage: Storage::Quant { ggml_id: dtype.ggml_id(), pin: Pin::NONE, bytes: vec![0; bytes] } }
 }
 
 #[cfg(test)]

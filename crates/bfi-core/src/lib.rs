@@ -34,7 +34,7 @@ pub use fused_gemv::{fused_gemv_pq2_0, fused_gemv_ptq1_0, fused_gemv_q1_0, max_r
 pub use gpu::GpuBackend;
 pub use par::{choose_threads, current_threads, init_global_pool, with_sequential, MAX_OVERSUBSCRIBE};
 pub use simd::{level as simd_level, SimdLevel};
-pub use tensor::{Storage, Tensor};
+pub use tensor::{Pin, Storage, Tensor};
 
 /// Whether a run demands a real GPU (`BFI_REQUIRE_GPU` set). GPU tests skip silently when
 /// no device enumerates, so a CI or bench run on a GPU machine sets this to turn "no device"

@@ -61,6 +61,7 @@ fn matmul_pq2_0_finite() {
         dtype: DType::PQ2_0,
         storage: Storage::Quant {
             ggml_id: bfi_gguf::TYPE_PQ2_0,
+            pin: crate::Pin::NONE,
             bytes,
         },
     };

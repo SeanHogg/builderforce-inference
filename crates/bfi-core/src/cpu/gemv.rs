@@ -81,7 +81,7 @@ impl Kernel<'_> {
     fn of(w: &Tensor, n_in: usize) -> anyhow::Result<Option<Kernel<'_>>> {
         let (ggml_id, bytes) = match &w.storage {
             Storage::F32(v) => return Ok(Some(Kernel::F32(v, n_in))),
-            Storage::Quant { ggml_id, bytes } => (*ggml_id, bytes.as_slice()),
+            Storage::Quant { ggml_id, bytes, .. } => (*ggml_id, bytes.as_slice()),
         };
         Kernel::packed(ggml_id, bytes, n_in)
     }

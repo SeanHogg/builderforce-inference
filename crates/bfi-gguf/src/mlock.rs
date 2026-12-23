@@ -2,11 +2,20 @@
 //! `on` / `yes`), or [`set_mlock`] from a host's config, which overrides the variable.
 //!
 //! A backend that copies a model's weights into memory it keeps calls
-//! [`lock_if_requested`] on each copy. Locking keeps those pages out of the page file
-//! (Windows `VirtualLock`, after growing the working-set minimum it counts against;
-//! unix `mlock`, bounded by `RLIMIT_MEMLOCK`). A refusal is not an error, so the model
-//! still loads pageable. It is reported once on stderr and counted in [`mlock_report`].
-//! wasm32 has nothing to lock and reports every request as unsupported.
+//! [`lock_if_requested`] on each copy and keeps the returned [`MlockGuard`] with it.
+//! The guard unlocks on drop, so reloading a model never leaks locked quota.
+//!
+//! Locking keeps the pages out of the page file:
+//! - Windows: `VirtualLock`, after growing the working-set minimum it counts against.
+//!   The guard gives the growth back.
+//! - unix: `mlock`, bounded by `RLIMIT_MEMLOCK`.
+//!
+//! Only the whole pages inside the buffer are locked, so two buffers never share a
+//! locked page, and one buffer's unlock never unpins another's.
+//!
+//! A refusal is not an error, so the model still loads pageable. It is reported once
+//! on stderr and counted in [`mlock_report`]. wasm32 has nothing to lock and reports
+//! every request as unsupported.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -15,16 +24,50 @@ use std::sync::Mutex;
 /// 0: follow `BFI_MLOCK`; 1: off; 2: on.
 static REQUEST: AtomicU8 = AtomicU8::new(0);
 static LOCKED: AtomicU64 = AtomicU64::new(0);
+static RELEASED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static FIRST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// Totals of every [`lock_if_requested`] since start-up.
+/// Totals of every lock since start-up, in bytes of whole pages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MlockReport {
+    /// Ever locked (live = `locked_bytes − released_bytes`).
     pub locked_bytes: u64,
+    /// Unlocked again by dropped [`MlockGuard`]s.
+    pub released_bytes: u64,
+    /// Requested by [`lock_if_requested`] and refused.
     pub failed_bytes: u64,
     /// The first refusal, as reported.
     pub first_error: Option<String>,
+}
+
+/// A locked span of whole pages; dropping it unlocks them (and, on Windows, shrinks the
+/// working-set minimum by what the lock grew it).
+#[derive(Debug)]
+pub struct MlockGuard {
+    start: usize,
+    span: usize,
+}
+
+impl MlockGuard {
+    /// Bytes of the whole pages this guard holds locked (0 for a buffer smaller than a
+    /// page).
+    pub fn locked_len(&self) -> usize {
+        self.span
+    }
+}
+
+impl Drop for MlockGuard {
+    fn drop(&mut self) {
+        if self.span == 0 {
+            return;
+        }
+        if let Err(e) = sys::unlock(self.start, self.span) {
+            eprintln!("bfi: BFI_MLOCK: could not unlock {} bytes of weights: {e}", self.span);
+            return;
+        }
+        RELEASED.fetch_add(self.span as u64, Ordering::Relaxed);
+    }
 }
 
 /// Turn locking on or off for this process, whatever `BFI_MLOCK` says.
@@ -45,25 +88,25 @@ fn flag_on(v: &str) -> bool {
     matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
 }
 
-/// What has been locked, and what was refused, so far.
+/// What has been locked, released and refused, so far.
 pub fn mlock_report() -> MlockReport {
     MlockReport {
         locked_bytes: LOCKED.load(Ordering::Relaxed),
+        released_bytes: RELEASED.load(Ordering::Relaxed),
         failed_bytes: FAILED.load(Ordering::Relaxed),
-        first_error: FIRST_ERROR.lock().map(|e| e.clone()).unwrap_or(None),
+        first_error: FIRST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone(),
     }
 }
 
-/// Lock `bytes` if locking is requested ([`mlock_requested`]). A refusal is
-/// reported (stderr, once per process) and counted, never returned.
-pub fn lock_if_requested(bytes: &[u8]) {
+/// Lock `bytes` if locking is requested ([`mlock_requested`]); keep the guard as long
+/// as the bytes. A refusal is reported (stderr, once per process) and counted, never
+/// returned.
+pub fn lock_if_requested(bytes: &[u8]) -> Option<MlockGuard> {
     if bytes.is_empty() || !mlock_requested() {
-        return;
+        return None;
     }
     match lock_resident(bytes) {
-        Ok(()) => {
-            LOCKED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        }
+        Ok(g) => Some(g),
         Err(e) => {
             FAILED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             let mut first = FIRST_ERROR.lock().unwrap_or_else(|p| p.into_inner());
@@ -72,33 +115,33 @@ pub fn lock_if_requested(bytes: &[u8]) {
                 eprintln!("bfi: BFI_MLOCK: {msg} (the weights stay pageable)");
                 *first = Some(msg);
             }
+            None
         }
     }
 }
 
-/// Lock the pages holding `bytes` into RAM, now, whatever the request.
-pub fn lock_resident(bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() {
-        return Ok(());
+/// Lock the whole pages inside `bytes` into RAM, now, whatever the request.
+pub fn lock_resident(bytes: &[u8]) -> io::Result<MlockGuard> {
+    let (start, span) = inner_pages(bytes.as_ptr() as usize, bytes.len(), sys::page_size());
+    if span > 0 {
+        sys::lock(start, span)?;
+        LOCKED.fetch_add(span as u64, Ordering::Relaxed);
     }
-    sys::lock(bytes.as_ptr(), bytes.len())
+    Ok(MlockGuard { start, span })
 }
 
-/// `[addr, addr + len)` widened to whole pages: the page-aligned start and length.
+/// The whole pages inside `[addr, addr + len)`: the page-aligned start and length
+/// (length 0 when no page fits). Rounding inward means a lock never covers a page
+/// another buffer shares.
 #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
-fn page_span(addr: usize, len: usize, page: usize) -> (usize, usize) {
-    let start = addr / page * page;
-    let end = (addr + len).div_ceil(page) * page;
-    (start, end - start)
+fn inner_pages(addr: usize, len: usize, page: usize) -> (usize, usize) {
+    let start = addr.div_ceil(page) * page;
+    let end = (addr + len) / page * page;
+    (start, end.saturating_sub(start))
 }
-
-/// The page size every supported OS uses at least: a span rounded to it is whole pages.
-#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
-const PAGE: usize = 4096;
 
 #[cfg(windows)]
 mod sys {
-    use super::{page_span, PAGE};
     use std::ffi::c_void;
     use std::io;
     use std::sync::Mutex;
@@ -109,50 +152,87 @@ mod sys {
         fn GetProcessWorkingSetSize(process: *mut c_void, min: *mut usize, max: *mut usize) -> i32;
         fn SetProcessWorkingSetSize(process: *mut c_void, min: usize, max: usize) -> i32;
         fn VirtualLock(addr: *const c_void, size: usize) -> i32;
+        fn VirtualUnlock(addr: *const c_void, size: usize) -> i32;
     }
 
-    /// Growing the working set is read-modify-write: one lock at a time.
-    static GROW: Mutex<()> = Mutex::new(());
+    /// Every Windows target bfi builds for (x64, arm64) uses 4 KiB pages for ordinary
+    /// allocations; `VirtualLock` also locks any page the range touches, so a larger
+    /// page would only make the inward rounding conservative.
+    pub(super) fn page_size() -> usize {
+        4096
+    }
 
-    pub(super) fn lock(ptr: *const u8, len: usize) -> io::Result<()> {
-        let (start, span) = page_span(ptr as usize, len, PAGE);
-        let _g = GROW.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: plain Win32 calls on the current process; the out-pointers are
-        // locals, and the locked span covers pages of a live allocation (`ptr..+len`).
+    /// Resizing the working set is read-modify-write: one change at a time.
+    static RESIZE: Mutex<()> = Mutex::new(());
+
+    /// Move the working-set minimum (and the maximum with it) by `delta` bytes.
+    fn resize(delta: isize) -> io::Result<()> {
+        // SAFETY: plain Win32 calls on the current process; the out-pointers are locals.
         unsafe {
             let me = GetCurrentProcess();
             let (mut min, mut max) = (0usize, 0usize);
             if GetProcessWorkingSetSize(me, &mut min, &mut max) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Locked pages count against the minimum working set, so grow it first
-            // (the span plus a page of slack for the bookkeeping).
-            let grow = span + PAGE;
-            if SetProcessWorkingSetSize(me, min + grow, max.max(min + grow) + grow) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if VirtualLock(start as *const c_void, span) == 0 {
+            let min2 = min.saturating_add_signed(delta);
+            let max2 = max.saturating_add_signed(delta).max(min2);
+            if SetProcessWorkingSetSize(me, min2, max2) == 0 {
                 return Err(io::Error::last_os_error());
             }
         }
         Ok(())
     }
+
+    pub(super) fn lock(start: usize, span: usize) -> io::Result<()> {
+        let _g = RESIZE.lock().unwrap_or_else(|p| p.into_inner());
+        // Locked pages count against the minimum working set: grow it by the span.
+        resize(span as isize)?;
+        // SAFETY: `start..start + span` is whole pages of a live allocation.
+        if unsafe { VirtualLock(start as *const c_void, span) } == 0 {
+            let e = io::Error::last_os_error();
+            let _ = resize(-(span as isize));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlock(start: usize, span: usize) -> io::Result<()> {
+        let _g = RESIZE.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: the span this guard locked, still inside its live allocation.
+        if unsafe { VirtualUnlock(start as *const c_void, span) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        resize(-(span as isize))
+    }
 }
 
 #[cfg(unix)]
 mod sys {
-    use super::{page_span, PAGE};
     use std::ffi::{c_int, c_void};
     use std::io;
 
     extern "C" {
         fn mlock(addr: *const c_void, len: usize) -> c_int;
+        fn munlock(addr: *const c_void, len: usize) -> c_int;
+        fn getpagesize() -> c_int;
     }
 
-    pub(super) fn lock(ptr: *const u8, len: usize) -> io::Result<()> {
-        let (start, span) = page_span(ptr as usize, len, PAGE);
-        // SAFETY: `mlock` only pins pages; the span covers a live allocation's pages.
+    pub(super) fn page_size() -> usize {
+        // SAFETY: no arguments, no state.
+        (unsafe { getpagesize() }).max(1) as usize
+    }
+
+    pub(super) fn lock(start: usize, span: usize) -> io::Result<()> {
+        // SAFETY: `mlock` only pins pages; the span is whole pages of a live allocation.
         if unsafe { mlock(start as *const c_void, span) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlock(start: usize, span: usize) -> io::Result<()> {
+        // SAFETY: the span this guard locked.
+        if unsafe { munlock(start as *const c_void, span) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -163,11 +243,19 @@ mod sys {
 mod sys {
     use std::io;
 
-    pub(super) fn lock(_ptr: *const u8, _len: usize) -> io::Result<()> {
+    pub(super) fn page_size() -> usize {
+        1 << 16
+    }
+
+    pub(super) fn lock(_start: usize, _span: usize) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "page locking is not available on this target",
         ))
+    }
+
+    pub(super) fn unlock(_start: usize, _span: usize) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -186,27 +274,50 @@ mod tests {
     }
 
     #[test]
-    fn a_span_is_widened_to_whole_pages() {
-        assert_eq!(page_span(4096, 1, 4096), (4096, 4096));
-        assert_eq!(page_span(4100, 4096, 4096), (4096, 8192));
-        assert_eq!(page_span(0, 8192, 4096), (0, 8192));
+    fn only_whole_pages_inside_the_buffer_are_locked() {
+        assert_eq!(inner_pages(4096, 4096, 4096), (4096, 4096));
+        assert_eq!(inner_pages(4100, 8192, 4096), (8192, 4096));
+        assert_eq!(inner_pages(4100, 100, 4096), (8192, 0));
+        assert_eq!(inner_pages(0, 8191, 4096), (0, 4096));
     }
 
     #[test]
-    fn an_empty_buffer_locks_trivially() {
-        assert!(lock_resident(&[]).is_ok());
+    fn an_empty_buffer_locks_nothing() {
+        assert_eq!(lock_resident(&[]).unwrap().locked_len(), 0);
     }
 
     #[cfg(any(windows, unix))]
     #[test]
-    fn a_small_buffer_locks_or_reports_an_os_error() {
-        let buf = vec![7u8; 3 * PAGE];
+    fn a_lock_is_released_when_its_guard_drops() {
+        let page = sys::page_size();
+        let buf = vec![7u8; 4 * page];
         match lock_resident(&buf[1..]) {
-            Ok(()) => {}
+            Ok(g) => {
+                let n = g.locked_len() as u64;
+                assert!(n >= 2 * page as u64, "{n}");
+                let before = mlock_report();
+                drop(g);
+                let after = mlock_report();
+                assert!(after.released_bytes >= before.released_bytes + n, "{before:?} {after:?}");
+            }
             // RLIMIT_MEMLOCK / quota refusals are the documented failure mode.
             Err(e) => assert!(e.raw_os_error().is_some(), "{e}"),
         }
         assert!(buf.iter().all(|&b| b == 7), "locking must not touch the bytes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn regression_reloading_does_not_grow_the_working_set_minimum() {
+        // A model reloaded many times must not ratchet the minimum (the old lock never
+        // gave its growth back, until every lock was refused).
+        let page = sys::page_size();
+        let buf = vec![1u8; 64 * page];
+        let first = lock_resident(&buf).expect("lock");
+        drop(first);
+        for _ in 0..256 {
+            drop(lock_resident(&buf).expect("a relock after an unlock is not refused"));
+        }
     }
 
     #[test]
@@ -214,16 +325,14 @@ mod tests {
         set_mlock(false);
         assert!(!mlock_requested());
         let before = mlock_report();
-        lock_if_requested(&[1, 2, 3]);
-        assert_eq!(mlock_report(), before);
+        assert!(lock_if_requested(&[1, 2, 3]).is_none());
+        assert_eq!(mlock_report().failed_bytes, before.failed_bytes);
         set_mlock(true);
         assert!(mlock_requested());
-        lock_if_requested(&vec![0u8; PAGE]);
+        let buf = vec![0u8; 2 * 65536];
+        let g = lock_if_requested(&buf);
         let after = mlock_report();
-        assert_eq!(
-            after.locked_bytes + after.failed_bytes,
-            before.locked_bytes + before.failed_bytes + PAGE as u64
-        );
+        assert!(g.is_some() || after.failed_bytes >= before.failed_bytes + buf.len() as u64);
         set_mlock(false);
     }
 }
