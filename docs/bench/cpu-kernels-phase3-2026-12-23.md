@@ -88,7 +88,7 @@ Second run with the final f64 epilogue (`c3`) and the review build (`r2`): same 
 | q8_0 | 32285 / 36948 / 49862 | 29508 / 32932 / 34160 | 29738 / 30480 / 36304 | 30455 / 31127 / 41904 |
 | q5_k | 857843 / 872038 / 904351 | 23273 / 26460 / 55031 | 21890 / 28725 / 32131 | 22533 / 28259 / 34725 |
 
-The f64 epilogue costs nothing measurable at pp512: c3's medians are within the spread of a1's. r2 runs the same kernels at 512 tokens (above every threshold); its differences are noise.
+The f64 epilogue costs nothing measurable at pp512: c3's medians are within the spread of a1's. r2 runs the same kernels at 512 tokens (above every threshold); its medians differ from c3's by up to 10 % (q4_k 27470 vs 24965 µs), within c3's min–max spread (19053–36536) at this load.
 
 Hot-cache single-thread throughput (scratch harness, GMAC/s, noisy under load): the group beats the 1-row tile by 2–5× at every width.
 - Q4_K: group 26–37 vs tile 10–17.
