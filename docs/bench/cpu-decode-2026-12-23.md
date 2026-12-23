@@ -172,6 +172,7 @@ After the review fixes (5bff36a, 10b4c60, cf5a8d8):
 - `cargo clippy -p bfi-core -p bfi-gguf -p bfi -p bfi-models -p bfi-runtime -- -D warnings`: clean. `--tests --examples` for bfi-core/bfi-models/bfi-runtime: clean. `cargo check --workspace --tests`: clean.
 - `cargo clippy -p bfi-core --target aarch64-unknown-linux-gnu --tests -- -D warnings`: clean. CI "CPU kernels (aarch64)" passed on 5bff36a/10b4c60/cf5a8d8.
 - `cargo clippy -p bfi-core --target wasm32-unknown-unknown -- -D warnings`, plain and `+simd128`: clean.
+- `cargo check -p bfi-node` (at 4fe17e6): clean.
 - Golden greedy at cf5a8d8, default (f32) KV: 8/20, 25.45 ✓.
 
 ## Review fixes: decode A/B
@@ -185,6 +186,21 @@ After the review fixes (5bff36a, 10b4c60, cf5a8d8):
 | Bonsai-1.7B Q1_0 | 11.63 12.71 12.33 10.34 9.11 | 11.63 | 10.89 12.33 11.85 10.57 7.12 | 10.89 |
 
 The load per round was 48–96 % (Bonsai's last round was at 96 %). The ranges overlap for all three models, so none of these differences is established. The Qwen3 medians are higher. Bonsai is lower in 4 of 5 paired rounds, by 0.4–2 tok/s; that could be the spin-loop yield on its longer per-token regions or the load, and a quiet rerun is needed to tell. The GQA split (#3) does not fire on these models, so any difference comes from the team's yield / rayon-for-prefill split (#2) and the other review changes.
+
+Prefill check (`bfi bench --pp 512 --tg 128`, `bfi-r0` vs `bfi-r1`, 3 interleaved rounds, load 55–99 %). r1 also contains KERNELS' ac8f113 (group thresholds).
+
+| model | r0 pp512 | r1 pp512 | r0 tg128 | r1 tg128 |
+|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 60.72 79.61 86.13 (79.61) | 91.65 81.78 90.78 (90.78) | 17.66 18.31 19.79 | 14.46 18.58 19.66 |
+| Qwen3-0.6B Q8_0 | 50.52 48.67 67.35 (50.52) | 59.86 76.02 45.71 (59.86) | 9.17 13.14 11.97 | 10.75 12.24 12.38 |
+| Bonsai-1.7B Q1_0 | 36.88 34.15 39.56 (36.88) | 21.15 32.66 15.30 (21.15) | 7.23 8.22 12.03 | 8.71 7.99 8.37 |
+
+The Bonsai pp512 drop was checked with a three-way rerun that added `bfi-r05` (489b1da = r0 + 5bff36a only, without ac8f113 or the later commits). It ran 3 rounds at load 66–100 %:
+- r0: 34.35, 33.83, 27.48 (median 33.83)
+- r05: 24.87, 33.91, 38.23 (median 33.91)
+- r1: 31.57, 34.36, 35.79 (median 34.36)
+
+The medians match, so the first set's Bonsai drop was load, not a regression from moving prefill regions to rayon.
 
 ## Open
 
