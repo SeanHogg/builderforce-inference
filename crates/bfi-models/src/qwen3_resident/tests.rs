@@ -8,7 +8,7 @@ use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::bonsai_toy;
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32};
 use crate::SeqState;
 
 #[test]
@@ -117,7 +117,11 @@ fn resident_vs_cpu(kv_f16: bool, tol: f32, max_binding: u64) {
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
     let bytes = bonsai_toy(false);
 
-    let file = GgufFile::from_bytes("toy.gguf", bytes.clone()).unwrap();
+    // The reference is the CPU over the same weights in F32: the resident GPU multiplies
+    // raw f32 activations, while the CPU's Q1_0 integer path multiplies a Q8_0 copy of
+    // them (pinned per GEMV by bfi-core's `activation_error_bound`), which alone moves
+    // this toy's logits ~7e-3.
+    let file = GgufFile::from_bytes("toy.gguf", bonsai_toy_f32(false)).unwrap();
     let cpu_model = crate::load_model(&file, Arc::new(CpuBackend)).unwrap();
     let mut state = SeqState::allocate(&cpu_model.state_layout());
     let prompt = [1u32, 5, 9, 3, 14];

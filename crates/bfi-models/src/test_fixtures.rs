@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bfi_gguf::writer::{write_gguf, TensorWrite};
-use bfi_gguf::{lookup_type, quantize_row_q1_0, MetaValue, TYPE_F32, TYPE_Q1_0};
+use bfi_gguf::{dequant_tensor, lookup_type, quantize_row_q1_0, MetaValue, TYPE_F32, TYPE_Q1_0};
 
 pub fn pattern(n: usize, seed: usize) -> Vec<f32> {
     (0..n)
@@ -42,6 +42,28 @@ pub fn norm(name: &str, n: u64, seed: usize) -> TensorWrite {
 /// trained context 32. `tied` drops `output.weight` (the lm_head is then the token
 /// embedding, as in Bonsai 1.7B / 4B); untied is Bonsai 8B's layout.
 pub fn bonsai_toy(tied: bool) -> Vec<u8> {
+    let (meta, t) = bonsai_toy_parts(tied);
+    write_gguf(&meta, &t).unwrap()
+}
+
+/// [`bonsai_toy`] with every Q1_0 matrix stored as its dequantized F32 values: the same
+/// weights, so the f32 reference for a backend that multiplies raw f32 activations (the
+/// resident GPU). The CPU's integer path multiplies an 8-bit copy of the activations of
+/// a Q1_0 matrix (bfi-core `simd::act`); an F32 matrix takes its f32 path.
+pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
+    let (meta, t) = bonsai_toy_parts(tied);
+    let t: Vec<TensorWrite> = t.into_iter().map(dequantized).collect();
+    write_gguf(&meta, &t).unwrap()
+}
+
+fn dequantized(t: TensorWrite) -> TensorWrite {
+    let mut w = vec![0.0f32; t.dims.iter().product::<u64>() as usize];
+    dequant_tensor(t.ty, &t.data, &mut w).unwrap();
+    let data = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    TensorWrite { ty: lookup_type(TYPE_F32).unwrap(), data, ..t }
+}
+
+fn bonsai_toy_parts(tied: bool) -> (BTreeMap<String, MetaValue>, Vec<TensorWrite>) {
     let (e, d, ff, vocab) = (128u64, 64u64, 256u64, 16u64);
     let mut meta = BTreeMap::new();
     let s = |v: &str| MetaValue::String(v.into());
@@ -76,5 +98,29 @@ pub fn bonsai_toy(tied: bool) -> Vec<u8> {
             q1(&format!("{p}.ffn_down.weight"), ff, e, k + 10),
         ]);
     }
-    write_gguf(&meta, &t).unwrap()
+    (meta, t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bfi_gguf::GgufFile;
+
+    #[test]
+    fn regression_f32_toy_carries_the_q1_toys_weights_as_f32() {
+        // regression: the resident GPU tests compared the GPU (raw f32 activations) with
+        // the CPU running the Q1_0 toy, whose integer path quantizes the activations to
+        // Q8_0 (~7e-3 apart in the logits). Their reference is now the CPU on this twin,
+        // which must hold the same weights, every one in F32.
+        let q = GgufFile::from_bytes("q1.gguf", bonsai_toy(false)).unwrap();
+        let f = GgufFile::from_bytes("f32.gguf", bonsai_toy_f32(false)).unwrap();
+        let (qt, ft) = (&q.header().tensors, &f.header().tensors);
+        assert_eq!(qt.len(), ft.len());
+        assert!(qt.iter().any(|t| t.ggml_type == TYPE_Q1_0));
+        for (a, b) in qt.iter().zip(ft) {
+            assert_eq!((&a.name, &a.dims), (&b.name, &b.dims));
+            assert_eq!(b.ggml_type, TYPE_F32, "{}", b.name);
+            assert_eq!(q.dequant_f32(&a.name).unwrap(), f.dequant_f32(&b.name).unwrap(), "{}", a.name);
+        }
+    }
 }
