@@ -5,6 +5,7 @@
 use super::decode_tests::{engine, greedy, run, toy_tokenizer, Toy, CTX, PROMPT, V};
 use super::draft::{DraftModel, DraftTarget};
 use super::*;
+use std::ops::ControlFlow;
 
 /// A draft for the toy target, whose context is `n_ctx` and logits per row `n_vocab`.
 fn make(model: Box<dyn bfi_models::Model>, tok: &Tokenizer, k: usize, n_vocab: usize, n_ctx: usize) -> Result<DraftModel> {
@@ -199,11 +200,20 @@ fn generate_stream_reports_every_token_in_order() {
     let params = greedy(30);
     for mut e in [engine(false, None), with_draft(false, 3, 4), engine(false, Some(SpecLookup::default()))] {
         let mut ids = Vec::new();
-        let out = e.generate_stream("bcdebcdeb", params.clone(), |t| ids.push(t)).unwrap();
+        let out = e.generate_stream("bcdebcdeb", params.clone(), |t| {
+            ids.push(t);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
         assert_eq!(ids.len(), 30);
         assert_eq!(e.tokenizer().decode(&ids).unwrap(), out);
         let mut pieces = Vec::new();
-        let text = e.generate_text_stream("bcdebcdeb", params.clone(), |s| pieces.push(s.to_string())).unwrap();
+        let text = e
+            .generate_text_stream("bcdebcdeb", params.clone(), |s| {
+                pieces.push(s.to_string());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
         assert_eq!(pieces.concat(), text, "the pieces concatenate to the completion");
         assert_eq!(text, out);
         assert!(pieces.len() > 1, "text arrives as it is generated, not at the end");
@@ -223,4 +233,38 @@ fn regression_a_failed_generation_still_caches_its_prompt() {
     let retry = e.generate("bcdebcdeb", greedy(8)).unwrap();
     assert_eq!(e.forwarded_tokens() - before, 0, "the retry does not forward its prompt again");
     assert_eq!(retry, engine(false, None).generate("bcdebcdeb", greedy(8)).unwrap());
+}
+
+#[test]
+fn a_stream_that_says_break_stops_the_generation_and_still_caches_it() {
+    for mut e in [engine(false, None), with_draft(false, 3, 4)] {
+        let mut pieces = 0;
+        let text = e
+            .generate_text_stream("bcdebcdeb", greedy(100), |_| {
+                pieces += 1;
+                if pieces == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            })
+            .unwrap();
+        assert_eq!(pieces, 3, "no piece after the break");
+        assert!(e.last_generated_tokens() < 100, "stopped early: {}", e.last_generated_tokens());
+        assert!(text.len() >= 2, "{text:?}");
+        let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
+        assert!(e.prefix_cache.lookup(&ids).is_some(), "the stopped sequence is cached like a finished one");
+        assert_eq!(e.last_prompt_tokens(), ids.len());
+    }
+}
+
+#[test]
+fn a_break_on_the_first_token_generates_nothing_more() {
+    let mut e = engine(false, None);
+    let mut calls = 0;
+    let out = e
+        .generate_stream("bcdebcdeb", greedy(50), |_| {
+            calls += 1;
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(out, "", "the first token was reported but never appended");
+    assert_eq!(e.last_generated_tokens(), 0);
 }

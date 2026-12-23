@@ -72,7 +72,6 @@ impl DraftModel {
         self.n_ctx
     }
 
-
     /// Tokens the draft currently holds (for tests and diagnostics).
     #[cfg(test)]
     pub(crate) fn held(&self) -> &[u32] {

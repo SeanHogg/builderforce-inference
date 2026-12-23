@@ -1,6 +1,8 @@
 //! One prompt, one completion: the generate entry points, the token/text streams a
 //! server sends as tokens are chosen, and the prompt cache on the error path.
 
+use std::ops::ControlFlow;
+
 use anyhow::Result;
 
 use super::{Engine, GenSlot, GreedyTrace};
@@ -9,12 +11,13 @@ use crate::sample::SampleParams;
 use crate::tokenize::Tokenizer;
 
 /// Called with each token appended to the output (and the tokenizer that decodes it).
-type Report<'a> = dyn FnMut(&Tokenizer, u32) + 'a;
+/// `Break` ends the generation there (a client that hung up).
+type Report<'a> = dyn FnMut(&Tokenizer, u32) -> ControlFlow<()> + 'a;
 
 impl Engine {
     /// Run generation: encode, decode loop with sampling.
     pub fn generate(&mut self, prompt: &str, params: SampleParams) -> Result<String> {
-        self.generate_stream(prompt, params, |_| {})
+        self.generate_stream(prompt, params, |_| ControlFlow::Continue(()))
     }
 
     /// [`Self::generate`], calling `on_first` with the first generated token as soon as it
@@ -32,41 +35,48 @@ impl Engine {
             if let Some(f) = on_first.take() {
                 f(t);
             }
+            ControlFlow::Continue(())
         })
     }
 
     /// [`Self::generate`], calling `on_token` with every token appended to the output, in
     /// order, as soon as it is chosen (the first before it is forwarded, a speculative
-    /// pass's accepted tokens when the pass ends). EOS is never reported.
+    /// pass's accepted tokens when the pass ends). EOS is never reported. `Break` stops
+    /// the generation: no further decode step runs, and what was generated is returned and
+    /// cached as after any other finish.
     pub fn generate_stream(
         &mut self,
         prompt: &str,
         params: SampleParams,
-        mut on_token: impl FnMut(u32),
+        mut on_token: impl FnMut(u32) -> ControlFlow<()>,
     ) -> Result<String> {
         self.generate_reporting(prompt, &params, &mut |_, t| on_token(t))
     }
 
     /// [`Self::generate_stream`] as text: `on_text` receives each piece of the completion
     /// once no later token can change it, so the pieces concatenate to the returned text.
+    /// `Break` stops the generation there, as in [`Self::generate_stream`].
     pub fn generate_text_stream(
         &mut self,
         prompt: &str,
         params: SampleParams,
-        mut on_text: impl FnMut(&str),
+        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<String> {
         let mut text = StreamText::default();
-        let mut sent = 0;
+        let (mut sent, mut stopped) = (0, false);
         let out = self.generate_reporting(prompt, &params, &mut |tokenizer, t| {
             text.push(tokenizer, t);
             let stable = text.stable_len();
             if stable > sent {
-                on_text(&text.as_str()[sent..stable]);
+                let flow = on_text(&text.as_str()[sent..stable]);
                 sent = stable;
+                stopped = flow.is_break();
+                return flow;
             }
+            ControlFlow::Continue(())
         })?;
-        if text.as_str().len() > sent {
-            on_text(&text.as_str()[sent..]);
+        if !stopped && text.as_str().len() > sent {
+            let _ = on_text(&text.as_str()[sent..]);
         }
         Ok(out)
     }
@@ -81,7 +91,7 @@ impl Engine {
             ..SampleParams::default()
         };
         let mut slot = self.prefill(prompt, &params, false)?;
-        let decoded = self.decode_reporting(&mut slot, &params, &mut |_, _| {});
+        let decoded = self.decode_reporting(&mut slot, &params, &mut |_, _| ControlFlow::Continue(()));
         let last_logits = slot.logits.values.clone();
         let token_ids = self.finish_after(slot, decoded)?;
         self.last_generated = token_ids.len();
@@ -91,28 +101,35 @@ impl Engine {
 
     fn generate_reporting(&mut self, prompt: &str, params: &SampleParams, on_token: &mut Report<'_>) -> Result<String> {
         let mut slot = self.prefill(prompt, params, false)?;
+        self.last_prompt = slot.prompt_len;
         let decoded = self.decode_reporting(&mut slot, params, on_token);
         let generated = self.finish_after(slot, decoded)?;
         self.last_generated = generated.len();
         self.tokenizer.decode(&generated)
     }
 
-    /// Decode `slot` to the end, reporting each appended token.
+    /// Decode `slot` to the end, reporting each appended token, or until a report says
+    /// `Break`: the slot then ends where it is and finishes like any other.
     fn decode_reporting(&mut self, slot: &mut GenSlot, params: &SampleParams, on_token: &mut Report<'_>) -> Result<()> {
         let mut reported = 0;
         if !slot.done {
             let first = self.pick(&slot.logits.values, slot, params);
             slot.pending = Some(first);
             if self.tokenizer.eos() != Some(first) {
-                on_token(&self.tokenizer, first);
                 reported = 1;
+                if on_token(&self.tokenizer, first).is_break() {
+                    slot.done = true;
+                }
             }
         }
         while !slot.done {
             self.step(slot, params)?;
             let generated = &slot.all_ids[slot.prompt_len..];
             for &t in &generated[reported.min(generated.len())..] {
-                on_token(&self.tokenizer, t);
+                if on_token(&self.tokenizer, t).is_break() {
+                    slot.done = true;
+                    break;
+                }
             }
             reported = reported.max(generated.len());
         }

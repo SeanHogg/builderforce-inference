@@ -123,6 +123,7 @@ pub(super) fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },
         spec_stats: SpecStats::default(),
         last_generated: 0,
+        last_prompt: 0,
         draft: None,
     }
 }

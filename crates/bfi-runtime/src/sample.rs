@@ -49,6 +49,12 @@ impl Default for SampleParams {
     }
 }
 
+/// Whether `p` has an output constraint for [`apply_constraint`] to apply. Without one
+/// the logits are sampled as the model produced them, with no masked copy.
+pub(crate) fn constrains(p: &SampleParams) -> bool {
+    p.grammar.is_some() || p.json_object || p.tool_choice.constrains()
+}
+
 /// Constrained decoding (M4).
 ///
 /// Grammar subset understood here (not full GBNF):
@@ -60,12 +66,6 @@ impl Default for SampleParams {
 ///   `{ ... }`. Brace/string scan only; not JSON Schema.
 ///
 /// Anything else is treated as unconstrained (full GBNF is out of scope).
-/// Whether `p` has an output constraint for [`apply_constraint`] to apply. Without one
-/// the logits are sampled as the model produced them, with no masked copy.
-pub(crate) fn constrains(p: &SampleParams) -> bool {
-    p.grammar.is_some() || p.json_object || p.tool_choice.constrains()
-}
-
 pub fn apply_constraint(
     logits: &mut [f32],
     generated: &[u32],
