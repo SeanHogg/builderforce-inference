@@ -108,7 +108,37 @@ Thread sweep on s2 (3 rounds, load 16–72 %): for the 0.6B models, 4, 6 and 8 t
 
 ## End to end
 
-E2E_PLACEHOLDER
+`bfi bench --pp 512 --tg 128` (8 threads) and `llama-bench -p 512 -n 128 -t 8 -r 1`, 3 interleaved rounds per model. Values are tok/s, as the median followed by [all runs].
+
+- `before` is 6731586 (before this work).
+- `s4` is 6731586 plus this workstream only.
+- `head` is 88afc46: this work plus the KERNELS phase 3 kernels (f0a9346).
+
+Load per round: Q4_K_M 51/54/62 %, Q8_0 64/57/68 %, Bonsai 100/56/80 %.
+
+| model | engine | pp512 | tg128 |
+|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | bfi before | 64.9 [64.9 66.4 52.1] | 12.6 [12.6 12.8 8.2] |
+| | bfi s4 (this work) | 73.0 [90.9 73.0 61.9] | **18.7** [18.7 21.0 16.4] |
+| | bfi head | 99.3 [99.3 104.6 68.4] | **18.5** [18.5 21.5 15.9] |
+| | llama.cpp | 141.4 [141.4 156.9 127.3] | 14.4 [14.4 20.5 10.7] |
+| | ik_llama.cpp | 121.0 [121.0 146.1 110.7] | 14.0 [14.0 18.9 6.7] |
+| Qwen3-0.6B Q8_0 | bfi before | 60.1 [60.1 60.7 44.5] | 7.2 [7.2 8.7 6.8] |
+| | bfi s4 (this work) | 67.1 [52.3 73.0 67.1] | **10.9** [6.8 14.4 10.9] |
+| | bfi head | 74.7 [72.0 86.2 74.7] | **12.2** [9.6 13.2 12.2] |
+| | llama.cpp | 63.9 [63.9 96.1 52.4] | 10.0 [10.0 13.3 0.9] |
+| | ik_llama.cpp | 131.4 [56.4 136.5 131.4] | 10.4 [10.4 12.8 0.9] |
+| Bonsai-1.7B Q1_0 | bfi before | 33.1 [17.5 33.1 33.4] | 6.3 [5.7 7.8 6.3] |
+| | bfi s4 (this work) | 39.2 [39.2 39.7 35.7] | **9.8** [7.6 11.5 9.8] |
+| | bfi head | 37.6 [37.6 42.1 36.8] | **11.1** [7.8 11.4 11.1] |
+| | llama.cpp | 28.5 [20.1 28.8 28.5] | 4.7 [4.7 11.2 3.3] |
+| | ik_llama.cpp | 37.8 [38.4 33.7 37.8] | 6.8 [16.8 6.8 4.9] |
+
+Reading it:
+- **tg128, this work alone (before → s4):** Q4_K_M 1.48×, Q8_0 1.52×, Bonsai 1.56×. With the KERNELS phase 3 kernels (before → head): 1.47×, 1.71×, 1.76×.
+- Inside these rounds bfi's tg128 median is at or above llama.cpp and ik for all three models. Bonsai is still behind ik's best single run (16.8 vs 11.4).
+- **This is not proof of parity on a quiet machine.** The references' own tg128 ran far below their quiet baseline numbers: llama.cpp 22.7 / ik 23.0 on Q4_K_M, and 21.7 / 22.2 on Bonsai. llama-bench with `-r 1` times one 128-token run, so a load spike sinks the whole run (Q8_0 round 3: 0.9 tok/s for both). bfi's tokens are timed the same way, so the per-round ratios are as fair as this machine allows. A quiet-machine rerun is the open check.
+- pp512 is not this workstream's target. s4 did not regress it (Q4_K_M 64.9 → 73.0); the head numbers include the KERNELS prefill work.
 
 ## Tests and checks
 
