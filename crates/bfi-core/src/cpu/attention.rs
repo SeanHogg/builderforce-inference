@@ -12,10 +12,12 @@
 //! dequantized) ONCE for all its query rows, so a spec-decode verify of `t` tokens
 //! reads the cache once, not `t` times. When there are fewer units than threads (a
 //! decode step of a model with few K/V heads) each group's query heads are split
-//! across units. Every query row is computed by the same float operations in the same
-//! order whichever unit runs it and whichever rows share its unit, so the result is
-//! bit-identical at any thread count and batching — and, for F32 K/V, to the former
-//! per-head copy-then-attend loop.
+//! across units. F32 K/V (read in place, so a re-read costs no dequantizing) are cut
+//! into a few units a thread instead, for slack on a loaded machine. Every query row
+//! is computed by the same float operations in the same order whichever unit runs it
+//! and whichever rows share its unit, so the result is bit-identical at any thread
+//! count and batching — and, for F32 K/V, to the former per-head copy-then-attend
+//! loop.
 
 use std::cell::Cell;
 
@@ -44,6 +46,10 @@ thread_local! {
 const UNIT_SCORES: usize = 1 << 17;
 /// Most query tokens one unit batches.
 const MAX_UNIT_TOKENS: usize = 16;
+/// Units per thread a multi-token step of K/V read in place (F32) is cut into. One
+/// unit per thread lost to the former per-token split at ctx 512, t = 5..8 (1.3-1.5x),
+/// because a single slow thread sets the step's time; 4 a thread matched it.
+pub(super) const IN_PLACE_UNITS_PER_THREAD: usize = 4;
 
 /// The V rows: F32 in place, or packed rows of one GGML type (F16 included).
 #[derive(Clone, Copy)]
@@ -83,13 +89,17 @@ impl Plan {
     /// The plan for `tq` queries of `reps` heads per K/V head over `tk` keys and `hkv`
     /// K/V heads on `threads` threads: as many tokens per unit as [`UNIT_SCORES`] and
     /// [`MAX_UNIT_TOKENS`] allow (blocks evened out), then each group's heads split
-    /// when the units are fewer than the threads.
-    pub(super) fn new((tq, reps, tk, hkv): (usize, usize, usize, usize), threads: usize) -> Self {
+    /// when the units are fewer than the threads, then the token blocks made finer
+    /// until each thread has `units_per_thread` units (a one-token step keeps one).
+    pub(super) fn new((tq, reps, tk, hkv): (usize, usize, usize, usize), threads: usize, units_per_thread: usize) -> Self {
+        let (reps, hkv, tq) = (reps.max(1), hkv.max(1), tq.max(1));
         let most = (UNIT_SCORES / (reps * tk).max(1)).clamp(1, MAX_UNIT_TOKENS);
-        let blocks = tq.div_ceil(most).max(1);
-        let tokens = tq.div_ceil(blocks).max(1);
-        let split = threads.div_ceil(blocks * hkv.max(1)).clamp(1, reps.max(1));
-        Plan { tokens, rows: reps.max(1).div_ceil(split) }
+        let mut blocks = tq.div_ceil(most);
+        let split = threads.div_ceil(blocks * hkv).clamp(1, reps);
+        let rows = reps.div_ceil(split);
+        // Slack: finer token blocks until there are `units_per_thread` units a thread.
+        blocks = blocks.max((threads * units_per_thread).div_ceil(reps.div_ceil(rows) * hkv)).min(tq);
+        Plan { tokens: tq.div_ceil(blocks), rows }
     }
 }
 
@@ -121,7 +131,11 @@ pub(super) fn attend(
         return out;
     }
     let reps = hq / hkv;
-    let plan = Plan::new((tq, reps, tk, hkv), par::current_threads());
+    // A unit re-reads its K/V rows, so more units cost only when the rows are
+    // dequantized per unit (F16, packed V); rows read in place (F32) take the slack.
+    let in_place = keys.whole_row_dequant().is_none() && !values.is_packed();
+    let upt = if in_place { IN_PLACE_UNITS_PER_THREAD } else { 1 };
+    let plan = Plan::new((tq, reps, tk, hkv), par::current_threads(), upt);
     let mut pieces = Vec::with_capacity(tq * hkv * reps.div_ceil(plan.rows));
     for (g, og) in out.chunks_mut(reps * d).enumerate() {
         let (t, h) = (g / hkv, g % hkv);
@@ -187,39 +201,62 @@ fn attend_unit(
             let query = |r: usize| Acts { x: qrow(r), q8k: &[], q8_0: &qb[r * n_qb..(r + 1) * n_qb] };
             // Row r's scores are `scores[r * n_keys..][..rows[r].1]`, each written below
             // before it is read; the rest of its stretch is never read.
+            let rows = &*rows;
             scratch::with(&SCORES, n_rows * n_keys, 0.0, |scores| {
-                scratch::with(&KROW, if dequant_k.is_some() { d } else { 0 }, 0.0, |krow| {
-                    for s in 0..n_keys {
-                        let row = s * hkv + h;
-                        if let Some((ty, w, rb)) = dequant_k {
-                            dequant_tensor(ty, &w[row * rb..(row + 1) * rb], krow).expect("whole blocks, checked by the caller");
-                        }
-                        for r in (0..n_rows).filter(|&r| s < rows[r].1) {
-                            let dot = match dequant_k {
-                                Some(_) => simd::dot_f32(krow, qrow(r)),
-                                None => keys.dot(row, &query(r)),
-                            };
-                            scores[r * n_keys + s] = dot * scale;
+                // A whole F32 key row (in place, or F16 dequantized once) is dotted with each
+                // query by the `dot_f32(row, q)` its row kernel ends in. F32 keys get a loop
+                // of their own, so the kernel's per-row match stays out of the hot loop.
+                let mut score_key = |s: usize, r0: usize, krow: &[f32]| {
+                    for r in r0..n_rows {
+                        scores[r * n_keys + s] = simd::dot_f32(krow, qrow(r)) * scale;
+                    }
+                };
+                match (keys, dequant_k) {
+                    (Kernel::F32(w, n_in), _) => {
+                        for (keys_seen, r0) in key_runs(rows) {
+                            for s in keys_seen {
+                                let row = s * hkv + h;
+                                score_key(s, r0, &w[row * n_in..(row + 1) * n_in]);
+                            }
                         }
                     }
-                });
+                    (_, Some((ty, w, rb))) => scratch::with(&KROW, d, 0.0, |krow| {
+                        for (keys_seen, r0) in key_runs(rows) {
+                            for s in keys_seen {
+                                let row = s * hkv + h;
+                                dequant_tensor(ty, &w[row * rb..(row + 1) * rb], krow).expect("whole blocks, checked by the caller");
+                                score_key(s, r0, krow);
+                            }
+                        }
+                    }),
+                    (_, None) => {
+                        for (keys_seen, r0) in key_runs(rows) {
+                            for s in keys_seen {
+                                for r in r0..n_rows {
+                                    scores[r * n_keys + s] = keys.dot(s * hkv + h, &query(r)) * scale;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (r, &(_, seen)) in rows.iter().enumerate() {
                     if seen > 0 {
                         softmax_row(&mut scores[r * n_keys..r * n_keys + seen]);
                     }
                 }
-                let weight = |r: usize, s: usize| if s < rows[r].1 { scores[r * n_keys + s] } else { 0.0 };
                 scratch::with(&VROW, if values.is_packed() { d } else { 0 }, 0.0, |tmp| {
-                    for s in 0..n_keys {
-                        if (0..n_rows).all(|r| weight(r, s) == 0.0) {
-                            continue;
-                        }
-                        let v = values.row(s * hkv + h, d, tmp);
-                        let outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
-                        for (r, o) in outs.enumerate() {
-                            let w = weight(r, s);
-                            if w != 0.0 {
-                                simd::axpy(o, w, v);
+                    for (keys_seen, r0) in key_runs(rows) {
+                        for s in keys_seen {
+                            if (r0..n_rows).all(|r| scores[r * n_keys + s] == 0.0) {
+                                continue;
+                            }
+                            let v = values.row(s * hkv + h, d, tmp);
+                            let outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
+                            for (r, o) in outs.enumerate().skip(r0) {
+                                let w = scores[r * n_keys + s];
+                                if w != 0.0 {
+                                    simd::axpy(o, w, v);
+                                }
                             }
                         }
                     }
@@ -227,6 +264,17 @@ fn attend_unit(
             });
         });
     });
+}
+
+/// A unit's keys in runs, each with the first row that sees them: the rows are in token
+/// order, so the keys a row sees never shrink along them, and the rows that see key
+/// `s` are a suffix `r0..` that is the same for a whole run of keys.
+fn key_runs(rows: &[(usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+    rows.iter().enumerate().scan(0, |from, (r0, &(_, seen))| {
+        let keys = *from..seen.max(*from);
+        *from = keys.end;
+        Some((keys, r0))
+    })
 }
 
 /// [`attend`] over F32 K/V slices.

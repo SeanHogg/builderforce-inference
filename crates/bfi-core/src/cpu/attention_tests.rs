@@ -101,10 +101,10 @@ fn a_decode_with_two_kv_heads_splits_its_groups_and_keeps_the_bits() {
     // the reference's, at any thread count.
     let (tq, hq, d, tk, hkv) = (1, 16, 64, 37, 2);
     for threads in [4, 8] {
-        let plan = Plan::new((tq, hq / hkv, tk, hkv), threads);
+        let plan = Plan::new((tq, hq / hkv, tk, hkv), threads, 1);
         assert!(plan.rows < hq / hkv, "{threads} threads: the groups are split ({plan:?})");
     }
-    assert_eq!(Plan::new((tq, hq / hkv, tk, hkv), 2).rows, hq / hkv, "a group per thread: whole groups");
+    assert_eq!(Plan::new((tq, hq / hkv, tk, hkv), 2, 1).rows, hq / hkv, "a group per thread: whole groups");
     let q = synthetic_floats(tq * hq * d, 7);
     let k = synthetic_floats(tk * hkv * d, 8);
     let v = synthetic_floats(tk * hkv * d, 9);
@@ -123,10 +123,10 @@ fn regression_a_verify_batch_reads_each_kv_row_once_and_keeps_the_bits() {
     // read every K/V row 5 times (attention cost 4x its one-token time). The tokens
     // of a decode-sized step now share one unit per K/V head (below the score
     // budget), with each row's causal horizon of its own.
-    assert_eq!(Plan::new((5, 4, 4096, 8), 8), Plan { tokens: 5, rows: 4 });
-    assert_eq!(Plan::new((5, 4, 1 << 16, 8), 8).tokens, 1, "the score budget caps a unit at a long context");
-    assert_eq!(Plan::new((512, 4, 512, 8), 8).tokens, MAX_UNIT_TOKENS);
-    assert_eq!(Plan::new((20, 4, 64, 8), 8).tokens, 10, "blocks are evened out");
+    assert_eq!(Plan::new((5, 4, 4096, 8), 8, 1), Plan { tokens: 5, rows: 4 });
+    assert_eq!(Plan::new((5, 4, 1 << 16, 8), 8, 1).tokens, 1, "the score budget caps a unit at a long context");
+    assert_eq!(Plan::new((512, 4, 512, 8), 8, 1).tokens, MAX_UNIT_TOKENS);
+    assert_eq!(Plan::new((20, 4, 64, 8), 8, 1).tokens, 10, "blocks are evened out");
     for (tq, hq, d, tk, hkv) in [(5, 16, 32, 40, 4), (5, 8, 32, 5, 2), (20, 4, 16, 64, 2)] {
         let q = synthetic_floats(tq * hq * d, 10);
         let k = synthetic_floats(tk * hkv * d, 11);
@@ -167,5 +167,35 @@ fn regression_f16_keys_are_dequantized_once_per_unit_and_keep_the_bits() {
         let want = attention_rows(&q, &kf, &vf, (tq, hq, d), (tk, hkv), true);
         let got = on_threads(4, || attend(&q, keys, values, (tq, hq, d), (tk, hkv), true));
         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tq={tq}");
+    }
+}
+
+#[test]
+fn regression_a_short_f32_verify_has_slack_units_and_keeps_the_bits() {
+    // regression: a 5- or 8-token verify over F32 K/V at a short context ran as one unit
+    // per thread (8 K/V heads on 8 threads), so one slow thread set the step's time:
+    // 1.2-1.5x the former per-token split at ctx 512. K/V read in place now cut the
+    // token blocks finer, to IN_PLACE_UNITS_PER_THREAD units a thread; dequantized
+    // rows (F16, packed V) keep one block, and a decode is unchanged.
+    let units = |p: Plan, (tq, reps, hkv): (usize, usize, usize)| hkv * tq.div_ceil(p.tokens) * reps.div_ceil(p.rows);
+    for tq in [5, 8] {
+        let p = Plan::new((tq, 4, 512, 8), 8, IN_PLACE_UNITS_PER_THREAD);
+        assert!(units(p, (tq, 4, 8)) >= 2 * 8, "tq={tq}: {p:?}");
+        assert_eq!(Plan::new((tq, 4, 512, 8), 8, 1).tokens, tq, "dequantized rows keep one block");
+    }
+    let decode = (1, 4, 512, 8);
+    assert_eq!(Plan::new(decode, 8, IN_PLACE_UNITS_PER_THREAD), Plan::new(decode, 8, 1), "a decode is unchanged");
+    let (tq, hq, d, tk, hkv) = (8, 32, 32, 40, 8);
+    let p = Plan::new((tq, hq / hkv, tk, hkv), 8, IN_PLACE_UNITS_PER_THREAD);
+    assert!(p.tokens < tq, "the bits below come from a split plan: {p:?}");
+    let q = synthetic_floats(tq * hq * d, 20);
+    let k = synthetic_floats(tk * hkv * d, 21);
+    let v = synthetic_floats(tk * hkv * d, 22);
+    let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+    for got in [
+        on_threads(8, || attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+        par::with_sequential(|| attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true)),
+    ] {
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }

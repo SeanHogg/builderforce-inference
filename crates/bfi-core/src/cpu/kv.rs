@@ -249,17 +249,25 @@ mod timing {
     #[ignore]
     fn time_decode_attention() {
         // Qwen3-4B's shape: 32 query heads over 8 K/V heads of 128; tq = 1 is a decode,
-        // 2..=8 a spec-decode verify.
-        for n in [70usize, 512, 4096] {
-            for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+        // 2..=8 a spec-decode verify. BFI_ATT_N / BFI_ATT_DT / BFI_ATT_TQ (comma lists)
+        // pick the cells; each sample runs ~50 ms worth of calls.
+        let list = |key: &str, all: &str| -> Vec<String> {
+            std::env::var(key).unwrap_or_else(|_| all.to_string()).split(',').map(str::to_string).collect()
+        };
+        let dtypes = [("F32", DType::F32), ("F16", DType::F16), ("Q8_0", DType::Q8_0)];
+        for n in list("BFI_ATT_N", "70,512,4096").iter().map(|x| x.parse::<usize>().unwrap()) {
+            for name in list("BFI_ATT_DT", "F32,F16,Q8_0") {
+                let dtype = dtypes.iter().find(|d| d.0 == name).expect("F32, F16 or Q8_0").1;
                 let mut k = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
                 let mut v = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
                 let rows = Tensor::f32(vec![n, 8, 128], bfi_gguf::synthetic_floats(n * 8 * 128, 1));
                 store(&mut k, 0, &rows).unwrap();
                 store(&mut v, 0, &rows).unwrap();
-                for tq in [1usize, 2, 5, 8] {
+                for tq in list("BFI_ATT_TQ", "1,2,5,8").iter().map(|x| x.parse::<usize>().unwrap()) {
                     let q = Tensor::f32(vec![tq, 32, 128], bfi_gguf::synthetic_floats(tq * 32 * 128, 2));
-                    let reps = 200;
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(attention(&q, &k, &v, n).unwrap());
+                    let reps = (50_000.0 / (t0.elapsed().as_secs_f64() * 1e6).max(1.0)).clamp(3.0, 2000.0) as usize;
                     let mut times: Vec<f64> = (0..5)
                         .map(|_| {
                             let t0 = std::time::Instant::now();
