@@ -1,29 +1,29 @@
 //! NEON kernels (aarch64, where NEON is baseline). Two tables differ only in the byte
-//! dot under the integer tiles: [`KERNELS_DOTPROD`] (`sdot`) when the CPU reports
+//! dot under the integer kernels: [`KERNELS_DOTPROD`] (`sdot`) when the CPU reports
 //! `dotprod` at runtime ([`best`]), else [`KERNELS`] (`smull` + `sadalp`).
 //!
 //! - [`float`]: the f32 dot and `axpy`.
-//! - [`q8`]: `Q8_0` / `Q1_0` weights over `Q8_0` activations (integer tiles and the
-//!   8-row group kernel over `simd::repack`ed rows).
-//! - [`kquant`]: `Q4_K` / `Q6_K` weights over `Q8_K` activations (integer tiles).
+//! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
+//! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
+//! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`idot`]: the two byte dots.
 
-use bfi_gguf::{f16_to_f32, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
+use bfi_gguf::{
+    f16_to_f32, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
+};
 
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::repack::{
-    repack_q1_0, repack_q8_0, GROUP_ROWS, Q1_0_GROUP_MIN_TOKENS, Q8_0_GROUP_MIN_TOKENS,
-};
-use super::{GroupDot, Kernels, QuantDot, QuantTile, SimdLevel};
+use super::repack::*;
+use super::{Kernels, SimdLevel};
 
 mod float;
+mod group;
 mod idot;
 mod kquant;
 mod q8;
 
 use idot::{Mull, Sdot};
-use kquant::{q4_k_tile, q6_k_tile};
-use q8::{q1_0_tile, q8_0_tile, q8_group};
+use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
 /// The dotprod table when the CPU has `sdot`, else the baseline one.
 pub(super) fn best() -> &'static Kernels {
@@ -34,45 +34,25 @@ pub(super) fn best() -> &'static Kernels {
     }
 }
 
-/// The four tile entries of one byte dot (`$q1`, `$q8`, `$q4k`, `$q6k` dispatchers,
-/// `$grp` the group kernel).
+/// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
+/// All 8 while the ARM runner measures each width under `BFI_TILE_TOKENS`
+/// (`.github/workflows/cpu-kernels.yml`); the chosen widths replace these.
+const K_TILE_TOKENS: usize = 8;
+const TILE_TOKENS: usize = 8;
+const GROUP_TOKENS: usize = 8;
+
+/// The seven entries of one byte dot (its tile and group dispatchers).
 macro_rules! tiles {
-    ($q1:ident, $q8:ident, $q4k:ident, $q6k:ident, $grp:ident) => {
+    ($q8:ident, $q1:ident, $pq2:ident, $ptq1:ident, $q4k:ident, $q5k:ident, $q6k:ident,
+     $gq8:ident, $gk:ident, $gk6:ident) => {
         &[
-            QuantDot {
-                type_id: TYPE_Q1_0,
-                tile: QuantTile::Q8_0(
-                    $q1,
-                    GroupDot {
-                        repack: repack_q1_0,
-                        dot: $grp,
-                        min_tokens: Q1_0_GROUP_MIN_TOKENS,
-                    },
-                ),
-                max_tokens: 8,
-            },
-            QuantDot {
-                type_id: TYPE_Q8_0,
-                tile: QuantTile::Q8_0(
-                    $q8,
-                    GroupDot {
-                        repack: repack_q8_0,
-                        dot: $grp,
-                        min_tokens: Q8_0_GROUP_MIN_TOKENS,
-                    },
-                ),
-                max_tokens: 8,
-            },
-            QuantDot {
-                type_id: TYPE_Q4_K,
-                tile: QuantTile::Q8K($q4k),
-                max_tokens: 4,
-            },
-            QuantDot {
-                type_id: TYPE_Q6_K,
-                tile: QuantTile::Q8K($q6k),
-                max_tokens: 4,
-            },
+            quant_entry!(TYPE_Q8_0, Q8_0, $q8, TILE_TOKENS, repack_q8_0, $gq8, GROUP_BLOCK_BYTES, Q8_0_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_Q1_0, Q8_0, $q1, TILE_TOKENS, repack_q1_0, $gq8, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_PQ2_0, Q8_0, $pq2, TILE_TOKENS, repack_pq2_0, $gq8, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_PTQ1_0, Q8_0, $ptq1, TILE_TOKENS, repack_ptq1_0, $gq8, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_Q4_K, Q8K, $q4k, K_TILE_TOKENS, repack_q4_k, $gk, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_Q5_K, Q8K, $q5k, K_TILE_TOKENS, repack_q5_k, $gk, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
+            quant_entry!(TYPE_Q6_K, Q8K, $q6k, K_TILE_TOKENS, repack_q6_k, $gk6, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
         ]
     };
 }
@@ -82,7 +62,7 @@ pub(super) static KERNELS: Kernels = Kernels {
     dot_f32,
     axpy,
     rows: &[],
-    tiles: tiles!(mull_q1_0, mull_q8_0, mull_q4_k, mull_q6_k, mull_group),
+    tiles: tiles!(mull_q8_0, mull_q1_0, mull_pq2_0, mull_ptq1_0, mull_q4_k, mull_q5_k, mull_q6_k, mull_gq8, mull_gk, mull_gk6),
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -90,7 +70,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
     dot_f32,
     axpy,
     rows: &[],
-    tiles: tiles!(sdot_q1_0, sdot_q8_0, sdot_q4_k, sdot_q6_k, sdot_group),
+    tiles: tiles!(sdot_q8_0, sdot_q1_0, sdot_pq2_0, sdot_ptq1_0, sdot_q4_k, sdot_q5_k, sdot_q6_k, sdot_gq8, sdot_gk, sdot_gk6),
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the
@@ -104,50 +84,73 @@ fn axpy(out: &mut [f32], w: f32, x: &[f32]) {
     unsafe { float::axpy_neon(out, w, x) }
 }
 
-fn mull_group(packed: &[u8], xs: &[BlockQ8_0], out: &mut [f32; GROUP_ROWS]) {
-    // SAFETY: see above — `Mull` is baseline NEON.
-    unsafe { q8_group::<Mull>(packed, xs, out) }
-}
-fn sdot_group(packed: &[u8], xs: &[BlockQ8_0], out: &mut [f32; GROUP_ROWS]) {
-    // SAFETY: see above — this entry is only in the `dotprod` table.
-    unsafe { q8_group_dp(packed, xs, out) }
-}
-/// SAFETY (caller): the CPU has `dotprod`.
-#[target_feature(enable = "dotprod")]
-unsafe fn q8_group_dp(packed: &[u8], xs: &[BlockQ8_0], out: &mut [f32; GROUP_ROWS]) {
-    // SAFETY: `dotprod` is enabled here.
-    unsafe { q8_group::<Sdot>(packed, xs, out) }
-}
-tile_dispatch!(mull_q1_0, BlockQ8_0, q1_0_tile, Mull);
-tile_dispatch!(mull_q8_0, BlockQ8_0, q8_0_tile, Mull);
-tile_dispatch!(mull_q4_k, BlockQ8K, q4_k_tile, Mull);
-tile_dispatch!(mull_q6_k, BlockQ8K, q6_k_tile, Mull);
-tile_dispatch!(sdot_q1_0, BlockQ8_0, q1_0_dp, Sdot);
-tile_dispatch!(sdot_q8_0, BlockQ8_0, q8_0_dp, Sdot);
-tile_dispatch!(sdot_q4_k, BlockQ8K, q4_k_dp, Sdot);
-tile_dispatch!(sdot_q6_k, BlockQ8K, q6_k_dp, Sdot);
-
-/// The `dotprod`-enabled instantiations: the generic tile bodies inline here, so their
-/// `sdot` (itself a `dotprod` function) inlines too.
-macro_rules! dotprod_tile {
-    ($name:ident, $kernel:ident, $blk:ty) => {
-        /// SAFETY (caller): the CPU has `dotprod`.
-        #[target_feature(enable = "dotprod")]
-        unsafe fn $name<D: idot::I8Dot, const T: usize>(
-            row: &[u8],
-            xs: &[$blk],
-            stride: usize,
-            out: &mut [f32],
-        ) {
-            // SAFETY: `dotprod` is enabled here, so `D = Sdot` is supported.
-            unsafe { $kernel::<D, T>(row, xs, stride, out) }
+/// `unsafe fn $name<const T>`: a tile (`tile`) or group (`group`) entry over the generic
+/// body `$body::<$g.., T>`; with a `$feature` the wrapper enables it, so the body (and
+/// `sdot` in it) inlines with the extension on.
+macro_rules! neon_entry {
+    (tile $name:ident $(, $feature:literal)?: $body:ident<$($g:tt),*>, $blk:ty) => {
+        /// SAFETY (caller): the CPU supports the table's byte dot.
+        $(#[target_feature(enable = $feature)])?
+        unsafe fn $name<const T: usize>(row: &[u8], xs: &[$blk], stride: usize, out: &mut [f32]) {
+            // SAFETY: forwarded from the caller.
+            unsafe { $body::<$($g,)* T>(row, xs, stride, out) }
+        }
+    };
+    (group $name:ident $(, $feature:literal)?: $body:ident<$($g:tt),*>, $blk:ty) => {
+        /// SAFETY (caller): the CPU supports the table's byte dot.
+        $(#[target_feature(enable = $feature)])?
+        unsafe fn $name<const T: usize>(packed: &[u8], xs: &[$blk], stride: usize, out: &mut [[f32; GROUP_ROWS]]) {
+            // SAFETY: forwarded from the caller.
+            unsafe { $body::<$($g,)* T>(packed, xs, stride, out) }
         }
     };
 }
-dotprod_tile!(q1_0_dp, q1_0_tile, BlockQ8_0);
-dotprod_tile!(q8_0_dp, q8_0_tile, BlockQ8_0);
-dotprod_tile!(q4_k_dp, q4_k_tile, BlockQ8K);
-dotprod_tile!(q6_k_dp, q6_k_tile, BlockQ8K);
+
+use group::{k_group, q8_group};
+use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
+use q8::codes_tile;
+
+neon_entry!(tile m_q8_0: codes_tile<Q8_0, Mull>, BlockQ8_0);
+neon_entry!(tile m_q1_0: codes_tile<Q1_0, Mull>, BlockQ8_0);
+neon_entry!(tile m_pq2_0: codes_tile<Pq2_0, Mull>, BlockQ8_0);
+neon_entry!(tile m_ptq1_0: codes_tile<Ptq1_0, Mull>, BlockQ8_0);
+neon_entry!(tile m_q4_k: q4_k_tile<Mull>, BlockQ8K);
+neon_entry!(tile m_q5_k: q5_k_tile<Mull>, BlockQ8K);
+neon_entry!(tile m_q6_k: q6_k_tile<Mull>, BlockQ8K);
+neon_entry!(group m_gq8: q8_group<Mull>, BlockQ8_0);
+neon_entry!(group m_gk: k_group<Mull, false>, BlockQ8K);
+neon_entry!(group m_gk6: k_group<Mull, true>, BlockQ8K);
+neon_entry!(tile s_q8_0, "dotprod": codes_tile<Q8_0, Sdot>, BlockQ8_0);
+neon_entry!(tile s_q1_0, "dotprod": codes_tile<Q1_0, Sdot>, BlockQ8_0);
+neon_entry!(tile s_pq2_0, "dotprod": codes_tile<Pq2_0, Sdot>, BlockQ8_0);
+neon_entry!(tile s_ptq1_0, "dotprod": codes_tile<Ptq1_0, Sdot>, BlockQ8_0);
+neon_entry!(tile s_q4_k, "dotprod": q4_k_tile<Sdot>, BlockQ8K);
+neon_entry!(tile s_q5_k, "dotprod": q5_k_tile<Sdot>, BlockQ8K);
+neon_entry!(tile s_q6_k, "dotprod": q6_k_tile<Sdot>, BlockQ8K);
+neon_entry!(group s_gq8, "dotprod": q8_group<Sdot>, BlockQ8_0);
+neon_entry!(group s_gk, "dotprod": k_group<Sdot, false>, BlockQ8K);
+neon_entry!(group s_gk6, "dotprod": k_group<Sdot, true>, BlockQ8K);
+
+tile_dispatch!(mull_q8_0, BlockQ8_0, m_q8_0);
+tile_dispatch!(mull_q1_0, BlockQ8_0, m_q1_0);
+tile_dispatch!(mull_pq2_0, BlockQ8_0, m_pq2_0);
+tile_dispatch!(mull_ptq1_0, BlockQ8_0, m_ptq1_0);
+tile_dispatch!(mull_q4_k, BlockQ8K, m_q4_k);
+tile_dispatch!(mull_q5_k, BlockQ8K, m_q5_k);
+tile_dispatch!(mull_q6_k, BlockQ8K, m_q6_k);
+group_dispatch!(mull_gq8, BlockQ8_0, m_gq8);
+group_dispatch!(mull_gk, BlockQ8K, m_gk);
+group_dispatch!(mull_gk6, BlockQ8K, m_gk6);
+tile_dispatch!(sdot_q8_0, BlockQ8_0, s_q8_0);
+tile_dispatch!(sdot_q1_0, BlockQ8_0, s_q1_0);
+tile_dispatch!(sdot_pq2_0, BlockQ8_0, s_pq2_0);
+tile_dispatch!(sdot_ptq1_0, BlockQ8_0, s_ptq1_0);
+tile_dispatch!(sdot_q4_k, BlockQ8K, s_q4_k);
+tile_dispatch!(sdot_q5_k, BlockQ8K, s_q5_k);
+tile_dispatch!(sdot_q6_k, BlockQ8K, s_q6_k);
+group_dispatch!(sdot_gq8, BlockQ8_0, s_gq8);
+group_dispatch!(sdot_gk, BlockQ8K, s_gk);
+group_dispatch!(sdot_gk6, BlockQ8K, s_gk6);
 
 /// The little-endian f16 at `b[off..off + 2]`, widened exactly.
 #[inline(always)]

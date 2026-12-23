@@ -327,6 +327,13 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     if logits.is_empty() {
         return Target::Token(0);
     }
+    // Plain greedy (no penalty, no id mask): the argmax of the logits as they are, with
+    // no full-vocabulary copies (a decode step's sampling cost).
+    let penalised = ((p.repeat_penalty - 1.0).abs() > f32::EPSILON || p.presence_penalty != 0.0) && !prev.is_empty();
+    let id_mask = p.grammar.as_deref().is_some_and(|g| parse_id_union(g).is_some());
+    if p.temperature <= 0.0 && !penalised && !id_mask {
+        return Target::Token(argmax(logits.iter().enumerate().map(|(i, &v)| (i as u32, v))));
+    }
 
     let mut masked: Vec<f32> = logits.to_vec();
     if let Some(g) = p.grammar.as_deref() {
@@ -367,7 +374,7 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     }
 
     if p.temperature <= 0.0 {
-        return Target::Token(argmax(&vals));
+        return Target::Token(argmax(vals.iter().copied()));
     }
 
     for (_, logit) in vals.iter_mut() {
@@ -413,23 +420,18 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         let thresh = p.min_p * max_p;
         vals.retain(|(_, pr)| *pr >= thresh);
         if vals.is_empty() {
-            return Target::Token(argmax(
-                &logits
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| (i as u32, v))
-                    .collect::<Vec<_>>(),
-            ));
+            return Target::Token(argmax(logits.iter().enumerate().map(|(i, &v)| (i as u32, v))));
         }
     }
 
     Target::Weights(vals)
 }
 
-fn argmax(vals: &[(u32, f32)]) -> u32 {
+/// The first id with the largest value (0 when none beats -inf).
+fn argmax(vals: impl Iterator<Item = (u32, f32)>) -> u32 {
     let mut best_i = 0u32;
     let mut best_v = f32::NEG_INFINITY;
-    for &(i, v) in vals {
+    for (i, v) in vals {
         if v > best_v {
             best_v = v;
             best_i = i;
@@ -471,6 +473,23 @@ mod tests {
         };
         assert_eq!(sample(&[1.0, 0.0, 0.5], &[], &p), 0);
         assert_eq!(sample(&[0.1, 2.0, 1.5], &[], &p), 1);
+    }
+
+    #[test]
+    fn regression_plain_greedy_skips_the_copies_but_picks_the_same_token() {
+        // regression: greedy copied the logits and built (id, logit) pairs before the
+        // argmax; the direct argmax must pick the same id (the first of equal maxima),
+        // and the penalised / id-masked greedy paths must still apply their changes.
+        let p = SampleParams::default();
+        assert_eq!(sample(&[0.5, 2.0, 2.0, -1.0], &[], &p), 1, "first of the tied maxima");
+        assert_eq!(sample(&[f32::NEG_INFINITY; 3], &[], &p), 0);
+        assert_eq!(sample(&[3.0, 2.0], &[0], &p), 0, "no penalty: history is ignored");
+        let rep = SampleParams { repeat_penalty: 4.0, ..Default::default() };
+        assert_eq!(sample(&[3.0, 2.0], &[0], &rep), 1, "the repeat penalty still applies");
+        let pres = SampleParams { presence_penalty: 2.0, ..Default::default() };
+        assert_eq!(sample(&[3.0, 2.0], &[0], &pres), 1, "the presence penalty still applies");
+        let masked = SampleParams { grammar: Some("root ::= id(2)".into()), ..Default::default() };
+        assert_eq!(sample(&[3.0, 2.0, 1.0], &[], &masked), 2, "the id mask still applies");
     }
 
     #[test]

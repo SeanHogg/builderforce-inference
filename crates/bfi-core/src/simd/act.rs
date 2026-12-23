@@ -21,12 +21,6 @@ use crate::scratch::Slot;
 /// Elements per [`BlockQ8K`] (a K-quant super-block) and per [`BlockQ8_0`]: the
 /// weight formats' own block sizes, from `bfi_gguf`.
 pub use bfi_gguf::{QK8_0, QK_K};
-/// [`BlockQ8_0`] activation blocks per `Q1_0` weight block (128 / 32).
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-pub const Q8_0_PER_Q1_0: usize = bfi_gguf::QK1_0 / QK8_0;
 
 /// 256 activations as `d · qs[i]`, plus `bsums[j] = Σ qs[16j..16j+16]` (the K-quant
 /// kernels fold their per-sub-block offsets into these sums).
@@ -193,7 +187,7 @@ pub(crate) fn effective_activations(type_id: u32, x: &[f32], row_len: usize) -> 
             .collect()
     }
     match super::quant_dot(type_id).map(|q| q.tile) {
-        Some(super::QuantTile::Q8K(_)) => round_trip::<BlockQ8K>(x, row_len),
+        Some(super::QuantTile::Q8K(..)) => round_trip::<BlockQ8K>(x, row_len),
         Some(super::QuantTile::Q8_0(..)) => round_trip::<BlockQ8_0>(x, row_len),
         None => x.to_vec(),
     }
@@ -219,7 +213,7 @@ pub(crate) fn activation_error_bound(type_id: u32, w: &[f32], x: &[f32]) -> f32 
         w.iter().zip(steps).map(|(a, h)| a.abs() * h).sum()
     }
     match super::quant_dot(type_id).map(|q| q.tile) {
-        Some(super::QuantTile::Q8K(_)) => bound::<BlockQ8K>(w, x),
+        Some(super::QuantTile::Q8K(..)) => bound::<BlockQ8K>(w, x),
         Some(super::QuantTile::Q8_0(..)) => bound::<BlockQ8_0>(w, x),
         None => 0.0,
     }

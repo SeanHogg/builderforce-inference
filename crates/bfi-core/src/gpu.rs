@@ -440,6 +440,15 @@ impl Backend for GpuBackend {
     fn get_rows(&self, weight: &Tensor, ids: &[i32]) -> anyhow::Result<Tensor> {
         self.cpu.get_rows(weight, ids)
     }
+
+    // The KV cache lives on the host: the CPU backend's formats and attention.
+    fn kv_store(&self, cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
+        self.cpu.kv_store(cache, offset, rows)
+    }
+
+    fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
+        self.cpu.attention_cached(q, k, v, n_kv)
+    }
 }
 
 #[cfg(test)]

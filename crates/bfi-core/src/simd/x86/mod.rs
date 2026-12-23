@@ -2,29 +2,29 @@
 //! [`available`] confirmed all three features at runtime; every entry point relies on it.
 //!
 //! - [`float`]: the f32 dot and `axpy`.
-//! - [`q8`]: `Q8_0` / `Q1_0` weights over `Q8_0` activations (integer tiles and the
-//!   8-row group kernel over `simd::repack`ed rows).
-//! - [`kquant`]: `Q4_K` / `Q6_K` weights over `Q8_K` activations (integer tiles).
+//! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
+//! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
+//! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
 
 use core::arch::x86_64::*;
 
-use bfi_gguf::{TYPE_Q1_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
+use bfi_gguf::{TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::repack::{
-    repack_q1_0, repack_q8_0, GROUP_ROWS, Q1_0_GROUP_MIN_TOKENS, Q8_0_GROUP_MIN_TOKENS,
-};
-use super::{GroupDot, Kernels, QuantDot, QuantTile, SimdLevel};
+use super::repack::*;
+use super::{Kernels, SimdLevel};
 
 mod float;
+mod group;
 mod kquant;
 mod q8;
 
-use kquant::{q4_k_tile, q6_k_tile};
-use q8::{q1_0_tile, q8_0_tile};
+use group::{k_group, q8_group};
+use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
+use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
 /// AVX2, FMA and F16C all present on this CPU.
 pub(super) fn available() -> bool {
@@ -33,46 +33,24 @@ pub(super) fn available() -> bool {
         && is_x86_feature_detected!("f16c")
 }
 
+/// Widest token tile of the 1-row tiles and of the group kernels (measured: see
+/// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
+const TILE_TOKENS: usize = 8;
+const GROUP_TOKENS: usize = 4;
+
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Avx2Fma,
     dot_f32,
     axpy,
     rows: &[],
     tiles: &[
-        QuantDot {
-            type_id: TYPE_Q1_0,
-            tile: QuantTile::Q8_0(
-                tile_q1_0,
-                GroupDot {
-                    repack: repack_q1_0,
-                    dot: group_q8,
-                    min_tokens: Q1_0_GROUP_MIN_TOKENS,
-                },
-            ),
-            max_tokens: 8,
-        },
-        QuantDot {
-            type_id: TYPE_Q8_0,
-            tile: QuantTile::Q8_0(
-                tile_q8_0,
-                GroupDot {
-                    repack: repack_q8_0,
-                    dot: group_q8,
-                    min_tokens: Q8_0_GROUP_MIN_TOKENS,
-                },
-            ),
-            max_tokens: 8,
-        },
-        QuantDot {
-            type_id: TYPE_Q4_K,
-            tile: QuantTile::Q8K(tile_q4_k),
-            max_tokens: 8,
-        },
-        QuantDot {
-            type_id: TYPE_Q6_K,
-            tile: QuantTile::Q8K(tile_q6_k),
-            max_tokens: 8,
-        },
+        quant_entry!(TYPE_Q8_0, Q8_0, tile_q8_0, TILE_TOKENS, repack_q8_0, group_q8, GROUP_BLOCK_BYTES, Q8_0_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_Q1_0, Q8_0, tile_q1_0, TILE_TOKENS, repack_q1_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_PQ2_0, Q8_0, tile_pq2_0, TILE_TOKENS, repack_pq2_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_PTQ1_0, Q8_0, tile_ptq1_0, TILE_TOKENS, repack_ptq1_0, group_q8_small, GROUP_BLOCK_BYTES, LOWBIT_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_Q4_K, Q8K, tile_q4_k, TILE_TOKENS, repack_q4_k, group_k_sum4, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_Q5_K, Q8K, tile_q5_k, TILE_TOKENS, repack_q5_k, group_k_sum4, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
+        quant_entry!(TYPE_Q6_K, Q8K, tile_q6_k, TILE_TOKENS, repack_q6_k, group_k, K_GROUP_BYTES, K_GROUP_MIN_TOKENS, GROUP_TOKENS),
     ],
 };
 
@@ -86,14 +64,17 @@ fn axpy(out: &mut [f32], w: f32, x: &[f32]) {
     // SAFETY: see above — AVX2 + FMA + F16C are present.
     unsafe { float::axpy_avx2(out, w, x) }
 }
-fn group_q8(packed: &[u8], xs: &[BlockQ8_0], out: &mut [f32; GROUP_ROWS]) {
-    // SAFETY: see above — AVX2 + FMA + F16C are present.
-    unsafe { q8::q8_group(packed, xs, out) }
-}
-tile_dispatch!(tile_q1_0, BlockQ8_0, q1_0_tile);
-tile_dispatch!(tile_q8_0, BlockQ8_0, q8_0_tile);
+tile_dispatch!(tile_q8_0, BlockQ8_0, codes_tile, Q8_0);
+tile_dispatch!(tile_q1_0, BlockQ8_0, codes_tile, Q1_0);
+tile_dispatch!(tile_pq2_0, BlockQ8_0, codes_tile, Pq2_0);
+tile_dispatch!(tile_ptq1_0, BlockQ8_0, codes_tile, Ptq1_0);
 tile_dispatch!(tile_q4_k, BlockQ8K, q4_k_tile);
+tile_dispatch!(tile_q5_k, BlockQ8K, q5_k_tile);
 tile_dispatch!(tile_q6_k, BlockQ8K, q6_k_tile);
+group_dispatch!(group_q8, BlockQ8_0, q8_group, false);
+group_dispatch!(group_q8_small, BlockQ8_0, q8_group, true);
+group_dispatch!(group_k, BlockQ8K, k_group, false, true);
+group_dispatch!(group_k_sum4, BlockQ8K, k_group, true, false);
 
 /// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
 #[inline]

@@ -51,6 +51,89 @@ macro_rules! tile_dispatch {
     };
 }
 
+/// `fn $name(packed, xs, stride, out)`: a [`super::GroupFn`] over the const-generic
+/// group kernel `$kernel::<[$g,]* T>` for `T = out.len()` (1..=[`MAX_TILE_TOKENS`]).
+/// SAFETY as [`tile_dispatch!`].
+#[allow(unused_macros)]
+macro_rules! group_dispatch {
+    ($name:ident, $blk:ty, $kernel:ident $(, $g:tt)*) => {
+        fn $name(
+            packed: &[u8],
+            xs: &[$blk],
+            stride: usize,
+            out: &mut [[f32; $crate::simd::repack::GROUP_ROWS]],
+        ) {
+            // SAFETY: see `tile_dispatch!` — the table runs only where its target
+            // features are present; the kernel checks every slice bound itself.
+            unsafe {
+                match out.len() {
+                    1 => $kernel::<$($g,)* 1>(packed, xs, stride, out),
+                    2 => $kernel::<$($g,)* 2>(packed, xs, stride, out),
+                    3 => $kernel::<$($g,)* 3>(packed, xs, stride, out),
+                    4 => $kernel::<$($g,)* 4>(packed, xs, stride, out),
+                    5 => $kernel::<$($g,)* 5>(packed, xs, stride, out),
+                    6 => $kernel::<$($g,)* 6>(packed, xs, stride, out),
+                    7 => $kernel::<$($g,)* 7>(packed, xs, stride, out),
+                    8 => $kernel::<$($g,)* 8>(packed, xs, stride, out),
+                    n => panic!("group of {n} tokens (1..={})", $crate::simd::tile::MAX_TILE_TOKENS),
+                }
+            }
+        }
+    };
+}
+
+/// One [`super::QuantDot`] table entry: the type, its activation format (`Q8K` /
+/// `Q8_0`), the tile and its widest width, then the group's repack, kernel, bytes per
+/// activation block, fewest prefill tokens and widest width.
+#[allow(unused_macros)]
+macro_rules! quant_entry {
+    ($id:expr, $fmt:ident, $tile:expr, $tile_max:expr, $repack:expr, $group:expr,
+     $group_bytes:expr, $min_tokens:expr, $group_max:expr) => {
+        $crate::simd::QuantDot {
+            type_id: $id,
+            tile: $crate::simd::QuantTile::$fmt(
+                $tile,
+                $crate::simd::GroupDot {
+                    repack: $repack,
+                    dot: $group,
+                    group_bytes: $group_bytes,
+                    min_tokens: $min_tokens,
+                    max_tokens: $group_max,
+                },
+            ),
+            max_tokens: $tile_max,
+        }
+    };
+}
+
+/// Check a group call's shape and return its activation-block count: `packed` is whole
+/// `group_bytes` group blocks (one per activation block), token `t`'s blocks start at
+/// `xs[t·stride]`, and `tokens` results are wanted.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn group_blocks<B>(
+    packed: &[u8],
+    group_bytes: usize,
+    xs: &[B],
+    stride: usize,
+    tokens: usize,
+) -> usize {
+    let nb = packed.len() / group_bytes;
+    assert!(
+        packed.len() == nb * group_bytes
+            && stride >= nb
+            && (1..=MAX_TILE_TOKENS).contains(&tokens)
+            && xs.len() >= (tokens - 1) * stride + nb,
+        "group shape: {} B packed ({group_bytes} B blocks), {} act blocks, stride {stride}, {tokens} tokens",
+        packed.len(),
+        xs.len()
+    );
+    nb
+}
+
 /// Check a tile call's shape and return the weight row's block count: `row` is whole
 /// `block_bytes` blocks, token `t`'s `blocks · per_block` activation blocks start at
 /// `xs[t·stride]`, and `tokens` results are wanted.

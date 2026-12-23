@@ -4,11 +4,17 @@ use crate::tensor::{n_elems_of, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
-use crate::par;
+use crate::{compose, par};
+use elementwise::{binary, sigmoid_f, silu_f, softplus_f};
 
 mod attention;
+mod elementwise;
+mod gemv;
+mod kv;
 mod matmul;
 mod qmatmul;
+mod recurrent;
+mod rope;
 
 use crate::tensor::matmul_dims;
 use matmul::{matmul_f32, matmul_quant};
@@ -58,12 +64,15 @@ impl Backend for CpuBackend {
                 format!("bytes {} != expected {n}", bytes.len()),
             ));
         }
+        // The resident copy is what decode reads: lock it when asked (`BFI_MLOCK`).
+        let resident = bytes.to_vec();
+        bfi_gguf::lock_if_requested(&resident);
         Ok(Tensor {
             shape: shape.to_vec(),
             dtype,
             storage: Storage::Quant {
                 ggml_id: dtype.ggml_id(),
-                bytes: bytes.to_vec(),
+                bytes: resident,
             },
         })
     }
@@ -84,9 +93,13 @@ impl Backend for CpuBackend {
     fn matmul_q(&self, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
         let x_f = x.as_f32().context("matmul_q x")?;
         let (n_tokens, n_out, n_in) = matmul_dims(weights, x)?;
+        // One token: the decode GEMV (`gemv`), the same row kernels in one team region.
+        if let Some(mut outs) = gemv::matmul_many(&[weights], x)? {
+            return outs.pop().context("matmul_q: gemv output");
+        }
         let mut out = vec![0.0f32; n_tokens * n_out];
         match &weights.storage {
-            Storage::F32(w) => matmul_f32(w, x_f, &mut out, n_tokens, n_out, n_in),
+            Storage::F32(w) => matmul_f32(w, x_f, &mut out, n_out, n_in),
             Storage::Quant { ggml_id, bytes } => {
                 let ty = ggml_ty(*ggml_id)?;
                 matmul_quant(ty, bytes, x_f, &mut out, n_tokens, n_out, n_in)?;
@@ -128,11 +141,11 @@ impl Backend for CpuBackend {
     }
 
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-        rope_impl(x, pos, params, false)
+        rope::rope_impl(x, pos, params, false)
     }
 
     fn rope_multi(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-        rope_impl(x, pos, params, true)
+        rope::rope_impl(x, pos, params, true)
     }
 
     fn softmax_inplace(&self, x: &mut Tensor) -> anyhow::Result<()> {
@@ -218,115 +231,11 @@ impl Backend for CpuBackend {
     }
 
     fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let k_f = kernel.as_f32()?;
-        if x.shape.len() != 2 {
-            return Err(shape_err(
-                "conv1d_causal",
-                format!("x expected [tokens, channels], got {:?}", x.shape),
-            ));
-        }
-        let tokens = x.shape[0];
-        let channels = x.shape[1];
-        let (k_ch, k_len) = match kernel.shape.as_slice() {
-            &[len] => (1usize, len),
-            &[ch, len] => (ch, len),
-            other => {
-                return Err(shape_err(
-                    "conv1d_causal",
-                    format!("kernel expected [k_len] or [channels, k_len], got {other:?}"),
-                ))
-            }
-        };
-        if k_len == 0 {
-            bail!("conv1d_causal: empty kernel");
-        }
-        if k_ch != 1 && k_ch != channels {
-            return Err(shape_err(
-                "conv1d_causal",
-                format!("kernel channels {k_ch} vs x {channels}"),
-            ));
-        }
-        let broadcast = k_ch == 1 && channels > 1 && kernel.shape.len() == 1;
-        let mut out = vec![0.0f32; tokens * channels];
-        for t in 0..tokens {
-            for c in 0..channels {
-                let mut acc = 0.0f32;
-                for k in 0..k_len {
-                    let src_t = t as isize - k as isize;
-                    if src_t < 0 {
-                        continue;
-                    }
-                    let xv = x_f[src_t as usize * channels + c];
-                    let kv = if broadcast || kernel.shape.len() == 1 {
-                        k_f[k]
-                    } else {
-                        k_f[c * k_len + k]
-                    };
-                    acc += kv * xv;
-                }
-                out[t * channels + c] = acc;
-            }
-        }
-        Ok(Tensor::f32(vec![tokens, channels], out))
+        recurrent::conv1d_causal(x, kernel)
     }
 
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor> {
-        let q = p.q.as_f32()?;
-        let k = p.k.as_f32()?;
-        let v = p.v.as_f32()?;
-        let g = p.g.as_f32()?;
-        let beta = p.beta.as_f32()?;
-        let (tq, hq, d) = parse_bth(p.q, "gated_delta q")?;
-        let (tk, hkv, dk) = parse_bth(p.k, "gated_delta k")?;
-        let (tv, hv, dv) = parse_bth(p.v, "gated_delta v")?;
-        if tq != tk || tq != tv {
-            return Err(shape_err("gated_delta", "q/k/v token counts differ"));
-        }
-        if d != dk || d != dv || hkv != hv {
-            return Err(shape_err("gated_delta", "q/k/v head or dim mismatch"));
-        }
-        if hq % hkv != 0 {
-            return Err(shape_err("gated_delta", format!("hq {hq} % hkv {hkv} != 0")));
-        }
-        if p.state.shape.as_slice() != [hkv, d, d] {
-            return Err(shape_err(
-                "gated_delta",
-                format!("state expected [{hkv}, {d}, {d}], got {:?}", p.state.shape),
-            ));
-        }
-        let state = p.state.as_f32_mut()?;
-        let group = hq / hkv;
-        let mut out = vec![0.0f32; tq * hq * d];
-
-        for t in 0..tq {
-            for h in 0..hkv {
-                let decay = sigmoid_f(scalar_at(g, t, h, tq, hkv, "g")?);
-                let b = scalar_at(beta, t, h, tq, hkv, "beta")?;
-                let sbase = h * d * d;
-                let kbase = (t * hkv + h) * d;
-                let vbase = (t * hkv + h) * d;
-                for i in 0..d {
-                    let ki = k[kbase + i];
-                    for j in 0..d {
-                        let idx = sbase + i * d + j;
-                        state[idx] = state[idx] * decay + ki * v[vbase + j] * b;
-                    }
-                }
-                for gq in 0..group {
-                    let qh = h * group + gq;
-                    let qbase = (t * hq + qh) * d;
-                    for j in 0..d {
-                        let mut s = 0.0f32;
-                        for i in 0..d {
-                            s += q[qbase + i] * state[sbase + i * d + j];
-                        }
-                        out[qbase + j] = s;
-                    }
-                }
-            }
-        }
-        Ok(Tensor::f32(vec![tq, hq, d], out))
+        recurrent::gated_delta_step(p)
     }
 
     fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> anyhow::Result<Tensor> {
@@ -398,9 +307,38 @@ impl Backend for CpuBackend {
         }
         Ok(Tensor::f32(vec![ids.len(), n_embd], out))
     }
+
+    fn matmul_many(&self, ws: &[&Tensor], x: &Tensor) -> anyhow::Result<Vec<Tensor>> {
+        match gemv::matmul_many(ws, x)? {
+            Some(outs) => Ok(outs),
+            None => ws.iter().map(|w| self.matmul_q(w, x)).collect(),
+        }
+    }
+
+    fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+        match gemv::matmul_swiglu(gate, up, x)? {
+            Some(out) => Ok(out),
+            None => compose::matmul_swiglu(self, gate, up, x),
+        }
+    }
+
+    fn matmul_add(&self, w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::Result<Tensor> {
+        match gemv::matmul_add(w, x, residual)? {
+            Some(out) => Ok(out),
+            None => compose::matmul_add(self, w, x, residual),
+        }
+    }
+
+    fn kv_store(&self, cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
+        kv::store(cache, offset, rows)
+    }
+
+    fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
+        kv::attention(q, k, v, n_kv)
+    }
 }
 
-fn shape_err(op: &'static str, msg: impl Into<String>) -> anyhow::Error {
+pub(super) fn shape_err(op: &'static str, msg: impl Into<String>) -> anyhow::Error {
     CoreError::Shape {
         op,
         msg: msg.into(),
@@ -408,7 +346,7 @@ fn shape_err(op: &'static str, msg: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-fn ggml_ty(id: u32) -> anyhow::Result<&'static GgmlType> {
+pub(super) fn ggml_ty(id: u32) -> anyhow::Result<&'static GgmlType> {
     lookup_type(id).ok_or_else(|| CoreError::UnknownType(id).into())
 }
 
@@ -427,163 +365,7 @@ fn last_dim(shape: &[usize]) -> anyhow::Result<usize> {
         .ok_or_else(|| shape_err("shape", "empty shape"))
 }
 
-fn rope_impl(
-    x: &mut Tensor,
-    pos: &[i32],
-    params: &RopeParams,
-    multi: bool,
-) -> anyhow::Result<()> {
-    let _ = (params.n_ctx, params.beta_fast, params.beta_slow, params.ext_factor);
-    let (n_tokens, n_heads, head_dim) = match x.shape.as_slice() {
-        &[tok, heads, dim] => (tok, heads, dim),
-        &[tok, dim] => (tok, 1, dim),
-        other => {
-            return Err(shape_err(
-                "rope",
-                format!("expected [tokens, heads, dim], got {other:?}"),
-            ))
-        }
-    };
-    if pos.len() != n_tokens {
-        return Err(shape_err(
-            "rope",
-            format!("pos len {} != n_tokens {n_tokens}", pos.len()),
-        ));
-    }
-    let data = x.as_f32_mut()?;
-    let n_rot = if params.n_rot > 0 {
-        params.n_rot.min(head_dim)
-    } else {
-        params.n_dims.min(head_dim)
-    };
-    let attn = if params.attn_factor == 0.0 {
-        1.0
-    } else {
-        params.attn_factor
-    };
-    for t in 0..n_tokens {
-        let p = pos[t] as f32;
-        for h in 0..n_heads {
-            let row = &mut data[(t * n_heads + h) * head_dim..(t * n_heads + h) * head_dim + head_dim];
-            if multi {
-                if let Some(sections) = params.sections {
-                    apply_rope_multi(row, p, n_rot, sections, params.freq_base, params.freq_scale, attn);
-                } else {
-                    apply_rope_pairs(row, p, n_rot, params.freq_base, params.freq_scale, attn);
-                }
-            } else if params.neox {
-                apply_rope_neox(row, p, n_rot, params.freq_base, params.freq_scale, attn);
-            } else {
-                apply_rope_pairs(row, p, n_rot, params.freq_base, params.freq_scale, attn);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn apply_rope_pairs(row: &mut [f32], pos: f32, n_rot: usize, freq_base: f32, freq_scale: f32, attn: f32) {
-    let n_rot = n_rot.min(row.len());
-    let n_rot = n_rot - (n_rot % 2);
-    if n_rot == 0 {
-        return;
-    }
-    for i in (0..n_rot).step_by(2) {
-        let theta = (pos * freq_scale) / freq_base.powf(i as f32 / n_rot as f32);
-        let (sin, cos) = theta.sin_cos();
-        let cos = cos * attn;
-        let sin = sin * attn;
-        let x0 = row[i];
-        let x1 = row[i + 1];
-        row[i] = x0 * cos - x1 * sin;
-        row[i + 1] = x0 * sin + x1 * cos;
-    }
-}
-
-/// NEOX layout (llama.cpp `LLAMA_ROPE_TYPE_NEOX`, used by qwen2/qwen3): dim `i`
-/// pairs with `i + n_rot/2`, frequency index `i` in `0..n_rot/2`.
-pub(crate) fn apply_rope_neox(
-    row: &mut [f32],
-    pos: f32,
-    n_rot: usize,
-    freq_base: f32,
-    freq_scale: f32,
-    attn: f32,
-) {
-    let n_rot = n_rot.min(row.len());
-    let half = n_rot / 2;
-    for i in 0..half {
-        let theta = (pos * freq_scale) / freq_base.powf((2 * i) as f32 / n_rot as f32);
-        let (sin, cos) = theta.sin_cos();
-        let cos = cos * attn;
-        let sin = sin * attn;
-        let x0 = row[i];
-        let x1 = row[i + half];
-        row[i] = x0 * cos - x1 * sin;
-        row[i + half] = x0 * sin + x1 * cos;
-    }
-}
-
-fn apply_rope_multi(
-    row: &mut [f32],
-    pos: f32,
-    n_rot: usize,
-    sections: [usize; 4],
-    freq_base: f32,
-    freq_scale: f32,
-    attn: f32,
-) {
-    let sum: usize = sections.iter().sum();
-    let pair_counts = if n_rot >= 2 && sum == n_rot / 2 {
-        sections
-    } else if sum == n_rot {
-        [
-            sections[0] / 2,
-            sections[1] / 2,
-            sections[2] / 2,
-            sections[3] / 2,
-        ]
-    } else {
-        sections
-    };
-    let mut offset = 0usize;
-    for &npairs in &pair_counts {
-        let ne = npairs.saturating_mul(2);
-        if ne == 0 {
-            continue;
-        }
-        if offset + ne > row.len() {
-            break;
-        }
-        apply_rope_pairs(&mut row[offset..offset + ne], pos, ne, freq_base, freq_scale, attn);
-        offset += ne;
-    }
-}
-
-fn sigmoid_f(x: f32) -> f32 {
-    if x >= 0.0 {
-        let z = (-x).exp();
-        1.0 / (1.0 + z)
-    } else {
-        let z = x.exp();
-        z / (1.0 + z)
-    }
-}
-
-fn silu_f(x: f32) -> f32 {
-    x * sigmoid_f(x)
-}
-
-fn softplus_f(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
-fn parse_bth(t: &Tensor, what: &str) -> anyhow::Result<(usize, usize, usize)> {
+pub(super) fn parse_bth(t: &Tensor, what: &str) -> anyhow::Result<(usize, usize, usize)> {
     match t.shape.as_slice() {
         &[h, d] => Ok((1, h, d)),
         &[tok, h, d] => Ok((tok, h, d)),
@@ -592,55 +374,6 @@ fn parse_bth(t: &Tensor, what: &str) -> anyhow::Result<(usize, usize, usize)> {
             format!("{what}: expected [t,h,d] or [h,d], got {other:?}"),
         )),
     }
-}
-
-fn scalar_at(data: &[f32], t: usize, h: usize, n_tokens: usize, n_heads: usize, what: &str) -> anyhow::Result<f32> {
-    let n = data.len();
-    if n == n_tokens * n_heads {
-        return Ok(data[t * n_heads + h]);
-    }
-    if n_heads > 0 && n.is_multiple_of(n_tokens * n_heads) {
-        let inner = n / (n_tokens * n_heads);
-        return Ok(data[(t * n_heads + h) * inner]);
-    }
-    if n == 1 {
-        return Ok(data[0]);
-    }
-    Err(shape_err(
-        "gated_delta",
-        format!("{what} len {n} does not match tokens={n_tokens} heads={n_heads}"),
-    ))
-}
-
-fn binary(
-    a: &Tensor,
-    b: &Tensor,
-    op: fn(f32, f32) -> f32,
-    name: &'static str,
-) -> anyhow::Result<Tensor> {
-    let aa = a.as_f32()?;
-    let bb = b.as_f32()?;
-    if aa.len() == bb.len() {
-        let out: Vec<f32> = aa.iter().zip(bb.iter()).map(|(&x, &y)| op(x, y)).collect();
-        return Ok(Tensor::f32(a.shape.clone(), out));
-    }
-    if bb.len() == 1 {
-        let s = bb[0];
-        let out: Vec<f32> = aa.iter().map(|&x| op(x, s)).collect();
-        return Ok(Tensor::f32(a.shape.clone(), out));
-    }
-    if aa.len() % bb.len() == 0 {
-        let out: Vec<f32> = aa
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| op(x, bb[i % bb.len()]))
-            .collect();
-        return Ok(Tensor::f32(a.shape.clone(), out));
-    }
-    Err(shape_err(
-        name,
-        format!("len {} vs {}", aa.len(), bb.len()),
-    ))
 }
 
 fn row_index(id: i32, n_vocab: usize) -> anyhow::Result<usize> {
@@ -652,248 +385,4 @@ fn row_index(id: i32, n_vocab: usize) -> anyhow::Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        select_backend, select_backend_from, Backend, DType, RopeParams, Storage, Tensor,
-    };
-
-    fn cpu() -> CpuBackend {
-        CpuBackend
-    }
-
-    fn rope_params(n_rot: usize) -> RopeParams {
-        RopeParams {
-            n_dims: n_rot,
-            n_ctx: 128,
-            freq_base: 10_000.0,
-            freq_scale: 1.0,
-            ext_factor: 0.0,
-            attn_factor: 1.0,
-            beta_fast: 32.0,
-            beta_slow: 1.0,
-            n_rot,
-            sections: None,
-            neox: false,
-        }
-    }
-
-    fn l2(v: &[f32]) -> f32 {
-        v.iter().map(|x| x * x).sum::<f32>().sqrt()
-    }
-
-    #[test]
-    fn rms_norm_ones() {
-        let x = Tensor::f32(vec![2, 3], vec![1.0; 6]);
-        let w = Tensor::f32(vec![3], vec![1.0; 3]);
-        let y = cpu().rms_norm(&x, &w, 0.0).unwrap();
-        for v in y.as_f32().unwrap() {
-            assert!((v - 1.0).abs() < 1e-5, "{v}");
-        }
-    }
-
-    #[test]
-    fn matmul_f32_identity() {
-        let w = Tensor::f32(
-            vec![3, 3],
-            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        );
-        let x = Tensor::f32(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        let y = cpu().matmul_q(&w, &x).unwrap();
-        assert_eq!(y.shape, vec![2, 3]);
-        assert_eq!(y.as_f32().unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-    }
-
-    #[test]
-    fn matmul_pq2_0_finite() {
-        let row = [0.5f32; 128];
-        let mut bytes = vec![0u8; 34];
-        bfi_gguf::quantize_row_pq2_0(&row, &mut bytes);
-        let w = Tensor {
-            shape: vec![1, 128],
-            dtype: DType::PQ2_0,
-            storage: Storage::Quant {
-                ggml_id: bfi_gguf::TYPE_PQ2_0,
-                bytes,
-            },
-        };
-        let x = Tensor::f32(vec![1, 128], vec![1.0; 128]);
-        let y = cpu().matmul_q(&w, &x).unwrap();
-        let v = y.as_f32().unwrap();
-        assert_eq!(v.len(), 1);
-        assert!(v[0].is_finite(), "{}", v[0]);
-    }
-
-    #[test]
-    fn matmul_ptq1_0_finite() {
-        // Zero qs/qh + f16 d=2.0 (0x4000) dequantizes to -2.0 per elem.
-        let mut bytes = vec![0u8; 28];
-        bytes[26..28].copy_from_slice(&0x4000u16.to_le_bytes());
-        let w = cpu()
-            .upload_quant(&[1, 128], DType::PTQ1_0, &bytes)
-            .unwrap();
-        let x = Tensor::f32(vec![1, 128], vec![1.0; 128]);
-        let y = cpu().matmul_q(&w, &x).unwrap();
-        let v = y.as_f32().unwrap();
-        assert_eq!(v.len(), 1);
-        assert!(v[0].is_finite(), "{}", v[0]);
-        assert!((v[0] + 256.0).abs() < 1e-2, "{}", v[0]);
-    }
-
-    #[test]
-    fn alloc_f32_is_zeros_with_shape() {
-        let t = cpu().alloc(&[2, 4], DType::F32).unwrap();
-        assert_eq!(t.shape, vec![2, 4]);
-        assert_eq!(t.dtype, DType::F32);
-        assert_eq!(t.as_f32().unwrap(), &[0.0; 8]);
-    }
-
-    #[test]
-    fn rope_preserves_l2() {
-        let data = vec![3.0, 4.0, 1.0, -2.0];
-        let mut x = Tensor::f32(vec![1, 1, 4], data.clone());
-        let before = l2(&data);
-        cpu().rope(&mut x, &[5], &rope_params(4)).unwrap();
-        let after = l2(x.as_f32().unwrap());
-        assert!((before - after).abs() < 1e-5, "{before} vs {after}");
-    }
-
-    #[test]
-    fn softmax_zeros() {
-        let mut x = Tensor::f32(vec![2], vec![0.0, 0.0]);
-        cpu().softmax_inplace(&mut x).unwrap();
-        let y = x.as_f32().unwrap();
-        assert!((y[0] - 0.5).abs() < 1e-6);
-        assert!((y[1] - 0.5).abs() < 1e-6);
-        let z = cpu()
-            .softmax(&Tensor::f32(vec![2], vec![0.0, 0.0]))
-            .unwrap();
-        assert!((z.as_f32().unwrap()[0] - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn silu_zero_and_one() {
-        let y = cpu()
-            .silu(&Tensor::f32(vec![3], vec![0.0, 1.0, -1.0]))
-            .unwrap();
-        let v = y.as_f32().unwrap();
-        assert!((v[0] - 0.0).abs() < 1e-6);
-        // silu(x) = x / (1 + exp(-x))
-        let s1 = 1.0 / (1.0 + (-1.0f32).exp());
-        assert!((v[1] - s1).abs() < 1e-6);
-        let sm1 = -1.0 / (1.0 + (1.0f32).exp());
-        assert!((v[2] - sm1).abs() < 1e-6);
-        let gate = Tensor::f32(vec![2], vec![1.0, 0.0]);
-        let up = Tensor::f32(vec![2], vec![2.0, 3.0]);
-        let sw = cpu().swiglu(&gate, &up).unwrap();
-        let sv = sw.as_f32().unwrap();
-        assert!((sv[0] - s1 * 2.0).abs() < 1e-6);
-        assert!((sv[1] - 0.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn attention_t1_eq_v() {
-        let q = Tensor::f32(vec![1, 1, 2], vec![1.0, 0.0]);
-        let k = Tensor::f32(vec![1, 1, 2], vec![0.0, 1.0]);
-        let v = Tensor::f32(vec![1, 1, 2], vec![7.0, 9.0]);
-        let o = cpu().attention(&q, &k, &v, true).unwrap();
-        assert_eq!(o.as_f32().unwrap(), &[7.0, 9.0]);
-    }
-
-    #[test]
-    fn add_mul_get_rows_smoke() {
-        let b = cpu();
-        let a = Tensor::f32(vec![2], vec![1.0, 2.0]);
-        let c = Tensor::f32(vec![2], vec![3.0, 4.0]);
-        let sum = b.add(&a, &c).unwrap();
-        assert_eq!(sum.as_f32().unwrap(), &[4.0, 6.0]);
-        let prod = b.mul(&a, &c).unwrap();
-        assert_eq!(prod.as_f32().unwrap(), &[3.0, 8.0]);
-        let w = Tensor::f32(vec![3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        let rows = b.get_rows(&w, &[2, 0]).unwrap();
-        assert_eq!(rows.shape, vec![2, 2]);
-        assert_eq!(rows.as_f32().unwrap(), &[5.0, 6.0, 1.0, 2.0]);
-    }
-
-    #[test]
-    fn select_backend_is_cpu() {
-        // Explicit CPU override always lands on CPU, even when a GPU feature
-        // compiled and a device is present.
-        assert_eq!(select_backend_from(Some("cpu")).name(), "cpu");
-        let gpu_present = [
-            crate::backend::DeviceKind::Cuda,
-            crate::backend::DeviceKind::Rocm,
-            crate::backend::DeviceKind::Metal,
-            crate::backend::DeviceKind::Vulkan,
-        ]
-        .into_iter()
-        .any(crate::backend::device_available);
-        if !gpu_present {
-            assert_eq!(select_backend().name(), "cpu");
-            assert_eq!(select_backend_from(Some("cuda")).name(), "cpu");
-        }
-    }
-
-    #[test]
-    fn upload_matches_upload_f32() {
-        let b = cpu();
-        let via_alias = b.upload(&[2], &[1.5, -0.5]).unwrap();
-        let via_named = b.upload_f32(&[2], &[1.5, -0.5]).unwrap();
-        assert_eq!(via_alias.as_f32().unwrap(), via_named.as_f32().unwrap());
-        assert_eq!(via_alias.shape, vec![2]);
-    }
-
-    #[test]
-    fn dtype_ggml_roundtrip() {
-        for id in [
-            bfi_gguf::TYPE_F32,
-            bfi_gguf::TYPE_F16,
-            bfi_gguf::TYPE_BF16,
-            bfi_gguf::TYPE_Q4_0,
-            bfi_gguf::TYPE_Q8_0,
-            bfi_gguf::TYPE_Q4_K,
-            bfi_gguf::TYPE_Q5_K,
-            bfi_gguf::TYPE_Q6_K,
-            bfi_gguf::TYPE_PQ2_0,
-            bfi_gguf::TYPE_PTQ1_0,
-            bfi_gguf::TYPE_Q1_0,
-        ] {
-            let dt = DType::from_ggml(id).unwrap();
-            assert_eq!(dt.ggml_id(), id);
-        }
-        assert!(DType::from_ggml(99).is_none());
-    }
-
-    #[test]
-    fn rope_multi_none_matches_rope() {
-        let data = vec![0.5, -1.25, 2.0, 0.25];
-        let mut a = Tensor::f32(vec![1, 1, 4], data.clone());
-        let mut b = Tensor::f32(vec![1, 1, 4], data);
-        let p = rope_params(4);
-        cpu().rope(&mut a, &[3], &p).unwrap();
-        cpu().rope_multi(&mut b, &[3], &p).unwrap();
-        let aa = a.as_f32().unwrap();
-        let bb = b.as_f32().unwrap();
-        for (x, y) in aa.iter().zip(bb) {
-            assert!((x - y).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn rope_neox_pairs_i_with_i_plus_half() {
-        // pos 0 is the identity; pos 1 rotates (x[0], x[2]) and (x[1], x[3]).
-        let data = vec![1.0, 0.0, 0.0, 0.0];
-        let mut p = rope_params(4);
-        p.neox = true;
-        let mut a = Tensor::f32(vec![1, 1, 4], data.clone());
-        cpu().rope(&mut a, &[0], &p).unwrap();
-        assert_eq!(a.as_f32().unwrap(), &data[..]);
-        let mut b = Tensor::f32(vec![1, 1, 4], data);
-        cpu().rope(&mut b, &[1], &p).unwrap();
-        let v = b.as_f32().unwrap();
-        assert!((v[0] - 1f32.cos()).abs() < 1e-6, "{v:?}");
-        assert!((v[2] - 1f32.sin()).abs() < 1e-6, "{v:?}");
-        assert!(v[1].abs() < 1e-6 && v[3].abs() < 1e-6, "{v:?}");
-        assert!((l2(v) - 1.0).abs() < 1e-5);
-    }
-}
+mod tests;

@@ -1,0 +1,224 @@
+//! The CPU KV cache: `[cap, hkv, d]` per layer in F32, F16 or `Q8_0` (each
+//! (position, head) row of `d` values packed on its own), written by
+//! `Backend::kv_store` and read in place by `Backend::attention_cached`.
+//!
+//! A row is converted the same way alone or in a batch, so a prefill of `n` tokens
+//! stores the same bytes as `n` decodes. F32 is lossless; F16 halves and `Q8_0` (ggml's
+//! `block_q8_0`: an f16 scale and 32 `i8`, round to nearest) quarters the cache's
+//! memory traffic, at the precision of those formats.
+
+use anyhow::{bail, ensure};
+use bfi_gguf::{f32_to_f16, TYPE_F16, TYPE_Q8_0};
+
+use super::attention::{attend, Keys, Values, MAX_HEAD_DIM};
+use super::gemv::Kernel;
+use super::ggml_ty;
+use crate::compose::{kv_dims, kv_store_f32};
+use crate::tensor::{Storage, Tensor};
+
+/// One (position, head) row of F32 into the cache format.
+type PackRow = fn(&[f32], &mut [u8]);
+
+/// ggml `block_q8_0`: f16 scale + 32 `i8`.
+const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// Store F32 `rows` into `cache` at row `offset`, in the cache's dtype.
+pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
+    let (t, h, d) = kv_dims(cache, offset, rows)?;
+    let (pack, out_row): (PackRow, usize) = match &cache.storage {
+        Storage::F32(_) => return kv_store_f32(cache, offset, rows),
+        Storage::Quant { ggml_id: TYPE_F16, .. } => (pack_f16, 2 * d),
+        Storage::Quant { ggml_id: TYPE_Q8_0, .. } if d.is_multiple_of(32) => (pack_q8_0, d / 32 * Q8_0_BLOCK_BYTES),
+        _ => bail!("kv_store: unsupported KV cache {:?} (head dim {d})", cache.dtype),
+    };
+    let src = rows.as_f32()?;
+    let Storage::Quant { bytes, .. } = &mut cache.storage else { unreachable!("matched above") };
+    let dst = &mut bytes[offset * h * out_row..(offset + t) * h * out_row];
+    for (x, out) in src.chunks_exact(d).zip(dst.chunks_exact_mut(out_row)) {
+        pack(x, out);
+    }
+    Ok(())
+}
+
+/// Attention of `q` over the first `n_kv` rows of the caches `k` / `v`, in place.
+pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
+    let (tq, hq, d) = super::parse_bth(q, "attention q")?;
+    let (ks, vs) = (k.shape.as_slice(), v.shape.as_slice());
+    ensure!(ks.len() == 3 && ks == vs, "attention_cached: K {ks:?} / V {vs:?} caches differ or are not rank-3");
+    let (cap, hkv) = (ks[0], ks[1]);
+    ensure!(ks[2] == d, "attention_cached: head dim {} != q's {d}", ks[2]);
+    ensure!(n_kv <= cap && tq <= n_kv, "attention_cached: {tq} queries over {n_kv} of {cap} rows");
+    ensure!(hkv > 0 && hq.is_multiple_of(hkv), "attention_cached: hq {hq} % hkv {hkv} != 0");
+    let used = n_kv * hkv;
+    let keys = match &k.storage {
+        Storage::F32(data) => Keys::Rows(Kernel::F32(&data[..used * d], d)),
+        Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
+        Storage::Quant { ggml_id: TYPE_F16, bytes } => Keys::F16(bytes),
+        Storage::Quant { ggml_id, bytes } => match Kernel::packed(*ggml_id, bytes, d)? {
+            Some(kernel) => Keys::Rows(kernel),
+            None => bail!("attention_cached: head dim {d} is not whole {:?} blocks", k.dtype),
+        },
+    };
+    let values = match &v.storage {
+        Storage::F32(data) => Values::F32(&data[..used * d]),
+        Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
+        Storage::Quant { ggml_id: TYPE_F16, bytes } => Values::F16(bytes),
+        Storage::Quant { ggml_id, bytes } => {
+            let ty = ggml_ty(*ggml_id)?;
+            ensure!(d.is_multiple_of(ty.block_elems), "attention_cached: V head dim {d} is not whole {:?} blocks", v.dtype);
+            Values::Packed { ty, bytes, row_bytes: d / ty.block_elems * ty.block_bytes }
+        }
+    };
+    let out = attend(q.as_f32()?, keys, values, (tq, hq, d), (n_kv, hkv), true);
+    Ok(Tensor::f32(vec![tq, hq, d], out))
+}
+
+fn pack_f16(x: &[f32], out: &mut [u8]) {
+    for (v, o) in x.iter().zip(out.chunks_exact_mut(2)) {
+        o.copy_from_slice(&f32_to_f16(*v).to_le_bytes());
+    }
+}
+
+/// ggml `quantize_row_q8_0_ref`: `d = max|x| / 127`, `q = round(x / d)`.
+fn pack_q8_0(x: &[f32], out: &mut [u8]) {
+    for (xs, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(Q8_0_BLOCK_BYTES)) {
+        let amax = xs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        o[..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+        for (q, v) in o[2..].iter_mut().zip(xs) {
+            *q = (v * id).round() as i8 as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Backend, CpuBackend, DType};
+    use bfi_gguf::{lookup_type, synthetic_floats};
+
+    /// A tensor's storage as bytes (F32 by bit pattern).
+    fn raw(t: &Tensor) -> Vec<u8> {
+        match &t.storage {
+            Storage::F32(v) => v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect(),
+            Storage::Quant { bytes, .. } => bytes.clone(),
+        }
+    }
+
+    fn cache(dtype: DType, cap: usize, h: usize, d: usize) -> Tensor {
+        CpuBackend.alloc(&[cap, h, d], dtype).unwrap()
+    }
+
+    #[test]
+    fn q8_0_and_f16_rows_round_trip_within_their_precision() {
+        let (h, d) = (2, 64);
+        let rows = Tensor::f32(vec![3, h, d], synthetic_floats(3 * h * d, 5));
+        for (dtype, tol) in [(DType::F16, 1e-3f32), (DType::Q8_0, 1.0 / 127.0)] {
+            let mut c = cache(dtype, 4, h, d);
+            store(&mut c, 1, &rows).unwrap();
+            let all = CpuBackend.dequant(&c).unwrap();
+            let got = &all.as_f32().unwrap()[h * d..4 * h * d];
+            for (row_g, row_x) in got.chunks(32).zip(rows.as_f32().unwrap().chunks(32)) {
+                let amax = row_x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                for (g, x) in row_g.iter().zip(row_x) {
+                    assert!((g - x).abs() <= tol * amax.max(1e-6) + 1e-6, "{dtype:?}: {g} vs {x}");
+                }
+            }
+            assert!(all.as_f32().unwrap()[..h * d].iter().all(|&v| v == 0.0), "row 0 untouched");
+        }
+    }
+
+    #[test]
+    fn a_batch_stores_the_same_bytes_as_one_row_at_a_time() {
+        let (h, d, t) = (2, 32, 5);
+        let xs = synthetic_floats(t * h * d, 7);
+        for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            let mut batch = cache(dtype, t, h, d);
+            store(&mut batch, 0, &Tensor::f32(vec![t, h, d], xs.clone())).unwrap();
+            let mut single = cache(dtype, t, h, d);
+            for i in 0..t {
+                let row = Tensor::f32(vec![1, h, d], xs[i * h * d..(i + 1) * h * d].to_vec());
+                store(&mut single, i, &row).unwrap();
+            }
+            assert_eq!(raw(&batch), raw(&single), "{dtype:?}");
+        }
+    }
+
+    #[test]
+    fn f32_cache_attention_equals_attention_over_the_copied_prefix_bit_for_bit() {
+        // regression: the model copied the cache prefix and called `attention`; reading
+        // the cache in place must give the same bits.
+        let (cap, hkv, hq, d, n) = (8, 2, 4, 16, 6);
+        let mut k = cache(DType::F32, cap, hkv, d);
+        let mut v = cache(DType::F32, cap, hkv, d);
+        let ks = Tensor::f32(vec![n, hkv, d], synthetic_floats(n * hkv * d, 1));
+        let vs = Tensor::f32(vec![n, hkv, d], synthetic_floats(n * hkv * d, 2));
+        store(&mut k, 0, &ks).unwrap();
+        store(&mut v, 0, &vs).unwrap();
+        for tq in [1, 3, n] {
+            let q = Tensor::f32(vec![tq, hq, d], synthetic_floats(tq * hq * d, 3));
+            let got = attention(&q, &k, &v, n).unwrap();
+            let want = CpuBackend.attention(&q, &ks, &vs, true).unwrap();
+            assert_eq!(raw(&got), raw(&want), "tq={tq}");
+        }
+    }
+
+    #[test]
+    fn quantized_cache_attention_stays_close_to_f32() {
+        let (cap, hkv, hq, d, n) = (16, 2, 4, 64, 12);
+        let ks = Tensor::f32(vec![n, hkv, d], synthetic_floats(n * hkv * d, 11));
+        let vs = Tensor::f32(vec![n, hkv, d], synthetic_floats(n * hkv * d, 12));
+        let q = Tensor::f32(vec![1, hq, d], synthetic_floats(hq * d, 13));
+        let want = CpuBackend.attention(&q, &ks, &vs, true).unwrap();
+        for dtype in [DType::F16, DType::Q8_0] {
+            let (mut k, mut v) = (cache(dtype, cap, hkv, d), cache(dtype, cap, hkv, d));
+            store(&mut k, 0, &ks).unwrap();
+            store(&mut v, 0, &vs).unwrap();
+            let got = attention(&q, &k, &v, n).unwrap();
+            for (g, w) in got.as_f32().unwrap().iter().zip(want.as_f32().unwrap()) {
+                assert!((g - w).abs() < 0.03, "{dtype:?}: {g} vs {w}");
+            }
+        }
+        assert!(lookup_type(TYPE_Q8_0).is_some());
+    }
+
+    #[test]
+    fn a_packed_row_is_ggml_block_q8_0() {
+        let x: Vec<f32> = (0..32).map(|i| i as f32 - 16.0).collect();
+        let mut out = [0u8; Q8_0_BLOCK_BYTES];
+        pack_q8_0(&x, &mut out);
+        let mut back = [0.0f32; 32];
+        (lookup_type(TYPE_Q8_0).unwrap().dequant_row)(&out, &mut back);
+        assert_eq!(out[2] as i8, -127, "the largest magnitude maps to ±127");
+        for (b, v) in back.iter().zip(&x) {
+            assert!((b - v).abs() <= 16.0 / 127.0, "{b} vs {v}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use crate::{Backend, CpuBackend, DType};
+
+    #[test]
+    #[ignore]
+    fn time_decode_attention() {
+        for n in [70usize, 512, 4096] {
+            for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+                let mut k = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
+                let mut v = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
+                let rows = Tensor::f32(vec![n, 8, 128], bfi_gguf::synthetic_floats(n * 8 * 128, 1));
+                store(&mut k, 0, &rows).unwrap();
+                store(&mut v, 0, &rows).unwrap();
+                let q = Tensor::f32(vec![1, 16, 128], bfi_gguf::synthetic_floats(16 * 128, 2));
+                let t0 = std::time::Instant::now();
+                for _ in 0..200 {
+                    std::hint::black_box(attention(&q, &k, &v, n).unwrap());
+                }
+                eprintln!("n={n} {dtype:?}: {:.1} us", t0.elapsed().as_secs_f64() * 1e6 / 200.0);
+            }
+        }
+    }
+}

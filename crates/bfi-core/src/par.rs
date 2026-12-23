@@ -70,10 +70,53 @@ pub fn for_each_chunk_indexed<T: Send>(
     out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
 }
 
+/// `f(task)` for every task, each task its own unit of work (no further splitting):
+/// natively on the spinning decode team (`crate::team`), else on rayon. For the many
+/// short regions of a decode step.
+pub fn for_each_task<T: Send>(tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel() && tasks.len() > 1 {
+        let slots = TaskSlots(tasks.into_iter().map(|t| std::cell::UnsafeCell::new(Some(t))).collect());
+        if crate::team::run(slots.0.len(), &|i| f(slots.take(i).expect("each task runs once"))) {
+            return;
+        }
+        let tasks: Vec<T> = slots.0.into_iter().filter_map(|c| c.into_inner()).collect();
+        tasks.into_par_iter().with_max_len(1).for_each(f);
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    if parallel() && tasks.len() > 1 {
+        tasks.into_par_iter().with_max_len(1).for_each(f);
+        return;
+    }
+    tasks.into_iter().for_each(f);
+}
+
+/// [`for_each_task`]'s tasks, each taken by exactly one team task.
+#[cfg(not(target_arch = "wasm32"))]
+struct TaskSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
+
+// SAFETY: slot `i` is only touched by the single team task `i` (or, when the team
+// refused the region, after `run` returned), so no slot is shared between threads.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl<T: Send> Sync for TaskSlots<T> {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> TaskSlots<T> {
+    fn take(&self, i: usize) -> Option<T> {
+        // SAFETY: the team runs each index exactly once, so slot `i` has one user.
+        unsafe { (*self.0[i].get()).take() }
+    }
+}
+
+/// Fewest elements [`map`] / [`zip_map`] split across threads: below it a fork-join
+/// costs more than the elementwise work it shares (a decode step's vectors).
+pub(crate) const MIN_PAR_ELEMS: usize = 1 << 15;
+
 /// `xs.map(f).collect()`.
 pub fn map<T: Sync, U: Send>(xs: &[T], f: impl Fn(&T) -> U + Sync + Send) -> Vec<U> {
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    if parallel() {
+    if parallel() && xs.len() >= MIN_PAR_ELEMS {
         return xs.par_iter().map(f).collect();
     }
     xs.iter().map(f).collect()
@@ -86,7 +129,7 @@ pub fn zip_map<A: Sync, B: Sync, U: Send>(
     f: impl Fn(&A, &B) -> U + Sync + Send,
 ) -> Vec<U> {
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    if parallel() {
+    if parallel() && a.len() >= MIN_PAR_ELEMS {
         return a.par_iter().zip(b.par_iter()).map(|(x, y)| f(x, y)).collect();
     }
     a.iter().zip(b.iter()).map(|(x, y)| f(x, y)).collect()

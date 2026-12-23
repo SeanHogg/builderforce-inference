@@ -1,0 +1,239 @@
+//! Decode (one token) GEMV for several weights at once, in ONE parallel region.
+//!
+//! A decode step multiplies the same activation row by several matrices (Q/K/V, gate
+//! and up) and follows each product with an elementwise op (residual add, SiLU·mul).
+//! Run one matmul per call and each product is its own fork-join, the activation row is
+//! re-quantized for every matrix, and the elementwise op is another pass (often another
+//! fork-join). Here a call takes [`Job`]s — each one or two weights with an
+//! [`Epilogue`] — quantizes the activation row once per format the weights consume,
+//! splits every job's output rows into tasks, and runs all tasks in a single region;
+//! a task computes its rows' dots and applies the epilogue in place.
+//!
+//! Each row's dot is the same kernel call the 1-token matmul makes (`super::qmatmul`:
+//! the type's tile at width 1, or its row kernel), and the epilogues are the same float
+//! ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit —
+//! and so a decode still equals the same token's prefill row.
+
+use anyhow::bail;
+
+use super::matmul::RowKernel;
+use super::{ggml_ty, silu_f};
+use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
+use crate::simd::{QuantTile, TileFn};
+use crate::tensor::{matmul_dims, Storage, Tensor};
+use crate::{par, scratch, simd};
+
+/// What a job writes for output row `o` from its weights' dots `y[0]` (and `y[1]`).
+#[derive(Clone, Copy)]
+pub(crate) enum Epilogue<'a> {
+    /// `out[o] = y0`
+    Store,
+    /// `out[o] = residual[o] + y0` (`Backend::add`'s operand order).
+    Add(&'a [f32]),
+    /// `out[o] = silu(y0) · y1` (`Backend::swiglu(gate, up)`).
+    SwiGlu,
+}
+
+/// One output of a fused call: `out = epilogue(x · W₀ᵀ [, x · W₁ᵀ])`.
+pub(crate) struct Job<'a> {
+    pub weights: &'a [&'a Tensor],
+    pub epilogue: Epilogue<'a>,
+    pub out: &'a mut [f32],
+}
+
+/// One weight's row dot, resolved once per call.
+#[derive(Clone, Copy)]
+pub(super) enum Kernel<'a> {
+    Q8K(TileFn<BlockQ8K>, &'a [u8], usize),
+    Q8_0(TileFn<BlockQ8_0>, &'a [u8], usize),
+    Row(RowKernel, &'a [u8], usize),
+    F32(&'a [f32], usize),
+}
+
+/// The activation row in every format a call's kernels read.
+pub(super) struct Acts<'a> {
+    pub x: &'a [f32],
+    pub q8k: &'a [BlockQ8K],
+    pub q8_0: &'a [BlockQ8_0],
+}
+
+impl Kernel<'_> {
+    /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
+    pub(super) fn reads_q8_0(&self) -> bool {
+        matches!(self, Kernel::Q8_0(..))
+    }
+
+    /// Row `o` · the activations.
+    #[inline]
+    pub(super) fn dot(&self, o: usize, a: &Acts<'_>) -> f32 {
+        let mut y = 0.0f32;
+        match *self {
+            Kernel::Q8K(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8k, a.q8k.len(), std::slice::from_mut(&mut y)),
+            Kernel::Q8_0(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8_0, a.q8_0.len(), std::slice::from_mut(&mut y)),
+            Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
+            Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
+        }
+        y
+    }
+
+    /// The kernel `matmul_q` would run for one token of `w`, or `None` when that path
+    /// dequantizes the whole matrix (a row length that is not whole blocks).
+    fn of(w: &Tensor, n_in: usize) -> anyhow::Result<Option<Kernel<'_>>> {
+        let (ggml_id, bytes) = match &w.storage {
+            Storage::F32(v) => return Ok(Some(Kernel::F32(v, n_in))),
+            Storage::Quant { ggml_id, bytes } => (*ggml_id, bytes.as_slice()),
+        };
+        Kernel::packed(ggml_id, bytes, n_in)
+    }
+
+    /// The row kernel over packed rows of `n_in` values of GGML type `ggml_id`, or
+    /// `None` when a row is not whole blocks.
+    pub(super) fn packed(ggml_id: u32, bytes: &[u8], n_in: usize) -> anyhow::Result<Option<Kernel<'_>>> {
+        let ty = ggml_ty(ggml_id)?;
+        if !n_in.is_multiple_of(ty.block_elems) {
+            return Ok(None);
+        }
+        let rb = n_in / ty.block_elems * ty.block_bytes;
+        Ok(Some(match simd::quant_dot(ty.id).map(|q| q.tile) {
+            Some(QuantTile::Q8K(tile, _)) => Kernel::Q8K(tile, bytes, rb),
+            Some(QuantTile::Q8_0(tile, _)) => Kernel::Q8_0(tile, bytes, rb),
+            _ => Kernel::Row(RowKernel::new(ty), bytes, rb),
+        }))
+    }
+}
+
+/// Tasks per thread a call is split into (load balance on a busy machine).
+const TASKS_PER_THREAD: usize = 4;
+/// Fewest rows in a task (a task's fixed cost against its work).
+const MIN_TASK_ROWS: usize = 16;
+
+/// Run `jobs` for the single activation row `x` (`n_in` floats). `Ok(false)` (nothing
+/// written) when a weight has no row kernel on this path; the caller then composes the
+/// unfused ops.
+pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<bool> {
+    let mut kernels = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        let mut ks = [None; 2];
+        if job.weights.is_empty() || job.weights.len() > 2 {
+            bail!("gemv: a job takes one or two weights, got {}", job.weights.len());
+        }
+        for (k, w) in ks.iter_mut().zip(job.weights) {
+            match Kernel::of(w, n_in)? {
+                Some(kernel) => *k = Some(kernel),
+                None => return Ok(false),
+            }
+        }
+        kernels.push(ks);
+    }
+    let needs = |f: fn(&Kernel<'_>) -> bool| kernels.iter().flatten().flatten().any(f);
+    let n_q8k = if needs(|k| matches!(k, Kernel::Q8K(..))) { n_in / BlockQ8K::ELEMS } else { 0 };
+    let n_q8_0 = if needs(|k| matches!(k, Kernel::Q8_0(..))) { n_in / BlockQ8_0::ELEMS } else { 0 };
+    scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
+        scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
+            if n_q8k > 0 {
+                quantize_rows_into(x, 1, n_in, q8k);
+            }
+            if n_q8_0 > 0 {
+                quantize_rows_into(x, 1, n_in, q8_0);
+            }
+            let acts = Acts { x, q8k, q8_0 };
+            run_tasks(&acts, &kernels, jobs);
+        })
+    });
+    Ok(true)
+}
+
+/// Split every job's rows into tasks and run them all in one parallel region.
+fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: Vec<Job<'_>>) {
+    let total: usize = jobs.iter().map(|j| j.out.len()).sum();
+    let want = par::current_threads() * TASKS_PER_THREAD;
+    let rows = total.div_ceil(want.max(1)).max(MIN_TASK_ROWS);
+    let mut tasks = Vec::with_capacity(want + jobs.len());
+    for (j, job) in jobs.into_iter().enumerate() {
+        for (c, out) in job.out.chunks_mut(rows).enumerate() {
+            tasks.push((j, c * rows, job.epilogue, out));
+        }
+    }
+    par::for_each_task(tasks, |(j, r0, epilogue, out)| {
+        let [k0, k1] = &kernels[j];
+        let k0 = k0.as_ref().expect("a job has a first weight");
+        match epilogue {
+            Epilogue::Store => {
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = k0.dot(r0 + i, acts);
+                }
+            }
+            Epilogue::Add(residual) => {
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = residual[r0 + i] + k0.dot(r0 + i, acts);
+                }
+            }
+            Epilogue::SwiGlu => {
+                let k1 = k1.as_ref().expect("swiglu takes two weights");
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = silu_f(k0.dot(r0 + i, acts)) * k1.dot(r0 + i, acts);
+                }
+            }
+        }
+    });
+}
+
+/// The activation row of a one-token `x` and its length, checked against every weight;
+/// `None` for more than one token (the caller composes the unfused ops).
+fn one_token<'x>(ws: &[&Tensor], x: &'x Tensor) -> anyhow::Result<Option<&'x [f32]>> {
+    for w in ws {
+        if matmul_dims(w, x)?.0 != 1 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(x.as_f32()?))
+}
+
+fn out_rows(w: &Tensor) -> usize {
+    w.n_elems() / w.shape.last().copied().unwrap_or(1).max(1)
+}
+
+/// `Backend::matmul_many` for one token; `None` = compose.
+pub(super) fn matmul_many(ws: &[&Tensor], x: &Tensor) -> anyhow::Result<Option<Vec<Tensor>>> {
+    let Some(xf) = one_token(ws, x)? else { return Ok(None) };
+    let mut outs: Vec<Vec<f32>> = ws.iter().map(|w| vec![0.0; out_rows(w)]).collect();
+    let jobs = ws
+        .iter()
+        .zip(outs.iter_mut())
+        .map(|(w, out)| Job { weights: std::slice::from_ref(w), epilogue: Epilogue::Store, out })
+        .collect();
+    if !run(xf, xf.len(), jobs)? {
+        return Ok(None);
+    }
+    Ok(Some(outs.into_iter().map(|o| Tensor::f32(vec![1, o.len()], o)).collect()))
+}
+
+/// `Backend::matmul_swiglu` for one token; `None` = compose.
+pub(super) fn matmul_swiglu(gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Option<Tensor>> {
+    let Some(xf) = one_token(&[gate, up], x)? else { return Ok(None) };
+    let n_out = out_rows(gate);
+    if out_rows(up) != n_out {
+        bail!("matmul_swiglu: gate {:?} vs up {:?}", gate.shape, up.shape);
+    }
+    let mut out = vec![0.0f32; n_out];
+    let ws = [gate, up];
+    let jobs = vec![Job { weights: &ws, epilogue: Epilogue::SwiGlu, out: &mut out }];
+    Ok(run(xf, xf.len(), jobs)?.then(|| Tensor::f32(vec![1, n_out], out)))
+}
+
+/// `Backend::matmul_add` for one token; `None` = compose.
+pub(super) fn matmul_add(w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::Result<Option<Tensor>> {
+    let Some(xf) = one_token(&[w], x)? else { return Ok(None) };
+    let r = residual.as_f32()?;
+    if r.len() != out_rows(w) {
+        return Ok(None);
+    }
+    let mut out = vec![0.0f32; r.len()];
+    let ws = [w];
+    let jobs = vec![Job { weights: &ws, epilogue: Epilogue::Add(r), out: &mut out }];
+    Ok(run(xf, xf.len(), jobs)?.then(|| Tensor::f32(residual.shape.clone(), out)))
+}
+
+#[cfg(test)]
+#[path = "gemv_tests.rs"]
+mod tests;

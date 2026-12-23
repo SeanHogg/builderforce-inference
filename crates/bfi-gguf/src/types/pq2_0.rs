@@ -12,7 +12,12 @@
 //! The above copyright notice and this permission notice shall be included in
 //! all copies or substantial portions of the Software.
 
-use crate::f16::{f16_to_f32, read_f16_le};
+use crate::f16::f16_to_f32;
+
+/// Weights per block (`QK_Q2_0`).
+pub const QK_PQ2_0: usize = 128;
+/// Bytes per block: f16 scale + 2 bits per weight.
+pub const BLOCK_PQ2_0_BYTES: usize = 2 + QK_PQ2_0 / 4;
 
 /// ```c
 /// #define QK_Q2_0 128
@@ -25,13 +30,11 @@ use crate::f16::{f16_to_f32, read_f16_le};
 /// Little-end first: weight `j = (qs[j/4] >> (2*(j%4))) & 3`.
 /// Codes `{0,1,2,3}` map to `{-1, 0, +1, +2}` times `d`.
 pub fn dequantize_row_pq2_0(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 34);
-    debug_assert_eq!(out.len(), 128);
-    let d = read_f16_le(&block[0..2]);
-    let qs = &block[2..34];
-    for j in 0..128 {
-        let q = (qs[j / 4] >> (2 * (j % 4))) & 3;
-        out[j] = (q as i8 as f32 - 1.0) * d;
+    debug_assert_eq!(out.len(), QK_PQ2_0);
+    let mut codes = [0i8; QK_PQ2_0];
+    let d = super::codes::pq2_0_codes(block, &mut codes);
+    for (o, &c) in out.iter_mut().zip(&codes) {
+        *o = c as f32 * d;
     }
 }
 

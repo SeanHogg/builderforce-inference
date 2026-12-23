@@ -95,33 +95,41 @@ fn check<B: ActBlock>(name: &str, id: u32, tile: TileFn<B>, max_tokens: usize) {
     }
 }
 
-/// A repacked 8-row group against the 1-row tile, row by row and token by token: bit
-/// for bit (the batching invariant across the prefill group and decode paths).
-fn check_group(name: &str, id: u32, tile: TileFn<BlockQ8_0>, g: GroupDot<BlockQ8_0>) {
+/// A repacked 8-row group against the 1-row tile, row by row and token by token, at
+/// every group width and with a padded activation stride: bit for bit (the batching
+/// invariant across the prefill group and decode paths).
+fn check_group<B: ActBlock>(name: &str, id: u32, tile: TileFn<B>, g: GroupDot<B>) {
     let ty = lookup_type(id).unwrap();
+    assert!((1..=MAX_TILE_TOKENS).contains(&g.max_tokens));
     for nb in [1usize, 3] {
         let n_in = nb * ty.block_elems;
         let w = synthetic_blocks(id, repack::GROUP_ROWS * nb, 40 + nb as u32).unwrap();
         let rows: Vec<&[u8]> = w.chunks_exact(nb * ty.block_bytes).collect();
-        let stride = n_in / BlockQ8_0::ELEMS;
-        let mut packed = vec![0u8; stride * repack::GROUP_BLOCK_BYTES];
+        let per_tok = n_in / B::ELEMS;
+        let stride = per_tok + 1;
+        let mut packed = vec![0u8; per_tok * g.group_bytes];
         (g.repack)(&rows, &mut packed);
-        for t in 0..3 {
-            let x = floats(n_in, 50 + t);
-            let xs = quantize_rows::<BlockQ8_0>(&x, 1, n_in);
-            let mut lanes = [0.0f32; repack::GROUP_ROWS];
-            (g.dot)(&packed, &xs, &mut lanes);
-            for (r, row) in rows.iter().enumerate() {
-                let mut one = [0.0f32];
-                tile(row, &xs, stride, &mut one);
-                assert_eq!(
-                    lanes[r].to_bits(),
-                    one[0].to_bits(),
-                    "{name} {} blocks={nb} row {r} token {t}: group {} vs tile {}",
-                    ty.name,
-                    lanes[r],
-                    one[0]
-                );
+        for n_tok in 1..=g.max_tokens {
+            let mut xs = vec![B::ZERO; n_tok * stride];
+            for t in 0..n_tok {
+                let x = floats(n_in, 50 + 7 * t as u32 + n_tok as u32);
+                xs[t * stride..t * stride + per_tok].copy_from_slice(&quantize_rows::<B>(&x, 1, n_in));
+            }
+            let mut lanes = vec![[0.0f32; repack::GROUP_ROWS]; n_tok];
+            (g.dot)(&packed, &xs, stride, &mut lanes);
+            for (t, lane) in lanes.iter().enumerate() {
+                for (r, row) in rows.iter().enumerate() {
+                    let mut one = [0.0f32];
+                    tile(row, &xs[t * stride..], stride, &mut one);
+                    assert_eq!(
+                        lane[r].to_bits(),
+                        one[0].to_bits(),
+                        "{name} {} blocks={nb} width={n_tok} row {r} token {t}: group {} vs tile {}",
+                        ty.name,
+                        lane[r],
+                        one[0]
+                    );
+                }
             }
         }
     }
@@ -136,7 +144,10 @@ pub(super) fn assert_tiles_match_reference(k: &Kernels) {
     for q in k.tiles {
         assert!((1..=MAX_TILE_TOKENS).contains(&q.max_tokens));
         match q.tile {
-            QuantTile::Q8K(f) => check::<BlockQ8K>(name, q.type_id, f, q.max_tokens),
+            QuantTile::Q8K(f, g) => {
+                check::<BlockQ8K>(name, q.type_id, f, q.max_tokens);
+                check_group(name, q.type_id, f, g);
+            }
             QuantTile::Q8_0(f, g) => {
                 check::<BlockQ8_0>(name, q.type_id, f, q.max_tokens);
                 check_group(name, q.type_id, f, g);
@@ -182,7 +193,29 @@ fn a_short_activation_buffer_is_refused() {
     let row = synthetic_blocks(q.type_id, 2, 1).unwrap();
     let mut out = [0.0f32; 1];
     match q.tile {
-        QuantTile::Q8K(f) => f(&row, &[BlockQ8K::ZERO], ty.block_elems / 256, &mut out),
+        QuantTile::Q8K(f, _) => f(&row, &[BlockQ8K::ZERO], ty.block_elems / 256, &mut out),
         QuantTile::Q8_0(f, _) => f(&row, &[BlockQ8_0::ZERO], ty.block_elems / 32, &mut out),
+    }
+}
+
+#[test]
+fn native_simd_tables_tile_q5_k_and_the_low_bit_formats_with_groups() {
+    if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
+        for id in [bfi_gguf::TYPE_Q5_K, bfi_gguf::TYPE_PQ2_0, bfi_gguf::TYPE_PTQ1_0] {
+            assert!(quant_dot(id).is_some(), "type {id} has no tile at {}", level().name());
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "group shape")]
+fn a_short_group_activation_buffer_is_refused() {
+    let Some(q) = kernels().tiles.first() else {
+        panic!("group shape: no tiles at this level");
+    };
+    let mut out = [[0.0f32; repack::GROUP_ROWS]; 2];
+    match q.tile {
+        QuantTile::Q8K(_, g) => (g.dot)(&vec![0u8; 2 * g.group_bytes], &[BlockQ8K::ZERO; 3], 2, &mut out),
+        QuantTile::Q8_0(_, g) => (g.dot)(&vec![0u8; 2 * g.group_bytes], &[BlockQ8_0::ZERO; 3], 2, &mut out),
     }
 }

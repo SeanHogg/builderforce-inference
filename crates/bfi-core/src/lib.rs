@@ -6,6 +6,7 @@
 //!   the browser engine (`bfi-web`), runnable natively on wgpu for tests.
 
 mod backend;
+mod compose;
 mod cpu;
 mod dtype;
 mod error;
@@ -15,6 +16,8 @@ mod gpu;
 pub mod kernels;
 mod par;
 mod scratch;
+#[cfg(not(target_arch = "wasm32"))]
+mod team;
 mod simd;
 #[cfg(feature = "webgpu")]
 pub mod resident;

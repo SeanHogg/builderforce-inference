@@ -50,13 +50,10 @@ pub struct SeqState {
 
 impl SeqState {
     pub fn allocate(layout: &StateLayout) -> Self {
-        let kv_shape = vec![layout.n_ctx, layout.n_head_kv, layout.head_dim];
-        let k = (0..layout.n_layer)
-            .map(|_| tutil::zeros_f32(kv_shape.clone()))
-            .collect();
-        let v = (0..layout.n_layer)
-            .map(|_| tutil::zeros_f32(kv_shape.clone()))
-            .collect();
+        let kv_shape = [layout.n_ctx, layout.n_head_kv, layout.head_dim];
+        let kv = crate::kv_cache::kv_dtype();
+        let k = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
+        let v = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
         let rec_shape = layout.recurrent_shape;
         let recurrent = (0..layout.n_layer)
             .map(|_| {

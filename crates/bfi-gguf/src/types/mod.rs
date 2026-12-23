@@ -6,6 +6,7 @@
 //! Ported files keep the MIT notice.
 
 mod bf16;
+mod codes;
 mod f16;
 mod f32;
 mod k_scale;
@@ -22,11 +23,15 @@ mod synthetic;
 mod test_blocks;
 
 pub use bf16::dequant_bf16;
+pub use codes::{
+    pq2_0_codes, ptq1_0_codes, q1_0_codes, q8_0_codes, unpack_q4_k, unpack_q5_k, unpack_q6_k, CodesFn,
+    KBlock, KUnpackFn,
+};
 pub use f16::dequant_f16;
 pub use f32::dequant_f32;
 pub use k_scale::{get_scale_min_k4, unpack_scale_min_k4};
-pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0};
-pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0};
+pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0, BLOCK_PQ2_0_BYTES, QK_PQ2_0};
+pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0};
 pub use q1_0::{dequantize_row_q1_0, BLOCK_Q1_0_BYTES, QK1_0, quantize_row_q1_0, vec_dot_q1_0};
 pub use q4_0::{dequant_q4_0, vec_dot_q4_0};
 pub use q4_k::{dequant_q4_k, vec_dot_q4_k};
@@ -60,6 +65,8 @@ pub const QK8_0: usize = 32;
 pub const BLOCK_Q8_0_BYTES: usize = 2 + QK8_0;
 /// `Q4_K` block: f16 d, f16 dmin, 12 scale bytes, 128 nibble bytes.
 pub const BLOCK_Q4_K_BYTES: usize = 4 + 12 + QK_K / 2;
+/// `Q5_K` block: f16 d, f16 dmin, 12 scale bytes, 32 high-bit bytes, 128 nibble bytes.
+pub const BLOCK_Q5_K_BYTES: usize = 4 + 12 + QK_K / 8 + QK_K / 2;
 /// `Q6_K` block: 128 low-nibble bytes, 64 high-bit bytes, 16 i8 scales, f16 d.
 pub const BLOCK_Q6_K_BYTES: usize = QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
 
@@ -161,8 +168,8 @@ pub static TYPES: &[GgmlType] = &[
     t(
         TYPE_Q5_K,
         "Q5_K",
-        256,
-        176,
+        QK_K,
+        BLOCK_Q5_K_BYTES,
         crate::types::q5_k::dequant_q5_k,
         Some(crate::types::q5_k::vec_dot_q5_k),
     ),
@@ -185,16 +192,16 @@ pub static TYPES: &[GgmlType] = &[
     t(
         TYPE_PQ2_0,
         "PQ2_0",
-        128,
-        34,
+        QK_PQ2_0,
+        BLOCK_PQ2_0_BYTES,
         crate::types::pq2_0::dequantize_row_pq2_0,
         Some(crate::types::pq2_0::vec_dot_pq2_0),
     ),
     t(
         TYPE_PTQ1_0,
         "PTQ1_0",
-        128,
-        28,
+        QK_PTQ1_0,
+        BLOCK_PTQ1_0_BYTES,
         crate::types::ptq1_0::dequantize_row_ptq1_0,
         Some(crate::types::ptq1_0::vec_dot_ptq1_0),
     ),

@@ -33,7 +33,7 @@ use bfi_gguf::{vec_dot_q1_0, TYPE_Q1_0};
 
 pub(crate) mod act;
 #[macro_use]
-mod tile;
+pub(crate) mod tile;
 pub(crate) use tile::tile_width;
 mod lanes;
 pub(crate) mod repack;
@@ -81,16 +81,22 @@ pub type RowDot = fn(&[u8], &[f32]) -> f32;
 /// `1 ≤ out.len() ≤` the entry's `max_tokens`.
 pub type TileFn<B> = fn(row: &[u8], xs: &[B], stride: usize, out: &mut [f32]);
 
-/// One token's dot with a [`repack`]ed group of 8 rows: `out[r]` is row `r`'s, equal
-/// bit for bit to the 1-row tile's result for that row and token.
-pub type GroupFn<B> = fn(packed: &[u8], xs: &[B], out: &mut [f32; repack::GROUP_ROWS]);
+/// A [`repack`]ed group of 8 rows · `out.len()` activation rows (laid out as for
+/// [`TileFn`]): `out[t][r]` is row `r`'s dot with token `t`, equal bit for bit to the
+/// 1-row tile's result for that row and token. `1 ≤ out.len() ≤` the group's `max_tokens`.
+pub type GroupFn<B> =
+    fn(packed: &[u8], xs: &[B], stride: usize, out: &mut [[f32; repack::GROUP_ROWS]]);
 
 /// The interleaved-rows kernel of a type and the repack that feeds it (prefill only).
 pub(crate) struct GroupDot<B: 'static> {
     pub repack: repack::RepackFn,
     pub dot: GroupFn<B>,
+    /// Repacked bytes per activation block (the layout's group block).
+    pub group_bytes: usize,
     /// Fewest prefill tokens for which repacking beats the 1-row tiles (measured).
     pub min_tokens: usize,
+    /// Widest token tile the group kernel takes.
+    pub max_tokens: usize,
 }
 
 impl<B> Clone for GroupDot<B> {
@@ -100,12 +106,12 @@ impl<B> Clone for GroupDot<B> {
 }
 impl<B> Copy for GroupDot<B> {}
 
-/// A tile kernel and the activation format it consumes (`Q8_0` types also have a
-/// group kernel over interleaved rows). Only the native SIMD tables have tiles.
+/// A tile kernel and the activation format it consumes, with the type's group kernel
+/// over interleaved rows. Only the native SIMD tables have tiles.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) enum QuantTile {
-    Q8K(TileFn<act::BlockQ8K>),
+    Q8K(TileFn<act::BlockQ8K>, GroupDot<act::BlockQ8K>),
     Q8_0(TileFn<act::BlockQ8_0>, GroupDot<act::BlockQ8_0>),
 }
 

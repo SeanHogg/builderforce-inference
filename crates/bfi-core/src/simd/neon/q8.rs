@@ -1,30 +1,43 @@
-//! NEON integer kernels over `Q8_0` activations: `Q8_0` and `Q1_0` weights, generic
-//! over the byte dot ([`I8Dot`]: `sdot` or `smull`).
+//! NEON integer tiles over `Q8_0` activations for every "scale × small code" weight
+//! format (`Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0`: [`Codes`]), generic over the byte dot
+//! ([`I8Dot`]: `sdot` or `smull`).
 //!
 //! Every (row, token) accumulates, per 32-weight sub-block in order, one f32
-//! `acc = fma(d_w · d_y, Σ w·y, acc)` with the exact i32 sum `Σ w·y` — the 1-row tiles
-//! and the 8-row group kernel over repacked rows ([`q8_group`], `simd::repack`) both, so
-//! their results are bit-identical. Scheme from ggml's `ggml_vec_dot_q8_0_q8_0` (NEON,
-//! `ggml-cpu/arch/arm/quants.c`), the PrismML `Q1_0` fork and ik_llama.cpp's `q8_0_r8`
-//! (4 activation bytes broadcast against 4 rows × 4 weights per `sdot`).
+//! `acc = fma(d_w · d_y, Σ w·y, acc)` with the exact i32 sum `Σ w·y` — these 1-row
+//! tiles and the 8-row group kernel over repacked rows (`super::group`) both, so their
+//! results are bit-identical. Scheme from ggml's `ggml_vec_dot_q8_0_q8_0` (NEON,
+//! `ggml-cpu/arch/arm/quants.c`) and the PrismML fork's low-bit dots. Each format only
+//! decodes its block into 16-byte code vectors; the dot loop is shared.
 //!
-//! Ported from ggml and ik_llama.cpp (MIT); the full copyright and permission notices, with
-//! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
+//! Ported from ggml (MIT); the full copyright and permission notices, with the warranty
+//! disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 
 use core::arch::aarch64::*;
 
 use super::f16_at;
 use super::idot::I8Dot;
 use crate::simd::act::BlockQ8_0;
-use crate::simd::repack::{GROUP_BLOCK_BYTES, GROUP_ROWS};
 use crate::simd::tile::tile_blocks;
 
-use crate::simd::act::Q8_0_PER_Q1_0 as Q1_PER_BLOCK;
-use bfi_gguf::{BLOCK_Q1_0_BYTES as Q1_0_BYTES, BLOCK_Q8_0_BYTES as Q8_0_BYTES};
+use bfi_gguf::{
+    BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES, BLOCK_Q8_0_BYTES, QK8_0,
+};
+
+/// 16-byte halves of the 32-weight sub-blocks in the largest block (128 weights).
+const MAX_HALVES: usize = 8;
+
+/// A weight format whose block is a scale and 32-weight groups of signed byte codes.
+pub(super) trait Codes {
+    const BLOCK_BYTES: usize;
+    /// 32-weight sub-blocks per block (one `Q8_0` activation block each).
+    const SUBS: usize;
+    /// The block's scale; its codes in `w[..2·SUBS]` (16 per vector, natural order).
+    fn decode(blk: &[u8], w: &mut [int8x16_t; MAX_HALVES]) -> f32;
+}
 
 /// 16 signed bytes at `p`. SAFETY (caller): `p..p+16` is in bounds.
 #[inline(always)]
-unsafe fn ld(p: *const i8) -> int8x16_t {
+pub(super) unsafe fn ld(p: *const i8) -> int8x16_t {
     // SAFETY: the caller guarantees 16 readable bytes at `p`.
     unsafe { vld1q_s8(p) }
 }
@@ -40,70 +53,25 @@ unsafe fn dot32<D: I8Dot>(w0: int8x16_t, w1: int8x16_t, y: &BlockQ8_0) -> i32 {
     }
 }
 
+/// The tile every [`Codes`] format runs: decode each block once, dot it per token.
 /// SAFETY (caller): the CPU supports `D`.
 #[inline(always)]
-pub(super) unsafe fn q8_0_tile<D: I8Dot, const T: usize>(
+pub(super) unsafe fn codes_tile<C: Codes, D: I8Dot, const T: usize>(
     row: &[u8],
     xs: &[BlockQ8_0],
     stride: usize,
     out: &mut [f32],
 ) {
-    let nb = tile_blocks(row, Q8_0_BYTES, 1, xs, stride, T);
+    let nb = tile_blocks(row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
     let mut acc = [0.0f32; T];
+    let mut w = [vdupq_n_s8(0); MAX_HALVES];
     for b in 0..nb {
-        let blk = &row[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES];
-        let dw = f16_at(blk, 0);
-        // SAFETY: the block's 32 `qs` bytes follow its 2-byte scale.
-        let (w0, w1) = unsafe {
-            let q = blk.as_ptr().add(2) as *const i8;
-            (ld(q), ld(q.add(16)))
-        };
-        for (t, acc) in acc.iter_mut().enumerate() {
-            let y = &xs[t * stride + b];
-            // SAFETY: the caller guarantees `D`.
-            let s = unsafe { dot32::<D>(w0, w1, y) };
-            *acc = (dw * y.d).mul_add(s as f32, *acc);
-        }
-    }
-    out.copy_from_slice(&acc);
-}
-
-/// Sign bytes of 16 weights (bits of `lo` then `hi`, LSB first): `+1` set, `-1` clear.
-#[inline(always)]
-unsafe fn q1_signs(lo: u8, hi: u8, bit: uint8x16_t) -> int8x16_t {
-    let set = vtstq_u8(vcombine_u8(vdup_n_u8(lo), vdup_n_u8(hi)), bit);
-    vorrq_s8(vreinterpretq_s8_u8(vmvnq_u8(set)), vdupq_n_s8(1))
-}
-
-/// SAFETY (caller): the CPU supports `D`.
-#[inline(always)]
-pub(super) unsafe fn q1_0_tile<D: I8Dot, const T: usize>(
-    row: &[u8],
-    xs: &[BlockQ8_0],
-    stride: usize,
-    out: &mut [f32],
-) {
-    let nb = tile_blocks(row, Q1_0_BYTES, Q1_PER_BLOCK, xs, stride, T);
-    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    // SAFETY: `BITS` is 16 bytes.
-    let bit = unsafe { vld1q_u8(BITS.as_ptr()) };
-    let mut acc = [0.0f32; T];
-    for b in 0..nb {
-        let blk = &row[b * Q1_0_BYTES..(b + 1) * Q1_0_BYTES];
-        let dw = f16_at(blk, 0);
-        for s in 0..Q1_PER_BLOCK {
-            let o = 2 + 4 * s;
-            // SAFETY: baseline NEON.
-            let (s0, s1) = unsafe {
-                (
-                    q1_signs(blk[o], blk[o + 1], bit),
-                    q1_signs(blk[o + 2], blk[o + 3], bit),
-                )
-            };
+        let dw = C::decode(&row[b * C::BLOCK_BYTES..(b + 1) * C::BLOCK_BYTES], &mut w);
+        for s in 0..C::SUBS {
             for (t, acc) in acc.iter_mut().enumerate() {
-                let y = &xs[t * stride + Q1_PER_BLOCK * b + s];
+                let y = &xs[t * stride + C::SUBS * b + s];
                 // SAFETY: the caller guarantees `D`.
-                let v = unsafe { dot32::<D>(s0, s1, y) };
+                let v = unsafe { dot32::<D>(w[2 * s], w[2 * s + 1], y) };
                 *acc = (dw * y.d).mul_add(v as f32, *acc);
             }
         }
@@ -111,52 +79,114 @@ pub(super) unsafe fn q1_0_tile<D: I8Dot, const T: usize>(
     out.copy_from_slice(&acc);
 }
 
-/// One token against a repacked group of 8 rows (`simd::repack` layout): lane `i` of
-/// `lo` / `hi` is row `i` / `4 + i`'s exact sub-block sum, FMA'd with its own `d_w · d_y`.
-/// SAFETY (caller): the CPU supports `D`.
+pub(super) struct Q8_0;
+impl Codes for Q8_0 {
+    const BLOCK_BYTES: usize = BLOCK_Q8_0_BYTES;
+    const SUBS: usize = 1;
+    #[inline(always)]
+    fn decode(blk: &[u8], w: &mut [int8x16_t; MAX_HALVES]) -> f32 {
+        // SAFETY: the block's 32 `qs` bytes follow its 2-byte scale.
+        unsafe {
+            let q = blk.as_ptr().add(2) as *const i8;
+            w[0] = ld(q);
+            w[1] = ld(q.add(16));
+        }
+        f16_at(blk, 0)
+    }
+}
+
+/// Sign bytes of 16 weights (bits of `lo` then `hi`, LSB first): `+1` set, `-1` clear.
 #[inline(always)]
-pub(super) unsafe fn q8_group<D: I8Dot>(
-    packed: &[u8],
-    xs: &[BlockQ8_0],
-    out: &mut [f32; GROUP_ROWS],
-) {
-    let n = packed.len() / GROUP_BLOCK_BYTES;
-    assert!(
-        packed.len() == n * GROUP_BLOCK_BYTES && xs.len() >= n,
-        "group: {} B packed, {} act blocks",
-        packed.len(),
-        xs.len()
-    );
-    let (mut lo, mut hi) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-    for (g, y) in packed.chunks_exact(GROUP_BLOCK_BYTES).zip(xs) {
-        let p = g.as_ptr();
-        let (mut s0, mut s1) = (vdupq_n_s32(0), vdupq_n_s32(0));
-        for k in 0..8 {
-            // SAFETY: bytes [32 + 32k, 64 + 32k) of the 288-byte group block; activation
-            // bytes [4k, 4k + 4) of 32; the caller guarantees `D`.
-            unsafe {
-                let y4 = (y.qs.as_ptr().add(4 * k) as *const i32).read_unaligned();
-                let yb = vreinterpretq_s8_s32(vdupq_n_s32(y4));
-                let w = p.add(GROUP_ROWS * 4 + 32 * k) as *const i8;
-                s0 = D::dot(s0, ld(w), yb);
-                s1 = D::dot(s1, ld(w.add(16)), yb);
+fn q1_signs(lo: u8, hi: u8) -> int8x16_t {
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: `BITS` is 16 bytes; baseline NEON.
+    unsafe {
+        let set = vtstq_u8(vcombine_u8(vdup_n_u8(lo), vdup_n_u8(hi)), vld1q_u8(BITS.as_ptr()));
+        vorrq_s8(vreinterpretq_s8_u8(vmvnq_u8(set)), vdupq_n_s8(1))
+    }
+}
+
+pub(super) struct Q1_0;
+impl Codes for Q1_0 {
+    const BLOCK_BYTES: usize = BLOCK_Q1_0_BYTES;
+    const SUBS: usize = bfi_gguf::QK1_0 / QK8_0;
+    #[inline(always)]
+    fn decode(blk: &[u8], w: &mut [int8x16_t; MAX_HALVES]) -> f32 {
+        for (h, w) in w.iter_mut().enumerate() {
+            *w = q1_signs(blk[2 + 2 * h], blk[3 + 2 * h]);
+        }
+        f16_at(blk, 0)
+    }
+}
+
+pub(super) struct Pq2_0;
+impl Codes for Pq2_0 {
+    const BLOCK_BYTES: usize = BLOCK_PQ2_0_BYTES;
+    const SUBS: usize = bfi_gguf::QK_PQ2_0 / QK8_0;
+    #[inline(always)]
+    fn decode(blk: &[u8], w: &mut [int8x16_t; MAX_HALVES]) -> f32 {
+        const SPREAD: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const SHIFT: [i8; 16] = [0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6];
+        // SAFETY: 32 code bytes after the 2-byte scale; the tables are 16 bytes each.
+        unsafe {
+            let (spread, shift) = (vld1q_u8(SPREAD.as_ptr()), vld1q_s8(SHIFT.as_ptr()));
+            for (h, w) in w.iter_mut().enumerate() {
+                // Each half holds 16 codes = 4 bytes; byte k's codes are its bit pairs.
+                let mut four = [0u8; 16];
+                four[..4].copy_from_slice(&blk[2 + 4 * h..6 + 4 * h]);
+                let v = vqtbl1q_u8(vld1q_u8(four.as_ptr()), spread);
+                let c = vandq_u8(vshlq_u8(v, shift), vdupq_n_u8(3));
+                *w = vsubq_s8(vreinterpretq_s8_u8(c), vdupq_n_s8(1));
             }
         }
-        // SAFETY: the group block starts with its 8 f32 scales (read as bytes: any
-        // alignment).
-        let (d0, d1) = unsafe {
-            (
-                vreinterpretq_f32_u8(vld1q_u8(p)),
-                vreinterpretq_f32_u8(vld1q_u8(p.add(16))),
-            )
-        };
-        let yd = vdupq_n_f32(y.d);
-        lo = vfmaq_f32(lo, vmulq_f32(d0, yd), vcvtq_f32_s32(s0));
-        hi = vfmaq_f32(hi, vmulq_f32(d1, yd), vcvtq_f32_s32(s1));
+        f16_at(blk, 0)
     }
-    // SAFETY: `out` is 8 floats.
+}
+
+/// `trit(x, n) − 1` for 16 bytes `x`: ((x·3ⁿ mod 256)·3) >> 8, minus 1.
+#[inline(always)]
+fn trits16(x: uint8x16_t, pow3: u16) -> int8x16_t {
+    // SAFETY: baseline NEON.
     unsafe {
-        vst1q_f32(out.as_mut_ptr(), lo);
-        vst1q_f32(out.as_mut_ptr().add(4), hi);
+        let t = |v: uint16x8_t| {
+            let wrapped = vandq_u16(vmulq_n_u16(v, pow3), vdupq_n_u16(0xFF));
+            vmovn_u16(vshrq_n_u16::<8>(vmulq_n_u16(wrapped, 3)))
+        };
+        let b = vcombine_u8(t(vmovl_u8(vget_low_u8(x))), t(vmovl_high_u8(x)));
+        vsubq_s8(vreinterpretq_s8_u8(b), vdupq_n_s8(1))
+    }
+}
+
+pub(super) struct Ptq1_0;
+impl Codes for Ptq1_0 {
+    const BLOCK_BYTES: usize = BLOCK_PTQ1_0_BYTES;
+    const SUBS: usize = bfi_gguf::QK_PTQ1_0 / QK8_0;
+    #[inline(always)]
+    fn decode(blk: &[u8], w: &mut [int8x16_t; MAX_HALVES]) -> f32 {
+        const POW3: [u16; 5] = [1, 3, 9, 27, 81];
+        // Weights 16n.. are trit n of qs[0..16]; 80 + 8n.. trit n of qs[16..24]; 120 + 2n..
+        // trit n of qh[0..2] (the fork's stage order, `bfi_gguf::ptq1_0`).
+        let mut c = [0i8; 128 + 8];
+        let mut tail = [0u8; 16];
+        tail[..8].copy_from_slice(&blk[16..24]);
+        tail[8..10].copy_from_slice(&blk[24..26]);
+        // SAFETY: 16 bytes of `blk` / `tail` are read; every store stays inside `c`.
+        unsafe {
+            let (a, b) = (vld1q_u8(blk.as_ptr()), vld1q_u8(tail.as_ptr()));
+            for (n, &p) in POW3.iter().enumerate() {
+                vst1q_s8(c.as_mut_ptr().add(16 * n), trits16(a, p));
+                let t = trits16(b, p);
+                vst1_s8(c.as_mut_ptr().add(80 + 8 * n), vget_low_s8(t));
+                if n < 4 {
+                    let hi = vget_high_s8(t);
+                    c[120 + 2 * n] = vget_lane_s8::<0>(hi);
+                    c[121 + 2 * n] = vget_lane_s8::<1>(hi);
+                }
+            }
+            for (h, w) in w.iter_mut().enumerate() {
+                *w = ld(c.as_ptr().add(16 * h));
+            }
+        }
+        f16_at(blk, 26)
     }
 }

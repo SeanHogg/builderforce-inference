@@ -12,7 +12,10 @@
 //! The above copyright notice and this permission notice shall be included in
 //! all copies or substantial portions of the Software.
 
-use crate::f16::read_f16_le;
+/// Weights per block (`QK_TQ1_0` in the fork).
+pub const QK_PTQ1_0: usize = 128;
+/// Bytes per block: 24 `qs` + 2 `qh` trit bytes + f16 scale.
+pub const BLOCK_PTQ1_0_BYTES: usize = 28;
 
 /// ```c
 /// #define QK_TQ1_0 128
@@ -40,12 +43,11 @@ fn trit(byte: u8, n: usize) -> u8 {
     ((wrapped as u16 * 3) >> 8) as u8
 }
 
-pub fn dequantize_row_ptq1_0(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 28);
-    debug_assert_eq!(out.len(), 128);
+/// The block's 128 trits as `{-1, 0, +1}` codes, in weight order (see above).
+pub(super) fn ptq1_0_codes_into(block: &[u8], codes: &mut [i8]) {
+    debug_assert_eq!(block.len(), BLOCK_PTQ1_0_BYTES);
     let qs = &block[0..24];
     let qh = &block[24..26];
-    let d = read_f16_le(&block[26..28]);
     let mut i = 0usize;
     let mut b = 0usize;
     for c in [32usize, 16, 8] {
@@ -54,7 +56,7 @@ pub fn dequantize_row_ptq1_0(block: &[u8], out: &mut [f32]) {
         }
         for n in 0..5 {
             for m in 0..c {
-                out[i] = (trit(qs[b + m], n) as i8 as f32 - 1.0) * d;
+                codes[i] = trit(qs[b + m], n) as i8 - 1;
                 i += 1;
             }
         }
@@ -62,11 +64,20 @@ pub fn dequantize_row_ptq1_0(block: &[u8], out: &mut [f32]) {
     }
     for n in 0..4 {
         for &q in qh {
-            out[i] = (trit(q, n) as i8 as f32 - 1.0) * d;
+            codes[i] = trit(q, n) as i8 - 1;
             i += 1;
         }
     }
-    debug_assert_eq!(i, 128);
+    debug_assert_eq!(i, QK_PTQ1_0);
+}
+
+pub fn dequantize_row_ptq1_0(block: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len(), QK_PTQ1_0);
+    let mut codes = [0i8; QK_PTQ1_0];
+    let d = super::codes::ptq1_0_codes(block, &mut codes);
+    for (o, &c) in out.iter_mut().zip(&codes) {
+        *o = c as f32 * d;
+    }
 }
 
 pub fn vec_dot_ptq1_0(block: &[u8], y: &[f32]) -> f32 {

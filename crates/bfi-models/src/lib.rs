@@ -12,6 +12,7 @@
 
 mod arch;
 mod embed;
+pub mod kv_cache;
 pub mod kv_plan;
 mod qwen3;
 #[cfg(feature = "webgpu")]

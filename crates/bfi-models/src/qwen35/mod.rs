@@ -286,25 +286,18 @@ impl Qwen35Model {
                     k = b.rms_norm(&k, k_norm, eps)?;
                     b.rope_multi(&mut q, pos, &self.rope)?;
                     b.rope_multi(&mut k, pos, &self.rope)?;
-                    tutil::write_rows(&mut state.k[i], state.n, &k)?;
-                    tutil::write_rows(&mut state.v[i], state.n, &v)?;
-                    let filled = state.n + t;
-                    let k_all = tutil::prefix_rows(&state.k[i], filled)?;
-                    let v_all = tutil::prefix_rows(&state.v[i], filled)?;
-                    let attn = b.attention(&q, &k_all, &v_all, true)?;
+                    b.kv_store(&mut state.k[i], state.n, &k)?;
+                    b.kv_store(&mut state.v[i], state.n, &v)?;
+                    let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
                     let attn = tutil::reshape(attn, vec![t, q_dim])?;
                     b.matmul_q(&layer.wo, &attn)?
                 }
             };
             x = b.add(&residual, &attn_out)?;
 
-            let residual = x.clone();
-            x = b.rms_norm(&x, &layer.ffn_norm, eps)?;
-            let gate = b.matmul_q(&layer.gate, &x)?;
-            let up = b.matmul_q(&layer.up, &x)?;
-            let hidden = b.swiglu(&gate, &up)?;
-            let down = b.matmul_q(&layer.down, &hidden)?;
-            x = b.add(&residual, &down)?;
+            let h = b.rms_norm(&x, &layer.ffn_norm, eps)?;
+            let hidden = b.matmul_swiglu(&layer.gate, &layer.up, &h)?;
+            x = b.matmul_add(&layer.down, &hidden, &x)?;
         }
 
         // MTP tensors live on `self.mtp` and are never forwarded.
@@ -318,7 +311,7 @@ impl Qwen35Model {
         let b = self.backend.as_ref();
         let x = b.rms_norm(x, &self.output_norm, self.cfg.rms_eps)?;
         let logits = b.matmul_q(&self.output, &x)?;
-        let rows = tutil::logit_rows(&logits, self.cfg.n_vocab)?;
+        let rows = tutil::logit_rows(logits, self.cfg.n_vocab)?;
         ensure!(rows.len() == tutil::shape_of(&x)[0], "lm_head rows {} != hidden rows", rows.len());
         Ok(rows)
     }

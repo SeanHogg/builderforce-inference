@@ -1,0 +1,251 @@
+//! A persistent, spinning thread team for the short parallel regions of a decode step.
+//!
+//! A decode step runs ~150 small parallel regions per token (each a few tens of µs of
+//! work). On rayon each one is a fork-join, and when the serial work between two of
+//! them (a norm, attention at a short context, the sampler) outlasts rayon's brief
+//! spin, its workers go to sleep and the next region pays an OS wake-up per thread.
+//! The team's workers instead SPIN between regions for up to [`SPIN`] (parking after
+//! that, so an idle process does not burn CPU), so a region starts in about the time
+//! it takes to publish one atomic word.
+//!
+//! One region at a time: [`run`] takes the team with `try_lock`; a nested or
+//! concurrent caller (a task that itself calls `run`, a second engine thread) gets
+//! `false` and runs its tasks some other way. Tasks are claimed dynamically from one
+//! atomic word that packs the region's epoch with the next task index, so a worker
+//! late from an earlier region can never claim a task of the current one. A task that
+//! panics is reported by re-raising the panic on the calling thread.
+
+use std::cell::UnsafeCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+/// How long an idle worker spins for the next region before it parks.
+const SPIN: Duration = Duration::from_millis(2);
+
+type Job = dyn Fn(usize) + Sync;
+
+struct Shared {
+    /// `epoch << 32 | next task index` of the current region.
+    word: AtomicU64,
+    /// Tasks in the current region.
+    n_tasks: AtomicUsize,
+    /// Tasks of the current region finished (or panicked).
+    done: AtomicUsize,
+    panicked: AtomicBool,
+    /// The current region's job; written only while `word` publishes no claimable task.
+    job: UnsafeCell<Option<*const Job>>,
+    parked: Vec<AtomicBool>,
+}
+
+// SAFETY: `job` is written by the single region owner (holding `Team::lock`) before it
+// publishes the region with a Release store of `word`, and read by workers only after
+// an Acquire load of `word` that shows the region; it is never written while a task of
+// the region it names can still be claimed (the owner waits for `done == n_tasks`).
+unsafe impl Sync for Shared {}
+// SAFETY: the raw job pointer is only dereferenced under the protocol above.
+unsafe impl Send for Shared {}
+
+struct Team {
+    shared: Arc<Shared>,
+    workers: Vec<Thread>,
+    lock: Mutex<u32>,
+}
+
+fn team() -> Option<&'static Team> {
+    static TEAM: OnceLock<Option<Team>> = OnceLock::new();
+    TEAM.get_or_init(|| {
+        let n = crate::par::current_threads();
+        (n > 1).then(|| spawn(n - 1))
+    })
+    .as_ref()
+}
+
+fn spawn(n_workers: usize) -> Team {
+    let shared = Arc::new(Shared {
+        word: AtomicU64::new(0),
+        n_tasks: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+        panicked: AtomicBool::new(false),
+        job: UnsafeCell::new(None),
+        parked: (0..n_workers).map(|_| AtomicBool::new(false)).collect(),
+    });
+    let workers = (0..n_workers)
+        .map(|w| {
+            let s = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name(format!("bfi-team-{w}"))
+                .spawn(move || worker(&s, w))
+                .expect("spawn a decode team thread")
+                .thread()
+                .clone()
+        })
+        .collect();
+    Team { shared, workers, lock: Mutex::new(0) }
+}
+
+fn worker(s: &Shared, w: usize) {
+    let mut seen = 0u64;
+    loop {
+        let spin_from = Instant::now();
+        let mut spins = 0u32;
+        let word = loop {
+            let word = s.word.load(Acquire);
+            if word >> 32 != seen {
+                break word;
+            }
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(256) && spin_from.elapsed() > SPIN {
+                s.parked[w].store(true, SeqCst);
+                if s.word.load(SeqCst) >> 32 == seen {
+                    std::thread::park();
+                }
+                s.parked[w].store(false, SeqCst);
+                continue;
+            }
+            std::hint::spin_loop();
+        };
+        seen = word >> 32;
+        claim_and_run(s, seen);
+    }
+}
+
+/// Claim and run tasks of region `epoch` until none is left.
+fn claim_and_run(s: &Shared, epoch: u64) {
+    let n = s.n_tasks.load(Acquire) as u64;
+    let mut cur = s.word.load(Acquire);
+    while cur >> 32 == epoch && (cur & 0xffff_ffff) < n {
+        match s.word.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
+            Ok(_) => {
+                let i = (cur & 0xffff_ffff) as usize;
+                // SAFETY: the claim succeeded, so region `epoch` is live: its owner wrote
+                // `job` before publishing it (Release / Acquire on `word`) and does not
+                // write it again before this task is counted done (see `Shared`).
+                let job = unsafe { *s.job.get() }.expect("a published region has a job");
+                // SAFETY: as above, the job outlives every claimed task of its region.
+                let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*job)(i) }));
+                if r.is_err() {
+                    s.panicked.store(true, Release);
+                }
+                s.done.fetch_add(1, AcqRel);
+                cur = s.word.load(Acquire);
+            }
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Run `job(i)` for every `i < n_tasks` on the team (the caller works too) and return
+/// once all are done: `true`. `false`, running nothing, when there is no team (one
+/// thread) or it is busy with another region.
+pub(crate) fn run(n_tasks: usize, job: &(dyn Fn(usize) + Sync)) -> bool {
+    let Some(team) = team() else { return false };
+    let mut epoch = match team.lock.try_lock() {
+        Ok(g) => g,
+        // A task panicked in an earlier region (re-raised there); the team is sound.
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let s = &*team.shared;
+    *epoch = epoch.wrapping_add(1).max(1);
+    let e = u64::from(*epoch);
+    // SAFETY: the lifetime is erased for the workers; this function does not return
+    // before every task of the region is done, and the region is closed (all indices
+    // claimed) before the next owner writes `job` again.
+    let ptr: *const Job = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static Job>(job) };
+    // SAFETY: no task of any region is claimable now (the previous one finished).
+    unsafe { *s.job.get() = Some(ptr) };
+    s.n_tasks.store(n_tasks, Release);
+    s.done.store(0, Release);
+    s.panicked.store(false, Release);
+    s.word.store(e << 32, SeqCst);
+    for (w, t) in team.workers.iter().enumerate() {
+        if s.parked[w].load(SeqCst) {
+            t.unpark();
+        }
+    }
+    claim_and_run(s, e);
+    while s.done.load(Acquire) < n_tasks {
+        std::hint::spin_loop();
+    }
+    if s.panicked.load(Acquire) {
+        panic!("a decode team task panicked");
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// [`run`], retried while another test's region holds the team; `false` only when
+    /// there is no team at all.
+    fn run_on_team(n: usize, job: &(dyn Fn(usize) + Sync)) -> bool {
+        team().is_some() && {
+            while !run(n, job) {
+                std::thread::yield_now();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn every_task_runs_exactly_once_across_many_regions() {
+        for n in [0usize, 1, 3, 64, 1000] {
+            let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+            for _ in 0..50 {
+                let ran = run(n, &|i| {
+                    hits[i].fetch_add(1, Relaxed);
+                });
+                if !ran {
+                    hits.iter().for_each(|h| {
+                        h.fetch_add(1, Relaxed);
+                    });
+                }
+            }
+            assert!(hits.iter().all(|h| h.load(Relaxed) == 50), "n={n}");
+        }
+    }
+
+    #[test]
+    fn a_nested_region_is_refused_not_deadlocked() {
+        let nested = AtomicU32::new(0);
+        let outer = run(4, &|_| {
+            if !run(2, &|_| ()) {
+                nested.fetch_add(1, Relaxed);
+            }
+        });
+        if outer {
+            assert_eq!(nested.load(Relaxed), 4, "every nested call was refused");
+        }
+    }
+
+    #[test]
+    fn workers_that_parked_wake_for_the_next_region() {
+        std::thread::sleep(SPIN * 3);
+        let count = AtomicU32::new(0);
+        run_on_team(32, &|_| {
+            count.fetch_add(1, Relaxed);
+        });
+        if team().is_some() {
+            assert_eq!(count.load(Relaxed), 32);
+        }
+    }
+
+    #[test]
+    fn a_panicking_task_is_re_raised_on_the_caller() {
+        if team().is_none() {
+            return;
+        }
+        let r = catch_unwind(|| run_on_team(8, &|i| assert!(i != 5, "task 5 fails")));
+        assert!(r.is_err());
+        let ok = AtomicU32::new(0);
+        assert!(run_on_team(8, &|_| {
+            ok.fetch_add(1, Relaxed);
+        }));
+        assert_eq!(ok.load(Relaxed), 8, "the team still works after a panic");
+    }
+}

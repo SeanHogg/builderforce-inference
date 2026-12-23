@@ -1,6 +1,6 @@
 use crate::cpu::CpuBackend;
 use crate::gpu::GpuBackend;
-use crate::{DType, Tensor};
+use crate::{compose, DType, Tensor};
 
 #[derive(Clone, Debug)]
 pub struct RopeParams {
@@ -75,6 +75,32 @@ pub trait Backend: Send + Sync {
     fn mul(&self, a: &Tensor, b: &Tensor) -> anyhow::Result<Tensor>;
     /// `weight` `[n_vocab, n_embd]` maybe quant; out `[ids.len(), n_embd]` F32.
     fn get_rows(&self, weight: &Tensor, ids: &[i32]) -> anyhow::Result<Tensor>;
+
+    // Fused ops. Each default composes the ops above; a backend may override one to
+    // share the activation work and run it as one pass, with the same results.
+
+    /// `x · Wᵢᵀ` for every `ws[i]` against the same `x` (Q/K/V).
+    fn matmul_many(&self, ws: &[&Tensor], x: &Tensor) -> anyhow::Result<Vec<Tensor>> {
+        ws.iter().map(|w| self.matmul_q(w, x)).collect()
+    }
+    /// `swiglu(x · Gᵀ, x · Uᵀ)`.
+    fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+        compose::matmul_swiglu(self, gate, up, x)
+    }
+    /// `add(residual, x · Wᵀ)`.
+    fn matmul_add(&self, w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::Result<Tensor> {
+        compose::matmul_add(self, w, x, residual)
+    }
+    /// Write `rows` (`[t, hkv, d]` F32) into the KV cache `cache` (`[cap, hkv, d]`) at row
+    /// `offset`, in the cache's own dtype. The default stores F32 caches only.
+    fn kv_store(&self, cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
+        compose::kv_store_f32(cache, offset, rows)
+    }
+    /// [`Backend::attention`] of `q` over the first `n_kv` rows of the KV caches (as
+    /// [`Backend::kv_store`] wrote them), causal with `q`'s rows the LAST of the `n_kv`.
+    fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
+        compose::attention_cached(self, q, k, v, n_kv)
+    }
 }
 
 /// Device names accepted by `BFI_BACKEND` (case-insensitive).

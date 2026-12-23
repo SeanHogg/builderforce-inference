@@ -1,0 +1,200 @@
+//! Per-op decode profile: `cargo run --release -p bfi-models --example decode_profile -- <gguf> [n_decode] [n_prompt]`.
+//!
+//! Wraps the CPU backend in a timer that adds up the wall time of every backend call by
+//! op (matmuls keyed by their `[n_out, n_in]`), prefills a prompt (4 tokens, or `n_prompt`
+//! to decode at depth; `BFI_KV_TYPE` picks the cache format), then times
+//! `n_decode` single-token forwards. "outside the backend" is the forward's wall time
+//! minus every timed op: the model's own copies (residual clones, KV prefix copies,
+//! reshapes, the logits row). Also prints the cost of one empty rayon fork-join and of
+//! the greedy sampler's full-vocab copies, so the synchronisation and logits overheads
+//! can be read against the per-token time.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, RopeParams, Tensor};
+
+struct Timed {
+    inner: CpuBackend,
+    ops: Mutex<BTreeMap<String, (Duration, u64)>>,
+}
+
+impl Timed {
+    fn time<R>(&self, op: impl Into<String>, f: impl FnOnce() -> R) -> R {
+        let t0 = Instant::now();
+        let r = f();
+        let dt = t0.elapsed();
+        let mut ops = self.ops.lock().unwrap();
+        let e = ops.entry(op.into()).or_default();
+        e.0 += dt;
+        e.1 += 1;
+        r
+    }
+}
+
+type R<T> = anyhow::Result<T>;
+
+impl Backend for Timed {
+    fn name(&self) -> &str {
+        "cpu-timed"
+    }
+    fn alloc(&self, shape: &[usize], dtype: DType) -> R<Tensor> {
+        self.inner.alloc(shape, dtype)
+    }
+    fn upload_f32(&self, shape: &[usize], data: &[f32]) -> R<Tensor> {
+        self.inner.upload_f32(shape, data)
+    }
+    fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
+        self.inner.upload_quant(shape, dtype, bytes)
+    }
+    fn dequant(&self, t: &Tensor) -> R<Tensor> {
+        self.inner.dequant(t)
+    }
+    fn matmul_q(&self, w: &Tensor, x: &Tensor) -> R<Tensor> {
+        let op = format!("matmul {:?} {:?}", w.dtype, w.shape);
+        self.time(op, || self.inner.matmul_q(w, x))
+    }
+    fn rms_norm(&self, x: &Tensor, w: &Tensor, eps: f32) -> R<Tensor> {
+        self.time("rms_norm", || self.inner.rms_norm(x, w, eps))
+    }
+    fn rope(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
+        self.time("rope", || self.inner.rope(x, pos, p))
+    }
+    fn rope_multi(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
+        self.time("rope", || self.inner.rope_multi(x, pos, p))
+    }
+    fn softmax_inplace(&self, x: &mut Tensor) -> R<()> {
+        self.time("softmax", || self.inner.softmax_inplace(x))
+    }
+    fn silu(&self, x: &Tensor) -> R<Tensor> {
+        self.time("silu", || self.inner.silu(x))
+    }
+    fn swiglu(&self, g: &Tensor, u: &Tensor) -> R<Tensor> {
+        self.time("swiglu", || self.inner.swiglu(g, u))
+    }
+    fn sigmoid(&self, x: &Tensor) -> R<Tensor> {
+        self.time("sigmoid", || self.inner.sigmoid(x))
+    }
+    fn softplus(&self, x: &Tensor) -> R<Tensor> {
+        self.time("softplus", || self.inner.softplus(x))
+    }
+    fn l2_norm(&self, x: &Tensor, eps: f32) -> R<Tensor> {
+        self.time("l2_norm", || self.inner.l2_norm(x, eps))
+    }
+    fn conv1d_causal(&self, x: &Tensor, k: &Tensor) -> R<Tensor> {
+        self.time("conv1d", || self.inner.conv1d_causal(x, k))
+    }
+    fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> R<Tensor> {
+        self.time("gated_delta", || self.inner.gated_delta_step(p))
+    }
+    fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> R<Tensor> {
+        self.time("attention", || self.inner.attention(q, k, v, causal))
+    }
+    fn add(&self, a: &Tensor, b: &Tensor) -> R<Tensor> {
+        self.time("add", || self.inner.add(a, b))
+    }
+    fn mul(&self, a: &Tensor, b: &Tensor) -> R<Tensor> {
+        self.time("mul", || self.inner.mul(a, b))
+    }
+    fn get_rows(&self, w: &Tensor, ids: &[i32]) -> R<Tensor> {
+        self.time("get_rows", || self.inner.get_rows(w, ids))
+    }
+    fn matmul_many(&self, ws: &[&Tensor], x: &Tensor) -> R<Vec<Tensor>> {
+        let shapes: Vec<_> = ws.iter().map(|w| (w.dtype, w.shape[0])).collect();
+        self.time(format!("matmul_many {shapes:?}"), || self.inner.matmul_many(ws, x))
+    }
+    fn matmul_swiglu(&self, g: &Tensor, u: &Tensor, x: &Tensor) -> R<Tensor> {
+        let op = format!("matmul_swiglu {:?}+{:?} {:?}", g.dtype, u.dtype, g.shape);
+        self.time(op, || self.inner.matmul_swiglu(g, u, x))
+    }
+    fn matmul_add(&self, w: &Tensor, x: &Tensor, r: &Tensor) -> R<Tensor> {
+        let op = format!("matmul_add {:?} {:?}", w.dtype, w.shape);
+        self.time(op, || self.inner.matmul_add(w, x, r))
+    }
+    fn kv_store(&self, c: &mut Tensor, off: usize, rows: &Tensor) -> R<()> {
+        self.time("kv_store", || self.inner.kv_store(c, off, rows))
+    }
+    fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize) -> R<Tensor> {
+        self.time("attention_cached", || self.inner.attention_cached(q, k, v, n))
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().expect("usage: decode_profile <gguf> [n_decode] [n_prompt]");
+    let n_decode: usize = args.next().map_or(128, |s| s.parse().expect("n_decode"));
+    let n_prompt: usize = args.next().map_or(4, |s| s.parse().expect("n_prompt"));
+    let threads = bfi_core::init_global_pool();
+
+    let timed = Arc::new(Timed { inner: CpuBackend, ops: Mutex::default() });
+    let file = bfi_gguf::GgufFile::open(&path)?;
+    let model = bfi_models::load_model(&file, timed.clone())?;
+    let mut layout = model.state_layout();
+    layout.n_ctx = layout.n_ctx.min(n_prompt + n_decode + 8);
+    let mut state = bfi_models::SeqState::allocate(&layout);
+
+    let prompt: Vec<u32> = [9707u32, 11, 1879, 0].into_iter().cycle().take(n_prompt.max(1)).collect();
+    let pos: Vec<i32> = (0..prompt.len() as i32).collect();
+    let mut logits = model.forward(&prompt, &pos, &mut state)?;
+    timed.ops.lock().unwrap().clear();
+
+    let mut forward = Duration::ZERO;
+    let mut sampling = Duration::ZERO;
+    for _ in 0..n_decode {
+        let s0 = Instant::now();
+        let next = greedy_like_the_runtime(&logits.values);
+        sampling += s0.elapsed();
+        let p = [state.n as i32];
+        let t0 = Instant::now();
+        logits = model.forward(&[next], &p, &mut state)?;
+        forward += t0.elapsed();
+    }
+
+    let per = |d: Duration| d.as_secs_f64() * 1e3 / n_decode as f64;
+    let ops = timed.ops.lock().unwrap();
+    let in_ops: Duration = ops.values().map(|v| v.0).sum();
+    println!("model {path}\nthreads {threads}, simd {:?}, {n_decode} decodes after a {}-token prompt, KV {:?}", bfi_core::simd_level(), prompt.len(), bfi_models::kv_cache::kv_dtype());
+    println!("forward {:.3} ms/token ({:.2} tok/s), greedy sampler {:.3} ms/token", per(forward), n_decode as f64 / forward.as_secs_f64(), per(sampling));
+    println!("| op | calls/token | ms/token | % of forward |\n|---|---|---|---|");
+    let mut rows: Vec<_> = ops.iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+    for (op, (d, n)) in rows {
+        println!("| {op} | {:.1} | {:.3} | {:.1} |", *n as f64 / n_decode as f64, per(*d), 100.0 * d.as_secs_f64() / forward.as_secs_f64());
+    }
+    let outside = forward.saturating_sub(in_ops);
+    println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} |", per(outside), 100.0 * outside.as_secs_f64() / forward.as_secs_f64());
+    println!("empty fork-join over {threads} chunks: {:.2} us", fork_join_us(threads));
+    Ok(())
+}
+
+/// The runtime's greedy pick, cost-alike: two full-vocab copies, the `(id, logit)` pairs,
+/// then the argmax (`bfi_runtime::sample` at temperature 0 via `Engine::pick`).
+fn greedy_like_the_runtime(logits: &[f32]) -> u32 {
+    let masked = logits.to_vec();
+    let again = std::hint::black_box(masked.to_vec());
+    let vals: Vec<(u32, f32)> = again.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+    let mut best = (0u32, f32::NEG_INFINITY);
+    for &(i, v) in &vals {
+        if v > best.1 {
+            best = (i, v);
+        }
+    }
+    best.0
+}
+
+/// Median of 2000 empty `for_each_chunk_indexed` calls over `threads` one-element chunks
+/// (a backend op's parallel region with no work).
+fn fork_join_us(threads: usize) -> f64 {
+    let mut buf = vec![0u32; threads.max(1)];
+    let mut samples: Vec<f64> = (0..2000)
+        .map(|_| {
+            let t0 = Instant::now();
+            use rayon::prelude::*;
+            buf.par_chunks_mut(1).enumerate().for_each(|(i, c)| c[0] = i as u32);
+            t0.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    samples[samples.len() / 2]
+}

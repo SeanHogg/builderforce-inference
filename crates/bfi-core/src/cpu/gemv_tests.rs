@@ -1,0 +1,105 @@
+//! The fused decode ops equal the unfused ones bit for bit.
+
+use crate::compose;
+use crate::{Backend, CpuBackend, DType, Tensor};
+use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats};
+
+fn weight(dtype: DType, n_out: usize, n_in: usize, seed: u32) -> Tensor {
+    if dtype == DType::F32 {
+        return Tensor::f32(vec![n_out, n_in], synthetic_floats(n_out * n_in, seed));
+    }
+    let ty = lookup_type(dtype.ggml_id()).unwrap();
+    let bytes = synthetic_blocks(ty.id, n_out * n_in / ty.block_elems, seed).unwrap();
+    CpuBackend.upload_quant(&[n_out, n_in], dtype, &bytes).unwrap()
+}
+
+fn bits(t: &Tensor) -> Vec<u32> {
+    t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+}
+
+/// Every weight format the decode path meets: the integer tiles (`Q4_K`, `Q6_K`,
+/// `Q8_0`, `Q1_0`), a row kernel / registry `vec_dot` type (`Q5_K`, `PQ2_0`) and F32.
+const DTYPES: [DType; 7] = [DType::Q4_K, DType::Q6_K, DType::Q8_0, DType::Q1_0, DType::Q5_K, DType::PQ2_0, DType::F32];
+
+#[test]
+fn regression_fused_qkv_equals_one_matmul_per_weight_bit_for_bit() {
+    // regression: Q, K and V were three `matmul_q` calls (three quantizations of the
+    // row, three parallel regions); one shared region must give the same bits, also
+    // when the weights mix formats (Q4_K_M has Q4_K and Q6_K in one layer).
+    let n_in = 512;
+    let x = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 1));
+    for (i, &a) in DTYPES.iter().enumerate() {
+        let b = DTYPES[(i + 1) % DTYPES.len()];
+        let ws = [weight(a, 40, n_in, 2), weight(b, 24, n_in, 3), weight(a, 9, n_in, 4)];
+        let refs: Vec<&Tensor> = ws.iter().collect();
+        let got = CpuBackend.matmul_many(&refs, &x).unwrap();
+        for (g, w) in got.iter().zip(&ws) {
+            let want = CpuBackend.matmul_q(w, &x).unwrap();
+            assert_eq!(g.shape, want.shape, "{a:?}/{b:?}");
+            assert_eq!(bits(g), bits(&want), "{a:?}/{b:?} {:?}", w.dtype);
+        }
+    }
+}
+
+#[test]
+fn regression_fused_swiglu_and_residual_add_equal_the_composed_ops_bit_for_bit() {
+    // regression: gate, up, swiglu, down and the residual adds were separate ops; the
+    // epilogue-fused versions must give the same bits.
+    let (n_in, n_ff) = (256, 72);
+    let x = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 5));
+    for dtype in DTYPES {
+        let (gate, up) = (weight(dtype, n_ff, n_in, 6), weight(dtype, n_ff, n_in, 7));
+        let got = CpuBackend.matmul_swiglu(&gate, &up, &x).unwrap();
+        let want = compose::matmul_swiglu(&CpuBackend, &gate, &up, &x).unwrap();
+        assert_eq!(got.shape, want.shape);
+        assert_eq!(bits(&got), bits(&want), "swiglu {dtype:?}");
+
+        let w = weight(dtype, n_in, n_in, 8);
+        let residual = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 9));
+        let got = CpuBackend.matmul_add(&w, &x, &residual).unwrap();
+        let want = compose::matmul_add(&CpuBackend, &w, &x, &residual).unwrap();
+        assert_eq!(got.shape, want.shape);
+        assert_eq!(bits(&got), bits(&want), "add {dtype:?}");
+    }
+}
+
+#[test]
+fn fused_ops_on_a_prefill_compose_the_unfused_ops() {
+    let (n_in, t) = (256, 3);
+    let x = Tensor::f32(vec![t, n_in], synthetic_floats(t * n_in, 10));
+    let (gate, up) = (weight(DType::Q4_K, 16, n_in, 11), weight(DType::Q4_K, 16, n_in, 12));
+    let got = CpuBackend.matmul_swiglu(&gate, &up, &x).unwrap();
+    let want = compose::matmul_swiglu(&CpuBackend, &gate, &up, &x).unwrap();
+    assert_eq!(got.shape, vec![t, 16]);
+    assert_eq!(bits(&got), bits(&want));
+    let outs = CpuBackend.matmul_many(&[&gate, &up], &x).unwrap();
+    assert_eq!(bits(&outs[1]), bits(&CpuBackend.matmul_q(&up, &x).unwrap()));
+}
+
+#[test]
+fn a_decode_through_the_fused_ops_equals_its_prefill_row_bit_for_bit() {
+    // The invariant the fused decode path must keep: a token's row of a batched
+    // (prefill) matmul + epilogue equals its own fused one-token call.
+    let (n_in, n_out, t) = (512, 33, 5);
+    let xs = synthetic_floats(t * n_in, 13);
+    for dtype in [DType::Q4_K, DType::Q6_K, DType::Q8_0, DType::Q1_0] {
+        let (gate, up) = (weight(dtype, n_out, n_in, 14), weight(dtype, n_out, n_in, 15));
+        let all = CpuBackend.matmul_swiglu(&gate, &up, &Tensor::f32(vec![t, n_in], xs.clone())).unwrap();
+        for i in 0..t {
+            let one = Tensor::f32(vec![1, n_in], xs[i * n_in..(i + 1) * n_in].to_vec());
+            let dec = CpuBackend.matmul_swiglu(&gate, &up, &one).unwrap();
+            assert_eq!(bits(&dec)[..], bits(&all)[i * n_out..(i + 1) * n_out], "{dtype:?} token {i}");
+        }
+    }
+}
+
+#[test]
+fn single_thread_and_parallel_fused_calls_agree_bit_for_bit() {
+    let n_in = 1024;
+    let x = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 16));
+    let w = weight(DType::Q4_K, 1000, n_in, 17);
+    let r = Tensor::f32(vec![1, 1000], synthetic_floats(1000, 18));
+    let par = CpuBackend.matmul_add(&w, &x, &r).unwrap();
+    let seq = crate::with_sequential(|| CpuBackend.matmul_add(&w, &x, &r).unwrap());
+    assert_eq!(bits(&par), bits(&seq));
+}

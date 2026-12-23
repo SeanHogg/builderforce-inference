@@ -213,12 +213,11 @@ impl Qwen3Model {
         let eps = self.cfg.rms_eps;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            let residual = x.clone();
-            x = b.rms_norm(&x, &layer.attn_norm, eps)?;
-
-            let q = b.matmul_q(&layer.wq, &x)?;
-            let k = b.matmul_q(&layer.wk, &x)?;
-            let v = b.matmul_q(&layer.wv, &x)?;
+            let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
+            let [q, k, v]: [Tensor; 3] = b
+                .matmul_many(&[&layer.wq, &layer.wk, &layer.wv], &h)?
+                .try_into()
+                .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
             let mut q = tutil::reshape(q, vec![t, n_head, d])?;
             let mut k = tutil::reshape(k, vec![t, n_kv, d])?;
             let v = tutil::reshape(v, vec![t, n_kv, d])?;
@@ -229,24 +228,15 @@ impl Qwen3Model {
             b.rope(&mut q, pos, &self.rope)?;
             b.rope(&mut k, pos, &self.rope)?;
 
-            tutil::write_rows(&mut state.k[i], state.n, &k)?;
-            tutil::write_rows(&mut state.v[i], state.n, &v)?;
-            let filled = state.n + t;
-            let k_all = tutil::prefix_rows(&state.k[i], filled)?;
-            let v_all = tutil::prefix_rows(&state.v[i], filled)?;
-
-            let attn = b.attention(&q, &k_all, &v_all, true)?;
+            b.kv_store(&mut state.k[i], state.n, &k)?;
+            b.kv_store(&mut state.v[i], state.n, &v)?;
+            let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
             let attn = tutil::reshape(attn, vec![t, q_dim])?;
-            let attn_out = b.matmul_q(&layer.wo, &attn)?;
-            x = b.add(&residual, &attn_out)?;
+            x = b.matmul_add(&layer.wo, &attn, &x)?;
 
-            let residual = x.clone();
-            x = b.rms_norm(&x, &layer.ffn_norm, eps)?;
-            let gate = b.matmul_q(&layer.gate, &x)?;
-            let up = b.matmul_q(&layer.up, &x)?;
-            let hidden = b.swiglu(&gate, &up)?;
-            let down = b.matmul_q(&layer.down, &hidden)?;
-            x = b.add(&residual, &down)?;
+            let h = b.rms_norm(&x, &layer.ffn_norm, eps)?;
+            let hidden = b.matmul_swiglu(&layer.gate, &layer.up, &h)?;
+            x = b.matmul_add(&layer.down, &hidden, &x)?;
         }
 
         state.n += t;
@@ -258,7 +248,7 @@ impl Qwen3Model {
         let b = self.backend.as_ref();
         let x = b.rms_norm(x, &self.output_norm, self.cfg.rms_eps)?;
         let logits = b.matmul_q(self.lm_head(), &x)?;
-        let rows = tutil::logit_rows(&logits, self.cfg.n_vocab)?;
+        let rows = tutil::logit_rows(logits, self.cfg.n_vocab)?;
         ensure!(rows.len() == tutil::shape_of(&x)[0], "lm_head rows {} != hidden rows", rows.len());
         Ok(rows)
     }

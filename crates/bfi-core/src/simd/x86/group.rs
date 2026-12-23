@@ -1,0 +1,143 @@
+//! AVX2 group kernels: 8 repacked weight rows (`simd::repack`) × `T` tokens, the
+//! prefill GEMM's register tile (ik_llama.cpp's `q8_0_r8` / `q8_k_r8` kernels: 4
+//! activation bytes broadcast against 8 rows × 4 weights per `maddubs`). Each weight
+//! vector is loaded once per tile and reused for every token; each lane is one row.
+//!
+//! - [`q8_group`] (q8 layout, `Q8_0` activations): per 32-weight sub-block the exact
+//!   `Σ w·y` of each row, `acc = fma(d_w · d_y, Σ, acc)` — the [`super::q8`] tiles'
+//!   operations. `SMALL` (codes within ±2: `Q1_0`, `PQ2_0`, `PTQ1_0`) keeps the eight
+//!   `maddubs` sums in i16 (|Σ| ≤ 8·2·2·127) and widens once.
+//! - [`k_group`] (k layout, `Q8_K` activations): the exact `S` and `M` of each row and
+//!   the two FMAs of [`super::kquant`]. `SUM4` (values below 32: `Q4_K`, `Q5_K`) sums a
+//!   16-weight sub-block's four `maddubs` in i16 (≤ 4·2·31·127) before one `madd` by
+//!   its scale; `Q6_K` (values below 64) widens every two. `MERGE` (`Q6_K`, `m = d`)
+//!   adds `S + M` as integers before its one FMA, as the `Q6_K` tile does.
+//!
+//! Ported from ik_llama.cpp (MIT); the full copyright and permission notices, with the
+//! warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
+
+use core::arch::x86_64::*;
+
+use super::load32;
+use crate::simd::act::{BlockQ8K, BlockQ8_0};
+use crate::simd::repack::{
+    GROUP_BLOCK_BYTES, GROUP_ROWS, K_A, K_B, K_D, K_GROUP_BYTES, K_M, K_Q,
+};
+use crate::simd::tile::group_blocks;
+
+/// 4 bytes at `p` broadcast to every 32-bit lane. SAFETY (caller): 4 readable bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn bcast4(p: *const i8) -> __m256i {
+    // SAFETY: the caller guarantees 4 readable bytes at `p`.
+    _mm256_set1_epi32(unsafe { (p as *const i32).read_unaligned() })
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) fn q8_group<const SMALL: bool, const T: usize>(
+    packed: &[u8],
+    xs: &[BlockQ8_0],
+    stride: usize,
+    out: &mut [[f32; GROUP_ROWS]],
+) {
+    let nb = group_blocks(packed, GROUP_BLOCK_BYTES, xs, stride, T);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); T];
+    for b in 0..nb {
+        let p = packed[b * GROUP_BLOCK_BYTES..].as_ptr();
+        let mut sum = [_mm256_setzero_si256(); T];
+        for k in 0..8 {
+            // SAFETY: bytes [32 + 32k, 64 + 32k) of the 288-byte group block.
+            let w = unsafe { load32(p.add(GROUP_ROWS * 4 + 32 * k)) };
+            let aw = _mm256_sign_epi8(w, w);
+            for (t, sum) in sum.iter_mut().enumerate() {
+                // SAFETY: activation bytes [4k, 4k + 4) of 32.
+                let y = unsafe { bcast4(xs[t * stride + b].qs.as_ptr().add(4 * k)) };
+                let prod = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(y, w));
+                *sum = if SMALL {
+                    _mm256_add_epi16(*sum, prod)
+                } else {
+                    _mm256_add_epi32(*sum, _mm256_madd_epi16(prod, ones))
+                };
+            }
+        }
+        // SAFETY: the group block starts with its 8 f32 scales.
+        let d = unsafe { _mm256_loadu_ps(p as *const f32) };
+        for (t, (acc, sum)) in acc.iter_mut().zip(sum).enumerate() {
+            let s = if SMALL { _mm256_madd_epi16(sum, ones) } else { sum };
+            let scale = _mm256_mul_ps(d, _mm256_set1_ps(xs[t * stride + b].d));
+            *acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(s), *acc);
+        }
+    }
+    for (o, a) in out.iter_mut().zip(acc) {
+        // SAFETY: `o` is 8 floats.
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), a) };
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) fn k_group<const SUM4: bool, const MERGE: bool, const T: usize>(
+    packed: &[u8],
+    xs: &[BlockQ8K],
+    stride: usize,
+    out: &mut [[f32; GROUP_ROWS]],
+) {
+    let nb = group_blocks(packed, K_GROUP_BYTES, xs, stride, T);
+    let mut acc = [_mm256_setzero_ps(); T];
+    for b in 0..nb {
+        let g = packed[b * K_GROUP_BYTES..].as_ptr();
+        let mut s = [_mm256_setzero_si256(); T];
+        for j in 0..16 {
+            // SAFETY: sub-block j's scales at K_A + 32j and its four weight steps at
+            // K_Q + 128j.. are inside the 2880-byte group block.
+            let (a, w) = unsafe {
+                let q = g.add(K_Q + 128 * j);
+                (
+                    load32(g.add(K_A + 32 * j)),
+                    [load32(q), load32(q.add(32)), load32(q.add(64)), load32(q.add(96))],
+                )
+            };
+            for (t, s) in s.iter_mut().enumerate() {
+                let y = xs[t * stride + b].qs.as_ptr();
+                // SAFETY: activation bytes [16j, 16j + 16) of 256.
+                let p: [__m256i; 4] = core::array::from_fn(|i| unsafe {
+                    _mm256_maddubs_epi16(w[i], bcast4(y.add(16 * j + 4 * i)))
+                });
+                let lo = _mm256_add_epi16(p[0], p[1]);
+                let hi = _mm256_add_epi16(p[2], p[3]);
+                let v = if SUM4 {
+                    _mm256_madd_epi16(_mm256_add_epi16(lo, hi), a)
+                } else {
+                    _mm256_add_epi32(_mm256_madd_epi16(lo, a), _mm256_madd_epi16(hi, a))
+                };
+                *s = _mm256_add_epi32(*s, v);
+            }
+        }
+        let mut m = [_mm256_setzero_si256(); T];
+        for pr in 0..8 {
+            // SAFETY: pair pr's offsets at K_B + 32pr are inside the group block.
+            let bv = unsafe { load32(g.add(K_B + 32 * pr)) };
+            for (t, m) in m.iter_mut().enumerate() {
+                // SAFETY: `bsums[2pr..2pr + 2]` is 4 bytes of the 32.
+                let bs = unsafe { bcast4(xs[t * stride + b].bsums.as_ptr().add(2 * pr) as *const i8) };
+                *m = _mm256_add_epi32(*m, _mm256_madd_epi16(bv, bs));
+            }
+        }
+        // SAFETY: the group block starts with d[8] then m[8] (f32).
+        let (d, mv) = unsafe { (_mm256_loadu_ps(g.add(K_D) as *const f32), _mm256_loadu_ps(g.add(K_M) as *const f32)) };
+        for t in 0..T {
+            let dy = _mm256_set1_ps(xs[t * stride + b].d);
+            if MERGE {
+                let sm = _mm256_add_epi32(s[t], m[t]);
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, dy), _mm256_cvtepi32_ps(sm), acc[t]);
+            } else {
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, dy), _mm256_cvtepi32_ps(s[t]), acc[t]);
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(mv, dy), _mm256_cvtepi32_ps(m[t]), acc[t]);
+            }
+        }
+    }
+    for (o, a) in out.iter_mut().zip(acc) {
+        // SAFETY: `o` is 8 floats.
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), a) };
+    }
+}

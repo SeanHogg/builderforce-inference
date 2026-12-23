@@ -1,4 +1,5 @@
-//! `CpuBackend::matmul_q`: f32 or packed-quant weights `[n_out, n_in]` against f32
+//! `CpuBackend::matmul_q` over more than one token (one token runs the decode GEMV,
+//! `super::gemv`, on the same row kernels): f32 or packed-quant weights `[n_out, n_in]` against f32
 //! activations `[n_tokens, n_in]`.
 //!
 //! A packed type the active SIMD level tiles (`simd::quant_dot`: `Q4_K`, `Q6_K`,
@@ -20,26 +21,16 @@
 use anyhow::anyhow;
 use bfi_gguf::{dequant_tensor, GgmlType};
 
-use super::qmatmul::{matmul_int, Shape};
-use crate::simd::QuantTile;
+use super::qmatmul::matmul_tiled;
 use crate::{par, simd};
 
 pub(super) fn matmul_f32(
     w: &[f32],
     x: &[f32],
     out: &mut [f32],
-    n_tokens: usize,
     n_out: usize,
     n_in: usize,
 ) {
-    if n_tokens <= 1 {
-        let xrow = x;
-        par::for_each_indexed(out, |o, dst| {
-            let wr = &w[o * n_in..(o + 1) * n_in];
-            *dst = simd::dot_f32(wr, xrow);
-        });
-        return;
-    }
     par::for_each_chunk_indexed(out, n_out, |t, row| {
         let xr = &x[t * n_in..(t + 1) * n_in];
         for o in 0..n_out {
@@ -61,30 +52,16 @@ pub(super) fn matmul_quant(
     if !n_in.is_multiple_of(ty.block_elems) {
         let mut w = vec![0.0f32; n_out * n_in];
         dequant_tensor(ty, bytes, &mut w).map_err(|e| anyhow!("{e}"))?;
-        matmul_f32(&w, x, out, n_tokens, n_out, n_in);
+        matmul_f32(&w, x, out, n_out, n_in);
         return Ok(());
     }
     let row_bytes = n_in / ty.block_elems * ty.block_bytes;
     if let Some(q) = simd::quant_dot(ty.id) {
-        let shape = Shape {
-            n_tokens,
-            n_out,
-            n_in,
-            row_bytes,
-            max_tokens: simd::tile_width(q.max_tokens),
-        };
-        match q.tile {
-            QuantTile::Q8K(tile) => matmul_int(tile, None, shape, bytes, x, out),
-            QuantTile::Q8_0(tile, group) => matmul_int(tile, Some(group), shape, bytes, x, out),
-        }
+        matmul_tiled(q, bytes, x, out, (n_tokens, n_out, n_in, row_bytes));
         return Ok(());
     }
     let kernel = RowKernel::new(ty);
     let row = |o: usize| &bytes[o * row_bytes..(o + 1) * row_bytes];
-    if n_tokens <= 1 {
-        par::for_each_indexed(out, |o, dst| *dst = kernel.dot(row(o), x));
-        return Ok(());
-    }
     // Prefill: each weight row stays in cache while it meets every token. `cols` is the
     // output transposed (`[n_out][n_tokens]`): one allocation for the whole matmul.
     let mut cols = vec![0.0f32; n_out * n_tokens];
@@ -109,13 +86,13 @@ pub(super) fn transpose_into(cols: &[f32], out: &mut [f32], n_tokens: usize, n_o
 
 /// One packed row · `x`, resolved once per matmul.
 #[derive(Clone, Copy)]
-struct RowKernel {
+pub(super) struct RowKernel {
     ty: &'static GgmlType,
     simd: Option<simd::RowDot>,
 }
 
 impl RowKernel {
-    fn new(ty: &'static GgmlType) -> Self {
+    pub(super) fn new(ty: &'static GgmlType) -> Self {
         Self {
             ty,
             simd: simd::row_dot(ty.id),
@@ -123,7 +100,7 @@ impl RowKernel {
     }
 
     #[inline]
-    fn dot(&self, row: &[u8], x: &[f32]) -> f32 {
+    pub(super) fn dot(&self, row: &[u8], x: &[f32]) -> f32 {
         match self.simd {
             Some(f) => f(row, x),
             None => dot_blocks(self.ty, row, x),

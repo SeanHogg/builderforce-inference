@@ -33,3 +33,25 @@ jobs:
       - name: CPU features (asimddp = dotprod, the sdot table)
         run: grep -m1 -i '^features' /proc/cpuinfo
       - run: cargo test -p bfi-core -p bfi-gguf
+      # Tile-width data for the NEON tables (AI-15): synthetic weights (no model download),
+      # 3072x1024, a 4-token batch and a 512-token prefill, each width capped by
+      # BFI_TILE_TOKENS. Five interleaved rounds; the median of each (dtype, T) is printed.
+      - name: Tile-width bench (median of 5 interleaved rounds)
+        run: |
+          cargo build --release -p bfi
+          grep -m1 -i '^features' /proc/cpuinfo | grep -qw asimddp && echo "table=sdot" || echo "table=mull"
+          rm -f tile-bench.txt
+          for r in 1 2 3 4 5; do
+            for d in q4_k q5_k q6_k q8_0 q1_0; do
+              for t in 1 2 4 8; do
+                BFI_TILE_TOKENS=$t ./target/release/bfi bench-kernel --dtype $d --n-out 3072 --n-in 1024 \
+                  --tokens 4 --prefill 512 --iters 3 \
+                  | awk -v d=$d -v t=$t -F= '/^backend_matmul_us=/{b=$2} /^prefill_matmul_us=/{p=$2} END{print d, t, b, p}' \
+                  >> tile-bench.txt
+              done
+            done
+          done
+          sort -k1,1 -k2,2n tile-bench.txt | awk '
+            function med(a, n,  i, j, x) { for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j > 0 && a[j] > x; j--) a[j + 1] = a[j]; a[j + 1] = x } return a[int((n + 1) / 2)] }
+            { k = $1 " T=" $2; if (k != cur) { if (cur != "") printf "tile_width %s tokens4_median_us=%.1f prefill512_median_us=%.1f\n", cur, med(b, n), med(p, n); cur = k; n = 0; delete b; delete p } n++; b[n] = $3; p[n] = $4 }
+            END { printf "tile_width %s tokens4_median_us=%.1f prefill512_median_us=%.1f\n", cur, med(b, n), med(p, n) }'

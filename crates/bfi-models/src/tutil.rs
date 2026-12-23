@@ -47,13 +47,6 @@ pub fn as_f32(t: &Tensor) -> anyhow::Result<&[f32]> {
     }
 }
 
-pub fn as_f32_mut(t: &mut Tensor) -> anyhow::Result<&mut [f32]> {
-    match &mut t.storage {
-        Storage::F32(v) => Ok(v.as_mut_slice()),
-        _ => bail!("expected F32 storage, dtype={:?}", t.dtype),
-    }
-}
-
 pub fn reshape(mut t: Tensor, shape: Vec<usize>) -> anyhow::Result<Tensor> {
     let old: usize = t.shape.iter().copied().product();
     let new: usize = shape.iter().copied().product();
@@ -89,44 +82,6 @@ pub fn f32_from_le_bytes(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
 
 pub fn is_f32(ggml_type: u32) -> bool {
     ggml_type == TYPE_F32 || lookup_type(ggml_type).map(|t| t.id == TYPE_F32).unwrap_or(false)
-}
-
-/// Copy `src` `[t, h, d]` into `dst` `[cap, h, d]` at row `offset`.
-pub fn write_rows(dst: &mut Tensor, offset: usize, src: &Tensor) -> anyhow::Result<()> {
-    let ds = shape_of(dst);
-    let ss = shape_of(src);
-    ensure!(ds.len() == 3 && ss.len() == 3, "KV tensors must be rank-3");
-    ensure!(
-        ds[1] == ss[1] && ds[2] == ss[2],
-        "KV head layout mismatch dst={:?} src={:?}",
-        ds,
-        ss
-    );
-    let t = ss[0];
-    let row = ss[1] * ss[2];
-    ensure!(
-        offset + t <= ds[0],
-        "KV write overflow: offset={offset} t={t} cap={}",
-        ds[0]
-    );
-    let src_s = as_f32(src)?;
-    let dst_s = as_f32_mut(dst)?;
-    let start = offset * row;
-    dst_s[start..start + t * row].copy_from_slice(&src_s[..t * row]);
-    Ok(())
-}
-
-/// Prefix view of a KV cache: `[cap, h, d]` → `[n, h, d]` (copied).
-pub fn prefix_rows(t: &Tensor, n: usize) -> anyhow::Result<Tensor> {
-    let s = shape_of(t);
-    ensure!(s.len() == 3, "KV tensor must be rank-3, got {s:?}");
-    ensure!(n <= s[0], "KV prefix n={n} exceeds cap={}", s[0]);
-    let row = s[1] * s[2];
-    let data = as_f32(t)?;
-    Ok(f32_tensor(
-        vec![n, s[1], s[2]],
-        data[..n * row].to_vec(),
-    ))
 }
 
 /// Concatenate two F32 tensors along the last dimension.
@@ -193,13 +148,20 @@ pub fn split_last(t: &Tensor, sizes: &[usize]) -> anyhow::Result<Vec<Tensor>> {
 }
 
 /// Split a `[t, n_vocab]` logits tensor into one [`crate::Logits`] per row.
-pub fn logit_rows(t: &Tensor, n_vocab: usize) -> anyhow::Result<Vec<crate::Logits>> {
-    let data = as_f32(t)?;
+/// One row (a decode step) moves the buffer, no copy.
+pub fn logit_rows(t: Tensor, n_vocab: usize) -> anyhow::Result<Vec<crate::Logits>> {
+    let data = match t.storage {
+        Storage::F32(v) => v,
+        _ => bail!("logits: expected F32 storage, dtype={:?}", t.dtype),
+    };
     ensure!(
         n_vocab > 0 && !data.is_empty() && data.len() % n_vocab == 0,
         "logits len {} is not a whole number of n_vocab={n_vocab} rows",
         data.len()
     );
+    if data.len() == n_vocab {
+        return Ok(vec![crate::Logits { values: data }]);
+    }
     Ok(data
         .chunks_exact(n_vocab)
         .map(|row| crate::Logits { values: row.to_vec() })
