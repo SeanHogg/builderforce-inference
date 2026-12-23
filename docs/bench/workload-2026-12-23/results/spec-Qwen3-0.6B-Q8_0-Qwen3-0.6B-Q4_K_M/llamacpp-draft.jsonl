@@ -1,0 +1,20 @@
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":17619.56,"tps":7.207898494627561,"text":"<think>\n\n</think>\n\nHere's a Rust function that parses a sema"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":16052.501,"tps":7.911539765672651,"text":"<think>\n\n</think>\n\nA **mutex** (mutual exclusion lock) and a"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":18324.467,"tps":6.930624503293875,"text":"<think>\n\n</think>\n\nHere's a Python function that merges two "}
+{"engine":"llamacpp-draft","summary":true,"tps":7.385108482627916,"drafted":0,"accepted":0}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":7583.75,"tps":16.746332619086864,"text":"<think>\n\n</think>\n\nHere's a Rust function that parses a sema"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":6761.386,"tps":18.78313115092083,"text":"<think>\n\n</think>\n\nA **mutex** (mutual exclusion lock) and a"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":8770.854,"tps":14.479775857630283,"text":"<think>\n\n</think>\n\nHere's a Python function that merges two "}
+{"engine":"llamacpp-draft","summary":true,"tps":16.611877752153383,"drafted":0,"accepted":0}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":8449.637,"tps":15.030231476216079,"draft_n":110,"draft_accepted":99,"text":"<think>\n\n</think>\n\nHere's a Rust function that parses a sema"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":12438.026,"tps":10.210623454236226,"draft_n":116,"draft_accepted":97,"text":"<think>\n\n</think>\n\nA **mutex** (mutual exclusion lock) and a"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":10889.976,"tps":11.662101000038934,"draft_n":107,"draft_accepted":100,"text":"<think>\n\n</think>\n\nHere's a Python function that merges two "}
+{"engine":"llamacpp-draft","summary":true,"tps":12.083968856213641,"drafted":333,"accepted":296}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":10255.91,"tps":12.383103985896913,"draft_n":110,"draft_accepted":99,"text":"<think>\n\n</think>\n\nHere's a Rust function that parses a sema"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":20412.136,"tps":6.22178884169692,"draft_n":116,"draft_accepted":97,"text":"<think>\n\n</think>\n\nA **mutex** (mutual exclusion lock) and a"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":11064.324,"tps":11.478333425521523,"draft_n":107,"draft_accepted":100,"text":"<think>\n\n</think>\n\nHere's a Python function that merges two "}
+{"engine":"llamacpp-draft","summary":true,"tps":9.201490353890758,"drafted":333,"accepted":296}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":25688.417,"tps":4.943862441971414,"draft_n":110,"draft_accepted":99,"text":"<think>\n\n</think>\n\nHere's a Rust function that parses a sema"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":39488.092,"tps":3.2161594437128036,"draft_n":116,"draft_accepted":97,"text":"<think>\n\n</think>\n\nA **mutex** (mutual exclusion lock) and a"}
+{"engine":"llamacpp-draft","predicted_n":128,"predicted_ms":29890.054,"tps":4.248905003651048,"draft_n":107,"draft_accepted":100,"text":"<think>\n\n</think>\n\nHere's a Python function that merges two "}
+{"engine":"llamacpp-draft","summary":true,"tps":4.039275091916387,"drafted":333,"accepted":296}

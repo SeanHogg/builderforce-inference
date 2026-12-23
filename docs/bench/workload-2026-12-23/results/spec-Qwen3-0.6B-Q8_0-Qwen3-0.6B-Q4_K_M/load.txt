@@ -1,0 +1,25 @@
+round 1 start-load 100 2026-12-22T23:24:22.0921163-05:00
+  bfi load 100
+  llamacpp load 82
+  ik load 26.6
+round 1 end-load 53.2 2026-12-22T23:31:48.0758268-05:00
+round 2 start-load 43.5 2026-12-22T23:31:54.1353918-05:00
+  llamacpp load 54.6
+  ik load 34.7
+  bfi load 97.4
+round 2 end-load 13 2026-12-22T23:38:23.2184135-05:00
+round 3 start-load 13.4 2026-12-22T23:38:29.2858925-05:00
+  ik load 18.5
+  bfi load 71.4
+  llamacpp load 41.3
+round 3 end-load 80 2026-12-22T23:42:42.8735055-05:00
+round 4 start-load 75.8 2026-12-22T23:48:54.4428003-05:00
+  bfi load 94.9
+  llamacpp load 99.5
+  ik load 64.4
+round 4 end-load 80.7 2026-12-23T00:06:51.8811052-05:00
+round 5 start-load 86.4 2026-12-23T00:06:58.0484106-05:00
+  llamacpp load 84.6
+  ik load 66.3
+  bfi load 72.4
+round 5 end-load 89.1 2026-12-23T00:16:31.4059982-05:00

@@ -68,7 +68,7 @@ Medians over 3 rounds. "Turns 2–5" is the median within a round, then the medi
 
 How to read the table:
 
-- **Reuse works in bfi.** After turn 1, bfi prefills 28 of 2111 tokens, and steady-state TTFT drops about 34× (72.6 → 2.1 s). The logits are bit-identical to a cold run (test above).
+- **Reuse works in bfi.** After turn 1, bfi prefills 28 of 2111 tokens, and steady-state TTFT drops **~25–34×**: the medians give 72.6 → 2.11 s = 34×, rounds 1 and 2 on their own give 34× and 31×, and the lowest cold median against the median reuse (50.5 / 2.11 s) gives 24×. The overloaded round 3 gave 14× (95.7 / 6.83 s). The logits are bit-identical to a cold run (test above).
 - **llama.cpp's prompt cache gives the same kind of benefit:** 21× for llama.cpp and 47× for ik. Their absolute TTFT is lower: in steady state, bfi takes **2.4× as long as llama.cpp and 5.2× as long as ik**. Cold, bfi takes about 3.9× as long as either. bfi's larger reuse ratio comes only from its slower cold path.
 - Why bfi's 28-token resume costs about 2 s:
   - the 28-token forward attends over 2.1k cached tokens, and bfi's long-context attention/decode is slow (16 tokens of decode at 2.1k context took about 4–6 s, against about 1.3 s for llama.cpp);
@@ -99,9 +99,13 @@ Round loads: 100 / 82 / 26.6, 54.6 / 34.7 / 97.4, 18.5 / 71.4 / 41.3, 94.9 / 99.
 
 | engine | plain tok/s (median, per round) | with draft (median, per round) | acceptance |
 |---|---|---|---|
-| bfi | 6.81 [6.03, 7.58, 10.87, 2.58, 6.81] | 6.48 [6.48, 9.78, 8.62, 1.90, 5.44] | 87.5 % (300/343) |
+| bfi | 6.81 [6.03, 7.58, 10.87, 2.58, 6.81] | 6.48 [6.48, 9.78, 8.62, 1.90, 5.44] | 87.5 % (300/343)¹ |
 | llama.cpp b13628 | 7.76 [7.76, 15.91, 16.74, 0.93, 2.81] | 9.20 [12.08, 9.20, 4.04] | 88.9 % |
 | ik_llama.cpp | 13.75 [13.75, 10.51, 15.63, 15.77, 7.48] | 5.79 [5.79, 3.00, 13.60, 5.99, 5.42] | 85.2 % |
+
+¹ bfi's count includes the priming generation of each prompt (2 tokens, run with the draft on so the draft's sequence is warm), as the bench output says ("priming included"); llama-server's counts are for the timed requests only. Without priming the bfi rate differs by at most a few drafted tokens per prompt.
+
+Why the two runs use opposite quantization pairs: the live exactness test (`workload_live.rs`) takes a Q4_K_M target with a Q8_0 draft, the cheapest target on disk, because it only checks that speculative greedy equals plain greedy, which must hold for any pair. This section uses a Q8_0 target with a Q4_K_M draft, so the draft is the cheaper of the two, as it must be for a speed comparison, even if only slightly.
 
 Reading:
 - **Exactness holds on real models.** bfi's speculative output was **identical** to its plain greedy output in all 5 rounds (the bench compares the texts), and in the live test above.
@@ -111,7 +115,7 @@ Reading:
 ## Claims
 
 Supported by this data:
-1. bfi's prefix reuse is wired into the engine path the CLI and `bfi-server` use. It resumes a 2.1k-token agent prompt by forwarding only the 28 new tokens, cuts bfi's own steady-state TTFT about 34× (72.6 s → 2.1 s, median of 3 rounds), and gives bit-identical logits.
+1. bfi's prefix reuse is wired into the engine path the CLI and `bfi-server` use. It resumes a 2.1k-token agent prompt by forwarding only the 28 new tokens, cuts bfi's own steady-state TTFT ~25–34× (72.6 s → 2.1 s, median of 3 rounds), and gives bit-identical logits.
 2. bfi's draft-model speculative decoding is exact: speculative greedy equals plain greedy on real Qwen3 GGUFs. It reaches 87.5 % acceptance with a 0.6B Q4_K_M draft, the same as llama.cpp and ik with the same pair.
 3. A draft with a different vocabulary is refused at load.
 
@@ -124,6 +128,11 @@ Not supported (the data contradicts them):
 - **Run the speculative benchmark with Qwen3-1.7B or 4B Q4_K_M as the target** once the downloads finish: `spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `stats-spec.mjs` (scratch `workload\`).
 - bfi's TTFT and decode at 2k+ context are dominated by the forward pass (attention over the cached keys), which is decode-workstream scope.
 - `bfi-prefix` restore copies the used rows into a fresh full-capacity buffer on every hit (about 0.1 ms per token for 0.6B).
-- `bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns, so their TTFT over HTTP equals the whole generation. Streaming through `Engine::generate_with_first`, or a per-token callback, would fix that. The editor's agent path, `bfi-node` → `bfi-engine`, streams for real and uses the same bfi-prefix cache.
+- ~~`bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns.~~ Fixed (INF-G021, c20f4e2): every dialect now streams text as it is generated (`Engine::generate_text_stream`). Measured with `scripts/stream-ttft.mjs` against `bfi serve` on Qwen3-0.6B Q4_K_M, 48 tokens, warm: first text after 54–204 ms, against 1.4–2.8 s for the whole response (OpenAI chat 204 / 1504 ms, completions 66 / 2789, Anthropic messages 76 / 1502, Ollama chat 62 / 1420, Ollama generate 54 / 2565). Requests with tools enabled are still answered whole, because a tool call is only known once it has been parsed.
 
-Raw outputs are in the session scratchpad `workload\results\` (`agent-Qwen3-0.6B-Q4_K_M\`, `spec-Qwen3-0.6B-Q8_0-Qwen3-0.6B-Q4_K_M\`, with `load.txt`), along with the scripts `agent-round.ps1`, `spec-round.ps1`, `llama-agent.mjs`, `llama-spec.mjs`, `stats-agent.mjs` and `stats-spec.mjs`.
+## Evidence
+
+Everything needed to rerun or re-read the numbers is in [`workload-2026-12-23/`](workload-2026-12-23/):
+
+- `scripts/`: `agent-round.ps1` and `spec-round.ps1` (one round of each benchmark; set `BFI_BENCH_DIR` to a folder with `models\`, `llamacpp\` and `ik\`), `llama-agent.mjs` and `llama-spec.mjs` (the llama-server clients), `stats-agent.mjs` and `stats-spec.mjs` (the medians in the tables), `dl-ranges.sh` (the resumable ranged downloader), and `stream-ttft.mjs` (the streaming check).
+- `results/agent-Qwen3-0.6B-Q4_K_M/` and `results/spec-Qwen3-0.6B-Q8_0-Qwen3-0.6B-Q4_K_M/`: the per-round bfi tables (`bfi-r*.md`), the llama-server request results (`*.jsonl`), the round loads (`load.txt`), and the exact agent prompts (`prompts.json`). Server logs and model files are not included.
