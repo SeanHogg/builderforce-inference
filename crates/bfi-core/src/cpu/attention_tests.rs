@@ -214,3 +214,30 @@ fn regression_the_score_budget_is_sized_from_a_units_own_rows() {
         }
     }
 }
+
+#[test]
+fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
+    // regression: a decode's unit read one K/V head's rows a page apart, which the
+    // hardware prefetcher does not follow; `prefetch_ahead` now hints the row
+    // PREFETCH_KEYS keys on, from PREFETCH_MIN_KEYS keys. A hint must never touch past the
+    // run or the slice, and the decode's bits stay those of the former loop.
+    let (d, hkv) = (4, 2);
+    let rows = vec![0.0f32; 6 * hkv * d];
+    for end in [0, 1, PREFETCH_KEYS + 1, 40, PREFETCH_MIN_KEYS, PREFETCH_MIN_KEYS + PREFETCH_KEYS + 1] {
+        for s in 0..end.max(1) {
+            for h in 0..hkv {
+                prefetch_ahead(&rows, (s, end, hkv, h), d);
+                prefetch_ahead(&[0u8; 3], (s, end, hkv, h), 16);
+            }
+        }
+    }
+    for tk in [3, 70, PREFETCH_MIN_KEYS + 3] {
+        let (tq, hq, d, hkv) = (1, 32, 128, 8);
+        let q = synthetic_floats(tq * hq * d, 30);
+        let k = synthetic_floats(tk * hkv * d, 31);
+        let v = synthetic_floats(tk * hkv * d, 32);
+        let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
+        let got = on_threads(8, || attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true));
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tk={tk}");
+    }
+}

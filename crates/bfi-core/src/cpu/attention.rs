@@ -50,6 +50,12 @@ const MAX_UNIT_TOKENS: usize = 16;
 /// unit per thread lost to the former per-token split at ctx 512, t = 5..8 (1.3-1.5x),
 /// because a single slow thread sets the step's time; 4 a thread matched it.
 pub(super) const IN_PLACE_UNITS_PER_THREAD: usize = 4;
+/// Keys ahead [`prefetch_ahead`] fetches. Measured at 8 threads (ctx 4096, F32, t = 1):
+/// 4 ahead 0.80x, 8 0.83x, 16 0.82x the time without.
+const PREFETCH_KEYS: usize = 4;
+/// Fewest keys a unit must see to prefetch: below this a head's rows stay cached between
+/// steps (ctx 70 and 512 measured no gain), and the hints would only cost instructions.
+const PREFETCH_MIN_KEYS: usize = 1024;
 
 /// The V rows: F32 in place, or packed rows of one GGML type (F16 included).
 #[derive(Clone, Copy)]
@@ -144,10 +150,6 @@ pub(super) fn attend(
             pieces.push(Piece { unit: (h, t / plan.tokens, c), t, r0: c * plan.rows, out: ou });
         }
     }
-    pieces.sort_unstable_by_key(|p| (p.unit, p.t));
-    let mut units: Vec<&mut [Piece<'_>]> = pieces.chunk_by_mut(|a, b| a.unit == b.unit).collect();
-    let per_task = par::task_len(units.len(), 1);
-    let tasks: Vec<_> = units.chunks_mut(per_task).collect();
     let visible = |t: usize| {
         let qpos = if tq == tk { t } else { tk.saturating_sub(tq) + t };
         if causal {
@@ -156,12 +158,21 @@ pub(super) fn attend(
             tk
         }
     };
-    par::for_each_task(par::Pool::for_tokens(tq), tasks, |task| {
-        for unit in task.iter_mut() {
-            let h = unit[0].unit.0;
-            attend_unit(unit, q, d, keys, values, (h, hkv, reps), &visible);
-        }
-    });
+    let run = |unit: &mut [Piece<'_>]| attend_unit(unit, q, d, keys, values, (unit[0].unit.0, hkv, reps), &visible);
+    if tq == 1 {
+        // A decode: the pieces were pushed in unit order and each is a unit of its own,
+        // so they are the tasks' units as they stand.
+        let per_task = par::task_len(pieces.len(), 1);
+        par::for_each_task(par::Pool::for_tokens(tq), pieces.chunks_mut(per_task).collect(), |task| {
+            task.iter_mut().for_each(|p| run(std::slice::from_mut(p)));
+        });
+        return out;
+    }
+    pieces.sort_unstable_by_key(|p| (p.unit, p.t));
+    let mut units: Vec<&mut [Piece<'_>]> = pieces.chunk_by_mut(|a, b| a.unit == b.unit).collect();
+    let per_task = par::task_len(units.len(), 1);
+    let tasks: Vec<_> = units.chunks_mut(per_task).collect();
+    par::for_each_task(par::Pool::for_tokens(tq), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
     out
 }
 
@@ -190,6 +201,7 @@ fn attend_unit(
             }
         }
         let n_keys = rows.iter().map(|r| r.1).max().unwrap_or(0);
+        let prefetch = n_keys >= PREFETCH_MIN_KEYS;
         let qrow = |r: usize| &q[rows[r].0..rows[r].0 + d];
         scratch::with(&QUERIES, n_rows * n_qb, BlockQ8_0::ZERO, |qb| {
             if n_qb > 0 {
@@ -215,16 +227,24 @@ fn attend_unit(
                 match (keys, dequant_k) {
                     (Kernel::F32(w, n_in), _) => {
                         for (keys_seen, r0) in key_runs(rows) {
+                            let end = keys_seen.end;
                             for s in keys_seen {
                                 let row = s * hkv + h;
+                                if prefetch {
+                                    prefetch_ahead(w, (s, end, hkv, h), n_in);
+                                }
                                 score_key(s, r0, &w[row * n_in..(row + 1) * n_in]);
                             }
                         }
                     }
                     (_, Some((ty, w, rb))) => scratch::with(&KROW, d, 0.0, |krow| {
                         for (keys_seen, r0) in key_runs(rows) {
+                            let end = keys_seen.end;
                             for s in keys_seen {
                                 let row = s * hkv + h;
+                                if prefetch {
+                                    prefetch_ahead(w, (s, end, hkv, h), rb);
+                                }
                                 dequant_tensor(ty, &w[row * rb..(row + 1) * rb], krow).expect("whole blocks, checked by the caller");
                                 score_key(s, r0, krow);
                             }
@@ -245,19 +265,29 @@ fn attend_unit(
                         softmax_row(&mut scores[r * n_keys..r * n_keys + seen]);
                     }
                 }
+                // The unit's output rows: one piece's slice as it is (every unit of a decode),
+                // else walked across its pieces.
+                let mut outs = match pieces {
+                    [p] => Outs::One(&mut *p.out),
+                    _ => Outs::Many(pieces),
+                };
                 scratch::with(&VROW, if values.is_packed() { d } else { 0 }, 0.0, |tmp| {
                     for (keys_seen, r0) in key_runs(rows) {
+                        let end = keys_seen.end;
                         for s in keys_seen {
+                            match values {
+                                Values::F32(v) if prefetch => prefetch_ahead(v, (s, end, hkv, h), d),
+                                Values::Packed { bytes, row_bytes, .. } if prefetch => prefetch_ahead(bytes, (s, end, hkv, h), row_bytes),
+                                _ => {}
+                            }
                             if (r0..n_rows).all(|r| scores[r * n_keys + s] == 0.0) {
                                 continue;
                             }
                             let v = values.row(s * hkv + h, d, tmp);
-                            let outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
-                            for (r, o) in outs.enumerate().skip(r0) {
-                                let w = scores[r * n_keys + s];
-                                if w != 0.0 {
-                                    simd::axpy(o, w, v);
-                                }
+                            let w = |r: usize| scores[r * n_keys + s];
+                            match &mut outs {
+                                Outs::One(out) => add_value(out.chunks_mut(d), r0, w, v),
+                                Outs::Many(ps) => add_value(ps.iter_mut().flat_map(|p| p.out.chunks_mut(d)), r0, w, v),
                             }
                         }
                     }
@@ -265,6 +295,47 @@ fn attend_unit(
             });
         });
     });
+}
+
+/// A unit's output rows ([`attend_unit`]).
+enum Outs<'a, 'o> {
+    One(&'a mut [f32]),
+    Many(&'a mut [Piece<'o>]),
+}
+
+/// `o += w(r) · v` for every output row `r` from `r0` with a nonzero weight.
+#[inline(always)]
+fn add_value<'o>(outs: impl Iterator<Item = &'o mut [f32]>, r0: usize, w: impl Fn(usize) -> f32, v: &[f32]) {
+    for (r, o) in outs.enumerate().skip(r0) {
+        let w = w(r);
+        if w != 0.0 {
+            simd::axpy(o, w, v);
+        }
+    }
+}
+
+/// While on key `s` of a run ending at `end`, prefetch the row of key `s + PREFETCH_KEYS`
+/// (called only for units that see [`PREFETCH_MIN_KEYS`] keys or more)
+/// (K/V head `h` of `hkv`, `row_len` elements a row) into L1. One head's consecutive
+/// keys are `hkv × row` apart, a 4 KiB page each for an F32 head of 128 at 8 heads, and
+/// the hardware prefetcher does not cross pages; a hint changes no value.
+#[inline(always)]
+fn prefetch_ahead<T>(rows: &[T], (s, end, hkv, h): (usize, usize, usize, usize), row_len: usize) {
+    if s + PREFETCH_KEYS >= end {
+        return;
+    }
+    let row = (s + PREFETCH_KEYS) * hkv + h;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(r) = rows.get(row * row_len..(row + 1) * row_len) {
+        let step = (64 / std::mem::size_of::<T>().max(1)).max(1);
+        for line in r.chunks(step) {
+            // SAFETY: `_mm_prefetch` is a hint: it never faults and writes nothing; the
+            // address is inside `rows`.
+            unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (rows, row, row_len);
 }
 
 /// A unit's keys in runs, each with the first row that sees them: the rows are in token
