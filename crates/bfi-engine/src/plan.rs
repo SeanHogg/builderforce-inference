@@ -41,8 +41,10 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
     };
     let budget = num(o, "kvBudgetBytes").map(|v| v as u64);
     if o.get("backend").and_then(Value::as_str) == Some("cpu") {
-        // What a CPU `load` serves: f32 KV, no storage-binding cap.
-        return cpu_served_context(&shape, budget.unwrap_or(profile.cpu_kv_budget_bytes));
+        // What a CPU `load` serves: its KV type (`kvDtype`, as `load` parses it), no
+        // storage-binding cap.
+        let kv = crate::loader::LoadOptions::from_json(Some(o)).cpu_kv_dtype();
+        return cpu_served_context(&shape, budget.unwrap_or(profile.cpu_kv_budget_bytes), kv);
     }
     let budget = budget.unwrap_or(DEFAULT_KV_BUDGET_BYTES);
     let binding = num(o, "maxStorageBufferBindingSizeBytes").map(|v| v as u64);
@@ -76,6 +78,8 @@ mod tests {
         assert_eq!(context_for(&shape(json!({ "f16": true })), &HostProfile::WASM), 18_688);
         assert_eq!(context_for(&shape(json!({})), &HostProfile::WASM), 9_216);
         assert_eq!(context_for(&shape(json!({ "backend": "cpu" })), &HostProfile::WASM), 2_304);
+        // A q8_0 cache (34 bytes per 32 values) serves more context in the same budget, as `load` would.
+        assert_eq!(context_for(&shape(json!({ "backend": "cpu", "kvDtype": "q8_0" })), &HostProfile::WASM), 8_704);
     }
 
     #[test]

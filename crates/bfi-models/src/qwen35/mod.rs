@@ -36,6 +36,8 @@ struct Qwen35Config {
     n_rot: usize,
     /// `true` = gated-delta (linear) layer.
     layer_recurrent: Vec<bool>,
+    /// The KV cache type of the full-attention layers (`crate::kv_cache`).
+    kv_dtype: DType,
 }
 
 enum AttnKind {
@@ -387,6 +389,7 @@ impl Model for Qwen35Model {
             } else {
                 [0, 0, 0]
             },
+            kv_dtype: self.cfg.kv_dtype,
         }
     }
 }
@@ -438,6 +441,7 @@ fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
         rope_freq_base,
         n_rot,
         layer_recurrent,
+        kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
     })
 }
 

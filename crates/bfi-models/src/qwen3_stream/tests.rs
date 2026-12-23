@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bfi_core::{Backend, CpuBackend};
+use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use super::*;
@@ -61,7 +61,7 @@ fn streamed_cpu_load_matches_the_file_load_exactly() {
                 loader.kv_shape(),
                 KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, trained_ctx: 32 }
             );
-            let mut s = loader.finish(32).unwrap();
+            let mut s = loader.finish(32, DType::F32).unwrap();
             assert_eq!((s.architecture(), s.n_vocab(), s.n_ctx()), ("qwen3", 16, 32));
             assert!(s.params() > 0);
             assert_eq!(s.forward(&prompt).unwrap(), want_prompt, "tied={tied} chunk={chunk}");
@@ -74,22 +74,22 @@ fn streamed_cpu_load_matches_the_file_load_exactly() {
 #[test]
 fn the_kv_budget_caps_the_served_context() {
     let bytes = bonsai_toy(true);
-    let mut s = streamed(&bytes, 4096).finish(8).unwrap();
+    let mut s = streamed(&bytes, 4096).finish(8, DType::F32).unwrap();
     assert_eq!(s.n_ctx(), 8);
     s.forward(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
     let over = s.forward(&[1]).unwrap_err().to_string();
     assert!(over.starts_with(CONTEXT_EXCEEDED), "{over}");
     // Never above the trained window.
-    assert_eq!(streamed(&bytes, 4096).finish(10_000).unwrap().n_ctx(), 32);
+    assert_eq!(streamed(&bytes, 4096).finish(10_000, DType::F32).unwrap().n_ctx(), 32);
 }
 
 #[test]
 fn rewind_reuses_the_cached_prefix() {
     let bytes = bonsai_toy(false);
-    let mut whole = streamed(&bytes, 4096).finish(32).unwrap();
+    let mut whole = streamed(&bytes, 4096).finish(32, DType::F32).unwrap();
     let want = whole.forward(&[1, 5, 9, 3]).unwrap();
 
-    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    let mut s = streamed(&bytes, 4096).finish(32, DType::F32).unwrap();
     s.forward(&[1, 5, 2, 2, 2]).unwrap();
     s.rewind(2);
     assert_eq!(s.n_past(), 2);
@@ -102,7 +102,7 @@ fn rewind_reuses_the_cached_prefix() {
 #[test]
 fn embed_is_a_unit_vector_of_n_embd_and_ignores_what_was_cached() {
     let bytes = bonsai_toy(true);
-    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    let mut s = streamed(&bytes, 4096).finish(32, DType::F32).unwrap();
     let a = s.embed(&[1, 5, 9]).unwrap();
     let len: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     assert!((len - 1.0).abs() < 1e-4, "norm {len}");
@@ -123,7 +123,7 @@ fn embed_matches_the_model_pass_and_refuses_an_overflowing_input() {
     let want = crate::embed_ids(model.as_ref(), &[1, 5, 9], &mut state).unwrap();
     assert_eq!(want.len(), model.n_embd());
 
-    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    let mut s = streamed(&bytes, 4096).finish(32, DType::F32).unwrap();
     assert_eq!(s.embed(&[1, 5, 9]).unwrap(), want);
     assert!(s.embed(&[]).is_err());
     let too_long: Vec<u32> = vec![1; 33];
@@ -133,7 +133,7 @@ fn embed_matches_the_model_pass_and_refuses_an_overflowing_input() {
 #[test]
 fn rejects_out_of_vocab_tokens_and_other_architectures() {
     let bytes = bonsai_toy(true);
-    let mut s = streamed(&bytes, 4096).finish(32).unwrap();
+    let mut s = streamed(&bytes, 4096).finish(32, DType::F32).unwrap();
     assert!(s.forward(&[16]).unwrap_err().to_string().contains("n_vocab"));
     assert!(s.forward(&[]).is_err());
 

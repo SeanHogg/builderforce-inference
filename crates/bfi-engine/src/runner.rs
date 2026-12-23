@@ -64,7 +64,8 @@ impl Runner {
             Self::Cpu(s) => s.params(),
         }
     }
-    /// KV cache in f16 (a GPU with `shader-f16`); the CPU cache is f32.
+    /// GPU KV cache in f16 (a GPU with `shader-f16`); false on the CPU, whose cache type
+    /// is `LoadOptions::cpu_kv_dtype`.
     pub fn kv_f16(&self) -> bool {
         match self {
             #[cfg(feature = "webgpu")]

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use bfi_core::DType;
 use bfi_gguf::ModelHeader;
 use bfi_prefix::PrefixCache;
 use bfi_runtime::Tokenizer;
@@ -31,18 +32,23 @@ pub const DEFAULT_PREFIX_CACHE_BYTES: u64 = bfi_prefix::DEFAULT_PREFIX_CACHE_BYT
 /// inside the same 4 GiB as everything else the engine holds.
 pub const WASM_MAX_PREFIX_CACHE_BYTES: u64 = 1 << 30;
 
-/// KV-cache element type a `load` may request (`kvDtype`).
+/// KV-cache element type a `load` may request (`kvDtype`): `f32` | `f16` | `q8_0`
+/// (`bfi_models::kv_cache::parse_kv_type`, the one parser).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvDtype {
     F16,
     F32,
+    /// CPU only (ggml `block_q8_0` rows); the GPU keeps its adapter's choice.
+    Q8_0,
 }
 
 /// `load` options (`{ kvBudgetBytes?, prefixCacheBudgetBytes?, kvDtype?, kvPageTokens?, draftModel? }`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoadOptions {
-    /// `kvDtype`: overrides the adapter-chosen KV type. `f16` on an adapter without
-    /// `shader-f16` falls back to f32 (no error); the CPU's cache is always f32.
+    /// `kvDtype`: the KV cache type. On the GPU it overrides the adapter's choice (`f16`
+    /// on an adapter without `shader-f16` falls back to f32; `q8_0` keeps the adapter's
+    /// choice). On the CPU it is the cache type ([`Self::cpu_kv_dtype`]); unset = the
+    /// process default (`BFI_KV_TYPE`, f32).
     pub kv_dtype: Option<KvDtype>,
     /// Total KV-cache budget; `None` = the backend's default (2 GiB on the GPU, the
     /// [`HostProfile`]'s on the CPU). With 1-bit weights the cache, not the model, is what
@@ -70,11 +76,17 @@ impl LoadOptions {
                 .filter(|v| v.is_finite() && (*v > 0.0 || (allow_zero && *v == 0.0)))
                 .map(|v| v as u64)
         };
-        let kv_dtype = match opts.and_then(|o| o.get("kvDtype")).and_then(Value::as_str) {
-            Some("f16") => Some(KvDtype::F16),
-            Some("f32") => Some(KvDtype::F32),
-            _ => None,
-        };
+        let kv_dtype = opts.and_then(|o| o.get("kvDtype")).and_then(Value::as_str).and_then(|v| {
+            let parsed = bfi_models::kv_cache::parse_kv_type(v);
+            if parsed.is_none() {
+                eprintln!("bfi: kvDtype {v:?} is not f32, f16 or q8_0; ignored");
+            }
+            match parsed? {
+                DType::F16 => Some(KvDtype::F16),
+                DType::Q8_0 => Some(KvDtype::Q8_0),
+                _ => Some(KvDtype::F32),
+            }
+        });
         Self {
             kv_dtype,
             kv_budget_bytes: bytes("kvBudgetBytes", false),
@@ -100,7 +112,18 @@ impl LoadOptions {
     pub fn resolve_kv_f16(&self, adapter_f16: bool) -> bool {
         match self.kv_dtype {
             Some(KvDtype::F32) => false,
-            Some(KvDtype::F16) | None => adapter_f16,
+            Some(KvDtype::F16 | KvDtype::Q8_0) | None => adapter_f16,
+        }
+    }
+
+    /// The CPU KV cache type: the request, else the process default
+    /// (`bfi_models::kv_cache::kv_dtype`). `load` and `contextFor` both plan with it.
+    pub fn cpu_kv_dtype(&self) -> DType {
+        match self.kv_dtype {
+            Some(KvDtype::F32) => DType::F32,
+            Some(KvDtype::F16) => DType::F16,
+            Some(KvDtype::Q8_0) => DType::Q8_0,
+            None => bfi_models::kv_cache::kv_dtype(),
         }
     }
 
@@ -291,6 +314,10 @@ mod tests {
         let off = LoadOptions::from_json(Some(&json!({ "prefixCacheBudgetBytes": 0, "kvDtype": "bf16" })));
         assert_eq!(off.prefix_cache_bytes(), 0);
         assert_eq!(off.kv_dtype, None, "an unknown dtype is ignored");
+        let q8 = LoadOptions::from_json(Some(&json!({ "kvDtype": "q8_0" })));
+        assert_eq!(q8.kv_dtype, Some(KvDtype::Q8_0));
+        assert_eq!(q8.cpu_kv_dtype(), DType::Q8_0);
+        assert!(q8.resolve_kv_f16(true), "q8_0 keeps the GPU adapter's choice");
         // Absent = the documented default.
         let d = LoadOptions::from_json(None);
         assert_eq!(d.prefix_cache_bytes(), DEFAULT_PREFIX_CACHE_BYTES as usize);

@@ -77,11 +77,7 @@ pub fn apply_constraint(
     }
     if let Some(g) = p.grammar.as_deref() {
         if let Some(allowed) = parse_id_union(g) {
-            for (i, l) in logits.iter_mut().enumerate() {
-                if !allowed.contains(&(i as u32)) {
-                    *l = f32::NEG_INFINITY;
-                }
-            }
+            mask_ids(logits, &allowed);
             return;
         }
     }
@@ -89,6 +85,15 @@ pub fn apply_constraint(
     for (i, l) in logits.iter_mut().enumerate() {
         let piece = decode(i as u32);
         if !token_allowed(&so_far, &piece, p) {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// `-inf` for every id outside `allowed` (an id-union grammar).
+fn mask_ids(logits: &mut [f32], allowed: &HashSet<u32>) {
+    for (i, l) in logits.iter_mut().enumerate() {
+        if !allowed.contains(&(i as u32)) {
             *l = f32::NEG_INFINITY;
         }
     }
@@ -336,16 +341,15 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     // Plain greedy (no penalty, no id mask): the argmax of the logits as they are, with
     // no full-vocabulary copies (a decode step's sampling cost).
     let penalised = ((p.repeat_penalty - 1.0).abs() > f32::EPSILON || p.presence_penalty != 0.0) && !prev.is_empty();
-    let id_mask = p.grammar.as_deref().is_some_and(|g| parse_id_union(g).is_some());
-    if p.temperature <= 0.0 && !penalised && !id_mask {
+    // The id-union grammar, parsed once per token.
+    let allowed = p.grammar.as_deref().and_then(parse_id_union);
+    if p.temperature <= 0.0 && !penalised && allowed.is_none() {
         return Target::Token(argmax(logits.iter().enumerate().map(|(i, &v)| (i as u32, v))));
     }
 
     let mut masked: Vec<f32> = logits.to_vec();
-    if let Some(g) = p.grammar.as_deref() {
-        if parse_id_union(g).is_some() {
-            apply_constraint(&mut masked, prev, p, |_| String::new());
-        }
+    if let Some(allowed) = &allowed {
+        mask_ids(&mut masked, allowed);
     }
     let logits = masked.as_slice();
 

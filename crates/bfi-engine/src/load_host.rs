@@ -1,17 +1,17 @@
 //! The CPU backend's load: the same qwen3 the native `bfi` runs (`Qwen3StreamLoader` on
 //! bfi-core's `CpuBackend`), every matrix kept PACKED in host memory as the stream
-//! completes it, then a `Session` with an f32 KV cache sized by
+//! completes it, then a `Session` with a KV cache (`LoadOptions::cpu_kv_dtype`) sized by
 //! `kv_plan::cpu_served_context` — exactly what `contextFor({ backend: "cpu" })`
 //! predicts under the same [`HostProfile`].
 //!
-//! The header alone says how big the weights are, so a model whose weights + planned KV
-//! + working set cannot fit the profile's ceiling (wasm32's 4 GiB, or natively the RAM
+//! The header alone says how big the weights are, so a model whose weights, planned KV
+//! and working set cannot fit the profile's ceiling (wasm32's 4 GiB, or natively the RAM
 //! share the host plans to use) is refused with `cpu_memory_exceeded` before a single
 //! weight byte is placed.
 
 use std::sync::Arc;
 
-use bfi_core::{Backend, CpuBackend};
+use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 use bfi_models::kv_plan::{cpu_memory_bytes, cpu_served_context};
 use bfi_models::Qwen3StreamLoader;
@@ -25,6 +25,7 @@ use crate::stream::{pump, ByteSource, TensorSink};
 
 struct CpuSink {
     kv_budget: u64,
+    kv_dtype: DType,
     memory_cap: u64,
     planned: usize,
     pending: Option<(Qwen3StreamLoader, (Tokenizer, Option<String>))>,
@@ -35,9 +36,9 @@ impl CpuSink {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let loader = Qwen3StreamLoader::new(backend, header).map_err(|e| classify(Kind::LoadFailed, &e))?;
         let shape = loader.kv_shape();
-        let planned = cpu_served_context(&shape, self.kv_budget);
+        let planned = cpu_served_context(&shape, self.kv_budget, self.kv_dtype);
         let weights = header.weight_bytes().map_err(gguf)?;
-        let need = cpu_memory_bytes(weights, &shape, planned);
+        let need = cpu_memory_bytes(weights, &shape, planned, self.kv_dtype);
         if need > self.memory_cap {
             return Err(error(
                 Kind::CpuMemoryExceeded,
@@ -75,6 +76,7 @@ pub async fn load(
 ) -> Result<Loaded, EngineError> {
     let mut sink = CpuSink {
         kv_budget: opts.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes),
+        kv_dtype: opts.cpu_kv_dtype(),
         memory_cap: profile.cpu_memory_cap,
         planned: 0,
         pending: None,
@@ -82,7 +84,7 @@ pub async fn load(
     pump(source, total_bytes, on_progress, &mut sink).await?;
     let (loader, tokenizer) = sink.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
     let session = loader
-        .finish(sink.planned)
+        .finish(sink.planned, sink.kv_dtype)
         .map_err(|e| classify(Kind::LoadFailed, &e))?;
     Ok(Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache()))
 }

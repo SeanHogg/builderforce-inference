@@ -184,6 +184,14 @@ impl Qwen3Resident {
         );
         let words = self.kv_words(n)?;
         for (i, (kt, vt)) in state.k.iter().zip(&state.v).enumerate() {
+            // Only this model's own export (raw storage words held as F32) imports; a CPU
+            // cache in F16 / Q8_0 has another layout and is refused, not reinterpreted.
+            ensure!(
+                kt.dtype == bfi_core::DType::F32 && vt.dtype == bfi_core::DType::F32,
+                "import_kv: layer {i} K/V are {:?}/{:?}; the GPU cache imports only its own export_kv words",
+                kt.dtype,
+                vt.dtype
+            );
             let (kd, vd) = (kt.as_f32()?, vt.as_f32()?);
             ensure!(
                 kd.len() >= words && vd.len() >= words,

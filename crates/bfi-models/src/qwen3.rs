@@ -35,6 +35,8 @@ pub(crate) struct Qwen3Config {
     pub(crate) rms_eps: f32,
     pub(crate) rope_freq_base: f32,
     pub(crate) n_rot: usize,
+    /// The KV cache type a [`SeqState`] allocates (`crate::kv_cache`).
+    pub(crate) kv_dtype: DType,
 }
 
 struct Qwen3Layer {
@@ -177,6 +179,11 @@ impl Qwen3Model {
     /// than the trained context. RoPE keeps the trained context.
     pub(crate) fn cap_context(&mut self, n_ctx: usize) {
         self.cfg.n_ctx = n_ctx.min(self.cfg.n_ctx).max(1);
+    }
+
+    /// Allocate the KV cache as `dtype` (F32 when a head row is not whole blocks of it).
+    pub(crate) fn set_kv_dtype(&mut self, dtype: DType) {
+        self.cfg.kv_dtype = crate::kv_cache::effective(dtype, self.cfg.head_dim);
     }
 
     /// The lm_head: `output.weight`, or the token embedding when tied.
@@ -333,6 +340,7 @@ impl Model for Qwen3Model {
             head_dim: self.cfg.head_dim,
             n_recurrent: 0,
             recurrent_shape: [0, 0, 0],
+            kv_dtype: self.cfg.kv_dtype,
         }
     }
 }
@@ -378,6 +386,7 @@ pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen3Config> {
         rms_eps,
         rope_freq_base,
         n_rot,
+        kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
     })
 }
 

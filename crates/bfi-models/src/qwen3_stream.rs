@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Result};
-use bfi_core::{Backend, Tensor};
+use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 
 use crate::kv_plan::KvShape;
@@ -60,11 +60,12 @@ impl Qwen3StreamLoader {
     }
 
     /// Assemble the model and a sequence with a KV cache of `n_ctx` tokens (clamped to
-    /// the trained context).
-    pub fn finish(self, n_ctx: usize) -> Result<Session> {
+    /// the trained context) stored as `kv_dtype` (`crate::kv_cache`).
+    pub fn finish(self, n_ctx: usize, kv_dtype: DType) -> Result<Session> {
         let Self { backend, cfg, mut tensors, params } = self;
         let mut model = assemble(cfg, backend, |_, name| Ok(tensors.remove(name)))?;
         model.cap_context(n_ctx);
+        model.set_kv_dtype(kv_dtype);
         Ok(Session::new(Box::new(model), params))
     }
 }

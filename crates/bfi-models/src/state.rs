@@ -3,7 +3,7 @@
 //! qwen3 uses a per-layer KV cache only (`n_recurrent = 0`). qwen35 fills
 //! [`SeqState::recurrent`] for gated-delta layers (`n_recurrent > 0`).
 
-use bfi_core::Tensor;
+use bfi_core::{DType, Tensor};
 
 use crate::tutil;
 
@@ -35,6 +35,8 @@ pub struct StateLayout {
     pub n_recurrent: usize,
     /// `[n_kv_heads, head_dim, head_dim]` per recurrent layer. Unused for qwen3.
     pub recurrent_shape: [usize; 3],
+    /// The KV cache's storage type (`crate::kv_cache`): F32, F16 or `Q8_0`.
+    pub kv_dtype: DType,
 }
 
 /// Per-sequence KV (and later recurrent) state.
@@ -51,7 +53,7 @@ pub struct SeqState {
 impl SeqState {
     pub fn allocate(layout: &StateLayout) -> Self {
         let kv_shape = [layout.n_ctx, layout.n_head_kv, layout.head_dim];
-        let kv = crate::kv_cache::kv_dtype();
+        let kv = layout.kv_dtype;
         let k = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
         let v = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
         let rec_shape = layout.recurrent_shape;
@@ -103,6 +105,7 @@ mod tests {
             head_dim: 2,
             n_recurrent,
             recurrent_shape: if n_recurrent > 0 { [1, 2, 2] } else { [0, 0, 0] },
+            kv_dtype: DType::F32,
         }
     }
 

@@ -18,6 +18,8 @@
 //! device allows (`min(maxStorageBufferBindingSize, maxBufferSize)`, see
 //! [`kv_buffer_limit`]).
 
+use bfi_core::DType;
+
 /// Default total KV-cache budget (2 GiB).
 pub const DEFAULT_KV_BUDGET_BYTES: u64 = 2 << 30;
 /// WebGPU's guaranteed `maxStorageBufferBindingSize` (128 MiB).
@@ -37,28 +39,40 @@ pub struct KvShape {
     pub trained_ctx: usize,
 }
 
-pub fn kv_elem_bytes(f16: bool) -> u64 {
+/// The GPU cache type: f16 or f32.
+fn gpu_kv(f16: bool) -> DType {
     if f16 {
-        2
+        DType::F16
     } else {
-        4
+        DType::F32
     }
 }
 
-/// K + V bytes per token across all layers.
-pub fn kv_bytes_per_token(s: &KvShape, f16: bool) -> u64 {
-    (s.n_layer * 2 * s.n_head_kv * s.head_dim) as u64 * kv_elem_bytes(f16)
+/// K + V bytes per token across all layers, the cache stored as `kv`
+/// (`crate::kv_cache::row_bytes`: `Q8_0` is 34 bytes per 32 values).
+pub fn kv_bytes_per_token_as(s: &KvShape, kv: DType) -> u64 {
+    2 * s.n_layer as u64 * crate::kv_cache::row_bytes(kv, s.n_head_kv, s.head_dim)
 }
 
-/// Bytes of one layer's K (or V) buffer at `ctx` tokens.
+/// K + V bytes per token across all layers (f16 or f32).
+pub fn kv_bytes_per_token(s: &KvShape, f16: bool) -> u64 {
+    kv_bytes_per_token_as(s, gpu_kv(f16))
+}
+
+/// Bytes of one layer's K (or V) buffer at `ctx` tokens (f16 or f32).
 pub fn kv_buffer_bytes(s: &KvShape, f16: bool, ctx: usize) -> u64 {
-    (ctx * s.n_head_kv * s.head_dim) as u64 * kv_elem_bytes(f16)
+    ctx as u64 * crate::kv_cache::row_bytes(gpu_kv(f16), s.n_head_kv, s.head_dim)
 }
 
 /// The context the engine will try first (see the module formula).
 pub fn served_context(s: &KvShape, f16: bool, kv_budget_bytes: u64, max_buffer_bytes: u64) -> usize {
-    let per_token = kv_bytes_per_token(s, f16).max(1);
-    let per_row = kv_buffer_bytes(s, f16, 1).max(1);
+    served_context_as(s, gpu_kv(f16), kv_budget_bytes, max_buffer_bytes)
+}
+
+/// [`served_context`] for a cache stored as `kv`.
+pub fn served_context_as(s: &KvShape, kv: DType, kv_budget_bytes: u64, max_buffer_bytes: u64) -> usize {
+    let per_token = kv_bytes_per_token_as(s, kv).max(1);
+    let per_row = crate::kv_cache::row_bytes(kv, s.n_head_kv, s.head_dim).max(1);
     let cap = (kv_budget_bytes / per_token).min(max_buffer_bytes / per_row);
     let cap = (cap.min(usize::MAX as u64) as usize).min(s.trained_ctx);
     round_ctx(cap)
@@ -104,16 +118,17 @@ pub fn cpu_memory_ceiling(device_memory_bytes: Option<u64>) -> u64 {
     WASM32_MEMORY_BYTES.min(device / DEVICE_MEMORY_SHARE_DIVISOR)
 }
 
-/// The context the CPU backend serves: f32 KV (no per-buffer cap — host memory has no
-/// storage-binding limit) under `kv_budget_bytes`, never above the trained context.
-pub fn cpu_served_context(s: &KvShape, kv_budget_bytes: u64) -> usize {
-    served_context(s, false, kv_budget_bytes, u64::MAX)
+/// The context the CPU backend serves: a `kv` cache (no per-buffer cap — host memory
+/// has no storage-binding limit) under `kv_budget_bytes`, never above the trained
+/// context. A smaller cache type serves more context in the same budget.
+pub fn cpu_served_context(s: &KvShape, kv_budget_bytes: u64, kv: DType) -> usize {
+    served_context_as(s, kv, kv_budget_bytes, u64::MAX)
 }
 
-/// Memory the CPU backend needs to hold a model: its packed weights, a `ctx`-token f32
-/// KV cache and [`CPU_WORKING_SET_BYTES`]. Compared against [`WASM32_MEMORY_BYTES`].
-pub fn cpu_memory_bytes(weight_bytes: u64, s: &KvShape, ctx: usize) -> u64 {
-    weight_bytes + kv_bytes_per_token(s, false) * ctx as u64 + CPU_WORKING_SET_BYTES
+/// Memory the CPU backend needs to hold a model: its packed weights, a `ctx`-token
+/// `kv` cache and [`CPU_WORKING_SET_BYTES`]. Compared against [`WASM32_MEMORY_BYTES`].
+pub fn cpu_memory_bytes(weight_bytes: u64, s: &KvShape, ctx: usize, kv: DType) -> u64 {
+    weight_bytes + kv_bytes_per_token_as(s, kv) * ctx as u64 + CPU_WORKING_SET_BYTES
 }
 
 /// The largest single KV buffer the device serves: `min(binding, buffer)` of
@@ -213,17 +228,29 @@ mod tests {
     fn bonsai_cpu_contexts_and_memory_at_the_default_budget() {
         let b = DEFAULT_CPU_KV_BUDGET_BYTES;
         // f32 KV: 1.7B is 229 376 B/token, 4B / 8B 294 912 B/token.
-        assert_eq!(cpu_served_context(&B17, b), 2_304);
-        assert_eq!(cpu_served_context(&B4, b), 1_792);
-        assert_eq!(cpu_served_context(&B8, b), 1_792);
+        assert_eq!(cpu_served_context(&B17, b, DType::F32), 2_304);
+        assert_eq!(cpu_served_context(&B4, b, DType::F32), 1_792);
+        assert_eq!(cpu_served_context(&B8, b, DType::F32), 1_792);
         // Packed weights + KV + working set: every Bonsai fits wasm32's 4 GiB.
         for (weights, shape) in [(248_302_272u64, B17), (572_270_624, B4), (1_158_654_496, B8)] {
-            let need = cpu_memory_bytes(weights, &shape, cpu_served_context(&shape, b));
+            let need = cpu_memory_bytes(weights, &shape, cpu_served_context(&shape, b, DType::F32), DType::F32);
             assert!(need < WASM32_MEMORY_BYTES, "{need}");
         }
         // A budget past the ceiling is what `load` refuses.
-        let huge = cpu_served_context(&B8, 8 << 30);
-        assert!(cpu_memory_bytes(1_158_654_496, &B8, huge) > WASM32_MEMORY_BYTES);
+        let huge = cpu_served_context(&B8, 8 << 30, DType::F32);
+        assert!(cpu_memory_bytes(1_158_654_496, &B8, huge, DType::F32) > WASM32_MEMORY_BYTES);
+    }
+
+    #[test]
+    fn a_smaller_cpu_cache_type_serves_more_context_in_the_same_budget() {
+        let b = DEFAULT_CPU_KV_BUDGET_BYTES;
+        // Bonsai 1.7B: 8 KV heads × 128 → f32 4096 B, f16 2048 B, q8_0 4 · 8 · 34 = 1088 B per row.
+        assert_eq!(kv_bytes_per_token_as(&B17, DType::Q8_0), 2 * 28 * 1088);
+        assert_eq!(cpu_served_context(&B17, b, DType::F16), 4_608);
+        assert_eq!(cpu_served_context(&B17, b, DType::Q8_0), (b / (2 * 28 * 1088)) as usize / CONTEXT_STEP * CONTEXT_STEP);
+        assert!(cpu_served_context(&B17, b, DType::Q8_0) > 3 * cpu_served_context(&B17, b, DType::F32));
+        let ctx = 1000;
+        assert!(cpu_memory_bytes(0, &B17, ctx, DType::Q8_0) < cpu_memory_bytes(0, &B17, ctx, DType::F32));
     }
 
     #[test]
@@ -236,8 +263,8 @@ mod tests {
         assert_eq!(cpu_memory_ceiling(Some(ASSUMED_DESKTOP_MEMORY_BYTES)), WASM32_MEMORY_BYTES);
         // Bonsai 1.7B fits the conservative default; 4B needs a device that says more.
         let b = DEFAULT_CPU_KV_BUDGET_BYTES;
-        assert!(cpu_memory_bytes(248_302_272, &B17, cpu_served_context(&B17, b)) <= cpu_memory_ceiling(None));
-        assert!(cpu_memory_bytes(572_270_624, &B4, cpu_served_context(&B4, b)) > cpu_memory_ceiling(None));
+        assert!(cpu_memory_bytes(248_302_272, &B17, cpu_served_context(&B17, b, DType::F32), DType::F32) <= cpu_memory_ceiling(None));
+        assert!(cpu_memory_bytes(572_270_624, &B4, cpu_served_context(&B4, b, DType::F32), DType::F32) > cpu_memory_ceiling(None));
     }
 
     #[test]

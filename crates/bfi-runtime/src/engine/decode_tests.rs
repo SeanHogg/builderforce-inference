@@ -101,6 +101,7 @@ impl Model for Toy {
             head_dim: 1,
             n_recurrent: usize::from(self.recurrent),
             recurrent_shape: if self.recurrent { [1, 1, 1] } else { [0, 0, 0] },
+            kv_dtype: bfi_core::DType::F32,
         }
     }
 }

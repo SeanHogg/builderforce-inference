@@ -545,6 +545,32 @@ mod tests {
         assert_eq!(inc.n, 5);
     }
 
+    /// The decode invariant end to end: a prefill of n tokens gives, row for row, the
+    /// bits n single-token decodes give (fused gemv vs multi-token matmuls, in-place
+    /// attention at tq = n vs tq = 1), in parallel and single-threaded alike.
+    #[test]
+    fn regression_qwen3_prefill_rows_equal_single_token_decodes_bit_for_bit() {
+        let bytes = synthetic_qwen3_two_layer();
+        let (_dir, file) = open_bytes(&bytes);
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
+        let model = load_model(&file, backend).unwrap();
+        let (tokens, pos) = ([1u32, 2, 3, 0, 2], [0i32, 1, 2, 3, 4]);
+        let bits = |l: &Logits| l.as_slice().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let run = || {
+            let mut batched = SeqState::allocate(&model.state_layout());
+            let rows = model.forward_each(&tokens, &pos, &mut batched).unwrap();
+            let mut inc = SeqState::allocate(&model.state_layout());
+            let one: Vec<Logits> = tokens.iter().zip(pos).map(|(&t, p)| model.forward(&[t], &[p], &mut inc).unwrap()).collect();
+            for (i, (r, o)) in rows.iter().zip(&one).enumerate() {
+                assert_eq!(bits(r), bits(o), "token {i}: prefill row != decode");
+            }
+            rows.iter().map(bits).collect::<Vec<_>>()
+        };
+        let parallel = run();
+        let sequential = bfi_core::with_sequential(run);
+        assert_eq!(parallel, sequential, "thread count changes no bit");
+    }
+
     #[test]
     fn qwen35_forward_each_last_row_is_forward() {
         let bytes = synthetic_qwen35();
