@@ -549,7 +549,9 @@ mod tests {
         let w = cpu.upload_quant(&[5, 256], DType::Q1_0, &bytes).unwrap();
         let xt = cpu.upload_f32(&[1, 256], &x).unwrap();
         let y_cpu = cpu.matmul_q(&w, &xt).unwrap();
-        let y_fused = fused_gemv_q1_0(&bytes, &x, 5, 256).unwrap();
+        // The CPU's integer path multiplies 8-bit activations: the reference sees them too.
+        let x_seen = crate::simd::act::effective_activations(bfi_gguf::TYPE_Q1_0, &x, 256);
+        let y_fused = fused_gemv_q1_0(&bytes, &x_seen, 5, 256).unwrap();
         let err = max_rel_err(y_cpu.as_f32().unwrap(), &y_fused);
         assert!(err <= 1e-3, "rel err {err}");
     }
@@ -565,7 +567,10 @@ mod tests {
         let w = cpu.upload_quant(&[70, 384], DType::Q1_0, &bytes).unwrap();
         let xt = cpu.upload_f32(&[1, 384], &x).unwrap();
         let y_cpu = cpu.matmul_q(&w, &xt).unwrap();
-        let y_gpu = gpu.matmul_q(&w, &xt).unwrap();
+        // The CPU's integer path multiplies 8-bit activations: the GPU gets those too.
+        let x_seen = crate::simd::act::effective_activations(bfi_gguf::TYPE_Q1_0, &x, 384);
+        let xt_seen = cpu.upload_f32(&[1, 384], &x_seen).unwrap();
+        let y_gpu = gpu.matmul_q(&w, &xt_seen).unwrap();
         let err = max_rel_err(y_gpu.as_f32().unwrap(), y_cpu.as_f32().unwrap());
         assert!(err <= 1e-3, "GPU vs CPU Q1_0 rel err {err}");
     }

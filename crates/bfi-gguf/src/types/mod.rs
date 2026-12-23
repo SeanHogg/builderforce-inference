@@ -24,7 +24,7 @@ mod test_blocks;
 pub use bf16::dequant_bf16;
 pub use f16::dequant_f16;
 pub use f32::dequant_f32;
-pub use k_scale::get_scale_min_k4;
+pub use k_scale::{get_scale_min_k4, unpack_scale_min_k4};
 pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0};
 pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0};
 pub use q1_0::{dequantize_row_q1_0, quantize_row_q1_0, vec_dot_q1_0};

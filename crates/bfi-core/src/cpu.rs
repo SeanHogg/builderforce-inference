@@ -5,9 +5,10 @@ use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::par;
-use crate::simd;
 
+mod attention;
 mod matmul;
+mod qmatmul;
 
 use crate::tensor::matmul_dims;
 use matmul::{matmul_f32, matmul_quant};
@@ -341,56 +342,14 @@ impl Backend for CpuBackend {
         if hq % hkv != 0 {
             return Err(shape_err("attention", format!("hq {hq} % hkv {hkv} != 0")));
         }
-        let q_f = q.as_f32()?;
-        let k_f = k.as_f32()?;
-        let v_f = v.as_f32()?;
-        let reps = hq / hkv;
-        let scale = 1.0 / (d as f32).sqrt();
-        let mut out = vec![0.0f32; tq * hq * d];
-
-        for h in 0..hq {
-            let hkv_i = h / reps;
-            for t in 0..tq {
-                let qv = &q_f[(t * hq + h) * d..(t * hq + h) * d + d];
-                let mut scores = vec![0.0f32; tk];
-                let qpos = if tq == tk { t } else { tk.saturating_sub(tq) + t };
-                let mut max = f32::NEG_INFINITY;
-                for s in 0..tk {
-                    if causal && s > qpos {
-                        scores[s] = f32::NEG_INFINITY;
-                        continue;
-                    }
-                    let kv = &k_f[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
-                    scores[s] = simd::dot_f32(qv, kv) * scale;
-                    if scores[s] > max {
-                        max = scores[s];
-                    }
-                }
-                let mut sum = 0.0f32;
-                for score in scores.iter_mut() {
-                    if score.is_finite() {
-                        *score = (*score - max).exp();
-                        sum += *score;
-                    } else {
-                        *score = 0.0;
-                    }
-                }
-                if sum > 0.0 {
-                    for s in scores.iter_mut() {
-                        *s /= sum;
-                    }
-                }
-                let ov = &mut out[(t * hq + h) * d..(t * hq + h) * d + d];
-                for s in 0..tk {
-                    let w = scores[s];
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let vv = &v_f[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
-                    simd::axpy(ov, w, vv);
-                }
-            }
-        }
+        let out = attention::attention_rows(
+            q.as_f32()?,
+            k.as_f32()?,
+            v.as_f32()?,
+            (tq, hq, d),
+            (tk, hkv),
+            causal,
+        );
         Ok(Tensor::f32(vec![tq, hq, d], out))
     }
 

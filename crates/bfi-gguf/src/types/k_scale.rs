@@ -1,4 +1,4 @@
-//! Shared K-quant scale/min nibble unpack (`get_scale_min_k4`).
+//! Shared K-quant scale/min nibble unpack (`get_scale_min_k4`, and all eight at once).
 
 /// The 6-bit `(scale, min)` of K-quant sub-block `j` (0..8) from a block's 12 packed
 /// scale bytes.
@@ -9,5 +9,48 @@ pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
         let d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
         let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
         (d, m)
+    }
+}
+
+/// All eight `(scales, mins)` of a block's 12 packed scale bytes at once — the word-wide
+/// unpack of ggml's `ggml_vec_dot_q4_K_q8_K` (`kmask1..3`, `ggml-cpu/quants.c`, MIT,
+/// Copyright (c) 2023-2026 The ggml authors). Equal to [`get_scale_min_k4`] for each `j`.
+#[inline]
+pub fn unpack_scale_min_k4(q: &[u8]) -> ([u8; 8], [u8; 8]) {
+    const KMASK1: u32 = 0x3f3f_3f3f;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    const KMASK3: u32 = 0x0303_0303;
+    let w = |i: usize| u32::from_le_bytes([q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]]);
+    let (u0, u1, u2) = (w(0), w(1), w(2));
+    let sc_hi = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
+    let m_hi = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
+    let (sc_lo, m_lo) = (u0 & KMASK1, u1 & KMASK1);
+    let join = |lo: u32, hi: u32| {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&lo.to_le_bytes());
+        out[4..].copy_from_slice(&hi.to_le_bytes());
+        out
+    };
+    (join(sc_lo, sc_hi), join(m_lo, m_hi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_all_equals_get_scale_min_k4_for_every_j() {
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..500 {
+            let mut q = [0u8; 12];
+            for b in &mut q {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (seed >> 24) as u8;
+            }
+            let (sc, m) = unpack_scale_min_k4(&q);
+            for j in 0..8 {
+                assert_eq!((sc[j], m[j]), get_scale_min_k4(j, &q), "j={j} q={q:?}");
+            }
+        }
     }
 }

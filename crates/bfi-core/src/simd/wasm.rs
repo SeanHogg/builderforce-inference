@@ -15,6 +15,7 @@ pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Simd128,
     dot_f32,
     axpy,
+    tiles: &[],
     rows: &[
         (TYPE_Q1_0, dot_q1_0_row),
         (TYPE_Q4_K, dequant_dot_q4_k),

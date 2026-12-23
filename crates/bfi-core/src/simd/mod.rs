@@ -1,28 +1,48 @@
-//! The CPU backend's hot loops — the f32 dot product, `y += w·x`, and the packed row
-//! dots of `Q1_0`, `Q8_0`, `Q4_K` and `Q6_K` — behind one dispatch table per SIMD level.
+//! The CPU backend's hot loops — the f32 dot product, `y += w·x`, the packed row dots
+//! over f32 activations, and the integer tile kernels over quantized activations —
+//! behind one dispatch table per SIMD level.
 //!
 //! The level is chosen ONCE per process ([`level`]): AVX2+FMA on x86_64 when the CPU
-//! has it ([`x86`]), NEON on aarch64 (baseline there, [`neon`]), SIMD128 on wasm32
-//! built with `+simd128` ([`wasm`]), else the scalar references in this file.
-//! `BFI_SIMD=scalar` forces the scalar table natively (A/B timing, debugging).
+//! has it ([`x86`]), NEON on aarch64 (baseline there; `sdot` when the CPU has
+//! `dotprod`, [`neon`]), SIMD128 on wasm32 built with `+simd128` ([`wasm`]), else the
+//! scalar references in this file. `BFI_SIMD=scalar` forces the scalar table natively
+//! (A/B timing, debugging).
+//!
+//! Two kinds of packed-weight kernel:
+//! - `rows` ([`RowDot`]): one packed row · f32 activations. The scalar and wasm tables.
+//! - `tiles` ([`QuantDot`]): the AVX2 and NEON tables quantize each activation row once
+//!   per matmul ([`act`]: `Q8_K` for the K-quants, `Q8_0` for `Q8_0` / `Q1_0`) and dot
+//!   it in integers, ggml's `vec_dot_*_q8_*` scheme. A tile unpacks each weight block
+//!   ONCE and dots it against up to `max_tokens` activation rows.
 //!
 //! Numerics: the scalar table is bit-for-bit what `cpu.rs` ran before this module
-//! grew native SIMD. The SIMD tables reorder (and on x86/NEON fuse) the float sums, so
-//! they agree with the scalar references to float rounding (≤ 1e-5 relative), not bit
-//! for bit — except `axpy`, which is element-wise and stays bit-identical everywhere.
-//! On wasm32 + simd128 the f32 dot and the `Q1_0` row dot equal their lane-order
-//! scalar twins ([`lanes`]) bit for bit, as before. Every table is deterministic, so
-//! results never depend on the thread count.
+//! grew native SIMD. The `rows` kernels agree with it to float rounding (≤ 1e-5
+//! relative); `axpy` is element-wise and stays bit-identical everywhere. The `tiles`
+//! kernels see 8-bit activations, so they agree with the f32 path to the activation
+//! quantization step (`|x − d·q| ≤ d/2` per element), and with the f32 dot of the
+//! dequantized activations to float rounding. Inside a tile every token runs the same
+//! float operations in the same order whatever the tile width, so a token's result is
+//! bit-identical in a 1-token (decode) and an n-token (prefill) call. On wasm32 +
+//! simd128 the f32 dot and the `Q1_0` row dot equal their lane-order scalar twins
+//! ([`lanes`]) bit for bit, as before. Every table is deterministic, so results never
+//! depend on the thread count.
 
 use std::sync::OnceLock;
 
 use bfi_gguf::{vec_dot_q1_0, TYPE_Q1_0};
 
+pub(crate) mod act;
+#[macro_use]
+mod tile;
+pub(crate) use tile::tile_width;
 mod lanes;
+pub(crate) mod repack;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tile_tests;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 #[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
@@ -57,13 +77,53 @@ impl SimdLevel {
 /// A packed weight row · f32 activations (`row` = whole blocks of one GGML type).
 pub type RowDot = fn(&[u8], &[f32]) -> f32;
 
-/// One SIMD level's kernels. `rows` is keyed by GGML type id; a type absent from it
-/// runs its registry `vec_dot` (or dequant) block by block.
+/// One packed weight row · `out.len()` quantized activation rows: `out[t]` is the dot
+/// with token `t`, whose blocks are `xs[t·stride ..][..blocks in row]`.
+/// `1 ≤ out.len() ≤` the entry's `max_tokens`.
+pub type TileFn<B> = fn(row: &[u8], xs: &[B], stride: usize, out: &mut [f32]);
+
+/// One token's dot with a [`repack`]ed group of 8 rows: `out[r]` is row `r`'s, equal
+/// bit for bit to the 1-row tile's result for that row and token.
+pub type GroupFn<B> = fn(packed: &[u8], xs: &[B], out: &mut [f32; repack::GROUP_ROWS]);
+
+/// The interleaved-rows kernel of a type and the repack that feeds it (prefill only).
+pub(crate) struct GroupDot<B: 'static> {
+    pub repack: repack::RepackFn,
+    pub dot: GroupFn<B>,
+}
+
+impl<B> Clone for GroupDot<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B> Copy for GroupDot<B> {}
+
+/// A tile kernel and the activation format it consumes (`Q8_0` types also have a
+/// group kernel over interleaved rows). Only the native SIMD tables have tiles.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) enum QuantTile {
+    Q8K(TileFn<act::BlockQ8K>),
+    Q8_0(TileFn<act::BlockQ8_0>, GroupDot<act::BlockQ8_0>),
+}
+
+/// The integer kernel of one GGML weight type.
+pub(crate) struct QuantDot {
+    pub type_id: u32,
+    pub tile: QuantTile,
+    /// Widest tile (activation rows per call) the kernel takes.
+    pub max_tokens: usize,
+}
+
+/// One SIMD level's kernels, keyed by GGML type id. A type in `tiles` runs the integer
+/// path; else its `rows` kernel; else its registry `vec_dot` (or dequant) block by block.
 pub(crate) struct Kernels {
     pub level: SimdLevel,
     pub dot_f32: fn(&[f32], &[f32]) -> f32,
     pub axpy: fn(&mut [f32], f32, &[f32]),
     pub rows: &'static [(u32, RowDot)],
+    pub tiles: &'static [QuantDot],
 }
 
 static SCALAR: Kernels = Kernels {
@@ -71,6 +131,7 @@ static SCALAR: Kernels = Kernels {
     dot_f32: scalar_dot_f32,
     axpy: scalar_axpy,
     rows: &[(TYPE_Q1_0, scalar_dot_q1_0_row)],
+    tiles: &[],
 };
 
 /// The scalar reference table (what `BFI_SIMD=scalar` selects).
@@ -98,7 +159,7 @@ fn best() -> &'static Kernels {
 
 #[cfg(target_arch = "aarch64")]
 fn best() -> &'static Kernels {
-    &neon::KERNELS
+    neon::best()
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -154,6 +215,11 @@ pub fn row_dot(type_id: u32) -> Option<RowDot> {
     kernels().rows.iter().find(|(id, _)| *id == type_id).map(|&(_, f)| f)
 }
 
+/// The active integer tile kernel for GGML type `type_id`, if this level has one.
+pub(crate) fn quant_dot(type_id: u32) -> Option<&'static QuantDot> {
+    kernels().tiles.iter().find(|q| q.type_id == type_id)
+}
+
 /// Dequantize the whole packed `row` (whole blocks of `ty`) into a per-thread scratch
 /// row (reused, never allocated per call), then ONE active-table `dot_f32` with `x`.
 /// Bit for bit the pre-port row path ("dequant into a row Vec, then dot"); the matmul's
@@ -197,7 +263,7 @@ pub(crate) fn scalar_dot_q1_0_row(row: &[u8], x: &[f32]) -> f32 {
 /// bit when clear (`-d`). XOR-ing an activation with it is exact negation, so
 /// `Σ (y ^ flip)` is `Σ_set y − Σ_clear y` with no branch.
 #[cfg_attr(
-    not(any(test, target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))),
+    not(any(test, all(target_arch = "wasm32", target_feature = "simd128"))),
     allow(dead_code)
 )]
 static SIGN_FLIP: [[u32; 8]; 256] = build_sign_flip();

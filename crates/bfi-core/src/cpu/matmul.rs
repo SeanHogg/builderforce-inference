@@ -1,17 +1,27 @@
 //! `CpuBackend::matmul_q`: f32 or packed-quant weights `[n_out, n_in]` against f32
 //! activations `[n_tokens, n_in]`.
 //!
-//! Each packed row runs ONE row kernel, chosen once per matmul: the active SIMD level's
-//! kernel for the type when it has one (`simd::row_dot`), else the registry's per-block
+//! A packed type the active SIMD level tiles (`simd::quant_dot`: `Q4_K`, `Q6_K`,
+//! `Q8_0`, `Q1_0` on AVX2 / NEON) runs the integer path (`super::qmatmul`): each
+//! token's activation row is quantized ONCE per matmul (`Q8_K` / `Q8_0`), then every
+//! weight block is unpacked once per tile of tokens (or, for `Q8_0` / `Q1_0` prefill,
+//! once per repacked 8-row group).
+//! Any other type runs ONE f32 row kernel per (row, token), chosen once per matmul: the
+//! level's kernel for the type (`simd::row_dot`), else the registry's per-block
 //! `vec_dot`, else a whole-row dequant into reused per-thread scratch. No per-row
-//! allocation.
+//! allocation on either path.
+//!
 //! Every output element is computed by the same code whatever thread runs it, so
-//! results are bit-identical at any thread count; prefill (`n_tokens > 1`) runs the
-//! same row kernel per token as decode, so a token's logits do not depend on batching.
+//! results are bit-identical at any thread count. A token's logits do not depend on
+//! batching either: its activations quantize the same alone or in a batch, and the
+//! tiles (any width) and group kernels run the same per-(row, token) float operations,
+//! so prefill (`n_tokens > 1`) and decode produce the same bits for the same token.
 
 use anyhow::anyhow;
 use bfi_gguf::{dequant_tensor, GgmlType};
 
+use super::qmatmul::{matmul_int, Shape};
+use crate::simd::QuantTile;
 use crate::{par, simd};
 
 pub(super) fn matmul_f32(
@@ -55,6 +65,20 @@ pub(super) fn matmul_quant(
         return Ok(());
     }
     let row_bytes = n_in / ty.block_elems * ty.block_bytes;
+    if let Some(q) = simd::quant_dot(ty.id) {
+        let shape = Shape {
+            n_tokens,
+            n_out,
+            n_in,
+            row_bytes,
+            max_tokens: simd::tile_width(q.max_tokens),
+        };
+        match q.tile {
+            QuantTile::Q8K(tile) => matmul_int(tile, None, shape, bytes, x, out),
+            QuantTile::Q8_0(tile, group) => matmul_int(tile, Some(group), shape, bytes, x, out),
+        }
+        return Ok(());
+    }
     let kernel = RowKernel::new(ty);
     let row = |o: usize| &bytes[o * row_bytes..(o + 1) * row_bytes];
     if n_tokens <= 1 {
@@ -70,12 +94,17 @@ pub(super) fn matmul_quant(
             *c = kernel.dot(w, &x[t * n_in..(t + 1) * n_in]);
         }
     });
-    for (o, col) in cols.chunks_exact(n_tokens).enumerate() {
-        for (t, &v) in col.iter().enumerate() {
-            out[t * n_out + o] = v;
-        }
-    }
+    transpose_into(&cols, out, n_tokens, n_out);
     Ok(())
+}
+
+/// `out[t][o] = cols[o][t]`, token rows in parallel.
+pub(super) fn transpose_into(cols: &[f32], out: &mut [f32], n_tokens: usize, n_out: usize) {
+    par::for_each_chunk_indexed(out, n_out, |t, row| {
+        for (o, v) in row.iter_mut().enumerate() {
+            *v = cols[o * n_tokens + t];
+        }
+    });
 }
 
 /// One packed row · `x`, resolved once per matmul.
@@ -119,6 +148,7 @@ fn dot_blocks(ty: &GgmlType, row: &[u8], x: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::simd::act::effective_activations;
     use crate::{Backend, CpuBackend, DType, Tensor};
     use bfi_gguf::{
         lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -135,7 +165,8 @@ mod tests {
     #[test]
     fn regression_quant_matmul_matches_the_dequantized_f32_matmul() {
         // regression: K-quant rows were dequantized into a fresh n_in Vec per row per
-        // token; the fused / SIMD row kernels must still compute the same product.
+        // token; the fused / SIMD row kernels must still compute the same product. On
+        // the integer path that product is over the 8-bit activations the kernels see.
         for (dtype, id) in [
             (DType::Q4_K, TYPE_Q4_K),
             (DType::Q6_K, TYPE_Q6_K),
@@ -145,9 +176,13 @@ mod tests {
             let w = quant(dtype, n_out, n_in, id);
             let wf = CpuBackend.dequant(&w).unwrap();
             for n_tokens in [1, 5] {
-                let x = Tensor::f32(vec![n_tokens, n_in], synthetic_floats(n_tokens * n_in, 9));
+                let xv = synthetic_floats(n_tokens * n_in, 9);
+                let x_seen = effective_activations(id, &xv, n_in);
+                let x = Tensor::f32(vec![n_tokens, n_in], xv);
                 let got = CpuBackend.matmul_q(&w, &x).unwrap();
-                let want = CpuBackend.matmul_q(&wf, &x).unwrap();
+                let want = CpuBackend
+                    .matmul_q(&wf, &Tensor::f32(vec![n_tokens, n_in], x_seen))
+                    .unwrap();
                 assert_eq!(got.shape, vec![n_tokens, n_out]);
                 for (g, r) in got.as_f32().unwrap().iter().zip(want.as_f32().unwrap()) {
                     assert!(
@@ -184,6 +219,35 @@ mod tests {
                     .zip(dec.as_f32().unwrap())
                     .all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "{dtype:?} token {t}: prefill row differs from decode");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_tiled_prefill_equals_single_token_decodes_bit_for_bit() {
+        // regression: prefill now quantizes the activations once and runs multi-token
+        // tiles (with narrower tail tiles and more than one row task); every token's
+        // row must still equal its own 1-token decode, bit for bit, at any count.
+        for dtype in [DType::Q4_K, DType::Q6_K, DType::Q8_0, DType::Q1_0] {
+            let (n_out, n_in) = (37, 512);
+            let w = quant(dtype, n_out, n_in, 11);
+            for n_tokens in [2, 3, 4, 5, 8, 9, 13, 17] {
+                let xs = synthetic_floats(n_tokens * n_in, 12 + n_tokens as u32);
+                let all = CpuBackend
+                    .matmul_q(&w, &Tensor::f32(vec![n_tokens, n_in], xs.clone()))
+                    .unwrap();
+                for t in 0..n_tokens {
+                    let one = Tensor::f32(vec![1, n_in], xs[t * n_in..(t + 1) * n_in].to_vec());
+                    let dec = CpuBackend.matmul_q(&w, &one).unwrap();
+                    let row = &all.as_f32().unwrap()[t * n_out..(t + 1) * n_out];
+                    for (o, (a, b)) in row.iter().zip(dec.as_f32().unwrap()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{dtype:?} n={n_tokens} token {t} row {o}: {a} vs {b}"
+                        );
+                    }
+                }
             }
         }
     }
