@@ -114,8 +114,8 @@ mod tests {
             }
         }
         for n in 0..4 {
-            for h in 0..2 {
-                out[i] = (prd_trit(qh[h], n) as i8 as f32 - 1.0) * d;
+            for &h in qh {
+                out[i] = (prd_trit(h, n) as i8 as f32 - 1.0) * d;
                 i += 1;
             }
         }
@@ -149,8 +149,8 @@ mod tests {
     #[test]
     fn ptq1_matches_prd_reference_on_synthetic_block() {
         let mut b = [0u8; 28];
-        for i in 0..24 {
-            b[i] = (i as u8).wrapping_mul(13).wrapping_add(7);
+        for (i, v) in b[..24].iter_mut().enumerate() {
+            *v = (i as u8).wrapping_mul(13).wrapping_add(7);
         }
         b[24] = 0xA5;
         b[25] = 0x5A;
@@ -188,8 +188,8 @@ mod tests {
         dequantize_row_ptq1_0(&b, &mut out);
         assert!((out[120] - 1.0).abs() < 1e-4, "qh[0] n=0 → +1, got {}", out[120]);
         assert!((out[121] + 1.0).abs() < 1e-4, "qh[1] n=0 is 0 → -1");
-        for i in 0..120 {
-            assert!((out[i] + 1.0).abs() < 1e-4, "qs zero at {i}");
+        for (i, v) in out[..120].iter().enumerate() {
+            assert!((v + 1.0).abs() < 1e-4, "qs zero at {i}");
         }
     }
 

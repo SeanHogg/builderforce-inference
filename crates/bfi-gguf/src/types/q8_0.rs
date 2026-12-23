@@ -1,10 +1,11 @@
-use crate::f16::read_f16_le;
+use super::codes::q8_0_codes;
 
 /// Q8_0: `ggml_half d` + 32 int8 qs. value = qs[i] * d.
 pub fn dequant_q8_0(block: &[u8], out: &mut [f32]) {
-    let d = read_f16_le(&block[0..2]);
-    for i in 0..32 {
-        out[i] = (block[2 + i] as i8 as f32) * d;
+    let mut codes = [0i8; 32];
+    let d = q8_0_codes(block, &mut codes);
+    for (o, &c) in out[..32].iter_mut().zip(&codes) {
+        *o = c as f32 * d;
     }
 }
 

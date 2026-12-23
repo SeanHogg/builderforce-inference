@@ -35,11 +35,10 @@ pub const BLOCK_Q1_0_BYTES: usize = 2 + QK1_0 / 8;
 pub fn dequantize_row_q1_0(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), BLOCK_Q1_0_BYTES);
     debug_assert_eq!(out.len(), QK1_0);
-    let d = read_f16_le(&block[0..2]);
-    let qs = &block[2..BLOCK_Q1_0_BYTES];
-    for j in 0..QK1_0 {
-        let bit = (qs[j / 8] >> (j % 8)) & 1;
-        out[j] = if bit != 0 { d } else { -d };
+    let mut codes = [0i8; QK1_0];
+    let d = super::codes::q1_0_codes(block, &mut codes);
+    for (o, &c) in out.iter_mut().zip(&codes) {
+        *o = c as f32 * d;
     }
 }
 
