@@ -355,6 +355,9 @@ fn nbytes(shape: &[usize], dtype: DType) -> anyhow::Result<usize> {
 
 /// The tokens an activation covers: its leading dim (`[t, ...]`), 1 for a vector. Picks
 /// an elementwise op's pool (`par::Pool::for_tokens`), the same as the step's matmuls.
+/// Contract: an activation's leading dim IS its token dim. Every caller (the FFN's
+/// swiglu, qwen35's gate/beta `[t, n_kv]`) passes token rows. A tensor led by another
+/// dim would only pick a different pool; the bits are elementwise, so they never change.
 fn tokens(x: &Tensor) -> usize {
     if x.shape.len() > 1 { x.shape[0] } else { 1 }
 }

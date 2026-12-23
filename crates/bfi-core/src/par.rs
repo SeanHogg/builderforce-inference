@@ -49,7 +49,10 @@ pub fn current_threads() -> usize {
 /// `f(chunk_index, chunk)` over `chunk`-sized slices of `out`, on `pool`: a
 /// decode-sized step's chunks go to the team in [`for_each_task`] runs of
 /// [`task_len`] chunks, a prefill's to rayon. Each chunk is computed by the same `f`
-/// either way, so the bits do not depend on the pool.
+/// either way, so the bits do not depend on the pool. As in [`for_each_task`], a call
+/// made while the team is busy (another caller's region, or nested inside a team task)
+/// falls back to rayon. Team tasks must not call rayon (`crate::team`), so a team task
+/// must not call this with a team pool.
 pub fn for_each_chunk_indexed<T: Send>(
     pool: Pool,
     out: &mut [T],

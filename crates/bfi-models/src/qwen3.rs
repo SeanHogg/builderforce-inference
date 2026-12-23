@@ -11,7 +11,7 @@ use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
-use crate::dense::DenseWeights;
+use crate::dense::{DenseWeights, LayerDims, QkNorm};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::tutil;
 use crate::weights::{check_in_out, load_weight};
@@ -188,11 +188,9 @@ impl Decoder for Qwen3Model {
         let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, self.cfg.n_ctx)?;
         let t = tokens.len();
 
-        let n_head = self.cfg.n_head;
-        let n_kv = self.cfg.n_head_kv;
-        let d = self.cfg.head_dim;
-        let q_dim = n_head * d;
-        let eps = self.cfg.rms_eps;
+        let cfg = &self.cfg;
+        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let eps = cfg.rms_eps;
 
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.dense.attn_norm, eps)?;
@@ -200,25 +198,12 @@ impl Decoder for Qwen3Model {
                 .matmul_many(&[&layer.dense.wq, &layer.dense.wk, &layer.dense.wv], &h)?
                 .try_into()
                 .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
-            let mut q = tutil::reshape(q, vec![t, n_head, d])?;
-            let mut k = tutil::reshape(k, vec![t, n_kv, d])?;
-            let v = tutil::reshape(v, vec![t, n_kv, d])?;
-
             // Q/K RMSNorm per head (last dim = head_dim), then classic RoPE.
-            q = b.rms_norm(&q, &layer.q_norm, eps)?;
-            k = b.rms_norm(&k, &layer.k_norm, eps)?;
-            b.rope(&mut q, pos, &self.rope)?;
-            b.rope(&mut k, pos, &self.rope)?;
-
-            b.kv_store(&mut state.k[i], state.n, &k)?;
-            b.kv_store(&mut state.v[i], state.n, &v)?;
-            let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
-            let attn = tutil::reshape(attn, vec![t, q_dim])?;
+            let norm = QkNorm { q: &layer.q_norm, k: &layer.k_norm, eps };
+            let rope = |x: &mut Tensor| b.rope(x, pos, &self.rope);
+            let attn = dims.full_attention(b, [q, k, v], norm, rope, state, i)?;
             x = b.matmul_add(&layer.dense.wo, &attn, &x)?;
-
-            let h = b.rms_norm(&x, &layer.dense.ffn_norm, eps)?;
-            let hidden = b.matmul_swiglu(&layer.dense.gate, &layer.dense.up, &h)?;
-            x = b.matmul_add(&layer.dense.down, &hidden, &x)?;
+            x = layer.dense.ffn(b, &x, eps)?;
         }
 
         state.n += t;
@@ -257,6 +242,9 @@ impl Model for Qwen3Model {
         self.cfg.head_dim
     }
 
+    fn forward(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Logits> {
+        decoder::forward_last(self, tokens, pos, state)
+    }
     fn decoder(&self) -> Option<&dyn Decoder> {
         Some(self)
     }
@@ -297,3 +285,6 @@ impl Model for Qwen3Model {
     }
 }
 
+
+#[cfg(test)]
+mod tests;

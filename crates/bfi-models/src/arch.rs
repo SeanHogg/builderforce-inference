@@ -28,23 +28,19 @@ pub trait Model: Send + Sync {
     fn n_head_kv(&self) -> usize;
     fn head_dim(&self) -> usize;
     /// The batched decoder pass, for an architecture that has one (qwen3, qwen35). The
-    /// default [`Model::forward`] and [`Model::forward_each`] run on it.
+    /// default [`Model::forward_each`] runs on it; such an architecture's `forward` is
+    /// `crate::decoder::forward_last(self, …)`.
     fn decoder(&self) -> Option<&dyn Decoder> {
         None
     }
-    /// Last-token logits for `tokens`; `state` advances by `tokens.len()`. The default runs
-    /// [`Model::decoder`]; an architecture without one must override this.
+    /// Last-token logits for `tokens`; `state` advances by `tokens.len()`. Required, so an
+    /// architecture cannot compile without a forward pass.
     fn forward(
         &self,
         tokens: &[u32],
         pos: &[i32],
         state: &mut SeqState,
-    ) -> anyhow::Result<Logits> {
-        let d = self
-            .decoder()
-            .ok_or_else(|| anyhow!("architecture '{}' has no forward pass", self.architecture()))?;
-        decoder::forward_last(d, tokens, pos, state)
-    }
+    ) -> anyhow::Result<Logits>;
     /// Logits for EVERY position of `tokens`: row `i` is the next-token distribution after
     /// `tokens[..=i]`, and `state` advances by `tokens.len()` exactly as [`Model::forward`]
     /// does. Speculative decoding verifies a k-token draft with one call. With a

@@ -67,6 +67,9 @@ impl Model for Toy {
     fn head_dim(&self) -> usize {
         1
     }
+    fn forward(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Logits> {
+        forward_last(self, tokens, pos, state)
+    }
     fn decoder(&self) -> Option<&dyn Decoder> {
         if self.batched {
             Some(self)
@@ -98,10 +101,13 @@ fn regression_forward_and_forward_each_default_to_the_decoder_pass() {
 }
 
 #[test]
-fn a_model_with_no_decoder_and_no_forward_is_refused() {
+fn without_a_decoder_forward_each_runs_one_forward_per_token() {
     let toy = Toy::default();
-    let err = toy.forward(&[1], &[0], &mut state(8)).unwrap_err().to_string();
-    assert!(err.contains("architecture 'toy' has no forward pass"), "{err}");
+    let mut s = state(8);
+    let rows = toy.forward_each(&[1, 2, 5], &[0, 1, 2], &mut s).unwrap();
+    assert_eq!(rows.iter().map(|l| l.values[0]).collect::<Vec<_>>(), [1.0, 2.0, 5.0]);
+    assert_eq!(s.n, 3);
+    assert_eq!(toy.hidden_calls.load(Ordering::Relaxed), 3, "one forward per token");
 }
 
 #[test]

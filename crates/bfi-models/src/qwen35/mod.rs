@@ -10,7 +10,7 @@ use bfi_gguf::GgufFile;
 
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
-use crate::dense::DenseWeights;
+use crate::dense::{DenseWeights, LayerDims, QkNorm};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::tutil;
 
@@ -160,6 +160,8 @@ impl Decoder for Qwen35Model {
         let q_dim = n_head * d;
         let kv_dim = n_kv * d;
         let eps = self.cfg.rms_eps;
+        let cfg = &self.cfg;
+        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, n_head, n_kv, d);
 
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.dense.attn_norm, eps)?;
@@ -212,24 +214,14 @@ impl Decoder for Qwen35Model {
                     tutil::reshape(attn, vec![t, q_dim])?
                 }
                 AttnKind::Full { q_norm, k_norm } => {
-                    let mut q = tutil::reshape(q, vec![t, n_head, d])?;
-                    let mut k = tutil::reshape(k, vec![t, n_kv, d])?;
-                    let v = tutil::reshape(v, vec![t, n_kv, d])?;
-                    q = b.rms_norm(&q, q_norm, eps)?;
-                    k = b.rms_norm(&k, k_norm, eps)?;
-                    b.rope_multi(&mut q, pos, &self.rope)?;
-                    b.rope_multi(&mut k, pos, &self.rope)?;
-                    b.kv_store(&mut state.k[i], state.n, &k)?;
-                    b.kv_store(&mut state.v[i], state.n, &v)?;
-                    let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
-                    tutil::reshape(attn, vec![t, q_dim])?
+                    let norm = QkNorm { q: q_norm, k: k_norm, eps };
+                    let rope = |x: &mut Tensor| b.rope_multi(x, pos, &self.rope);
+                    dims.full_attention(b, [q, k, v], norm, rope, state, i)?
                 }
             };
             x = b.matmul_add(&layer.dense.wo, &attn, &x)?;
 
-            let h = b.rms_norm(&x, &layer.dense.ffn_norm, eps)?;
-            let hidden = b.matmul_swiglu(&layer.dense.gate, &layer.dense.up, &h)?;
-            x = b.matmul_add(&layer.dense.down, &hidden, &x)?;
+            x = layer.dense.ffn(b, &x, eps)?;
         }
 
         // MTP tensors live on `self.mtp` and are never forwarded.
@@ -273,6 +265,9 @@ impl Model for Qwen35Model {
         self.mtp.len()
     }
 
+    fn forward(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Logits> {
+        decoder::forward_last(self, tokens, pos, state)
+    }
     fn decoder(&self) -> Option<&dyn Decoder> {
         Some(self)
     }

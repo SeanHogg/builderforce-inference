@@ -346,27 +346,46 @@ Checks (working tree at 9eae2bd):
 
 **`cargo clippy -p bfi-core --features vulkan --all-targets -- -D warnings`** went from 14 errors to clean. The fixes are `div_ceil`, `is_multiple_of`, tail expressions in place of needless `return`s, and the nested `if`s in the gemm kernels collapsed with `&&`, which the CubeCL macros support.
 
-**One decoder pass (1538cab).** `Model::forward` and `Model::forward_each` now default to `Model::decoder()`, a `Decoder` (`hidden` + `head`). qwen3 and qwen35 return `Some(self)` and no longer override either method; a model without a decoder keeps the per-token loop for `forward_each`.
-- `decoder::embed_step` owns the step checks and the token embedding, with the error text unchanged.
-- `decoder::norm_head` owns the output norm and the lm_head.
-- `dense::DenseWeights` loads and checks the norms and projections every qwen layer has (`LayerDims`, `check_qk_norm`). Each architecture adds only its own attention weights.
-- Existing tests are unchanged and pass. New: `decoder_tests.rs` (4 tests) and `dense.rs` (4 tests).
+**One decoder pass (1538cab, then the fourth re-review).**
+- `Model::forward` is required, so an architecture cannot compile without one. A decoder architecture's is one line, `decoder::forward_last(self, …)`.
+- `Model::forward_each` defaults to one batched pass over `Model::decoder()`, a `Decoder` (`hidden` + `head`). A model without a decoder keeps the per-token loop.
+- `decoder::embed_step` owns the step checks and the token embedding, with the error text unchanged. `decoder::norm_head` owns the output norm and the lm_head.
+- `dense.rs` owns the parts of a layer that qwen3 and qwen35 share:
+  - `DenseWeights::load` / `check`: the norms and projections, with `LayerDims` and `check_qk_norm`.
+  - `LayerDims::full_attention`: split into heads, Q/K RMSNorm, the architecture's RoPE passed in as a closure (`rope` or `rope_multi`), two `kv_store`s, `attention_cached`, and the heads joined back.
+  - `DenseWeights::ffn`: the SwiGLU tail.
+
+  Each is the same op sequence the two copies ran, so the bits are unchanged.
+- **Load order:** qwen3 now loads the shared weights before `attn_q_norm` / `attn_k_norm`. When several tensors are missing, the error names a shared one first. `regression_a_layer_names_its_shared_weights_before_its_qk_norms` pins this.
+- Existing tests are unchanged and pass. New tests are in `decoder_tests.rs`, `dense.rs` and `qwen3/tests.rs`.
 
 **End to end at 8 threads.** `verify_profile` on Qwen3-4B Q4_K_M: `forward_each` over a 64-token prompt. old = 25dfd57, new = 1538cab.
 - The harness calls `bfi_core::init_global_pool()` and prints `threads 8, simd Avx2Fma`, so the 8 threads took effect.
-- Each round runs old then new back to back.
-- Run 1: 4 rounds × 6 reps, load 9.8–14.7 %.
+- Medians are true medians: the mean of the two middle values for an even count.
+- Run 1: 4 rounds × 6 reps, load 9.8–14.7 %, old then new in each round.
 
 | t | old (ms) | new (ms) | new/old | rounds new < old |
 |---|---|---|---|---|
-| 1 | 199.6 | 199.5 | 1.00 | 2/4 |
-| 2 | 255.4 | 222.0 | 0.87 | 4/4 |
-| 4 | 298.4 | 265.1 | 0.89 | 4/4 |
-| 5 | 336.4 | 294.9 | 0.88 | 4/4 |
-| 8 | 454.4 | 385.1 | 0.85 | 4/4 |
+| 1 | 200.1 | 202.3 | 1.01 | 2/4 |
+| 2 | 258.4 | 222.6 | 0.86 | 4/4 |
+| 4 | 307.2 | 266.3 | 0.87 | 4/4 |
+| 5 | 343.4 | 298.1 | 0.87 | 4/4 |
+| 8 | 461.7 | 403.7 | 0.87 | 4/4 |
 
-- **Per op at t=2–8,** attention drops by 39–49 % and `matmul_swiglu` by 16–19 %.
-- **At t=1,** `matmul_swiglu` read 73.8 → 76.2 ms, so t=1 was rerun alone: 8 rounds × 12 reps, load 8.9–12.4 %. `forward` was 183.7 → 180.5 ms (0.98, new faster in 6/8 rounds), `matmul_swiglu` 68.81 → 68.68, and `matmul_add` 62.10 → 62.20. Nothing is slower at 8 threads.
+- **Per op at t=2–8,** attention drops by 41–49 % and `matmul_swiglu` by 16–20 %.
+- **t=1 is not faster; it is within about 1–2 % of old in both directions.** Three more t=1-only runs at 12 reps:
+
+| run | order | rounds | load % | old forward (ms) | new forward (ms) | new/old | rounds new < old | attention_cached old → new (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 2 | old first | 8 | 8.9–12.4 | 185.6 | 183.1 | 0.99 | 6/8 | 2.81 → 2.88 |
+| 3 | alternated | 10 | 8.3–13.6 | 176.8 | 180.7 | 1.02 | 2/10 | 2.69 → 2.86 |
+| 4 | rotated over 5 builds | 10 | 8.0–11.4 | 179.0 | 181.0 | 1.01 | 5/10 | 2.74 → 2.76 |
+
+- **Run 4 timed 25dfd57, 31ab4bf, 148b66a, 0654d23 and 1538cab together.** forward was 179.0, 181.0, 183.4, 180.6 and 181.0 ms.
+  - 0654d23 and 1538cab have byte-identical bfi-core. Their `attention_cached` still differs by 6.5 % (2.94 vs 2.76 ms), so this harness cannot resolve a 1–2 % per-op difference between two builds.
+  - The t=1 matmul code is unchanged since 25dfd57. The gemv diff is one added accessor and the pool predicate. At t=1, `quantize_rows_into` has one chunk and runs inline on both pools.
+  - **Stated as measured, not as parity:** at t=1, new is about 1 % slower on forward (runs 1, 3, 4) and 1 % faster in run 2. `attention_cached` at t=1 is 0.7–6 % slower in runs 2–4.
+  - No change was found to cause this, so it stays open below.
 
 **Fused vs composed swiglu at 8 threads** (`time_fused_vs_composed_swiglu`, `RAYON_NUM_THREADS=8`, release, 3 runs, load 8.4–15 %; median µs, fused / composed):
 
@@ -376,29 +395,34 @@ Checks (working tree at 9eae2bd):
 | 5 | 2961 / 3401 | 2755 / 3244 | 2818 / 3747 |
 | 8 | 4497 / 5265 | 4590 / 5245 | 4468 / 5320 |
 
-**Duplicates.** Scope: every file touched from 5bff36a to 1538cab. This is a hand count of function names defined in 2+ of those files, after which each group was read.
-- The re-review's two groups are gone:
-  - `head`, and the identical `forward` / `forward_each` impl bodies. These are now `Model` defaults over the `Decoder`, and each `head` is a single `norm_head` call with its own lm_head.
-  - The `hidden` prologue, now `decoder::embed_step`.
-- One more group turned up and is gone too: the dense layer checks and weight loading, `checked` in `qwen3/config.rs` and in `qwen35/load.rs`. That code is now in `dense.rs`.
-- What still shares a name are trait impls (`n_layer` and the like, `hidden`/`head`), per-architecture configs (`parse_config`, `checked`, which now differ in their attention part) and per-target SIMD.
+**Duplicates.** Scope: every file touched from 5bff36a to HEAD. This is a hand count of function names defined in 2+ of those files, after which each group was read.
+- Groups that are gone:
+  - `head`, and the `forward` / `forward_each` bodies: `decoder::forward_last` / `forward_rows` / `norm_head`.
+  - The `hidden` prologue: `decoder::embed_step`.
+  - The dense layer checks and weight loading (`checked` in `qwen3/config.rs` and `qwen35/load.rs`): `dense::DenseWeights`.
+  - The full-attention block (qwen3 and qwen35's `Full` arm) and the FFN tail: `LayerDims::full_attention` and `DenseWeights::ffn`.
+- What still shares a name:
+  - Trait impls (`n_layer` and the like, `hidden`/`head`, and each decoder model's one-line `forward`).
+  - Per-architecture configs whose bodies differ (`parse_config`, `checked`).
+  - Layered delegations in bfi-core (`Backend` methods calling their module's function).
+  - Per-target SIMD.
 - **Result: 0 duplicate groups.**
 
-Checks at 1538cab:
-- Tests:
-  - `cargo test -p bfi-core -p bfi-models`: 112 passed (2 ignored), `threads` 2, and bfi-models 51.
-  - `--lib` for bfi-runtime and bfi-engine: 42 and 115 passed, 0 failed.
-- Clippy:
-  - `-p bfi-core -p bfi-gguf -p bfi -p bfi-models -p bfi-runtime -- -D warnings`: clean, and `--tests --examples`: clean.
-  - bfi-core vulkan `--all-targets`: clean.
-  - aarch64, and wasm32 plain and `+simd128` (`-p bfi-core -p bfi-gguf -p bfi-models`): clean.
-- Builds:
-  - `cargo check -p bfi-node`: clean.
-  - `cargo check -p bfi-models --features webgpu --tests`: clean.
-- **Still failing:** `clippy -p bfi-models --features webgpu` stops on 3 `manual_is_multiple_of` errors in `bfi-core/src/resident/{ops.rs:149, mod.rs:187}`. These predate this work and the files are outside this workstream. `clippy -p bfi-engine --tests` fails on one `needless_lifetimes` in `bfi-engine/src/errors.rs:86` (not this workstream's file).
+Checks at the fourth re-review fixes:
+- Tests: `cargo test -p bfi-core -p bfi-models -p bfi-runtime -p bfi-engine` all pass. That is bfi-core 112 (2 ignored), its `threads` suite 2, bfi-runtime 42, bfi-models 54 and bfi-engine 115, plus the integration suites.
+- Clippy with `-D warnings`, all clean:
+  - `cargo clippy --workspace --all-targets`
+  - `-p bfi-models --features webgpu --all-targets`
+  - `-p bfi-engine --all-targets`
+  - `-p bfi-core --features vulkan --all-targets`
+  - aarch64 `--tests`, and wasm32 plain and `+simd128` (`-p bfi-core -p bfi-gguf -p bfi-models`)
+- `cargo check -p bfi-node`: clean.
+- The bfi-core webgpu tests `resident_matches_cpu_qwen3_prompt_then_decode_f32_kv` and `small_binding_shrinks_prefill_chunk_not_results` fail on this machine's GPU with prompt logits rel err 0.00689, over their tolerance.
+- They fail identically at 5bff36a, 25dfd57, f814176 and 6583583, so they predate this workstream.
 
 ## Open
 
+- **Decode at t=1** is within about 1–2 % of 25dfd57 at 8 threads, leaning about 1 % slower in 3 of 4 runs (see the third re-review). The resolution needed to find a cause is below what `verify_profile` gives between two builds.
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
 - q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.

@@ -1,11 +1,21 @@
 //! The weights every qwen-family layer has, whatever its attention: the two pre-norms,
 //! the Q/K/V/O projections and the SwiGLU gate/up/down. qwen3 and qwen35 load and check
-//! them here once; each adds only its own attention weights.
+//! them here once; each adds only its own attention weights. The full-attention block and
+//! the SwiGLU FFN tail they share run here too.
 
 use anyhow::ensure;
-use bfi_core::Tensor;
+use bfi_core::{Backend, Tensor};
 
+use crate::state::SeqState;
+use crate::tutil;
 use crate::weights::{check_in_out, last_dim};
+
+/// A full-attention layer's per-head Q/K RMSNorm weights and their epsilon.
+pub(crate) struct QkNorm<'a> {
+    pub(crate) q: &'a Tensor,
+    pub(crate) k: &'a Tensor,
+    pub(crate) eps: f32,
+}
 
 /// The shapes a layer's weights must have.
 pub(crate) struct LayerDims {
@@ -29,6 +39,33 @@ impl LayerDims {
     /// The K (and V) projection's width, `n_head_kv × head_dim`.
     pub(crate) fn kv_out(&self) -> usize {
         self.n_head_kv * self.head_dim
+    }
+
+    /// Full attention for layer `i` over the projected `[t, ·]` rows `q, k, v`: split into
+    /// heads, Q/K RMSNorm per head, `rope` on Q then K, append K/V to `state`'s cache at
+    /// `state.n` (which the caller advances after every layer), attend over the cache, and
+    /// return the heads joined back to `[t, n_head × head_dim]`.
+    pub(crate) fn full_attention(
+        &self,
+        b: &dyn Backend,
+        [q, k, v]: [Tensor; 3],
+        norm: QkNorm<'_>,
+        rope: impl Fn(&mut Tensor) -> anyhow::Result<()>,
+        state: &mut SeqState,
+        i: usize,
+    ) -> anyhow::Result<Tensor> {
+        let (t, d) = (tutil::shape_of(&q)[0], self.head_dim);
+        let mut q = tutil::reshape(q, vec![t, self.n_head, d])?;
+        let mut k = tutil::reshape(k, vec![t, self.n_head_kv, d])?;
+        let v = tutil::reshape(v, vec![t, self.n_head_kv, d])?;
+        q = b.rms_norm(&q, norm.q, norm.eps)?;
+        k = b.rms_norm(&k, norm.k, norm.eps)?;
+        rope(&mut q)?;
+        rope(&mut k)?;
+        b.kv_store(&mut state.k[i], state.n, &k)?;
+        b.kv_store(&mut state.v[i], state.n, &v)?;
+        let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
+        tutil::reshape(attn, vec![t, self.q_out()])
     }
 
     /// Layer `i`'s per-head Q/K RMSNorm weights are `head_dim` wide.
@@ -75,6 +112,13 @@ impl DenseWeights {
         })
     }
 
+    /// The FFN half of a layer: `x + down(swiglu(gate·h, up·h))` with `h = rms_norm(x)`.
+    pub(crate) fn ffn(&self, b: &dyn Backend, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
+        let h = b.rms_norm(x, &self.ffn_norm, eps)?;
+        let hidden = b.matmul_swiglu(&self.gate, &self.up, &h)?;
+        b.matmul_add(&self.down, &hidden, x)
+    }
+
     /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).
     pub(crate) fn check(&self, dims: &LayerDims, i: usize) -> anyhow::Result<()> {
         let (e, ff, q_out, kv_out) = (dims.n_embd, dims.n_ff, dims.q_out(), dims.kv_out());
@@ -94,6 +138,53 @@ mod tests {
     use crate::tutil::zeros_f32;
 
     const DIMS: LayerDims = LayerDims { n_embd: 4, n_ff: 6, n_head: 2, n_head_kv: 1, head_dim: 2 };
+
+    fn f32s(shape: Vec<usize>, seed: usize) -> Tensor {
+        let n = shape.iter().product();
+        crate::tutil::f32_tensor(shape, crate::test_fixtures::pattern(n, seed))
+    }
+
+    #[test]
+    fn ffn_is_x_plus_down_of_swiglu_of_the_normed_rows() {
+        let b = bfi_core::CpuBackend;
+        let mut w = layer(0);
+        (w.ffn_norm, w.gate, w.up, w.down) = (f32s(vec![4], 1), f32s(vec![6, 4], 2), f32s(vec![6, 4], 3), f32s(vec![4, 6], 4));
+        let x = f32s(vec![2, 4], 5);
+        let got = w.ffn(&b, &x, 1e-6).unwrap();
+        let h = b.rms_norm(&x, &w.ffn_norm, 1e-6).unwrap();
+        let want = b.matmul_add(&w.down, &b.matmul_swiglu(&w.gate, &w.up, &h).unwrap(), &x).unwrap();
+        assert_eq!(tutil::as_f32(&got).unwrap(), tutil::as_f32(&want).unwrap());
+    }
+
+    #[test]
+    fn full_attention_caches_k_v_at_n_and_returns_the_joined_heads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let b = bfi_core::CpuBackend;
+        let mut state = SeqState::allocate(&crate::StateLayout {
+            n_layer: 1,
+            n_ctx: 8,
+            n_head_kv: 1,
+            head_dim: 2,
+            n_recurrent: 0,
+            recurrent_shape: [0; 3],
+            kv_dtype: bfi_core::DType::F32,
+        });
+        state.n = 3;
+        let (q, k, v) = (f32s(vec![2, 4], 1), f32s(vec![2, 2], 2), f32s(vec![2, 2], 3));
+        let want_v = tutil::as_f32(&v).unwrap().to_vec();
+        let ones = crate::tutil::ones_f32(vec![2]);
+        let ropes = AtomicUsize::new(0);
+        let rope = |_: &mut Tensor| {
+            ropes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let norm = QkNorm { q: &ones, k: &ones, eps: 1e-6 };
+        let out = DIMS.full_attention(&b, [q, k, v], norm, rope, &mut state, 0).unwrap();
+        assert_eq!(tutil::shape_of(&out), [2, 4], "[t, n_head × head_dim]");
+        assert_eq!(ropes.load(Ordering::Relaxed), 2, "RoPE on Q, then on K");
+        assert_eq!(&tutil::as_f32(&state.v[0]).unwrap()[6..10], &want_v[..], "V lands at rows n..n+t");
+        assert_eq!(state.n, 3, "the caller advances n after every layer");
+    }
 
     #[test]
     fn new_keeps_the_argument_order() {
