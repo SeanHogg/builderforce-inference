@@ -1,6 +1,6 @@
 # CPU kernels, AI-15 Phase 3: 8-row group GEMM for every tiled type, Q5_K / PQ2_0 / PTQ1_0 tiles, exact K-quant epilogue, mlock (2026-12-22/23)
 
-Every number in this file was measured. Nothing is estimated.
+Every number in this file was measured. Where a figure is derived from measurements (the repack share below), the derivation is stated next to it.
 
 ## Machine and conditions
 
@@ -14,7 +14,8 @@ Every number in this file was measured. Nothing is estimated.
 |---|---|
 | `base` | 63a56f7 (Phase 2 as committed: K-quant 1-row tiles, Q8_0/Q1_0 r8 group, `[row][token]` buffer + transpose) |
 | `a1` | this work's first x86 build (groups for all types, f32 epilogue); kernel A/B only |
-| `c3` | f0a9346 (this work, final), which also contains the DECODE agent's 72453f2 work (gemv team, KV, rope, elementwise) |
+| `c3` | f0a9346 (this work, final f64 epilogue), which also contains the DECODE agent's 72453f2 work (gemv team, KV, rope, elementwise) |
+| `r2` | ac8f113 (review fixes: measured group thresholds, pack-budget cap, mlock guard) |
 
 ## Profile first (base, Qwen3-0.6B Q4_K_M, pp512, 8 threads, load 22.7 %, 71.8 tok/s)
 
@@ -54,15 +55,20 @@ The matmuls now take about 2.0 s, down from 2.95 s. **The largest remaining pref
    - Before this, only Q8_0/Q1_0 had a group kernel; the K-quants ran 1-row tiles.
 2. **AVX2 + NEON tiles for Q5_K, PQ2_0 (142) and PTQ1_0 (143)**, through `Kernels::tiles`. Q5_K prefill previously ran the f32 dequant path.
 3. **Direct token-major writes** (`cpu/qmatmul.rs`, `Columns`). This removes the `[row][token]` buffer and its transpose (5.6 % of prefill).
-4. **Thread split for small n_out:** about 4 tasks per thread, at most 64 rows per task, in whole groups (`task_rows`). Token blocks keep about 128 KB of activations hot beside a task's repack (`token_block`).
+4. **Thread split for small n_out:** about 4 tasks per thread, at most 64 rows per task, in whole groups (`task_rows`), and at most 256 KiB of repacked group per task (`pack_rows`; at n_in = 8192 a 64-row Q4_K repack would be about 737 KB, past L2). Token blocks keep about 128 KB of activations hot beside a task's repack (`token_block`).
 5. **Exact K-quant epilogue** (`simd/tile.rs` `k_fold` / `k_fold_merged`). Per block, the kernel forms the exact integers `S = Σ a·Σu·y` and `M = Σ b·bsum` and folds them into an **f64** accumulator per (row, token), rounded to f32 once at the end. Q6_K's −32 offset shares `d`, so it is added as an integer (`b = −32·sc`, `S + M`).
 6. **mlock** (`bfi_gguf::mlock`): opt-in via `BFI_MLOCK=1` or `bfi_gguf::set_mlock(true)`; best effort.
    - What gets locked is the resident weight copy (`CpuBackend::upload_quant`); the GGUF map is dropped after load.
-   - Windows grows the working-set minimum, then calls `VirtualLock`; unix calls `mlock`.
+   - Windows grows the working-set minimum, then calls `VirtualLock`; unix calls `mlock`. Only whole pages inside the buffer are locked (rounded inward), so a page shared with another allocation is never locked.
+   - The lock is an `MlockGuard` stored with the resident tensor (`Storage::Quant { pin, .. }`). Dropping the tensor runs `VirtualUnlock` / `munlock` and shrinks the working-set minimum back, so reloading models does not leak locked quota. `mlock_report()` counts locked, released and refused bytes.
    - A refusal is printed once on stderr and counted in `mlock_report()`. It never fails the load.
-7. **ARM tile-width data in CI** (`.github/workflows/cpu-kernels.yml`): `bfi bench-kernel` on synthetic weights with `BFI_TILE_TOKENS` = 1/2/4/8, five interleaved rounds, printing medians.
+7. **ARM data in CI** (`.github/workflows/cpu-kernels.yml`): `bfi bench-kernel` on synthetic weights, five interleaved rounds, printing medians. It first measured tile widths (`BFI_TILE_TOKENS` = 1/2/4/8), now tile-only vs group+repack (`BFI_GROUP_MIN_TOKENS`) at 4–64 tokens.
 
-Numerics stay bit-exact across batching. The group kernel and the 1-row tile perform the same IEEE operations per (row, token), so prefill of n tokens equals n single-token decodes bit for bit, at any thread count and any width cap. This is covered by `regression_grouped_prefill_equals_single_token_decodes_bit_for_bit` (7 types, n_out = 77, up to 240 tokens) and `check_group` (every width 1..=8, padded stride).
+Numerics stay bit-exact across batching. The group kernel and the 1-row tile perform the same IEEE operations per (row, token), so prefill of n tokens equals n single-token decodes bit for bit, at any thread count and any width cap. Covered by:
+- `regression_grouped_prefill_equals_single_token_decodes_bit_for_bit` (7 types, n_out = 77, up to 240 tokens);
+- `regression_prefill_equals_the_decode_tile_at_any_thread_count` (prefill on the pool and under `par::with_sequential`, each token against the decode tile at stride `n_in/ELEMS`);
+- `check_group` (every width 1..=8, padded stride);
+- the saturation tests (`simd/saturation_tests.rs`): every code at its extreme (Q4_K 15, Q5_K 31, Q6_K 63, Q8_0 −128, all-ones low-bit) with activations all +127, then all −127, against an f64 dequant reference, and group == tile, for the AVX2 table and both NEON tables.
 
 ## Kernel A/B (bench-kernel 3072×1024, 512-token prefill, 8 threads, µs, 3 interleaved rounds: min / median / max)
 
@@ -72,6 +78,17 @@ Numerics stay bit-exact across batching. The group kernel and the 1-row tile per
 | q6_k | 21636 / 22030 / 27433 | 14923 / 17985 / 22592 |
 | q8_0 | 21731 / 23011 / 24125 | 21860 / 24869 / 27408 (no change: Q8_0 already had the r8 group in base) |
 | q5_k | 661351 / 825887 / 869560 | 15148 / 15870 / 19296 (**~50×**: base had no Q5_K kernel) |
+
+Second run with the final f64 epilogue (`c3`) and the review build (`r2`): same shape, 5 interleaved rounds over all four binaries, **load 99–100 %** (so absolute µs are higher than the table above; compare within a row).
+
+| type | base | a1 (f32 epilogue) | c3 (f64 epilogue) | r2 |
+|---|---|---|---|---|
+| q4_k | 33541 / 46138 / 57416 | 16984 / 25391 / 30714 | 19053 / 24965 / 36536 | 26359 / 27470 / 29069 |
+| q6_k | 31720 / 33648 / 66133 | 22625 / 25776 / 31483 | 22423 / 24909 / 40278 | 21864 / 23657 / 41647 |
+| q8_0 | 32285 / 36948 / 49862 | 29508 / 32932 / 34160 | 29738 / 30480 / 36304 | 30455 / 31127 / 41904 |
+| q5_k | 857843 / 872038 / 904351 | 23273 / 26460 / 55031 | 21890 / 28725 / 32131 | 22533 / 28259 / 34725 |
+
+The f64 epilogue costs nothing measurable at pp512: c3's medians are within the spread of a1's. r2 runs the same kernels at 512 tokens (above every threshold); its differences are noise.
 
 Hot-cache single-thread throughput (scratch harness, GMAC/s, noisy under load): the group beats the 1-row tile by 2–5× at every width.
 - Q4_K: group 26–37 vs tile 10–17.
@@ -106,8 +123,42 @@ Repack cost was 0.9–1.1 ns/weight for K and 1.3 for Q8_0. `-C target-cpu=nativ
   | q8_0 4-token batch | 278 | 289 | 273 | 299 |
 
   → **NEON `K_TILE_TOKENS = 4`, `GROUP_TOKENS = 4`** (8 is 3–7 % slower at pp512). The 1-row Q8 tile stays at 8: the cap limits tile and group together, so the tile width is not isolated here. This data was taken with the f32 epilogue; the f64 epilogue costs a few ops per block per token.
-- **Load-time repack: not done.** The repack runs once per task (0.9–1.3 ns/weight, a few % of a group's compute at 512 tokens). Keeping a second, load-time copy would double the weight memory, or would replace the row layout that decode (gemv) reads. That is not worth it against a few-% cost.
-- **Group thresholds** (`min_tokens`): Q8_0 3 (measured in Phase 2). K and low-bit types use 4 and 5; these were not separately A/B'd, and below them the tiles run.
+- **Load-time repack: not done.** The repack runs once per task. Single-thread it measured 0.9–1.3 ns/weight, which for 3072×1024 is 2.8–4.1 ms of CPU time per call, spread over 8 threads. The fixed per-call cost of the group path was measured as the intercept of a least-squares line through the group-forced time at 64/128/256/512 tokens (`r2`, `BFI_GROUP_MIN_TOKENS=1`, 5 interleaved rounds, medians, load 99–100 %):
+
+  | type | 64 | 128 | 256 | 512 tokens (µs) | intercept | intercept / 512-token call |
+  |---|---|---|---|---|---|---|
+  | q4_k | 7808 | 10115 | 14004 | 25373 | 4912 | 19 % |
+  | q6_k | 7237 | 13680 | 17176 | 25487 | 6925 | 27 % |
+  | q8_0 | 8192 | 12899 | 22730 | 34214 | 5684 | 17 % |
+
+  The intercept is an upper bound on the repack: it also holds task dispatch and the per-call activation setup, and under 100 % load it is inflated. So the repack is **at most 17–27 %** of a pp512 call here, not "a few %" as the first draft of this file said. A load-time copy would double the weight memory, or would replace the row layout that decode (gemv) reads. It is kept as an open item (below) until the repack share is isolated on a quiet machine.
+- **Group thresholds** (`min_tokens`, per type and architecture): tile-only (`BFI_GROUP_MIN_TOKENS=1000000`) vs group+repack (`BFI_GROUP_MIN_TOKENS=1`), 3072×1024, 5 interleaved rounds, median µs, group/tile ratio (< 1 = group wins). The threshold is the first measured batch where the group wins and stays ahead. Before this they were 3 / 5 / 4 and unmeasured; at 4–8 tokens, the spec-decode verify and small chunked-prefill sizes, that cost 1.2–5.4×.
+
+  x86 (AVX2, load 46–80 %):
+
+  | type | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | threshold |
+  |---|---|---|---|---|---|---|---|---|---|
+  | q8_0 | 1.27 | 1.22 | 1.07 | 0.88 | 1.02 | 0.79 | 0.65 | 0.56 | **16** |
+  | q1_0 | 3.46 | 1.99 | 1.63 | 1.26 | 1.14 | 0.94 | 0.79 | 0.64 | **32** |
+  | pq2 | 3.00 | 1.88 | 1.19 | 1.39 | 0.83 | 0.91 | 0.82 | 0.73 | **24** |
+  | ptq1 | 4.01 | 2.44 | 1.71 | 1.34 | 1.01 | 0.86 | 0.71 | 0.64 | **32** |
+  | q4_k | 2.37 | 1.91 | 1.17 | 1.37 | 1.01 | 1.12 | 1.03 | 0.91 | **64** |
+  | q5_k | 2.40 | 1.63 | 1.20 | 1.41 | 1.38 | 0.82 | 0.75 | 0.83 | **32** |
+  | q6_k | 2.88 | 1.58 | 1.34 | 1.13 | 0.97 | 0.99 | 0.81 | 0.69 | **24** |
+
+  ARM (CI run 51278481926, sdot table, quiet runner):
+
+  | type | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | threshold |
+  |---|---|---|---|---|---|---|---|---|---|
+  | q8_0 | 1.61 | 1.22 | 0.94 | 0.88 | 0.75 | 0.70 | 0.65 | 0.61 | **12** |
+  | q1_0 | 5.03 | 3.40 | 2.31 | 2.00 | 1.50 | 1.24 | 0.98 | 0.87 | **48** |
+  | pq2 | 5.10 | 3.37 | 2.28 | 1.98 | 1.48 | 1.26 | 1.01 | 0.89 | **64** |
+  | ptq1 | 5.41 | 3.66 | 2.45 | 2.12 | 1.58 | 1.30 | 1.00 | 0.87 | **64** |
+  | q4_k | 2.15 | 1.53 | 1.30 | 1.21 | 1.06 | 0.96 | 0.95 | 0.90 | **32** |
+  | q5_k | 1.84 | 1.31 | 1.10 | 1.01 | 0.95 | 0.86 | 0.80 | 0.77 | **24** |
+  | q6_k | 1.55 | 1.09 | 0.94 | 0.86 | 0.80 | 0.74 | 0.71 | 0.67 | **12** |
+
+  The x86 columns 4/8/16/32 and 12/24/48/64 come from two separate interleaved passes (`thresh.sh`), which is why some neighbours cross (q8_0 16 vs 24). The thresholds live in `GROUP_MIN_TOKENS` in `simd/x86/mod.rs` and `simd/neon/mod.rs`; the vmull NEON table shares the sdot values (not measured separately). `regression_spec_decode_verify_batches_stay_on_the_tiles` keeps every threshold above 8 tokens.
 - **Epilogue: f32 → f64** (forced by the golden floor, see below).
 
 ## Golden greedy floor (`crates/bfi-runtime/tests/golden_greedy.rs`, Qwen3-0.6B Q4_K_M vs llama.cpp, floor ≥ 8/20 and mean ≥ 20)
@@ -118,6 +169,7 @@ Repack cost was 0.9–1.1 ns/weight for K and 1.3 for Q8_0. `-C target-cpu=nativ
 | f32 epilogue: two FMAs per block, Q6_K's −32 as a second FMA | 6/20 | 19.15 ✗ |
 | f32 epilogue with Q6_K's −32 folded in integers | 7/20 | 22.20 ✗ |
 | **f64 epilogue (final, f0a9346)** | **8/20** | **25.45** ✓ |
+| review fixes (ac8f113: measured thresholds, pack cap, mlock guard) | 8/20 | 25.45 ✓ |
 
 ## End to end (bfi bench, pp512 / tg128, 8 threads, 3 interleaved rounds with llama.cpp b13628 and ik_llama.cpp 4b410dc; tok/s, median [min–max]; load 30–100 %)
 
@@ -141,5 +193,6 @@ Repack cost was 0.9–1.1 ns/weight for K and 1.3 for Q8_0. `-C target-cpu=nativ
 ## Open
 
 - Q8_0 prefill: the group kernel was already in base, so Q8_0's kernel time did not change; ik is about 1.8× ahead e2e.
-- The NEON `vmull` table (no dotprod) is untested for speed; its widths follow the sdot data.
-- wasm32 `+simd128` clippy fails on `par.rs: MIN_PAR_ELEMS is never used` (the DECODE agent's file, from 72453f2), not on these kernels.
+- The NEON `vmull` table (no dotprod) is untested for speed; its widths and group thresholds follow the sdot data.
+- The repack is at most 17–27 % of a pp512 call (upper bound under 100 % load, above). Isolate it on a quiet machine, then decide on a load-time repack.
+- wasm32 `--all-targets` clippy fails in `crates/bfi-core/tests/threads.rs` (rayon is not a wasm dependency; the file predates this work). The wasm lib and lib tests are clean.
