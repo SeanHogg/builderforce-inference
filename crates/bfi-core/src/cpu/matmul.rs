@@ -215,7 +215,7 @@ mod tests {
         for dtype in [DType::Q4_K, DType::Q6_K, DType::Q8_0, DType::Q1_0] {
             let (n_out, n_in) = (37, 512);
             let w = quant(dtype, n_out, n_in, 11);
-            for n_tokens in [2, 3, 4, 5, 8, 9, 13, 17] {
+            for n_tokens in [2, 3, 4, 5, 8, 9, 13, 17, 67, 99] {
                 let xs = synthetic_floats(n_tokens * n_in, 12 + n_tokens as u32);
                 let all = CpuBackend
                     .matmul_q(&w, &Tensor::f32(vec![n_tokens, n_in], xs.clone()))

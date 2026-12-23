@@ -55,7 +55,7 @@ fn regression_grouped_prefill_equals_single_token_decodes_bit_for_bit() {
         let ty = lookup_type(id).unwrap();
         let row_bytes = n_in / ty.block_elems * ty.block_bytes;
         let w = synthetic_blocks(id, n_out * n_in / ty.block_elems, 5).unwrap();
-        for n_tokens in [2, 3, 4, 5, 7, 9, 17, 240] {
+        for n_tokens in [2, 3, 4, 5, 7, 9, 17, 97, 240, 243] {
             let x = synthetic_floats(n_tokens * n_in, 6 + n_tokens as u32);
             let all = run(q, &w, &x, n_tokens, n_out, n_in, row_bytes);
             for t in [0, n_tokens / 2, n_tokens - 1] {
@@ -118,8 +118,9 @@ fn regression_prefill_equals_the_decode_tile_at_any_thread_count() {
         let ty = lookup_type(id).unwrap();
         let row_bytes = n_in / ty.block_elems * ty.block_bytes;
         let w = synthetic_blocks(id, n_out * n_in / ty.block_elems, 11).unwrap();
-        // 96 is past every type's group threshold on every table; 5 is below all of them.
-        for n_tokens in [5, 96] {
+        // 96+ is past every type's group threshold on every table, 5 below all of them;
+        // 97 and 243 leave a group-width tail, and 243 spans token blocks.
+        for n_tokens in [5, 96, 97, 243] {
             let x = synthetic_floats(n_tokens * n_in, 12 + n_tokens as u32);
             let pool = run(q, &w, &x, n_tokens, n_out, n_in, row_bytes);
             let alone = crate::par::with_sequential(|| run(q, &w, &x, n_tokens, n_out, n_in, row_bytes));

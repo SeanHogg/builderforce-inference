@@ -1,6 +1,6 @@
 //! Worst-case integer headroom of every tile and group kernel: blocks whose every
 //! weight value is at its format's extreme (`Q4_K` 15, `Q5_K` 31, `Q6_K` 63 with scale
-//! −128, `Q8_0` code −128, `Q1_0` +1, `PQ2_0` +2) against activations of all +127, then
+//! −128, `Q8_0` code −128, `Q1_0` +1, `PQ2_0` +2, `PTQ1_0` +1) against activations of all +127, then
 //! all −127. A saturating or wrapping i16/i32 sum would show as a result far off the
 //! f64 reference, and the group must still equal the tile bit for bit.
 
@@ -8,8 +8,8 @@ use super::act::{quantize_rows, ActBlock, BlockQ8K, BlockQ8_0};
 use super::tile::MAX_TILE_TOKENS;
 use super::*;
 use bfi_gguf::{
-    dequant_tensor, f16_to_f32, f32_to_f16, lookup_type, TYPE_PQ2_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K,
-    TYPE_Q6_K, TYPE_Q8_0,
+    dequant_tensor, f16_to_f32, f32_to_f16, lookup_type, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K,
+    TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
 /// One block of `id` with every value at its extreme; `None` for a format this check
@@ -27,6 +27,8 @@ fn saturated_block(id: u32) -> Option<Vec<u8>> {
         }
         // d, then every bit set (+1) / every 2-bit code 3 (+2).
         TYPE_Q1_0 | TYPE_PQ2_0 => b[..2].copy_from_slice(&d),
+        // 26 trit bytes of 0xFF (every base-3 digit 2, so +1), then d.
+        TYPE_PTQ1_0 => b[26..28].copy_from_slice(&d),
         // d, dmin, 12 scale bytes of 0xFF (every 6-bit scale and min 63), values 15 /
         // 31 (`Q5_K`'s 32 `qh` bytes 0xFF too).
         TYPE_Q4_K | TYPE_Q5_K => {
@@ -105,7 +107,7 @@ pub(super) fn assert_saturated_blocks_are_exact(k: &Kernels) {
             QuantTile::Q8_0(f, g) => check::<BlockQ8_0>(name, q.type_id, f, g, q.max_tokens),
         }
     }
-    assert!(k.tiles.is_empty() || seen == 6, "{name}: {seen} saturated formats checked");
+    assert!(k.tiles.is_empty() || seen == 7, "{name}: {seen} saturated formats checked");
 }
 
 #[test]
@@ -115,13 +117,19 @@ fn the_saturated_blocks_are_at_their_extremes() {
         (TYPE_Q1_0, 1.0),
         (TYPE_PQ2_0, 2.0),
         (TYPE_Q4_K, 15.0 * 63.0 - 63.0 * 0.0071 / 0.0123),
+        (TYPE_Q5_K, 31.0 * 63.0 - 63.0 * 0.0071 / 0.0123),
+        (TYPE_PTQ1_0, 1.0),
         (TYPE_Q6_K, -128.0 * 31.0),
     ] {
         let ty = lookup_type(id).unwrap();
         let blk = saturated_block(id).unwrap();
         let mut w = vec![0.0f32; ty.block_elems];
         dequant_tensor(ty, &blk, &mut w).unwrap();
-        let at = if id == TYPE_Q6_K { 208 } else { 0 };
+        let at = match id {
+            TYPE_Q6_K => 208,
+            TYPE_PTQ1_0 => 26,
+            _ => 0,
+        };
         let d = f16_to_f32(u16::from_le_bytes([blk[at], blk[at + 1]]));
         let rel = (w[0] / d - want).abs() / want.abs();
         assert!(rel < 2e-3, "{}: first weight {} = {}·d, want {want}·d", ty.name, w[0], w[0] / d);

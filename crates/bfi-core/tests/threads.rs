@@ -2,6 +2,7 @@
 //! property the threaded browser build relies on (`bfi-web` `threadCheck` proves the
 //! same thing in wasm). Natively rayon is real threads; `with_sequential` is the
 //! single-thread reference.
+#![cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 
 use bfi_core::{with_sequential, Backend, CpuBackend, DType};
 use bfi_gguf::quantize_row_q1_0;
@@ -68,7 +69,7 @@ fn tiled_quant_matmuls_on_four_threads_equal_one_thread() {
         let ty = bfi_gguf::lookup_type(id).unwrap();
         let bytes = bfi_gguf::synthetic_blocks(id, n_out * n_in / ty.block_elems, 1).unwrap();
         let weights = cpu.upload_quant(&[n_out, n_in], dtype, &bytes).unwrap();
-        for n_tokens in [1usize, 3, 9] {
+        for n_tokens in [1usize, 3, 9, 67] {
             let xs = bfi_gguf::synthetic_floats(n_tokens * n_in, 2);
             let x = cpu.upload_f32(&[n_tokens, n_in], &xs).unwrap();
             let one = with_sequential(|| cpu.matmul_q(&weights, &x).unwrap());
