@@ -9,7 +9,7 @@
 use crate::tokenize::Tokenizer;
 
 #[derive(Debug, Default)]
-pub(super) struct StreamText {
+pub(crate) struct StreamText {
     text: String,
     /// Trailing bytes of a not-yet-complete UTF-8 character.
     tail: Vec<u8>,
@@ -18,14 +18,20 @@ pub(super) struct StreamText {
 }
 
 impl StreamText {
-    pub(super) fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// Bytes of [`Self::as_str`] no later token can change: everything but the U+FFFD
+    /// that stands for an incomplete trailing character. A stream sends text up to here.
+    pub(crate) fn stable_len(&self) -> usize {
+        self.text.len() - self.tail_text_len
     }
 
     /// Append token `id`. Returns the byte offset in [`Self::as_str`] from
     /// which the text changed (earlier bytes are untouched). An id the
     /// tokenizer cannot decode renders as U+FFFD (it used to blank the text).
-    pub(super) fn push(&mut self, tok: &Tokenizer, id: u32) -> usize {
+    pub(crate) fn push(&mut self, tok: &Tokenizer, id: u32) -> usize {
         let start = self.text.len() - self.tail_text_len;
         self.text.truncate(start);
         let mut bytes = std::mem::take(&mut self.tail);
@@ -116,6 +122,19 @@ mod tests {
         s.truncate(1);
         assert_eq!(s.as_str(), "a");
         assert_eq!(s.push(&t, 1), 1);
+    }
+
+    #[test]
+    fn stable_text_is_never_rewritten() {
+        let t = tok();
+        let mut s = StreamText::default();
+        s.push(&t, 0);
+        assert_eq!(s.stable_len(), 1);
+        let from = s.push(&t, byte(0xC3));
+        assert_eq!((from, s.stable_len()), (1, 1), "the placeholder is not stable");
+        let from = s.push(&t, byte(0xA9));
+        assert_eq!(from, 1, "only text from the old stable end changes");
+        assert_eq!(&s.as_str()[..s.stable_len()], "a\u{e9}");
     }
 
     #[test]

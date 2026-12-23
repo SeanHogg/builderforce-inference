@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 
+use super::spec::Proposer;
 use super::Engine;
 use crate::sample::SampleParams;
 
@@ -21,6 +22,7 @@ impl Engine {
         for p in prompts {
             slots.push(self.prefill(p, &params, true)?);
         }
+        let how = self.batch_proposer();
         // Inline mixer: cannot close over `&mut self` and `&mut slots` in mix_decode.
         let mut steps = 0u64;
         loop {
@@ -32,7 +34,7 @@ impl Engine {
                 if slot.done {
                     continue;
                 }
-                self.step(slot, &params)?;
+                self.step_as(slot, &params, how)?;
             }
             if steps >= 1_000_000 {
                 break;
@@ -48,6 +50,13 @@ impl Engine {
         }
         self.last_generated = generated_total;
         Ok(out)
+    }
+
+    /// How a batch decodes: prompt lookup when it is on (it keeps no state between
+    /// sequences), never the draft model. The draft holds ONE sequence; interleaved
+    /// sequences would make it rewind and re-forward a whole context at every step.
+    fn batch_proposer(&self) -> Option<Proposer> {
+        self.options.spec_lookup.map(Proposer::Lookup)
     }
 
     /// Shared decode steps from the last [`Engine::generate_batch`] (0 if none).

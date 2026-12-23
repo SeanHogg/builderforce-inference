@@ -35,6 +35,14 @@ pub struct FitBreakdownJson {
     pub state: u64,
     pub activations: u64,
     pub overhead: u64,
+    /// A speculative draft model's weights, KV and state (`--draft-model`); absent
+    /// from the JSON without one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub draft: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Map the runtime §5.7 report onto the CLI JSON object.
@@ -57,8 +65,44 @@ pub fn fit_from_header(
             state: report.breakdown.recurrent_state,
             activations: report.breakdown.activations,
             overhead: report.breakdown.overhead,
+            draft: 0,
         },
     })
+}
+
+/// [`fit_from_header`] with a speculative draft model resident beside the target: its
+/// weights, KV and state at the same context (the engine caps the draft's KV at the
+/// target's context) are added; activations and overhead are shared, one pass at a time.
+pub fn fit_with_draft(
+    target: &ModelHeader,
+    draft: &ModelHeader,
+    ctx: usize,
+    budget_bytes: u64,
+    device: &str,
+) -> Result<FitJson> {
+    let draft_at = |c: usize| -> Result<u64> {
+        let b = FitReport::from_header(draft, c, budget_bytes, device)?.breakdown;
+        Ok(b.weights + b.kv_cache + b.recurrent_state)
+    };
+    let need_at = |c: usize| -> Result<u64> {
+        Ok(FitReport::from_header(target, c, budget_bytes, device)?.need_bytes + draft_at(c)?)
+    };
+    let mut out = fit_from_header(target, ctx, budget_bytes, device)?;
+    out.breakdown.draft = draft_at(ctx)?;
+    out.need_bytes += out.breakdown.draft;
+    out.fits = out.need_bytes <= budget_bytes;
+    // The largest context both fit at: never past the target's own, and need grows with ctx.
+    let (mut lo, mut hi) = (0usize, out.max_ctx_that_fits);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if need_at(mid)? <= budget_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    out.max_ctx_that_fits = lo;
+    Ok(out)
 }
 
 pub fn cpu_budget_bytes() -> u64 {
@@ -128,6 +172,9 @@ pub fn print_fit(report: &FitJson, json: bool) -> Result<()> {
         format_bytes(report.breakdown.activations)
     );
     println!("  overhead:     {}", format_bytes(report.breakdown.overhead));
+    if report.breakdown.draft > 0 {
+        println!("  draft model:  {}", format_bytes(report.breakdown.draft));
+    }
     Ok(())
 }
 
@@ -233,6 +280,30 @@ mod tests {
         // activations = (4 × 16 × 4) + (16 × 1024 × 4) = 256 + 65_536 = 65_792
         assert_eq!(report.breakdown.activations, 65_792);
         assert!(report.fits);
+    }
+
+    #[test]
+    fn regression_fit_counts_the_draft_model_beside_the_target() {
+        let (t, d) = (qwen3_header(), qwen35_header());
+        let alone = fit_from_header(&t, 1024, 10 << 30, "cpu").unwrap();
+        let draft = fit_from_header(&d, 1024, 10 << 30, "cpu").unwrap();
+        let both = fit_with_draft(&t, &d, 1024, 10 << 30, "cpu").unwrap();
+        let share = draft.breakdown.weights + draft.breakdown.kv + draft.breakdown.state;
+        assert_eq!(both.breakdown.draft, share);
+        assert_eq!(both.need_bytes, alone.need_bytes + share, "activations and overhead are not doubled");
+        assert!(both.max_ctx_that_fits <= alone.max_ctx_that_fits);
+        assert!(serde_json::to_value(&both).unwrap()["breakdown"].get("draft").is_some());
+        assert!(serde_json::to_value(&alone).unwrap()["breakdown"].get("draft").is_none(), "unchanged JSON without a draft");
+
+        // A budget the target alone fits at 1024 but not with the draft.
+        let budget = alone.need_bytes + share / 2;
+        let tight = fit_with_draft(&t, &d, 1024, budget, "cpu").unwrap();
+        assert!(!tight.fits);
+        assert!(fit_from_header(&t, 1024, budget, "cpu").unwrap().fits);
+        let at_max = tight.max_ctx_that_fits;
+        assert!(at_max < 1024);
+        assert!(fit_with_draft(&t, &d, at_max, budget, "cpu").unwrap().fits);
+        assert!(!fit_with_draft(&t, &d, at_max + 1, budget, "cpu").unwrap().fits);
     }
 
     #[test]

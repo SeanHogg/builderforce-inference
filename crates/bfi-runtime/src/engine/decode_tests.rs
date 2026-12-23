@@ -213,6 +213,43 @@ fn regression_a_recurrent_prompt_is_still_cached_at_prefill() {
 }
 
 #[test]
+fn regression_unconstrained_logits_are_sampled_without_a_copy() {
+    let mut e = engine(false, None);
+    let params = greedy(5);
+    let slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
+    let logits = &slot.logits.values;
+    let view = e.masked(logits, &slot, &params);
+    assert!(matches!(view, std::borrow::Cow::Borrowed(_)), "no constraint, no copy");
+    assert_eq!(view.as_ptr(), logits.as_ptr(), "the model's own logits");
+
+    // A constraint masks a copy; the slot's logits are left as the model produced them.
+    let only_two = SampleParams { grammar: Some("root ::= id(2)".into()), ..greedy(5) };
+    let before = logits.clone();
+    let masked = e.masked(logits, &slot, &only_two);
+    assert!(matches!(masked, std::borrow::Cow::Owned(_)));
+    assert_eq!(e.pick(logits, &slot, &only_two), 2);
+    assert_eq!(&slot.logits.values, &before);
+    assert_eq!(e.pick(logits, &slot, &params), sample(&before, &slot.all_ids, &params), "greedy over the originals");
+}
+
+#[test]
+fn regression_kv_prompt_is_not_copied_at_prefill() {
+    let params = greedy(5);
+    let mut e = engine(false, None);
+    let slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
+    assert!(e.prefix_cache.is_empty(), "a single KV sequence is cached at finish, not copied at prefill");
+    assert_eq!(e.prefix_cache_bytes(), 0);
+    drop(slot);
+
+    // A batch shares the prompt state with its other sequences right away.
+    let mut b = engine(false, None);
+    let _slot = b.prefill_ids(PROMPT.to_vec(), &params, true).unwrap();
+    let hit = b.prefix_cache.lookup(&PROMPT).expect("batch prompt cached at prefill");
+    assert_eq!(hit.matched, PROMPT.len());
+    assert!(b.prefix_cache_bytes() > 0);
+}
+
+#[test]
 fn completion_is_cached_and_resumes_the_next_prompt() {
     // `forwarded_tokens` counts PREFILL forwards (cache misses), not decode steps.
     let params = greedy(10);

@@ -86,5 +86,9 @@ fn prefix_reuse_gives_the_same_logits_as_a_cold_prompt() {
     eprintln!("turn2: {prompt_len} prompt tokens, {forwarded} forwarded with reuse; max |logit diff| {max_diff:e}");
     assert!(forwarded < prompt_len / 4, "the shared prefix must be served from the cache ({forwarded} of {prompt_len})");
     assert_eq!(reused.token_ids, fresh.token_ids, "reuse changed the greedy tokens");
-    assert_eq!(max_diff, 0.0, "reuse must give bit-identical logits (same kernels, same per-row numerics)");
+    // Exact equality holds only because the CPU GEMM computes each output row the same way
+    // whatever the batch size (reuse forwards a short suffix, cold the whole prompt). A
+    // kernel whose numerics depend on the batch (split-K, a different tile for small t)
+    // would make this a tolerance check, with the greedy-token assert above still exact.
+    assert_eq!(max_diff, 0.0, "reuse must give bit-identical logits (batch-size-independent GEMM numerics)");
 }

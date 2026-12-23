@@ -14,7 +14,7 @@
 //! recurrent-state model cannot rewind, so speculation is disabled for one and reported.
 
 use bfi_runtime::openai::{ChatTurn, Step};
-use bfi_runtime::{sample, SampleParams, Tokenizer, Verdict};
+use bfi_runtime::{resync_keep, sample, SampleParams, Tokenizer, Verdict};
 use serde_json::{json, Value};
 
 use super::prefill;
@@ -136,11 +136,7 @@ impl<'a> Speculator<'a> {
         host: &impl Host,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<u32>, EngineError> {
-        let mut keep = self.held.iter().zip(held).take_while(|(a, b)| a == b).count();
-        if keep == held.len() && keep < self.held.len() {
-            // The draft's logits belong to a longer sequence: recompute the last token's.
-            keep -= 1;
-        }
+        let keep = resync_keep(&self.held, held);
         if keep < self.held.len() {
             self.draft.rewind(keep);
             self.held.truncate(keep);

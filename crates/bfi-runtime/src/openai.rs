@@ -13,7 +13,7 @@ use crate::chat::{chatml_prompt, is_chatml, naive_prompt, render_template, ChatM
 use crate::sample::SampleParams;
 use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
 
-mod stream_text;
+pub(crate) mod stream_text;
 mod turn;
 
 pub use turn::{ChatTurn, Step};

@@ -12,8 +12,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
-use bfi_runtime::{Engine, EngineOptions, SampleParams};
+use anyhow::{Context, Result};
+use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams};
 
 use crate::cli::EngineFlags;
 use crate::commands::{engine_options, resolve_local_model};
@@ -23,14 +23,17 @@ pub struct AgentBench {
     pub prefix_tokens: usize,
     pub turns: usize,
     pub gen: usize,
-    pub only: Option<String>,
+    pub only: Option<Mode>,
     pub dump_prompts: Option<PathBuf>,
     pub engine: EngineFlags,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+/// Which engine a turn runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    /// The prefix cache as configured.
     Reuse,
+    /// No prefix cache: every turn prefills its whole prompt.
     Cold,
 }
 
@@ -55,14 +58,12 @@ pub struct Turn {
 }
 
 pub fn run(b: AgentBench) -> Result<()> {
-    let modes: Vec<Mode> = match b.only.as_deref() {
-        None => vec![Mode::Reuse, Mode::Cold],
-        Some("reuse") => vec![Mode::Reuse],
-        Some("cold") => vec![Mode::Cold],
-        Some(other) => bail!("--only takes `reuse` or `cold`, not {other:?}"),
-    };
+    let modes: Vec<Mode> = b.only.map_or_else(|| vec![Mode::Reuse, Mode::Cold], |m| vec![m]);
     let path = resolve_local_model(&b.model)?;
     let opts = engine_options(&b.engine);
+    // Each engine loads its own draft model (`--draft-model`): a draft keeps the sequence
+    // it last followed, so one shared between them would hand the cold engine the reuse
+    // engine's draft state and the cold turns would no longer be cold.
     let mut engines = Vec::new();
     for &mode in &modes {
         let o = match mode {
@@ -72,9 +73,10 @@ pub fn run(b: AgentBench) -> Result<()> {
         let e = Engine::load_with(&path, o).with_context(|| format!("load {}", path.display()))?;
         engines.push((mode, e));
     }
-    let tok = engines[0].1.tokenizer();
+    let first = &engines[0].1;
+    let tok = first.tokenizer();
     let prefix = shared_prefix(|s| Ok(tok.encode(s, true)?.len()), b.prefix_tokens)?;
-    let prompts: Vec<String> = (0..b.turns).map(|i| turn_prompt(&prefix, i)).collect();
+    let prompts: Vec<String> = (0..b.turns).map(|i| turn_prompt(first.chat_template(), &prefix, i)).collect();
     if let Some(out) = &b.dump_prompts {
         let json = serde_json::json!({ "gen": b.gen, "prompts": prompts });
         std::fs::write(out, serde_json::to_vec_pretty(&json)?).with_context(|| format!("write {}", out.display()))?;
@@ -194,10 +196,16 @@ fn context_line(i: usize) -> String {
     }
 }
 
-/// Turn `i`: the shared prefix as the system message, a new user question.
-pub fn turn_prompt(prefix: &str, i: usize) -> String {
+/// Turn `i` in the model's chat template: the shared prefix as the system message, a new
+/// user question. `/no_think` is Qwen3's switch for an answer without a reasoning block
+/// (other models read it as part of the question).
+pub fn turn_prompt(template: Option<&str>, prefix: &str, i: usize) -> String {
     let q = format!("Turn {}: what does item_{} return for x = {}? Show the arithmetic.", i + 1, (i * 13) % 40, i + 2);
-    format!("<|im_start|>system\n{prefix}<|im_end|>\n<|im_start|>user\n{q} /no_think<|im_end|>\n<|im_start|>assistant\n")
+    let messages = [
+        ChatMessage { role: "system".into(), content: prefix.to_string() },
+        ChatMessage { role: "user".into(), content: format!("{q} /no_think") },
+    ];
+    render_prompt(template, &messages)
 }
 
 #[cfg(test)]
@@ -222,12 +230,18 @@ mod tests {
 
     #[test]
     fn turns_share_the_prefix_and_differ_after_it() {
-        let a = turn_prompt("CTX", 0);
-        let b = turn_prompt("CTX", 1);
-        assert!(a.starts_with("<|im_start|>system\nCTX<|im_end|>\n"));
-        let shared = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-        assert!(shared >= "<|im_start|>system\nCTX<|im_end|>\n".len());
-        assert_ne!(a, b);
+        let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+                      {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        for template in [Some(chatml), None] {
+            let a = turn_prompt(template, "CTX", 0);
+            let b = turn_prompt(template, "CTX", 1);
+            let head = a.find("CTX").expect("the prefix is in the prompt") + "CTX".len();
+            let shared = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            assert!(shared >= head, "{template:?}: turns share everything up to the prefix's end");
+            assert_ne!(a, b);
+            assert!(a.contains("/no_think"));
+        }
+        assert!(turn_prompt(Some(chatml), "CTX", 0).starts_with("<|im_start|>system\nCTX<|im_end|>\n"));
     }
 
     #[test]

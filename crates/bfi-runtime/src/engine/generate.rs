@@ -1,0 +1,144 @@
+//! One prompt, one completion: the generate entry points, the token/text streams a
+//! server sends as tokens are chosen, and the prompt cache on the error path.
+
+use anyhow::Result;
+
+use super::{Engine, GenSlot, GreedyTrace};
+use crate::openai::stream_text::StreamText;
+use crate::sample::SampleParams;
+use crate::tokenize::Tokenizer;
+
+/// Called with each token appended to the output (and the tokenizer that decodes it).
+type Report<'a> = dyn FnMut(&Tokenizer, u32) + 'a;
+
+impl Engine {
+    /// Run generation: encode, decode loop with sampling.
+    pub fn generate(&mut self, prompt: &str, params: SampleParams) -> Result<String> {
+        self.generate_stream(prompt, params, |_| {})
+    }
+
+    /// [`Self::generate`], calling `on_first` with the first generated token as soon as it
+    /// is chosen — after the prompt is processed, before that token is forwarded. This is
+    /// the time-to-first-token a streaming client sees. Not called when nothing is
+    /// generated (the prompt fills the context, or the first token is EOS).
+    pub fn generate_with_first(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        on_first: impl FnOnce(u32),
+    ) -> Result<String> {
+        let mut on_first = Some(on_first);
+        self.generate_stream(prompt, params, |t| {
+            if let Some(f) = on_first.take() {
+                f(t);
+            }
+        })
+    }
+
+    /// [`Self::generate`], calling `on_token` with every token appended to the output, in
+    /// order, as soon as it is chosen (the first before it is forwarded, a speculative
+    /// pass's accepted tokens when the pass ends). EOS is never reported.
+    pub fn generate_stream(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        mut on_token: impl FnMut(u32),
+    ) -> Result<String> {
+        self.generate_reporting(prompt, &params, &mut |_, t| on_token(t))
+    }
+
+    /// [`Self::generate_stream`] as text: `on_text` receives each piece of the completion
+    /// once no later token can change it, so the pieces concatenate to the returned text.
+    pub fn generate_text_stream(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<String> {
+        let mut text = StreamText::default();
+        let mut sent = 0;
+        let out = self.generate_reporting(prompt, &params, &mut |tokenizer, t| {
+            text.push(tokenizer, t);
+            let stable = text.stable_len();
+            if stable > sent {
+                on_text(&text.as_str()[sent..stable]);
+                sent = stable;
+            }
+        })?;
+        if text.as_str().len() > sent {
+            on_text(&text.as_str()[sent..]);
+        }
+        Ok(out)
+    }
+
+    /// Greedy decode plus last-step logits — M2 golden corpus vs llama.cpp.
+    pub fn generate_greedy_trace(&mut self, prompt: &str, max_tokens: u32) -> Result<GreedyTrace> {
+        let params = SampleParams {
+            max_tokens,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            ..SampleParams::default()
+        };
+        let mut slot = self.prefill(prompt, &params, false)?;
+        let decoded = self.decode_reporting(&mut slot, &params, &mut |_, _| {});
+        let last_logits = slot.logits.values.clone();
+        let token_ids = self.finish_after(slot, decoded)?;
+        self.last_generated = token_ids.len();
+        let text = self.tokenizer.decode(&token_ids)?;
+        Ok(GreedyTrace { token_ids, text, last_logits })
+    }
+
+    fn generate_reporting(&mut self, prompt: &str, params: &SampleParams, on_token: &mut Report<'_>) -> Result<String> {
+        let mut slot = self.prefill(prompt, params, false)?;
+        let decoded = self.decode_reporting(&mut slot, params, on_token);
+        let generated = self.finish_after(slot, decoded)?;
+        self.last_generated = generated.len();
+        self.tokenizer.decode(&generated)
+    }
+
+    /// Decode `slot` to the end, reporting each appended token.
+    fn decode_reporting(&mut self, slot: &mut GenSlot, params: &SampleParams, on_token: &mut Report<'_>) -> Result<()> {
+        let mut reported = 0;
+        if !slot.done {
+            let first = self.pick(&slot.logits.values, slot, params);
+            slot.pending = Some(first);
+            if self.tokenizer.eos() != Some(first) {
+                on_token(&self.tokenizer, first);
+                reported = 1;
+            }
+        }
+        while !slot.done {
+            self.step(slot, params)?;
+            let generated = &slot.all_ids[slot.prompt_len..];
+            for &t in &generated[reported.min(generated.len())..] {
+                on_token(&self.tokenizer, t);
+            }
+            reported = reported.max(generated.len());
+        }
+        Ok(())
+    }
+
+    /// [`Self::finish`] after a decode that succeeded. After one that failed, the prompt
+    /// state is still cached (the rows it holds are intact: decode only writes past the
+    /// prompt), so a retry of the same prompt does not pay its prefill again.
+    pub(super) fn finish_after(&mut self, slot: GenSlot, decoded: Result<()>) -> Result<Vec<u32>> {
+        match decoded {
+            Ok(()) => Ok(self.finish(slot)),
+            Err(e) => {
+                self.cache_prompt(slot);
+                Err(e)
+            }
+        }
+    }
+
+    fn cache_prompt(&mut self, slot: GenSlot) {
+        let GenSlot { mut all_ids, prompt_len, mut state, prompt_logits, .. } = slot;
+        if let Some(logits) = prompt_logits {
+            if state.rewind(prompt_len) {
+                all_ids.truncate(prompt_len);
+                self.prefix_cache.insert_owned(all_ids, state, logits);
+            }
+        }
+    }
+}

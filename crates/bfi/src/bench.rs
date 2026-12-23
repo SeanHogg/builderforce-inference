@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use bfi_runtime::{Engine, EngineOptions, SampleParams};
+use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams};
 
 use crate::cli::EngineFlags;
 use crate::commands::{engine_options, resolve_local_model};
@@ -18,7 +18,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()>
     // pp/tg are measured with plain decode; the speculative modes are compared below.
     let mut engine = Engine::load_with(&path, EngineOptions { spec_lookup: None, ..opts })
         .with_context(|| format!("load {}", path.display()))?;
-    let draft_len = flags.draft_len.max(1);
+    let draft_len = flags.draft_len;
     engine.set_draft_len(0)?;
     let prompt: String = "The ".repeat(pp.max(1));
 
@@ -39,10 +39,14 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()>
     if let Some(spec) = lookup {
         let prompts = [copy_heavy_prompt()];
         let label = format!("spec-lookup k={}", spec.draft_len);
-        compare(&mut engine, &prompts, tg, &row, &label, |e, on| e.set_spec_lookup(on.then_some(spec)))?;
+        compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
+            e.set_spec_lookup(on.then_some(spec)).expect("no draft model beside prompt lookup")
+        })?;
     }
-    if engine.has_draft_model() {
-        let prompts = ordinary_prompts();
+    if engine.has_draft_model() && draft_len == 0 {
+        eprintln!("draft model loaded with --draft-len 0: the draft comparison is skipped");
+    } else if engine.has_draft_model() {
+        let prompts = ordinary_prompts(engine.chat_template());
         let label = format!("draft-model k={draft_len}");
         compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
             e.set_draft_len(if on { draft_len } else { 0 }).expect("draft model is loaded")
@@ -77,15 +81,16 @@ fn copy_heavy_prompt() -> String {
     format!("{code}Repeat the code above exactly, unchanged:\n\n{code}")
 }
 
-/// Chat-formatted coding questions: no copying, so a draft model has to earn its tokens.
-fn ordinary_prompts() -> Vec<String> {
+/// Coding questions in the model's chat template: no copying, so a draft model has to
+/// earn its tokens. `/no_think` is Qwen3's switch for an answer without a reasoning block.
+fn ordinary_prompts(template: Option<&str>) -> Vec<String> {
     [
         "Write a Rust function that parses a semantic version string like 1.2.3 into a struct.",
         "Explain the difference between a mutex and a read-write lock, with a short example.",
         "Write a Python function that merges two sorted lists into one sorted list.",
     ]
     .iter()
-    .map(|q| format!("<|im_start|>user\n{q} /no_think<|im_end|>\n<|im_start|>assistant\n"))
+    .map(|q| render_prompt(template, &[ChatMessage { role: "user".into(), content: format!("{q} /no_think") }]))
     .collect()
 }
 
@@ -145,4 +150,32 @@ fn compare(
         if identical { "identical" } else { "DIFFERS" }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_prompts_are_distinct_chat_turns_in_the_template() {
+        let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+                      {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let prompts = ordinary_prompts(Some(chatml));
+        assert_eq!(prompts.len(), 3);
+        for p in &prompts {
+            assert!(p.starts_with("<|im_start|>user\n"), "{p}");
+            assert!(p.ends_with("<|im_start|>assistant\n"), "{p}");
+            assert!(p.contains("/no_think"));
+        }
+        assert_ne!(prompts[0], prompts[1]);
+        assert!(ordinary_prompts(None).iter().all(|p| !p.contains("<|im_start|>")), "no template, no ChatML");
+    }
+
+    #[test]
+    fn copy_heavy_prompt_repeats_its_code_verbatim() {
+        let p = copy_heavy_prompt();
+        let (code, rest) = p.split_once("Repeat the code above exactly, unchanged:\n\n").expect("instruction");
+        assert_eq!(rest, code, "the answer to copy is the code itself");
+        assert_eq!(code.matches("fn handler_").count(), 12);
+    }
 }

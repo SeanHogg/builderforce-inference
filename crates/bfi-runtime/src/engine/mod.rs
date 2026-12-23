@@ -2,9 +2,11 @@
 
 mod batch;
 mod draft;
+mod generate;
 mod options;
 mod spec;
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,13 +14,13 @@ use anyhow::{bail, Result};
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
-use crate::sample::{apply_constraint, sample, Rng, SampleParams};
+use crate::sample::{apply_constraint, constrains, sample, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{parse_tool_calls, ToolChoice};
 use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
-use self::draft::DraftModel;
+use self::draft::{DraftModel, DraftTarget};
 pub use self::options::{EngineOptions, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
 use self::spec::Proposer;
 pub use self::spec::{SpecStats, Verdict};
@@ -66,13 +68,10 @@ impl Engine {
         let model = bfi_models::load_model(&gguf, Arc::clone(&backend))?;
         let tokenizer = Tokenizer::from_header(gguf.header())?;
         let draft = match &options.spec_draft {
-            Some(d) => Some(DraftModel::load(
-                &d.path,
-                d.draft_len.max(1),
-                &tokenizer,
-                model.n_vocab(),
-                Arc::clone(&backend),
-            )?),
+            Some(d) => {
+                let target = DraftTarget { tokenizer: &tokenizer, n_vocab: model.n_vocab(), n_ctx: model.n_ctx() };
+                Some(DraftModel::load(&d.path, d.draft_len, target, Arc::clone(&backend))?)
+            }
             None => None,
         };
 
@@ -94,8 +93,13 @@ impl Engine {
     }
 
     /// Turn prompt-lookup speculative decoding on (`Some`) or off on a loaded engine.
-    pub fn set_spec_lookup(&mut self, spec: Option<SpecLookup>) {
+    /// Fails, changing nothing, when a draft model is loaded: the two are exclusive.
+    pub fn set_spec_lookup(&mut self, spec: Option<SpecLookup>) -> Result<()> {
+        if spec.is_some() && self.draft.is_some() {
+            bail!("choose one speculative mode: a draft model is loaded, so prompt lookup cannot be turned on");
+        }
         self.options.spec_lookup = spec;
+        Ok(())
     }
 
     /// Tokens the loaded draft model proposes per verify pass; `0` keeps it loaded but
@@ -139,59 +143,6 @@ impl Engine {
     /// Bytes currently held by the prefix cache.
     pub fn prefix_cache_bytes(&self) -> usize {
         self.prefix_cache.used_bytes()
-    }
-
-    /// Run generation: encode, decode loop with sampling.
-    pub fn generate(&mut self, prompt: &str, params: SampleParams) -> Result<String> {
-        self.generate_with_first(prompt, params, |_| {})
-    }
-
-    /// [`Self::generate`], calling `on_first` with the first generated token as soon as it
-    /// is chosen — after the prompt is processed, before that token is forwarded. This is
-    /// the time-to-first-token a streaming client sees. Not called when nothing is
-    /// generated (`max_tokens` reached by the prompt).
-    pub fn generate_with_first(
-        &mut self,
-        prompt: &str,
-        params: SampleParams,
-        on_first: impl FnOnce(u32),
-    ) -> Result<String> {
-        let mut slot = self.prefill(prompt, &params, false)?;
-        if !slot.done {
-            let first = self.pick(&slot.logits.values, &slot, &params);
-            slot.pending = Some(first);
-            on_first(first);
-        }
-        while !slot.done {
-            self.step(&mut slot, &params)?;
-        }
-        let generated = self.finish(slot);
-        self.last_generated = generated.len();
-        self.tokenizer.decode(&generated)
-    }
-
-    /// Greedy decode plus last-step logits — M2 golden corpus vs llama.cpp.
-    pub fn generate_greedy_trace(&mut self, prompt: &str, max_tokens: u32) -> Result<GreedyTrace> {
-        let params = SampleParams {
-            max_tokens,
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-            ..SampleParams::default()
-        };
-        let mut slot = self.prefill(prompt, &params, false)?;
-        while !slot.done {
-            self.step(&mut slot, &params)?;
-        }
-        let last_logits = slot.logits.values.clone();
-        let token_ids = self.finish(slot);
-        self.last_generated = token_ids.len();
-        let text = self.tokenizer.decode(&token_ids)?;
-        Ok(GreedyTrace {
-            token_ids,
-            text,
-            last_logits,
-        })
     }
 
     /// Encode and prefill `prompt`; `share` caches the prompt state right away for other
@@ -241,9 +192,12 @@ impl Engine {
         // concurrent sequence of the same batch could reuse it (`share`), or when the state
         // cannot rewind (the completion entry would not serve the prompt), unless an entry
         // already covers the whole prompt.
-        if cached < ids.len() && (share || !state.is_rewindable()) {
+        let cached_now = cached < ids.len() && (share || !state.is_rewindable());
+        if cached_now {
             self.prefix_cache.insert_copy(&ids, &state, &logits);
         }
+        // Kept for `finish_after`, which caches the prompt when the decode fails.
+        let prompt_logits = (cached < ids.len() && !cached_now).then(|| logits.clone());
 
         Ok(GenSlot {
             all_ids,
@@ -253,13 +207,18 @@ impl Engine {
             done: max_tokens == 0,
             max_tokens,
             pending: None,
+            prompt_logits,
             rng: spec::slot_rng(params, prompt_len),
         })
     }
 
     /// One decode step, speculative when a draft model or prompt lookup is on.
     fn step(&mut self, slot: &mut GenSlot, params: &SampleParams) -> Result<()> {
-        match self.proposer() {
+        self.step_as(slot, params, self.proposer())
+    }
+
+    fn step_as(&mut self, slot: &mut GenSlot, params: &SampleParams, how: Option<Proposer>) -> Result<()> {
+        match how {
             Some(how) => self.take_token_spec(slot, params, how),
             None => self.take_token(slot, params),
         }
@@ -298,8 +257,13 @@ impl Engine {
         slot.done
     }
 
-    /// `logits` with the output constraint (grammar / JSON / tool call) applied.
-    fn masked(&self, logits: &[f32], slot: &GenSlot, params: &SampleParams) -> Vec<f32> {
+    /// `logits` with the output constraint (grammar / JSON / tool call) applied: the
+    /// logits themselves, uncopied, when the request has no constraint (every token of a
+    /// plain request), else a masked copy (the slot's logits stay what the model produced).
+    fn masked<'a>(&self, logits: &'a [f32], slot: &GenSlot, params: &SampleParams) -> Cow<'a, [f32]> {
+        if !constrains(params) {
+            return Cow::Borrowed(logits);
+        }
         let mut masked = logits.to_vec();
         apply_constraint(
             &mut masked,
@@ -307,7 +271,7 @@ impl Engine {
             params,
             |id| self.tokenizer.decode(&[id]).unwrap_or_default(),
         );
-        masked
+        Cow::Owned(masked)
     }
 
     /// The next token plain decode would emit from `logits`.
@@ -409,6 +373,9 @@ struct GenSlot {
     /// [`Engine::generate_with_first`] reported, or the replacement a speculative verify
     /// pass drew for its first rejected draft.
     pending: Option<u32>,
+    /// The logits after the prompt when nothing caches it until `finish`: the error path
+    /// caches the prompt with them ([`Engine::finish_after`]).
+    prompt_logits: Option<bfi_models::Logits>,
     /// Speculative acceptance draws (sampling mode only).
     rng: Rng,
 }

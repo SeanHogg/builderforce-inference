@@ -5,6 +5,7 @@
 
 mod byte_level;
 mod chat;
+mod draft_sync;
 mod engine;
 mod fit;
 mod jinja_compat;
@@ -17,6 +18,7 @@ mod tokenize;
 mod tools;
 
 pub use chat::{apply_chat_template, chatml_prompt, render_prompt, render_template, ChatMessage};
+pub use draft_sync::{check_draft_vocab, resync_keep};
 pub use engine::{
     mix_decode, run_queued, Engine, EngineOptions, GreedyTrace, SpecDraft, SpecLookup, SpecStats, Verdict,
     DEFAULT_PREFIX_CACHE_BYTES,

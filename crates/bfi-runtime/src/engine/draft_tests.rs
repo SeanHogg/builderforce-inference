@@ -3,12 +3,18 @@
 //! back on both models, and a draft with another vocabulary must be refused.
 
 use super::decode_tests::{engine, greedy, run, toy_tokenizer, Toy, CTX, PROMPT, V};
-use super::draft::DraftModel;
+use super::draft::{DraftModel, DraftTarget};
 use super::*;
+
+/// A draft for the toy target, whose context is `n_ctx` and logits per row `n_vocab`.
+fn make(model: Box<dyn bfi_models::Model>, tok: &Tokenizer, k: usize, n_vocab: usize, n_ctx: usize) -> Result<DraftModel> {
+    let target = toy_tokenizer();
+    DraftModel::new(model, tok, k, DraftTarget { tokenizer: &target, n_vocab, n_ctx })
+}
 
 /// A draft toy that agrees with the KV target except every `noise`-th position.
 fn draft(noise: usize, k: usize) -> DraftModel {
-    DraftModel::new(Box::new(Toy { recurrent: false, noise }), &toy_tokenizer(), k, &toy_tokenizer(), V).unwrap()
+    make(Box::new(Toy { recurrent: false, noise }), &toy_tokenizer(), k, V, CTX).unwrap()
 }
 
 fn with_draft(recurrent: bool, noise: usize, k: usize) -> Engine {
@@ -104,34 +110,17 @@ fn draft_resyncs_by_rewinding_to_the_shared_prefix() {
 fn draft_with_another_vocabulary_is_refused() {
     let other = Tokenizer::from_parts(["a", "b", "c", "d", "e", "z"].into_iter().map(String::from).collect(), Vec::new());
     let toy = || -> Box<dyn bfi_models::Model> { Box::new(Toy { recurrent: false, noise: 0 }) };
-    let err = DraftModel::new(toy(), &other, 4, &toy_tokenizer(), V).err().expect("pieces differ");
+    let err = make(toy(), &other, 4, V, CTX).err().expect("pieces differ");
     assert!(err.to_string().contains("vocabulary mismatch"), "{err}");
-    let err = DraftModel::new(toy(), &toy_tokenizer(), 4, &toy_tokenizer(), V + 1).err().expect("sizes differ");
+    let err = make(toy(), &toy_tokenizer(), 4, V + 1, CTX).err().expect("sizes differ");
     assert!(err.to_string().contains("vocabulary mismatch"), "{err}");
 }
 
 #[test]
 fn recurrent_draft_is_refused() {
     let toy = Box::new(Toy { recurrent: true, noise: 0 });
-    let err = DraftModel::new(toy, &toy_tokenizer(), 4, &toy_tokenizer(), V).err().expect("recurrent draft");
+    let err = make(toy, &toy_tokenizer(), 4, V, CTX).err().expect("recurrent draft");
     assert!(err.to_string().contains("recurrent"), "{err}");
-}
-
-#[test]
-fn first_token_is_reported_before_the_rest_and_output_is_unchanged() {
-    // `generate_with_first` picks the first token early; the output must not change.
-    let params = greedy(12);
-    let plain = run(&mut engine(false, None), &PROMPT, &params);
-    let mut e = with_draft(false, 3, 4);
-    let mut slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
-    let first = e.pick(&slot.logits.values, &slot, &params);
-    slot.pending = Some(first);
-    while !slot.done {
-        e.step(&mut slot, &params).unwrap();
-    }
-    let out = e.finish(slot);
-    assert_eq!(out, plain);
-    assert_eq!(first, plain[0]);
 }
 
 #[test]
@@ -143,4 +132,95 @@ fn spec_lookup_and_draft_model_are_exclusive_at_load() {
     };
     let err = Engine::load_with("missing.gguf", opts).err().expect("both modes");
     assert!(err.to_string().contains("choose one"), "{err}");
+}
+
+#[test]
+fn spec_lookup_cannot_be_turned_on_beside_a_draft_model() {
+    let mut e = with_draft(false, 0, 4);
+    let err = e.set_spec_lookup(Some(SpecLookup::default())).expect_err("draft loaded");
+    assert!(err.to_string().contains("choose one"), "{err}");
+    assert!(e.options().spec_lookup.is_none(), "nothing changed");
+    e.set_spec_lookup(None).unwrap();
+    engine(false, None).set_spec_lookup(Some(SpecLookup::default())).unwrap();
+}
+
+#[test]
+fn regression_draft_kv_is_capped_at_the_target_context() {
+    let d = make(Box::new(Toy { recurrent: false, noise: 0 }), &toy_tokenizer(), 4, V, 40).unwrap();
+    assert_eq!(d.n_ctx(), 40, "the draft serves no more than the target holds");
+    assert_eq!(d.kv_rows(), 40, "its KV cache is allocated for that context, not its own");
+    assert_eq!(draft(0, 4).kv_rows(), CTX, "a target with a larger context keeps the draft's own");
+}
+
+#[test]
+fn regression_a_capped_draft_still_decodes_to_the_context_limit() {
+    let mut e = engine(false, None);
+    e.draft = Some(make(Box::new(Toy { recurrent: false, noise: 3 }), &toy_tokenizer(), 4, V, 40).unwrap());
+    let params = greedy(60);
+    assert_eq!(run(&mut e, &PROMPT, &params), run(&mut engine(false, None), &PROMPT, &params));
+}
+
+#[test]
+fn regression_batch_decode_does_not_share_the_one_draft_sequence() {
+    let prompts = ["bcdebcdeb", "cdebc", "ebcd"];
+    let params = greedy(20);
+    let plain = engine(false, None).generate_batch(&prompts, params.clone()).unwrap();
+    let mut e = with_draft(false, 0, 4);
+    assert_eq!(e.generate_batch(&prompts, params).unwrap(), plain);
+    assert_eq!(e.spec_stats(), SpecStats::default(), "the draft is not used by a batch");
+    assert!(e.draft.as_ref().unwrap().held().is_empty(), "nor resynced between its sequences");
+}
+
+#[test]
+fn generate_with_first_reports_the_first_token_once_and_keeps_the_output() {
+    let params = greedy(12);
+    let plain = engine(false, None).generate("bcdebcdeb", params.clone()).unwrap();
+    for mut e in [engine(false, None), with_draft(false, 3, 4)] {
+        let mut firsts = Vec::new();
+        let out = e.generate_with_first("bcdebcdeb", params.clone(), |t| firsts.push(t)).unwrap();
+        assert_eq!(out, plain, "reporting the first token early must not change the output");
+        assert_eq!(firsts.len(), 1, "called once");
+        assert!(out.starts_with(&e.tokenizer().decode(&firsts).unwrap()), "{firsts:?} is the first token of {out:?}");
+    }
+}
+
+#[test]
+fn generate_with_first_is_not_called_when_nothing_is_generated() {
+    // `max_tokens: 0` decodes to the context; a prompt that fills it leaves no room at all.
+    let mut e = engine(false, None);
+    let mut called = false;
+    let out = e.generate_with_first(&"b".repeat(CTX), greedy(0), |_| called = true).unwrap();
+    assert_eq!(out, "");
+    assert!(!called);
+}
+
+#[test]
+fn generate_stream_reports_every_token_in_order() {
+    let params = greedy(30);
+    for mut e in [engine(false, None), with_draft(false, 3, 4), engine(false, Some(SpecLookup::default()))] {
+        let mut ids = Vec::new();
+        let out = e.generate_stream("bcdebcdeb", params.clone(), |t| ids.push(t)).unwrap();
+        assert_eq!(ids.len(), 30);
+        assert_eq!(e.tokenizer().decode(&ids).unwrap(), out);
+        let mut pieces = Vec::new();
+        let text = e.generate_text_stream("bcdebcdeb", params.clone(), |s| pieces.push(s.to_string())).unwrap();
+        assert_eq!(pieces.concat(), text, "the pieces concatenate to the completion");
+        assert_eq!(text, out);
+        assert!(pieces.len() > 1, "text arrives as it is generated, not at the end");
+    }
+}
+
+#[test]
+fn regression_a_failed_generation_still_caches_its_prompt() {
+    // The toy refuses to forward past its context; asking for more tokens than fit fails
+    // mid-decode. The prompt state must still be cached for the retry.
+    let mut e = with_draft(false, 3, 4);
+    let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
+    assert!(e.generate("bcdebcdeb", greedy(10 * CTX as u32)).is_err());
+    let hit = e.prefix_cache.lookup(&ids).expect("prompt cached on the error path");
+    assert_eq!(hit.matched, ids.len());
+    let before = e.forwarded_tokens();
+    let retry = e.generate("bcdebcdeb", greedy(8)).unwrap();
+    assert_eq!(e.forwarded_tokens() - before, 0, "the retry does not forward its prompt again");
+    assert_eq!(retry, engine(false, None).generate("bcdebcdeb", greedy(8)).unwrap());
 }

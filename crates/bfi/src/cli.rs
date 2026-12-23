@@ -80,6 +80,10 @@ pub enum Commands {
         /// Print the PRD JSON object instead of a table.
         #[arg(long)]
         json: bool,
+        /// A speculative draft model loaded beside it (path, `repo[:quant]`, or alias):
+        /// its weights and KV are counted too.
+        #[arg(long)]
+        draft_model: Option<String>,
     },
     /// Remove a model from `~/.builderforce/models/`.
     Rm {
@@ -119,8 +123,8 @@ pub enum Commands {
         #[arg(long, default_value_t = 16)]
         gen: usize,
         /// Measure only `reuse` or only `cold` (default: both, interleaved per turn).
-        #[arg(long)]
-        only: Option<String>,
+        #[arg(long, value_enum)]
+        only: Option<crate::bench_agent::Mode>,
         /// Write the exact prompts as JSON (to replay them against another server).
         #[arg(long)]
         dump_prompts: Option<PathBuf>,
@@ -266,7 +270,7 @@ mod tests {
         match parse(&["bfi", "bench-agent", "m", "--prefix-tokens", "3000", "--turns", "4", "--only", "reuse"]).cmd {
             Commands::BenchAgent { prefix_tokens, turns, gen, only, dump_prompts, engine, .. } => {
                 assert_eq!((prefix_tokens, turns, gen), (3000, 4, 16));
-                assert_eq!(only.as_deref(), Some("reuse"));
+                assert_eq!(only, Some(crate::bench_agent::Mode::Reuse));
                 assert!(dump_prompts.is_none());
                 assert!(engine.draft_model.is_none(), "no draft model unless asked");
             }

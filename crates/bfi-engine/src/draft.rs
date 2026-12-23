@@ -8,7 +8,7 @@
 //! files through one pipe. A draft whose vocabulary is not the target's is refused with a
 //! typed `draft_vocab_mismatch:` error and the engine keeps running non-speculatively.
 
-use bfi_runtime::Tokenizer;
+use bfi_runtime::{check_draft_vocab, Tokenizer};
 use serde_json::{json, Value};
 
 use crate::errors::{error, EngineError, Kind};
@@ -58,23 +58,7 @@ pub fn check_vocab(
     draft: (&Tokenizer, &Runner),
 ) -> Result<(), EngineError> {
     let ((t_tok, t_model), (d_tok, d_model)) = (target, draft);
-    if t_model.n_vocab() != d_model.n_vocab() {
-        return Err(error(
-            Kind::DraftMismatch,
-            format!(
-                "the draft model's vocabulary has {} tokens, the target's {}",
-                d_model.n_vocab(),
-                t_model.n_vocab()
-            ),
-        ));
-    }
-    if !t_tok.same_vocab(d_tok) {
-        return Err(error(
-            Kind::DraftMismatch,
-            "the draft model's tokenizer maps token ids to different pieces than the target's",
-        ));
-    }
-    Ok(())
+    check_draft_vocab(t_tok, t_model.n_vocab(), d_tok, d_model.n_vocab()).map_err(|m| error(Kind::DraftMismatch, m))
 }
 
 #[cfg(test)]

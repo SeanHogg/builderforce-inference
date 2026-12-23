@@ -62,13 +62,8 @@ impl Session {
     /// mark (rows past it are overwritten); a recurrent state cannot, so a model with
     /// recurrent layers restarts from empty when asked to rewind at all.
     pub fn rewind(&mut self, n: usize) {
-        if n >= self.state.n {
-            return;
-        }
-        if self.model.state_layout().n_recurrent > 0 {
+        if n < self.state.n && !self.state.rewind(n) {
             self.state = SeqState::allocate(&self.model.state_layout());
-        } else {
-            self.state.n = n;
         }
     }
 

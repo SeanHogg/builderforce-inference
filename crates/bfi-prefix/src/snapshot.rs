@@ -40,13 +40,23 @@ impl Kept {
     }
 
     pub(crate) fn from_borrowed(t: &Tensor, n: usize) -> Self {
-        match &t.storage {
-            Storage::F32(data) if !t.shape.is_empty() => {
-                let used = (n * Self::row_len(&t.shape)).min(data.len());
-                Kept::Rows { shape: t.shape.clone(), used: data[..used].to_vec() }
-            }
+        match (&t.storage, Self::used_rows(t, n)) {
+            (Storage::F32(data), Some(used)) => Kept::Rows { shape: t.shape.clone(), used: data[..used].to_vec() },
             _ => Kept::Whole(t.clone()),
         }
+    }
+
+    /// The f32 elements `from_borrowed(t, n)` keeps as rows, or `None` when it keeps `t` whole.
+    fn used_rows(t: &Tensor, n: usize) -> Option<usize> {
+        match &t.storage {
+            Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len())),
+            _ => None,
+        }
+    }
+
+    /// [`Self::bytes`] of `Self::from_borrowed(t, n)`, without the copy.
+    pub(crate) fn borrowed_bytes(t: &Tensor, n: usize) -> usize {
+        Self::used_rows(t, n).map_or_else(|| tensor_bytes(t), |used| used * 4)
     }
 
     /// Whether `t` holds `n` plain f32 rows that [`Self::rows_of`] can slice.
@@ -81,14 +91,13 @@ impl Kept {
 /// What [`Entry::new`] would count for an entry copied from `state`'s first `n` rows,
 /// computed without copying (so an entry that cannot fit costs nothing).
 pub(crate) fn borrowed_entry_bytes(tokens: usize, state: &bfi_models::SeqState, n: usize, logits: usize) -> usize {
-    let kept = |t: &Tensor| match &t.storage {
-        Storage::F32(d) if !t.shape.is_empty() => (n * Kept::row_len(&t.shape)).min(d.len()) * 4,
-        _ => tensor_bytes(t),
-    };
-    tokens * 4
-        + logits * 4
-        + state.k.iter().chain(&state.v).map(kept).sum::<usize>()
-        + state.recurrent.iter().flatten().map(tensor_bytes).sum::<usize>()
+    let kv = state.k.iter().chain(&state.v).map(|t| Kept::borrowed_bytes(t, n));
+    entry_bytes(tokens, logits, kv, &state.recurrent)
+}
+
+/// The one byte count of an entry: its tokens, logits, kept K/V bytes and recurrent state.
+fn entry_bytes(tokens: usize, logits: usize, kv: impl Iterator<Item = usize>, recurrent: &[Option<Tensor>]) -> usize {
+    tokens * 4 + logits * 4 + kv.sum::<usize>() + recurrent.iter().flatten().map(tensor_bytes).sum::<usize>()
 }
 
 pub(crate) fn tensor_bytes(t: &Tensor) -> usize {
@@ -120,10 +129,7 @@ impl Entry {
         logits: Vec<f32>,
     ) -> Self {
         let rewindable = recurrent.iter().all(Option::is_none);
-        let bytes = tokens.len() * 4
-            + logits.len() * 4
-            + k.iter().chain(&v).map(Kept::bytes).sum::<usize>()
-            + recurrent.iter().flatten().map(tensor_bytes).sum::<usize>();
+        let bytes = entry_bytes(tokens.len(), logits.len(), k.iter().chain(&v).map(Kept::bytes), &recurrent);
         Self { tokens, k, v, recurrent, logits, rewindable, bytes, last_used: 0, marks: Vec::new() }
     }
 }

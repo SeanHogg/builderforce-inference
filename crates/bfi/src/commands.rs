@@ -24,7 +24,7 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
             engine,
         } => cmd_serve(port, auth, models_dir, &engine),
         Commands::Ps { port } => cmd_ps(port),
-        Commands::Fit { model, ctx, json } => cmd_fit(&model, ctx, json),
+        Commands::Fit { model, ctx, json, draft_model } => cmd_fit(&model, ctx, json, draft_model.as_deref()),
         Commands::Rm { model } => cmd_rm(&model),
         Commands::Ls => cmd_ls(),
         Commands::Bench { model, pp, tg, engine } => crate::bench::run(&model, pp, tg, &engine),
@@ -84,7 +84,8 @@ pub(crate) fn engine_options(flags: &EngineFlags) -> EngineOptions {
         opts.spec_lookup = Some(SpecLookup { draft_len: flags.draft_len.max(1), ..SpecLookup::default() });
     }
     if let Some(path) = &flags.draft_model {
-        opts.spec_draft = Some(SpecDraft { path: path.clone(), draft_len: flags.draft_len.max(1) });
+        // `--draft-len 0` loads the draft but decodes without it.
+        opts.spec_draft = Some(SpecDraft { path: path.clone(), draft_len: flags.draft_len });
     }
     if let Some(mb) = flags.prefix_cache_mb {
         opts.prefix_cache_bytes = mb.saturating_mul(1 << 20);
@@ -246,9 +247,12 @@ fn print_ps_table(rows: &[String]) {
     }
 }
 
-fn cmd_fit(model: &str, ctx: usize, json: bool) -> Result<()> {
+fn cmd_fit(model: &str, ctx: usize, json: bool, draft: Option<&str>) -> Result<()> {
     let header = fit::resolve_header(model)?;
-    let report = fit::fit_from_header(&header, ctx, cpu_budget_bytes(), &device_label())?;
+    let report = match draft {
+        Some(d) => fit::fit_with_draft(&header, &fit::resolve_header(d)?, ctx, cpu_budget_bytes(), &device_label())?,
+        None => fit::fit_from_header(&header, ctx, cpu_budget_bytes(), &device_label())?,
+    };
     fit::print_fit(&report, json)
 }
 
