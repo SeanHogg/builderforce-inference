@@ -141,7 +141,7 @@ pub fn launch_gemv_pq2<R: Runtime>(
     let n = n_out as usize;
     let out_h = client.empty(n * 4);
     let cube_dim = 64u32;
-    let cubes = (n_out + cube_dim - 1) / cube_dim;
+    let cubes = n_out.div_ceil(cube_dim);
     unsafe {
         gemv_pq2::launch_unchecked::<R>(
             client,
@@ -175,7 +175,7 @@ pub fn launch_gemv_ptq1<R: Runtime>(
     let n = n_out as usize;
     let out_h = client.empty(n * 4);
     let cube_dim = 64u32;
-    let cubes = (n_out + cube_dim - 1) / cube_dim;
+    let cubes = n_out.div_ceil(cube_dim);
     unsafe {
         gemv_ptq1::launch_unchecked::<R>(
             client,
@@ -241,7 +241,7 @@ pub fn gemv_q1_or_cpu<R: Runtime>(
     n_out: usize,
     n_in: usize,
 ) -> anyhow::Result<Vec<f32>> {
-    if n_in % 128 != 0 || weights.len() != n_out * (n_in / 128) * 18 {
+    if !n_in.is_multiple_of(128) || weights.len() != n_out * (n_in / 128) * 18 {
         anyhow::bail!("q1_0 gemv: bytes {} do not match {n_out}x{n_in}", weights.len());
     }
     let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -296,7 +296,7 @@ pub fn pack_pq2(
     n_out: usize,
     n_in: usize,
 ) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
-    if n_in % 128 != 0 {
+    if !n_in.is_multiple_of(128) {
         anyhow::bail!("pq2 pack: n_in {n_in} % 128 != 0");
     }
     let n_blocks = n_in / 128;
@@ -333,7 +333,7 @@ pub fn pack_ptq1(
     n_out: usize,
     n_in: usize,
 ) -> anyhow::Result<(Vec<u32>, Vec<u32>, Vec<f32>)> {
-    if n_in % 128 != 0 {
+    if !n_in.is_multiple_of(128) {
         anyhow::bail!("ptq1 pack: n_in {n_in} % 128 != 0");
     }
     let n_blocks = n_in / 128;

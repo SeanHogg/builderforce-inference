@@ -82,10 +82,8 @@ fn write_tile(
     tok0: u32,
     ntile: u32,
 ) {
-    if u < ntile {
-        if row < n_out {
-            y[usize::cast_from((tok0 + u) * n_out + row)] = smem[usize::cast_from(u * 64u32)];
-        }
+    if u < ntile && row < n_out {
+        y[usize::cast_from((tok0 + u) * n_out + row)] = smem[usize::cast_from(u * 64u32)];
     }
 }
 
@@ -111,26 +109,24 @@ pub fn gemm_q1_0(
     let iters = (n_sign_bytes + 63u32 - u) / 64u32;
     for t in 0..8u32 {
         let mut acc = 0.0f32;
-        if row < n_out {
-            if t < ntile {
-                let xb = (tok0 + t) * n_in;
-                for k in 0..iters {
-                    let b = u + k * 64u32;
-                    let base = row * row_bytes + (b / 16u32) * 18u32;
-                    let d = half_at(w, base);
-                    let bits = byte_at(w, base + 2u32 + b % 16u32);
-                    let xo = xb + b * 8u32;
-                    let mut s = 0.0f32;
-                    for j in 0..8u32 {
-                        let v = x[usize::cast_from(xo + j)];
-                        if ((bits >> j) & 1u32) == 1u32 {
-                            s += v;
-                        } else {
-                            s -= v;
-                        }
+        if row < n_out && t < ntile {
+            let xb = (tok0 + t) * n_in;
+            for k in 0..iters {
+                let b = u + k * 64u32;
+                let base = row * row_bytes + (b / 16u32) * 18u32;
+                let d = half_at(w, base);
+                let bits = byte_at(w, base + 2u32 + b % 16u32);
+                let xo = xb + b * 8u32;
+                let mut s = 0.0f32;
+                for j in 0..8u32 {
+                    let v = x[usize::cast_from(xo + j)];
+                    if ((bits >> j) & 1u32) == 1u32 {
+                        s += v;
+                    } else {
+                        s -= v;
                     }
-                    acc += d * s;
                 }
+                acc += d * s;
             }
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;
@@ -158,13 +154,11 @@ pub fn gemm_f32(
     let iters = (n_in + 63u32 - u) / 64u32;
     for t in 0..8u32 {
         let mut acc = 0.0f32;
-        if row < n_out {
-            if t < ntile {
-                let xb = (tok0 + t) * n_in;
-                for k in 0..iters {
-                    let e = u + k * 64u32;
-                    acc += weight_f32(w, row * n_in + e) * x[usize::cast_from(xb + e)];
-                }
+        if row < n_out && t < ntile {
+            let xb = (tok0 + t) * n_in;
+            for k in 0..iters {
+                let e = u + k * 64u32;
+                acc += weight_f32(w, row * n_in + e) * x[usize::cast_from(xb + e)];
             }
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;
@@ -192,13 +186,11 @@ pub fn gemm_f16(
     let iters = (n_in + 63u32 - u) / 64u32;
     for t in 0..8u32 {
         let mut acc = 0.0f32;
-        if row < n_out {
-            if t < ntile {
-                let xb = (tok0 + t) * n_in;
-                for k in 0..iters {
-                    let e = u + k * 64u32;
-                    acc += weight_f16(w, row * n_in + e) * x[usize::cast_from(xb + e)];
-                }
+        if row < n_out && t < ntile {
+            let xb = (tok0 + t) * n_in;
+            for k in 0..iters {
+                let e = u + k * 64u32;
+                acc += weight_f16(w, row * n_in + e) * x[usize::cast_from(xb + e)];
             }
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;
@@ -226,13 +218,11 @@ pub fn gemm_q8_0(
     let iters = (n_in + 63u32 - u) / 64u32;
     for t in 0..8u32 {
         let mut acc = 0.0f32;
-        if row < n_out {
-            if t < ntile {
-                let xb = (tok0 + t) * n_in;
-                for k in 0..iters {
-                    let e = u + k * 64u32;
-                    acc += weight_q8_0(w, row, e, n_in) * x[usize::cast_from(xb + e)];
-                }
+        if row < n_out && t < ntile {
+            let xb = (tok0 + t) * n_in;
+            for k in 0..iters {
+                let e = u + k * 64u32;
+                acc += weight_q8_0(w, row, e, n_in) * x[usize::cast_from(xb + e)];
             }
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;

@@ -167,7 +167,7 @@ impl Backend for CpuBackend {
 
     fn silu(&self, x: &Tensor) -> anyhow::Result<Tensor> {
         let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(x_f, |&v| silu_f(v));
+        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| silu_f(v));
         Ok(Tensor::f32(x.shape.clone(), out))
     }
 
@@ -180,19 +180,19 @@ impl Backend for CpuBackend {
                 format!("gate {} vs up {}", g.len(), u.len()),
             ));
         }
-        let out: Vec<f32> = par::zip_map(g, u, |&gv, &uv| silu_f(gv) * uv);
+        let out: Vec<f32> = par::zip_map(par::Pool::for_tokens(tokens(gate)), g, u, |&gv, &uv| silu_f(gv) * uv);
         Ok(Tensor::f32(gate.shape.clone(), out))
     }
 
     fn sigmoid(&self, x: &Tensor) -> anyhow::Result<Tensor> {
         let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(x_f, |&v| sigmoid_f(v));
+        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| sigmoid_f(v));
         Ok(Tensor::f32(x.shape.clone(), out))
     }
 
     fn softplus(&self, x: &Tensor) -> anyhow::Result<Tensor> {
         let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(x_f, |&v| softplus_f(v));
+        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| softplus_f(v));
         Ok(Tensor::f32(x.shape.clone(), out))
     }
 
@@ -351,6 +351,12 @@ fn nbytes(shape: &[usize], dtype: DType) -> anyhow::Result<usize> {
     ty.bytes_for_elems(n)
         .map(|b| b as usize)
         .ok_or_else(|| anyhow!("n_elems {n} is not a multiple of {} block {}", ty.name, ty.block_elems))
+}
+
+/// The tokens an activation covers: its leading dim (`[t, ...]`), 1 for a vector. Picks
+/// an elementwise op's pool (`par::Pool::for_tokens`), the same as the step's matmuls.
+fn tokens(x: &Tensor) -> usize {
+    if x.shape.len() > 1 { x.shape[0] } else { 1 }
 }
 
 fn last_dim(shape: &[usize]) -> anyhow::Result<usize> {

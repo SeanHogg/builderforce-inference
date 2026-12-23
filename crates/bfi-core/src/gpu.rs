@@ -75,11 +75,11 @@ impl GpuBackend {
         ))]
         {
             let client = open_client(kind)?;
-            return Some(Self {
+            Some(Self {
                 kind,
                 cpu: CpuBackend,
                 client,
-            });
+            })
         }
         #[cfg(not(any(
             feature = "cuda",
@@ -156,7 +156,7 @@ impl GpuBackend {
                 }
                 _ => crate::row_gemv(dtype.ggml_id(), bytes, x, n_out, n_in)?,
             };
-            return Ok(y);
+            Ok(y)
         }
         #[cfg(not(any(
             feature = "cuda",

@@ -144,8 +144,8 @@ impl ActBlock for BlockQ8_0 {
 
 /// Quantize `n_rows` rows of `row_len` activations (`row_len` a multiple of
 /// `B::ELEMS`) into `out` (exactly `n_rows · k` blocks, `k = row_len / B::ELEMS`): row `t`
-/// becomes blocks `[t·k, (t+1)·k)`. Rows run in parallel; each row's blocks are the same
-/// whatever the row count.
+/// becomes blocks `[t·k, (t+1)·k)`. Rows run in parallel on the pool of an `n_rows`-token
+/// step (`par::Pool::for_tokens`); each row's blocks are the same whatever the row count.
 pub fn quantize_rows_into<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize, out: &mut [B]) {
     assert!(
         row_len.is_multiple_of(B::ELEMS)
@@ -158,7 +158,7 @@ pub fn quantize_rows_into<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize,
     if per_row == 0 {
         return;
     }
-    par::for_each_chunk_indexed(out, per_row, |t, blocks| {
+    par::for_each_chunk_indexed(par::Pool::for_tokens(n_rows), out, per_row, |t, blocks| {
         let xr = &x[t * row_len..(t + 1) * row_len];
         for (b, xs) in blocks.iter_mut().zip(xr.chunks_exact(B::ELEMS)) {
             *b = B::quantize(xs);

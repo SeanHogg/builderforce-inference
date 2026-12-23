@@ -34,7 +34,7 @@ pub(crate) fn probe(kind: DeviceKind) -> bool {
             #[cfg(feature = "cuda")]
             {
                 static V: OnceLock<bool> = OnceLock::new();
-                return *V.get_or_init(probe_cuda);
+                *V.get_or_init(probe_cuda)
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -45,7 +45,7 @@ pub(crate) fn probe(kind: DeviceKind) -> bool {
             #[cfg(feature = "rocm")]
             {
                 static V: OnceLock<bool> = OnceLock::new();
-                return *V.get_or_init(probe_hip);
+                *V.get_or_init(probe_hip)
             }
             #[cfg(not(feature = "rocm"))]
             {
@@ -56,7 +56,7 @@ pub(crate) fn probe(kind: DeviceKind) -> bool {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             {
                 static V: OnceLock<bool> = OnceLock::new();
-                return *V.get_or_init(probe_wgpu);
+                *V.get_or_init(probe_wgpu)
             }
             #[cfg(not(all(feature = "metal", target_os = "macos")))]
             {
@@ -67,7 +67,7 @@ pub(crate) fn probe(kind: DeviceKind) -> bool {
             #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
             {
                 static V: OnceLock<bool> = OnceLock::new();
-                return *V.get_or_init(probe_wgpu);
+                *V.get_or_init(probe_wgpu)
             }
             #[cfg(not(all(feature = "vulkan", not(target_os = "macos"))))]
             {
@@ -136,11 +136,11 @@ pub(super) fn open_client(kind: DeviceKind) -> Option<CubeClient> {
         DeviceKind::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let device = cubecl::cuda::CudaDevice::new(0);
                     CubeClient::Cuda(cubecl::cuda::CudaRuntime::client(&device))
                 }))
-                .ok();
+                .ok()
             }
             #[cfg(not(feature = "cuda"))]
             None
@@ -148,11 +148,11 @@ pub(super) fn open_client(kind: DeviceKind) -> Option<CubeClient> {
         DeviceKind::Rocm => {
             #[cfg(feature = "rocm")]
             {
-                return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let device = cubecl::hip::HipDevice::new(0);
                     CubeClient::Hip(cubecl::hip::HipRuntime::client(&device))
                 }))
-                .ok();
+                .ok()
             }
             #[cfg(not(feature = "rocm"))]
             None
@@ -163,11 +163,11 @@ pub(super) fn open_client(kind: DeviceKind) -> Option<CubeClient> {
                 if !default_wgpu_ready() {
                     return None;
                 }
-                return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let device = cubecl::wgpu::WgpuDevice::DefaultDevice;
                     CubeClient::Wgpu(cubecl::wgpu::WgpuRuntime::client(&device))
                 }))
-                .ok();
+                .ok()
             }
             #[cfg(not(any(feature = "vulkan", feature = "metal")))]
             None

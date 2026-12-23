@@ -199,3 +199,18 @@ fn regression_a_short_f32_verify_has_slack_units_and_keeps_the_bits() {
         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
+
+#[test]
+fn regression_the_score_budget_is_sized_from_a_units_own_rows() {
+    // regression: the tokens a unit batches were sized from the whole group's scores
+    // (`reps × tk`) even when the group's heads were then split across units, so a split
+    // unit batched fewer tokens than its budget allows (here 4 rows × 4 tokens instead of
+    // 1 row × 16). Every plan stays inside the budget, or batches one token.
+    assert_eq!(Plan::new((16, 8, 4096, 1), 8, 1), Plan { tokens: 16, rows: 1 });
+    for (tq, reps, tk, hkv) in [(16, 8, 4096, 1), (5, 4, 4096, 8), (8, 16, 8192, 2), (12, 4, 1 << 16, 2)] {
+        for threads in [1, 4, 8, 16] {
+            let p = Plan::new((tq, reps, tk, hkv), threads, 1);
+            assert!(p.rows * p.tokens * tk <= UNIT_SCORES || p.tokens == 1, "{tq} {reps} {tk} {hkv} on {threads}: {p:?}");
+        }
+    }
+}

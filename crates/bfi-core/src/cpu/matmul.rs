@@ -35,7 +35,8 @@ pub(super) fn matmul_f32(
     n_in: usize,
 ) {
     let chunk = f32_chunk(n_out, out.len(), par::current_threads());
-    par::for_each_chunk_indexed(out, chunk, |c, part| {
+    let n_tokens = out.len() / n_out.max(1);
+    par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), out, chunk, |c, part| {
         let (t, o0) = (c * chunk / n_out.max(1), c * chunk % n_out.max(1));
         let xr = &x[t * n_in..(t + 1) * n_in];
         for (j, v) in part.iter_mut().enumerate() {
@@ -84,7 +85,7 @@ pub(super) fn matmul_quant(
     // Prefill: each weight row stays in cache while it meets every token. `cols` is the
     // output transposed (`[n_out][n_tokens]`): one allocation for the whole matmul.
     let mut cols = vec![0.0f32; n_out * n_tokens];
-    par::for_each_chunk_indexed(&mut cols, n_tokens, |o, col| {
+    par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), &mut cols, n_tokens, |o, col| {
         let w = row(o);
         for (t, c) in col.iter_mut().enumerate() {
             *c = kernel.dot(w, &x[t * n_in..(t + 1) * n_in]);
@@ -124,9 +125,9 @@ pub(super) fn matmul_fused(ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -
     Ok(matmul_tiled_fused(&weights, x_f, &mut out, (n_tokens, n_out, n_in), epilogue).then_some(out))
 }
 
-/// `out[t][o] = cols[o][t]`, token rows in parallel.
+/// `out[t][o] = cols[o][t]`, token rows in parallel on the step's pool.
 pub(super) fn transpose_into(cols: &[f32], out: &mut [f32], n_tokens: usize, n_out: usize) {
-    par::for_each_chunk_indexed(out, n_out, |t, row| {
+    par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), out, n_out, |t, row| {
         for (o, v) in row.iter_mut().enumerate() {
             *v = cols[o * n_tokens + t];
         }

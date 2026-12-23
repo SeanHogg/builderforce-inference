@@ -87,16 +87,17 @@ pub(super) struct Plan {
 
 impl Plan {
     /// The plan for `tq` queries of `reps` heads per K/V head over `tk` keys and `hkv`
-    /// K/V heads on `threads` threads: as many tokens per unit as [`UNIT_SCORES`] and
-    /// [`MAX_UNIT_TOKENS`] allow (blocks evened out), then each group's heads split
-    /// when the units are fewer than the threads, then the token blocks made finer
-    /// until each thread has `units_per_thread` units (a one-token step keeps one).
+    /// K/V heads on `threads` threads: each group's heads split when the fewest units
+    /// ([`MAX_UNIT_TOKENS`] tokens each) are fewer than the threads, then as many tokens
+    /// per unit as [`UNIT_SCORES`] allows for the unit's own rows (blocks evened out),
+    /// then the token blocks made finer until each thread has `units_per_thread` units
+    /// (a one-token step keeps one).
     pub(super) fn new((tq, reps, tk, hkv): (usize, usize, usize, usize), threads: usize, units_per_thread: usize) -> Self {
         let (reps, hkv, tq) = (reps.max(1), hkv.max(1), tq.max(1));
-        let most = (UNIT_SCORES / (reps * tk).max(1)).clamp(1, MAX_UNIT_TOKENS);
-        let mut blocks = tq.div_ceil(most);
-        let split = threads.div_ceil(blocks * hkv).clamp(1, reps);
+        let split = threads.div_ceil(tq.div_ceil(MAX_UNIT_TOKENS) * hkv).clamp(1, reps);
         let rows = reps.div_ceil(split);
+        let most = (UNIT_SCORES / (rows * tk).max(1)).clamp(1, MAX_UNIT_TOKENS);
+        let mut blocks = tq.div_ceil(most);
         // Slack: finer token blocks until there are `units_per_thread` units a thread.
         blocks = blocks.max((threads * units_per_thread).div_ceil(reps.div_ceil(rows) * hkv)).min(tq);
         Plan { tokens: tq.div_ceil(blocks), rows }

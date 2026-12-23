@@ -44,6 +44,8 @@ const MAX_PACK_BYTES: usize = 256 << 10;
 thread_local! {
     /// One task's repacked groups.
     static PACKED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    /// A fused call's second weight's products (swiglu's `up`), on the calling thread.
+    static SECOND: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
 /// A packed matmul's dimensions.
@@ -128,15 +130,16 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
 
 fn matmul_int<B: ActBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
-    // The second weight's products (swiglu's `up`), consumed by the epilogue.
-    let mut second = vec![0.0f32; if ops.len() > 1 { s.n_tokens * s.n_out } else { 0 }];
-    scratch::with(B::scratch(), s.n_tokens * stride, B::ZERO, |xs| {
+    // The second weight's products (swiglu's `up`), consumed by the epilogue: every
+    // entry a task's epilogue reads, that task's tiles wrote first.
+    let n_second = if ops.len() > 1 { s.n_tokens * s.n_out } else { 0 };
+    scratch::with(&SECOND, n_second, 0.0, |second| scratch::with(B::scratch(), s.n_tokens * stride, B::ZERO, |xs| {
         quantize_rows_into(x, s.n_tokens, s.n_in, xs);
         let mut rows = task_rows(s.n_out, par::current_threads());
         for g in ops.iter().filter_map(|op| op.group) {
             rows = pack_rows(rows, stride * g.group_bytes);
         }
-        let cols = [Columns::new(out, s.n_out), Columns::new(&mut second, s.n_out)];
+        let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
         let task = |c: usize| {
             let r = c * rows..((c + 1) * rows).min(s.n_out);
             for (op, col) in ops.iter().zip(&cols) {
@@ -159,7 +162,7 @@ fn matmul_int<B: ActBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mu
         // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
         // team like the 1-token GEMV and that step's attention; prefill on rayon.
         par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
-    });
+    }));
 }
 
 /// Rows per prefill task: [`par::task_len_for`]'s share, rounded up to whole groups, at
