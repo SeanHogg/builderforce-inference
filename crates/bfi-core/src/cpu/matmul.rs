@@ -31,14 +31,21 @@ pub(super) fn matmul_f32(
     n_out: usize,
     n_in: usize,
 ) {
-    par::for_each_chunk_indexed(out, n_out, |t, row| {
+    // A token's row per task; one token (a weight the gemv cannot take, e.g. not whole
+    // blocks) is split into row chunks instead, so it is not single-threaded.
+    let chunk = if out.len() == n_out { par::task_len(n_out, MIN_CHUNK_ROWS) } else { n_out };
+    par::for_each_chunk_indexed(out, chunk, |c, part| {
+        let (t, o0) = (c * chunk / n_out.max(1), c * chunk % n_out.max(1));
         let xr = &x[t * n_in..(t + 1) * n_in];
-        for o in 0..n_out {
-            let wr = &w[o * n_in..(o + 1) * n_in];
-            row[o] = simd::dot_f32(wr, xr);
+        for (j, v) in part.iter_mut().enumerate() {
+            let o = o0 + j;
+            *v = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], xr);
         }
     });
 }
+
+/// Fewest output rows of a one-token [`matmul_f32`] task.
+const MIN_CHUNK_ROWS: usize = 16;
 
 pub(super) fn matmul_quant(
     ty: &'static GgmlType,
@@ -250,6 +257,24 @@ mod tests {
             .unwrap();
         for (g, r) in got.as_f32().unwrap().iter().zip(want.as_f32().unwrap()) {
             assert_eq!(g.to_bits(), r.to_bits(), "{g} vs {r}");
+        }
+    }
+
+    #[test]
+    fn regression_a_one_token_f32_matmul_splits_its_rows_and_keeps_the_bits() {
+        // regression: `matmul_f32` split work by token only, so one token (a weight the
+        // gemv cannot take) ran on one thread. Row chunks must give the same bits.
+        let (n_out, n_in) = (300, 64);
+        let w = synthetic_floats(n_out * n_in, 1);
+        let x = synthetic_floats(n_in, 2);
+        let mut par_out = vec![0.0f32; n_out];
+        super::matmul_f32(&w, &x, &mut par_out, n_out, n_in);
+        let mut seq_out = vec![0.0f32; n_out];
+        crate::with_sequential(|| super::matmul_f32(&w, &x, &mut seq_out, n_out, n_in));
+        for (o, (a, b)) in par_out.iter().zip(&seq_out).enumerate() {
+            let want = crate::simd::dot_f32(&w[o * n_in..(o + 1) * n_in], &x);
+            assert_eq!(a.to_bits(), want.to_bits(), "row {o}");
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 }

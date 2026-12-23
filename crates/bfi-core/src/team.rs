@@ -13,10 +13,16 @@
 //! `false` and runs its tasks some other way. Tasks are claimed dynamically from one
 //! atomic word that packs the region's epoch with the next task index, so a worker
 //! late from an earlier region can never claim a task of the current one. A task that
-//! panics is reported by re-raising the panic on the calling thread.
+//! panics is reported by re-raising its panic on the calling thread.
+//!
+//! **Team tasks must not call rayon**, and multi-token work (prefill) does not run here:
+//! decode regions use the team, prefill regions use rayon (`par::Pool`), so only one
+//! set of threads spins for work at a time. A spinning thread yields its core after
+//! [`YIELD_AFTER`] checks, so a busy machine gets its cores back between regions.
 
+use std::any::Any;
 use std::cell::UnsafeCell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
@@ -24,6 +30,19 @@ use std::time::{Duration, Instant};
 
 /// How long an idle worker spins for the next region before it parks.
 const SPIN: Duration = Duration::from_millis(2);
+/// Busy checks a waiting thread makes before it starts yielding its core between them.
+const YIELD_AFTER: u32 = 2048;
+
+/// One check of a wait loop: a pause instruction for the first [`YIELD_AFTER`] checks,
+/// then a yield (another runnable thread may have this core).
+#[inline]
+fn backoff(spins: u32) {
+    if spins < YIELD_AFTER {
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
 
 type Job = dyn Fn(usize) + Sync;
 
@@ -39,6 +58,8 @@ struct Shared {
     /// Tasks of the current region finished (or panicked).
     done: AtomicUsize,
     panicked: AtomicBool,
+    /// The first panic payload of the current region, re-raised by its owner.
+    payload: Mutex<Option<Box<dyn Any + Send>>>,
     /// The current region's job; written only while `word` publishes no claimable task.
     job: UnsafeCell<Option<*const Job>>,
     parked: Vec<AtomicBool>,
@@ -73,6 +94,7 @@ fn spawn(n_workers: usize) -> Team {
         n_tasks: AtomicUsize::new(0),
         done: AtomicUsize::new(0),
         panicked: AtomicBool::new(false),
+        payload: Mutex::new(None),
         job: UnsafeCell::new(None),
         parked: (0..n_workers).map(|_| AtomicBool::new(false)).collect(),
     });
@@ -109,7 +131,7 @@ fn worker(s: &Shared, w: usize) {
                 s.parked[w].store(false, SeqCst);
                 continue;
             }
-            std::hint::spin_loop();
+            backoff(spins);
         };
         seen = word >> 32;
         claim_and_run(s, seen);
@@ -130,7 +152,9 @@ fn claim_and_run(s: &Shared, epoch: u64) {
                 let job = unsafe { *s.job.get() }.expect("a published region has a job");
                 // SAFETY: as above, the job outlives every claimed task of its region.
                 let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*job)(i) }));
-                if r.is_err() {
+                if let Err(payload) = r {
+                    let mut first = s.payload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    first.get_or_insert(payload);
                     s.panicked.store(true, Release);
                 }
                 s.done.fetch_add(1, AcqRel);
@@ -176,11 +200,15 @@ pub(crate) fn run(n_tasks: usize, job: &(dyn Fn(usize) + Sync)) -> bool {
         }
     }
     claim_and_run(s, e);
+    let mut spins = 0u32;
     while s.done.load(Acquire) < n_tasks {
-        std::hint::spin_loop();
+        spins = spins.saturating_add(1);
+        backoff(spins);
     }
     if s.panicked.load(Acquire) {
-        panic!("a decode team task panicked");
+        let payload = s.payload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        drop(epoch);
+        resume_unwind(payload.unwrap_or_else(|| Box::new("a decode team task panicked")));
     }
     true
 }
@@ -243,12 +271,12 @@ mod tests {
     #[test]
     fn a_nested_region_is_refused_not_deadlocked() {
         let nested = AtomicU32::new(0);
-        let outer = run(4, &|_| {
+        let ran = run_on_team(4, &|_| {
             if !run(2, &|_| ()) {
                 nested.fetch_add(1, Relaxed);
             }
         });
-        if outer {
+        if ran {
             assert_eq!(nested.load(Relaxed), 4, "every nested call was refused");
         }
     }
@@ -271,7 +299,9 @@ mod tests {
             return;
         }
         let r = catch_unwind(|| run_on_team(8, &|i| assert!(i != 5, "task 5 fails")));
-        assert!(r.is_err());
+        let payload = r.expect_err("the task's panic reaches the caller");
+        let msg = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or_default();
+        assert!(msg.contains("task 5 fails"), "the original payload is re-raised, got {msg:?}");
         let ok = AtomicU32::new(0);
         assert!(run_on_team(8, &|_| {
             ok.fetch_add(1, Relaxed);

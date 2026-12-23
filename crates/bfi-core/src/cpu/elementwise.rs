@@ -27,6 +27,33 @@ pub(super) fn softplus_f(x: f32) -> f32 {
     }
 }
 
+/// `row = softmax(row)`: max, then exp and sum, then divide, in that order. A
+/// non-finite score (a masked `-inf`, a NaN) gets weight 0; a row with no finite score
+/// is all zeros. For finite rows this is the textbook op sequence, so every caller (the
+/// backend's softmax, attention) produces the same bits for the same row.
+pub(super) fn softmax_row(row: &mut [f32]) {
+    let mut max = f32::NEG_INFINITY;
+    for &v in row.iter() {
+        if v > max {
+            max = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for score in row.iter_mut() {
+        if score.is_finite() {
+            *score = (*score - max).exp();
+            sum += *score;
+        } else {
+            *score = 0.0;
+        }
+    }
+    if sum > 0.0 {
+        for s in row.iter_mut() {
+            *s /= sum;
+        }
+    }
+}
+
 pub(super) fn binary(
     a: &Tensor,
     b: &Tensor,
@@ -56,4 +83,19 @@ pub(super) fn binary(
         name,
         format!("len {} vs {}", aa.len(), bb.len()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::softmax_row;
+
+    #[test]
+    fn softmax_row_weights_only_finite_scores() {
+        let mut row = [1.0, f32::NEG_INFINITY, 1.0, f32::NAN];
+        softmax_row(&mut row);
+        assert_eq!(row, [0.5, 0.0, 0.5, 0.0]);
+        let mut masked = [f32::NEG_INFINITY; 3];
+        softmax_row(&mut masked);
+        assert_eq!(masked, [0.0; 3], "a fully masked row is all zeros, not NaN");
+    }
 }

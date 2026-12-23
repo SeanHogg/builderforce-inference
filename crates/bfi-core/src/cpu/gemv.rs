@@ -102,8 +102,6 @@ impl Kernel<'_> {
     }
 }
 
-/// Tasks per thread a call is split into (load balance on a busy machine).
-const TASKS_PER_THREAD: usize = 4;
 /// Fewest rows in a task (a task's fixed cost against its work).
 const MIN_TASK_ROWS: usize = 16;
 
@@ -146,15 +144,14 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
 /// Split every job's rows into tasks and run them all in one parallel region.
 fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: Vec<Job<'_>>) {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
-    let want = par::current_threads() * TASKS_PER_THREAD;
-    let rows = total.div_ceil(want.max(1)).max(MIN_TASK_ROWS);
-    let mut tasks = Vec::with_capacity(want + jobs.len());
+    let rows = par::task_len(total, MIN_TASK_ROWS);
+    let mut tasks = Vec::with_capacity(total.div_ceil(rows) + jobs.len());
     for (j, job) in jobs.into_iter().enumerate() {
         for (c, out) in job.out.chunks_mut(rows).enumerate() {
             tasks.push((j, c * rows, job.epilogue, out));
         }
     }
-    par::for_each_task(tasks, |(j, r0, epilogue, out)| {
+    par::for_each_task(par::Pool::Team, tasks, |(j, r0, epilogue, out)| {
         let [k0, k1] = &kernels[j];
         let k0 = k0.as_ref().expect("a job has a first weight");
         match epilogue {

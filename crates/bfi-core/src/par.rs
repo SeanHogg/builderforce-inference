@@ -70,21 +70,49 @@ pub fn for_each_chunk_indexed<T: Send>(
     out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
 }
 
-/// `f(task)` for every task, each task its own unit of work (no further splitting):
-/// natively on the spinning decode team (`crate::team`), else on rayon. For the many
-/// short regions of a decode step.
-pub fn for_each_task<T: Send>(tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
+/// Which threads run a [`for_each_task`] region. Decode regions use the spinning team,
+/// multi-token (prefill) regions use rayon, so the two thread sets never both spin for
+/// work inside one forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pool {
+    /// The spinning decode team (`crate::team`), natively; rayon elsewhere.
+    Team,
+    Rayon,
+}
+
+impl Pool {
+    /// The pool for a region over `n_tokens` tokens: the team for one (decode).
+    pub fn for_tokens(n_tokens: usize) -> Self {
+        if n_tokens == 1 {
+            Pool::Team
+        } else {
+            Pool::Rayon
+        }
+    }
+}
+
+/// Tasks per thread a region is split into (load balance on a busy machine).
+pub const TASKS_PER_THREAD: usize = 4;
+
+/// Items per task when `n` items are split into [`TASKS_PER_THREAD`] tasks per thread,
+/// at least `min` (a task's fixed cost against its work) and at least 1.
+pub fn task_len(n: usize, min: usize) -> usize {
+    n.div_ceil(current_threads() * TASKS_PER_THREAD).max(min).max(1)
+}
+
+/// `f(task)` for every task, each task its own unit of work (no further splitting), on
+/// `pool`. Team tasks must not call rayon (see `crate::team`).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))]
+pub fn for_each_task<T: Send>(pool: Pool, mut tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
     #[cfg(not(target_arch = "wasm32"))]
-    if parallel() && tasks.len() > 1 {
+    if parallel() && tasks.len() > 1 && pool == Pool::Team {
         let slots = TaskSlots(tasks.into_iter().map(|t| std::cell::UnsafeCell::new(Some(t))).collect());
         if crate::team::run(slots.0.len(), &|i| f(slots.take(i).expect("each task runs once"))) {
             return;
         }
-        let tasks: Vec<T> = slots.0.into_iter().filter_map(|c| c.into_inner()).collect();
-        tasks.into_par_iter().with_max_len(1).for_each(f);
-        return;
+        tasks = slots.0.into_iter().filter_map(|c| c.into_inner()).collect();
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     if parallel() && tasks.len() > 1 {
         tasks.into_par_iter().with_max_len(1).for_each(f);
         return;

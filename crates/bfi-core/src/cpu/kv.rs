@@ -4,23 +4,24 @@
 //!
 //! A row is converted the same way alone or in a batch, so a prefill of `n` tokens
 //! stores the same bytes as `n` decodes. F32 is lossless; F16 halves and `Q8_0` (ggml's
-//! `block_q8_0`: an f16 scale and 32 `i8`, round to nearest) quarters the cache's
-//! memory traffic, at the precision of those formats.
+//! `block_q8_0` layout: an f16 scale and 32 `i8`) quarters the cache's memory traffic,
+//! at the precision of those formats. A `Q8_0` row is quantized by the activation
+//! quantizer (`simd::act`), so the cache and the matmul activations share one rounding
+//! and one non-finite policy (a block holding NaN / ±inf reads back as NaN).
 
 use anyhow::{bail, ensure};
-use bfi_gguf::{f32_to_f16, TYPE_F16, TYPE_Q8_0};
+use bfi_gguf::{f32_to_f16, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
 
-use super::attention::{attend, Keys, Values, MAX_HEAD_DIM};
+use super::attention::{attend, Values};
 use super::gemv::Kernel;
 use super::ggml_ty;
 use crate::compose::{kv_dims, kv_store_f32};
+use crate::simd::act::{ActBlock, BlockQ8_0};
 use crate::tensor::{Storage, Tensor};
 
 /// One (position, head) row of F32 into the cache format.
 type PackRow = fn(&[f32], &mut [u8]);
 
-/// ggml `block_q8_0`: f16 scale + 32 `i8`.
-const Q8_0_BLOCK_BYTES: usize = 34;
 
 /// Store F32 `rows` into `cache` at row `offset`, in the cache's dtype.
 pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
@@ -28,7 +29,7 @@ pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow:
     let (pack, out_row): (PackRow, usize) = match &cache.storage {
         Storage::F32(_) => return kv_store_f32(cache, offset, rows),
         Storage::Quant { ggml_id: TYPE_F16, .. } => (pack_f16, 2 * d),
-        Storage::Quant { ggml_id: TYPE_Q8_0, .. } if d.is_multiple_of(32) => (pack_q8_0, d / 32 * Q8_0_BLOCK_BYTES),
+        Storage::Quant { ggml_id: TYPE_Q8_0, .. } if d.is_multiple_of(QK8_0) => (pack_q8_0, d / QK8_0 * BLOCK_Q8_0_BYTES),
         _ => bail!("kv_store: unsupported KV cache {:?} (head dim {d})", cache.dtype),
     };
     let src = rows.as_f32()?;
@@ -51,18 +52,14 @@ pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyh
     ensure!(hkv > 0 && hq.is_multiple_of(hkv), "attention_cached: hq {hq} % hkv {hkv} != 0");
     let used = n_kv * hkv;
     let keys = match &k.storage {
-        Storage::F32(data) => Keys::Rows(Kernel::F32(&data[..used * d], d)),
-        Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
-        Storage::Quant { ggml_id: TYPE_F16, bytes, .. } => Keys::F16(bytes),
+        Storage::F32(data) => Kernel::F32(&data[..used * d], d),
         Storage::Quant { ggml_id, bytes, .. } => match Kernel::packed(*ggml_id, bytes, d)? {
-            Some(kernel) => Keys::Rows(kernel),
+            Some(kernel) => kernel,
             None => bail!("attention_cached: head dim {d} is not whole {:?} blocks", k.dtype),
         },
     };
     let values = match &v.storage {
         Storage::F32(data) => Values::F32(&data[..used * d]),
-        Storage::Quant { .. } if d > MAX_HEAD_DIM => bail!("attention_cached: head dim {d} > {MAX_HEAD_DIM}"),
-        Storage::Quant { ggml_id: TYPE_F16, bytes, .. } => Values::F16(bytes),
         Storage::Quant { ggml_id, bytes, .. } => {
             let ty = ggml_ty(*ggml_id)?;
             ensure!(d.is_multiple_of(ty.block_elems), "attention_cached: V head dim {d} is not whole {:?} blocks", v.dtype);
@@ -79,15 +76,14 @@ fn pack_f16(x: &[f32], out: &mut [u8]) {
     }
 }
 
-/// ggml `quantize_row_q8_0_ref`: `d = max|x| / 127`, `q = round(x / d)`.
+/// ggml `block_q8_0` rows: each 32 values quantized by [`BlockQ8_0::quantize`] (the
+/// activation quantizer), its scale stored as f16.
 fn pack_q8_0(x: &[f32], out: &mut [u8]) {
-    for (xs, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(Q8_0_BLOCK_BYTES)) {
-        let amax = xs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        o[..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
-        for (q, v) in o[2..].iter_mut().zip(xs) {
-            *q = (v * id).round() as i8 as u8;
+    for (xs, o) in x.chunks_exact(BlockQ8_0::ELEMS).zip(out.chunks_exact_mut(BLOCK_Q8_0_BYTES)) {
+        let b = BlockQ8_0::quantize(xs);
+        o[..2].copy_from_slice(&f32_to_f16(b.d).to_le_bytes());
+        for (q, v) in o[2..].iter_mut().zip(b.qs) {
+            *q = v as u8;
         }
     }
 }
@@ -186,7 +182,7 @@ mod tests {
     #[test]
     fn a_packed_row_is_ggml_block_q8_0() {
         let x: Vec<f32> = (0..32).map(|i| i as f32 - 16.0).collect();
-        let mut out = [0u8; Q8_0_BLOCK_BYTES];
+        let mut out = [0u8; BLOCK_Q8_0_BYTES];
         pack_q8_0(&x, &mut out);
         let mut back = [0.0f32; 32];
         (lookup_type(TYPE_Q8_0).unwrap().dequant_row)(&out, &mut back);
@@ -194,6 +190,49 @@ mod tests {
         for (b, v) in back.iter().zip(&x) {
             assert!((b - v).abs() <= 16.0 / 127.0, "{b} vs {v}");
         }
+    }
+
+    #[test]
+    fn a_rewound_cache_overwritten_at_an_offset_equals_one_written_fresh() {
+        // A rejected draft rewinds the sequence and the next forward overwrites the rows
+        // past it: the cache must then hold exactly what a fresh write would.
+        let (h, d) = (2, 64);
+        let a = Tensor::f32(vec![5, h, d], synthetic_floats(5 * h * d, 11));
+        let b = Tensor::f32(vec![2, h, d], synthetic_floats(2 * h * d, 12));
+        let fresh_rows = {
+            let (av, bv) = (a.as_f32().unwrap(), b.as_f32().unwrap());
+            let mut v = av[..3 * h * d].to_vec();
+            v.extend_from_slice(bv);
+            Tensor::f32(vec![5, h, d], v)
+        };
+        let q = Tensor::f32(vec![1, 4, d], synthetic_floats(4 * d, 13));
+        for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            let (mut kc, mut vc) = (cache(dtype, 8, h, d), cache(dtype, 8, h, d));
+            store(&mut kc, 0, &a).unwrap();
+            store(&mut vc, 0, &a).unwrap();
+            store(&mut kc, 3, &b).unwrap();
+            store(&mut vc, 3, &b).unwrap();
+            let (mut kf, mut vf) = (cache(dtype, 8, h, d), cache(dtype, 8, h, d));
+            store(&mut kf, 0, &fresh_rows).unwrap();
+            store(&mut vf, 0, &fresh_rows).unwrap();
+            let row = raw(&kc).len() / 8;
+            assert_eq!(raw(&kc)[..5 * row], raw(&kf)[..5 * row], "{dtype:?}: K rows");
+            let got = attention(&q, &kc, &vc, 5).unwrap();
+            let want = attention(&q, &kf, &vf, 5).unwrap();
+            let bits = |t: &Tensor| t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{dtype:?}: attention after the rewind");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_q8_0_block_reads_back_as_nan_like_the_activation_quantizer() {
+        let mut x: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        x[3] = f32::NAN;
+        let mut out = [0u8; BLOCK_Q8_0_BYTES];
+        pack_q8_0(&x, &mut out);
+        let mut back = [0.0f32; 32];
+        (lookup_type(TYPE_Q8_0).unwrap().dequant_row)(&out, &mut back);
+        assert!(back.iter().all(|v| v.is_nan()), "the NaN propagates, as on the matmul activation path");
     }
 }
 

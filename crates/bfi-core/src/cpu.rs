@@ -5,7 +5,7 @@ use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::{compose, par};
-use elementwise::{binary, sigmoid_f, silu_f, softplus_f};
+use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f};
 
 mod attention;
 mod elementwise;
@@ -160,24 +160,7 @@ impl Backend for CpuBackend {
         if data.len() % d != 0 {
             return Err(shape_err("softmax", "n_elems not divisible by last dim"));
         }
-        for row in data.chunks_mut(d) {
-            let mut max = f32::NEG_INFINITY;
-            for &v in row.iter() {
-                if v > max {
-                    max = v;
-                }
-            }
-            let mut sum = 0.0f32;
-            for v in row.iter_mut() {
-                *v = (*v - max).exp();
-                sum += *v;
-            }
-            if sum > 0.0 {
-                for v in row.iter_mut() {
-                    *v /= sum;
-                }
-            }
-        }
+        data.chunks_mut(d).for_each(softmax_row);
         Ok(())
     }
 
