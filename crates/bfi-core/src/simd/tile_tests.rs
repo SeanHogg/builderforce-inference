@@ -1,7 +1,7 @@
 //! Tests of the integer tile kernels, plus the shared "tile vs dequantized reference"
 //! check the per-arch modules ([`super::x86`], [`super::neon`]) run on their tables.
 
-use super::act::{quantize_rows, ActBlock, BlockQ8K, BlockQ8_0};
+use super::act::{half_step, quantize_rows, ActBlock, BlockQ8K, BlockQ8_0};
 use super::tile::MAX_TILE_TOKENS;
 use super::*;
 use bfi_gguf::{dequant_tensor, lookup_type, synthetic_blocks, synthetic_floats as floats};
@@ -56,13 +56,6 @@ fn reference<B: ActBlock>(id: u32, c: &Case<B>, t: usize) -> (f32, f32, f32) {
     let mag = w.iter().zip(&y).map(|(a, b)| (a * b).abs()).sum();
     let bound = w.iter().zip(&step).map(|(a, h)| a.abs() * h).sum();
     (want, mag, bound)
-}
-
-/// Half the quantization step of one activation block (`d / 2`; the block's max maps
-/// to ±127, so its dequantized max is `127·d`).
-fn half_step<B: ActBlock>(b: &B) -> f32 {
-    let amax = b.dequant().iter().fold(0.0f32, |m, x| m.max(x.abs()));
-    amax / 127.0 * 0.5
 }
 
 fn check<B: ActBlock>(name: &str, id: u32, tile: TileFn<B>, max_tokens: usize) {

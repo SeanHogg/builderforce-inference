@@ -5,27 +5,28 @@
 //! (32 wide) for `Q8_0` and `Q1_0`. The layouts and rounding follow ggml's
 //! `block_q8_K` / `block_q8_0` and `quantize_row_q8_K_ref` / `quantize_row_q8_0_ref`
 //! (`ggml-quants.c`), except that the scale stays f32 (no f16 rounding) and the range is
-//! the symmetric ±127. MIT:
+//! the symmetric ±127.
 //!
-//! Copyright (c) 2023-2026 The ggml authors.
-//! Permission is hereby granted, free of charge, to any person obtaining a copy
-//! of this software and associated documentation files (the "Software"), to deal
-//! in the Software without restriction, including without limitation the rights
-//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//! copies of the Software, and to permit persons to whom the Software is
-//! furnished to do so, subject to the following conditions:
-//! The above copyright notice and this permission notice shall be included in
-//! all copies or substantial portions of the Software.
+//! Ported from ggml (MIT); the full copyright and permission notices, with
+//! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 //!
 //! This code is shared by every SIMD level: one quantizer, so a token's quantized row
 //! (and therefore its logits) is the same whatever kernel or batch consumes it.
 
-use crate::par;
+use std::cell::Cell;
 
-/// Elements per K-quant super-block (and per [`BlockQ8K`]).
-pub const QK_K: usize = 256;
-/// Elements per [`BlockQ8_0`].
-pub const QK8_0: usize = 32;
+use crate::par;
+use crate::scratch::Slot;
+
+/// Elements per [`BlockQ8K`] (a K-quant super-block) and per [`BlockQ8_0`]: the
+/// weight formats' own block sizes, from `bfi_gguf`.
+pub use bfi_gguf::{QK8_0, QK_K};
+/// [`BlockQ8_0`] activation blocks per `Q1_0` weight block (128 / 32).
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub const Q8_0_PER_Q1_0: usize = bfi_gguf::QK1_0 / QK8_0;
 
 /// 256 activations as `d · qs[i]`, plus `bsums[j] = Σ qs[16j..16j+16]` (the K-quant
 /// kernels fold their per-sub-block offsets into these sums).
@@ -53,6 +54,8 @@ pub trait ActBlock: Copy + Send + Sync + 'static {
     const ZERO: Self;
     /// Quantize exactly [`Self::ELEMS`] floats.
     fn quantize(x: &[f32]) -> Self;
+    /// This format's per-thread activation buffer (`crate::scratch`).
+    fn scratch() -> &'static Slot<Self>;
     /// The block's values `d · qs[i]` (tests and references).
     #[cfg(test)]
     fn dequant(&self) -> Vec<f32>;
@@ -67,8 +70,14 @@ fn nearest_int(v: f32) -> i32 {
 }
 
 /// `(d, qs)` with `|x[i] − d·qs[i]| ≤ d/2`: `d = max|x| / 127`, zero for a zero block.
+/// A block holding a NaN or ±inf gets `d = NaN`, so the non-finite value propagates into
+/// every dot it feeds (as it would on the f32 path) instead of silently quantizing to 0.
 #[inline]
 fn quantize_into(x: &[f32], qs: &mut [i8]) -> f32 {
+    if x.iter().any(|v| !v.is_finite()) {
+        qs.fill(0);
+        return f32::NAN;
+    }
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     if amax == 0.0 {
         qs.fill(0);
@@ -99,6 +108,13 @@ impl ActBlock for BlockQ8K {
         b
     }
 
+    fn scratch() -> &'static Slot<Self> {
+        thread_local! {
+            static XS: Cell<Vec<BlockQ8K>> = const { Cell::new(Vec::new()) };
+        }
+        &XS
+    }
+
     #[cfg(test)]
     fn dequant(&self) -> Vec<f32> {
         self.qs.iter().map(|&q| self.d * q as f32).collect()
@@ -119,6 +135,13 @@ impl ActBlock for BlockQ8_0 {
         b
     }
 
+    fn scratch() -> &'static Slot<Self> {
+        thread_local! {
+            static XS: Cell<Vec<BlockQ8_0>> = const { Cell::new(Vec::new()) };
+        }
+        &XS
+    }
+
     #[cfg(test)]
     fn dequant(&self) -> Vec<f32> {
         self.qs.iter().map(|&q| self.d * q as f32).collect()
@@ -126,25 +149,34 @@ impl ActBlock for BlockQ8_0 {
 }
 
 /// Quantize `n_rows` rows of `row_len` activations (`row_len` a multiple of
-/// `B::ELEMS`): row `t` becomes blocks `[t·k, (t+1)·k)` of the result, `k = row_len /
-/// B::ELEMS`. Rows run in parallel; each row's blocks are the same whatever the row count.
-pub fn quantize_rows<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize) -> Vec<B> {
+/// `B::ELEMS`) into `out` (exactly `n_rows · k` blocks, `k = row_len / B::ELEMS`): row `t`
+/// becomes blocks `[t·k, (t+1)·k)`. Rows run in parallel; each row's blocks are the same
+/// whatever the row count.
+pub fn quantize_rows_into<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize, out: &mut [B]) {
     assert!(
-        row_len.is_multiple_of(B::ELEMS) && x.len() >= n_rows * row_len,
+        row_len.is_multiple_of(B::ELEMS)
+            && x.len() >= n_rows * row_len
+            && out.len() == n_rows * (row_len / B::ELEMS),
         "quantize_rows: {n_rows} rows of {row_len} need whole {}-blocks",
         B::ELEMS
     );
     let per_row = row_len / B::ELEMS;
-    let mut out = vec![B::ZERO; n_rows * per_row];
     if per_row == 0 {
-        return out;
+        return;
     }
-    par::for_each_chunk_indexed(&mut out, per_row, |t, blocks| {
+    par::for_each_chunk_indexed(out, per_row, |t, blocks| {
         let xr = &x[t * row_len..(t + 1) * row_len];
         for (b, xs) in blocks.iter_mut().zip(xr.chunks_exact(B::ELEMS)) {
             *b = B::quantize(xs);
         }
     });
+}
+
+/// [`quantize_rows_into`] a fresh Vec (tests and references).
+#[cfg(test)]
+pub fn quantize_rows<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize) -> Vec<B> {
+    let mut out = vec![B::ZERO; n_rows * (row_len / B::ELEMS)];
+    quantize_rows_into(x, n_rows, row_len, &mut out);
     out
 }
 
@@ -167,10 +199,49 @@ pub(crate) fn effective_activations(type_id: u32, x: &[f32], row_len: usize) -> 
     }
 }
 
+/// Half the quantization step of one activation block (`d / 2`; the block's max maps
+/// to ±127, so its dequantized max is `127·d`).
+#[cfg(test)]
+pub(crate) fn half_step<B: ActBlock>(b: &B) -> f32 {
+    let amax = b.dequant().iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    amax / 127.0 * 0.5
+}
+
+/// `Σ |w_i| · d_i / 2`: how far the integer path's 8-bit copy of the activation row `x`
+/// can move `w · x` away from the f32 dot, for weight type `type_id` (0 on the f32 path).
+#[cfg(test)]
+pub(crate) fn activation_error_bound(type_id: u32, w: &[f32], x: &[f32]) -> f32 {
+    fn bound<B: ActBlock>(w: &[f32], x: &[f32]) -> f32 {
+        let blocks = quantize_rows::<B>(x, 1, x.len());
+        let steps = blocks
+            .iter()
+            .flat_map(|b| std::iter::repeat_n(half_step(b), B::ELEMS));
+        w.iter().zip(steps).map(|(a, h)| a.abs() * h).sum()
+    }
+    match super::quant_dot(type_id).map(|q| q.tile) {
+        Some(super::QuantTile::Q8K(_)) => bound::<BlockQ8K>(w, x),
+        Some(super::QuantTile::Q8_0(..)) => bound::<BlockQ8_0>(w, x),
+        None => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bfi_gguf::synthetic_floats;
+
+    #[test]
+    fn a_non_finite_activation_propagates_as_nan() {
+        // regression: a NaN used to be skipped by the max and quantized to 0.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = synthetic_floats(QK8_0, 4);
+            x[5] = bad;
+            assert!(BlockQ8_0::quantize(&x).d.is_nan(), "{bad}");
+            let mut xk = synthetic_floats(QK_K, 4);
+            xk[200] = bad;
+            assert!(BlockQ8K::quantize(&xk).d.is_nan(), "{bad}");
+        }
+    }
 
     #[test]
     fn nearest_int_rounds_half_to_even_like_ggml() {

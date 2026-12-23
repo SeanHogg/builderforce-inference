@@ -1,15 +1,8 @@
 //! Run-time row interleaving for the `Q8_0`-activation weight types (ik_llama.cpp's
-//! "run-time repacking" and its `q8_0_r8` layout). MIT:
+//! "run-time repacking" and its `q8_0_r8` layout).
 //!
-//! Copyright (c) 2024-2026 Iwan Kawrakow.
-//! Permission is hereby granted, free of charge, to any person obtaining a copy
-//! of this software and associated documentation files (the "Software"), to deal
-//! in the Software without restriction, including without limitation the rights
-//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//! copies of the Software, and to permit persons to whom the Software is
-//! furnished to do so, subject to the following conditions:
-//! The above copyright notice and this permission notice shall be included in
-//! all copies or substantial portions of the Software.
+//! Ported from ik_llama.cpp (MIT); the full copyright and permission notices, with
+//! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 //!
 //! [`GROUP_ROWS`] weight rows are rewritten, per 32-weight sub-block, into one
 //! [`GROUP_BLOCK_BYTES`] group block: the 8 rows' f32 scales, then for each 4-byte
@@ -29,12 +22,24 @@
     allow(dead_code)
 )]
 
+use bfi_gguf::{BLOCK_Q1_0_BYTES, BLOCK_Q8_0_BYTES, QK1_0, QK8_0};
+
 /// Rows per group.
 pub const GROUP_ROWS: usize = 8;
 /// Weights per group sub-block (one `Q8_0` activation block).
-pub const GROUP_ELEMS: usize = 32;
+pub const GROUP_ELEMS: usize = QK8_0;
 /// Bytes per group sub-block: 8 f32 scales + 8 rows × 32 bytes.
 pub const GROUP_BLOCK_BYTES: usize = GROUP_ROWS * 4 + GROUP_ROWS * GROUP_ELEMS;
+
+/// Fewest prefill tokens for which repacking a `Q8_0` group beats the 1-row tiles: the
+/// repack is a copy, paid once per task, and wins back its cost from 3 tokens. Measured
+/// on AVX2 (Ryzen 7 7735HS, 4096², medians of 7 interleaved runs): 2 tokens 1446 µs
+/// grouped vs 1324 tiled; 3: 1382 vs 1498; 4: 1488 vs 1719. Not measured on NEON.
+pub const Q8_0_GROUP_MIN_TOKENS: usize = 3;
+/// The same for `Q1_0`, whose repack also expands sign bits to bytes: 3 tokens 2175 µs
+/// grouped vs 1708 tiled; 4: 2317 vs 2269; 5: 2655 vs 2785; 6: 2598 vs 2966; 8: 2387 vs
+/// 3429.
+pub const Q1_0_GROUP_MIN_TOKENS: usize = 5;
 
 /// Rewrite exactly [`GROUP_ROWS`] equal-length rows into `out` (`n_in / 32` group
 /// blocks of [`GROUP_BLOCK_BYTES`]).
@@ -63,25 +68,25 @@ fn check(rows: &[&[u8]], block_bytes: usize, subs: usize, out: &[u8]) -> usize {
     nb
 }
 
-/// `Q8_0` rows (34-byte blocks: f16 scale, 32 × i8).
+/// `Q8_0` rows (f16 scale, 32 × i8 per block).
 pub fn repack_q8_0(rows: &[&[u8]], out: &mut [u8]) {
-    check(rows, 34, 1, out);
+    check(rows, BLOCK_Q8_0_BYTES, 1, out);
     for (b, g) in out.chunks_exact_mut(GROUP_BLOCK_BYTES).enumerate() {
         for (r, row) in rows.iter().enumerate() {
-            let blk = &row[b * 34..(b + 1) * 34];
+            let blk = &row[b * BLOCK_Q8_0_BYTES..(b + 1) * BLOCK_Q8_0_BYTES];
             let d = bfi_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
             put(g, r, d, &blk[2..]);
         }
     }
 }
 
-/// `Q1_0` rows (18-byte blocks: f16 scale, 128 sign bits, LSB first) as ±1 bytes.
+/// `Q1_0` rows (f16 scale, 128 sign bits LSB first, per block) as ±1 bytes.
 pub fn repack_q1_0(rows: &[&[u8]], out: &mut [u8]) {
-    const SUBS: usize = 128 / GROUP_ELEMS;
-    let nb = check(rows, 18, SUBS, out);
+    const SUBS: usize = QK1_0 / GROUP_ELEMS;
+    let nb = check(rows, BLOCK_Q1_0_BYTES, SUBS, out);
     for (r, row) in rows.iter().enumerate() {
         for b in 0..nb {
-            let blk = &row[b * 18..(b + 1) * 18];
+            let blk = &row[b * BLOCK_Q1_0_BYTES..(b + 1) * BLOCK_Q1_0_BYTES];
             let d = bfi_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
             for s in 0..SUBS {
                 let mut q = [0u8; GROUP_ELEMS];
@@ -137,7 +142,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a group is 8 rows")]
     fn a_group_is_exactly_eight_rows() {
-        let row = [0u8; 34];
+        let row = [0u8; BLOCK_Q8_0_BYTES];
         repack_q8_0(&[&row[..]; 7], &mut [0u8; GROUP_BLOCK_BYTES]);
     }
 }

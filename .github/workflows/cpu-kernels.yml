@@ -1,0 +1,35 @@
+# Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
+# crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
+# `dotprod`) execute on each change instead of only at release time. Release publishing
+# stays in release.yml and is not triggered from here.
+name: CPU kernels (aarch64)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/cpu-kernels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-kernels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-aarch64
+      - name: CPU features (asimddp = dotprod, the sdot table)
+        run: grep -m1 -i '^features' /proc/cpuinfo
+      - run: cargo test -p bfi-core -p bfi-gguf

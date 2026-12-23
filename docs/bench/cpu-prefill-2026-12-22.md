@@ -21,7 +21,7 @@ Intermediate builds were measured while developing and decided the design (raw f
 ## What changed
 
 1. **Activations are quantized once per matmul** (`simd/act.rs`): `Q8_K` (256 values, f32 scale, 16 block sums) for `Q4_K`/`Q6_K`, `Q8_0` (32 values) for `Q8_0`/`Q1_0`. Symmetric ±127 with ggml's round-to-nearest-even, so a token's quantized row is the same alone or in a batch.
-2. **Integer tile kernels** (`simd/x86/{q8,kquant}.rs`, `simd/neon/{q8,kquant,idot}.rs`): one weight row's blocks are unpacked once and dotted against up to 8 tokens (`tile_dispatch!` monomorphizes T = 1..=8). AVX2 uses `sign` + `maddubs` + `madd`; `Q4_K` mins fold through the `Q8_K` block sums, `Q6_K`'s −32 bias through `32·Σ scale·bsum`. NEON uses `vmull`+pairwise adds, or `sdot` when `dotprod` is detected at run time (two kernel tables, picked once). Dispatch is a table (`Kernels::tiles`), not branches. Decode runs the same kernels at T = 1.
+2. **Integer tile kernels** (`simd/x86/{q8,kquant}.rs`, `simd/neon/{q8,kquant,idot}.rs`): one weight row's blocks are unpacked once and dotted against up to `max_tokens` tokens (`tile_dispatch!` monomorphizes T = 1..=8). AVX2 uses T = 8 for all four formats (measured below). The NEON tables use T = 8 for `Q8_0`/`Q1_0` and T = 4 for `Q4_K`/`Q6_K` (fewer registers per token there); **no NEON width was measured**, because there is no ARM hardware here. AVX2 uses `sign` + `maddubs` + `madd`; `Q4_K` mins fold through the `Q8_K` block sums, `Q6_K`'s −32 bias through `32·Σ scale·bsum`. NEON uses `vmull`+pairwise adds, or `sdot` when `dotprod` is detected at run time (two kernel tables, picked once). Dispatch is a table (`Kernels::tiles`), not branches. Decode runs the same kernels at T = 1.
 3. **Run-time row-group repack** for `Q8_0` and `Q1_0` prefill (`simd/repack.rs`, after ik_llama.cpp's `q8_0_r8`): a prefill task of 16 rows copies each 8-row group into task-local scratch, interleaved 4 bytes per row (`Q1_0` expanded to ±1 bytes), so one 4-byte activation broadcast feeds 8 rows at once. Leftover rows (n_out not a multiple of 8) use the tiles.
 4. **Attention runs in parallel over (token, head)** (`cpu/attention.rs`). It was single-threaded; once the matmuls got 4× faster it was the largest e2e prefill cost.
 5. Small: `unpack_scale_min_k4` (all 8 K-quant scales/mins in one go, ggml's mask trick) in `bfi-gguf`; the token-major transpose after a prefill matmul is parallel.
@@ -53,7 +53,7 @@ bfi bench-kernel --dtype <dt> --n-out 4096 --n-in 4096 --iters 4  --tokens 64   
 Reading it:
 - **Prefill** improves 3.8–5.7× on every tiled format. For the K-quants the multi-token tile alone is worth 1.7× (`q4_k` 24404 → 14719) and 2.5× (`q6_k` 34737 → 14005) over T = 1; the rest is the integer dot itself.
 - For `q8_0`/`q1_0` the T = 1 column is close to p2 because full 8-row groups always take the repacked group kernel; only the leftover rows use tiles.
-- **Decode** (one token, memory-bound) also gets faster where the old f32 kernel was compute-bound (`q4_k` 3.1×, `q6_k` 1.8×, `q1_0` 1.4×); `q8_0` was already near the memory limit and its difference is inside the noise. Decode is p2 vs p2@T1 identical code (T = 1 in both); their spread is the noise floor.
+- **Decode**: p2 and p2@T1 run identical decode code (T = 1 in both), so their difference is the noise floor of this run: medians differ by 1.11× (q1_0), 1.24× (q8_0), 1.23× (q6_k) and 1.66× (q4_k). Only the **q4_k** decode gain (3.05×) clears that floor. The q6_k (1.78×) and q1_0 (1.42×) gains are inside it, and q8_0 (1.06×) shows no change; none of these three is a measured decode improvement.
 
 ## End to end (`bfi bench <gguf> --pp 512 --tg 128`, 8 threads)
 
@@ -92,8 +92,8 @@ bfi p2 as a fraction of each (medians):
 | Bonsai Q1_0 | 1.01 | 0.78 | 0.37 | 0.36 |
 
 - Before this change bfi's pp512 was about 0.10–0.25× of llama.cpp (`vs-llama-cpp-2026-12-22.md`, a different and noisier session). After it, bfi matches llama.cpp on the 1-bit model's prefill and reaches 0.39–0.66× on the 0.6B models. **bfi is still behind ik_llama.cpp on every model and metric**, and behind llama.cpp everywhere except Bonsai prefill (a tie). No "faster than ik" claim is supported.
-- Decode is now the bigger relative gap (0.36–0.73×), largest on Bonsai. That is the next target, not prefill.
-- Methodology differs between engines: bfi's pp is `512 / elapsed` for a prompt of "The " repeated 512 times with `max_tokens = 1` (includes tokenization and one decoded token); llama-bench pp512 is exactly 512 tokens with no sampling. The bfi tg caveat above also applies.
+- Which gap is larger now differs per model. Bonsai Q1_0: prefill is at parity with llama.cpp (1.01×) and decode is far behind (0.37×), so decode is its gap. Q4_K_M: prefill (0.39× of llama.cpp, 0.44× of ik) is still a bigger gap than decode (0.58×). Q8_0: prefill vs ik (0.46×) is bigger than decode vs ik (0.68×), and against llama.cpp the two are close (0.66× vs 0.73×).
+- Methodology differs between engines: bfi's pp is `512 / elapsed` for a prompt of "The " repeated 512 times with `max_tokens = 1` (includes tokenization and one decoded token); llama-bench pp512 is exactly 512 tokens with no sampling. **Checked:** bfi's tokenizer turns that prompt into **513** tokens for all three models (`Engine::tokenizer().encode(prompt, true)`), so bfi does 513 prefill tokens plus one decode step and reports 512 per elapsed time. Both make bfi's pp figure slightly *pessimistic* (about 0.2 % from the extra token; the decode step is about 1 % at these rates), so the Bonsai "tie" is not inflated by a shorter prompt. The bfi tg caveat above also applies.
 
 ## Greedy parity
 
@@ -107,19 +107,36 @@ Quantizing activations to 8 bits changes the numbers every matmul sees (llama.cp
 | Phase 1 SIMD vs llama.cpp b13628 (`llama-server`, `temperature 0`, `top_k 1`, 48 tokens) | 9 |
 | p2 SIMD vs llama.cpp b13628 | 8 |
 
-So against an independent reference, Phase 2 agrees about as often as Phase 1 did (8 vs 9 of 20; mean length of the common prefix with llama.cpp 23.8 vs 27.4 tokens): neither f32 nor 8-bit activations reproduce llama.cpp's greedy stream, and the divergences are near-ties (for example on prompt 11 the top two logits differ by 0.07 in p2 and 0.20 in the scalar path). The golden test (`golden_greedy_twenty_prompts_vs_llama`) passes; it has no reference dumps configured, so it checks only that the 20 traces run. Per-kernel correctness is pinned by unit tests: every tile and group kernel equals the registry `vec_dot` of the weight block against the effective (quantized-then-dequantized) activations within 1e-5 of the magnitude, and stays within the 8-bit quantization bound of the f32 dot.
+So against an independent reference, Phase 2 agrees about as often as Phase 1 did (8 vs 9 of 20; mean length of the common prefix with llama.cpp 23.8 vs 27.4 tokens): neither f32 nor 8-bit activations reproduce llama.cpp's greedy stream, and the divergences are near-ties (for example on prompt 11 the top two logits differ by 0.07 in p2 and 0.20 in the scalar path). The llama.cpp reference ids are committed (`crates/bfi-runtime/tests/fixtures/golden_greedy_llama/`, with the capture script and the GGUF's SHA-256), and `golden_greedy_twenty_prompts_vs_llama` now compares against them and prints the identical-prompt count and mean common prefix, so the two "vs llama.cpp" rows above are reproducible from the repository (`BFI_GOLDEN_GGUF=<Qwen3-0.6B-Q4_K_M.gguf> cargo test --release -p bfi-runtime --test golden_greedy -- --ignored --nocapture`, add `BFI_SIMD=scalar` for the scalar path; `BFI_DUMP_IDS=<dir>` writes the ids to compare two builds). It asserts a regression floor, not parity: ≥ 8/20 identical and a mean common prefix ≥ 20 tokens. It fails when a GGUF is given but a reference is missing. GOLDEN_RESULT Per-kernel correctness is pinned by unit tests: every tile and group kernel equals the registry `vec_dot` of the weight block against the effective (quantized-then-dequantized) activations within 1e-5 of the magnitude, and stays within the 8-bit quantization bound of the f32 dot.
 
 ## How each step was decided (intermediate builds, same method)
 
 - **Integer tiles, T = 4 first (p2a)**: prefill64 medians p1 → p2a: q1_0 63752 → 27168 µs, q8_0 97621 → 47113, q4_k 89475 → 27572, q6_k 80207 → 27035 (loads 70–100 %). Kept.
-- **Tile width**: prefill64 min/median, T = 1 / 4 / 8: q4_k 50623/80550, 26427/34038, 19524/37079; q6_k 32855/37587, 17843/28018, 15639/18783; q8_0 69288/77286, 28495/38926, 30037/30727; q1_0 29904/33010, 24320/46080, 25191/27570 (loads 56–100 %). T = 8 was best or tied everywhere → `max_tokens: 8` for all four formats; `BFI_TILE_TOKENS` stays as the A/B knob.
+- **Tile width**: prefill64 min/median, T = 1 / 4 / 8: q4_k 50623/80550, 26427/34038, 19524/37079; q6_k 32855/37587, 17843/28018, 15639/18783; q8_0 69288/77286, 28495/38926, 30037/30727; q1_0 29904/33010, 24320/46080, 25191/27570 (loads 56–100 %). T = 8 had the best or tied median for q6_k, q8_0 and q1_0, and the best min for q4_k and q6_k; for q4_k the **median** was better at T = 4 (34038 vs 37079), so q4_k's choice of 8 rests on the min (19524 vs 26427) and on the later 5-round run above (T = 8 median 14719 µs). One width per table was kept for simplicity; `BFI_TILE_TOKENS` stays as the A/B knob.
 - **Parallel attention (p2b)**: e2e pp512, p2a → p2b, two rounds: Q4_K_M 23.68/36.44 → 49.30/56.87; Q8_0 35.18/36.06 → 47.92/55.97; Bonsai 20.29/17.74 → 27.78/23.24. Kept.
 - **Row-group repack for Q8_0/Q1_0 (p2c)**: a hot-L1 microbenchmark put the 1-row × 8-token tile at 6.9–9.5 GMAC/s and the 8-row group kernel at 13.4–15.5. On the kernel bench (medians p1 / p2b / p2c): q1_0 prefill64 60737 / 24549 / 15877 µs (loads 54–68 %); q8_0 140003 / 28618 / 17812 (loads 83–100 %). Kept.
 
 ## Kept, dropped, not done
 
-- Kept: integer tiles T = 8 (Q4_K, Q6_K, Q8_0, Q1_0 on AVX2 and both NEON tables), 8-bit activations on decode and prefill, the Q8_0/Q1_0 row-group repack, parallel attention, parallel transpose.
+- Kept: integer tiles (Q4_K, Q6_K, Q8_0, Q1_0; T = 8 on AVX2, measured; on both NEON tables T = 8 for Q8_0/Q1_0 and T = 4 for Q4_K/Q6_K, unmeasured), 8-bit activations on decode and prefill, the Q8_0/Q1_0 row-group repack, parallel attention, parallel transpose.
 - **Load-time repack: not done as such.** The repack runs per prefill task into task-local scratch, so the weights in memory stay in GGUF layout (mmap-able, shared with the GPU and decode paths, no second copy) and decode is untouched. The repack cost is inside the p2 numbers above. A load-time copy would only remove that copy cost; it was not built, so there is no measurement for it.
 - **Row-group repack for Q4_K/Q6_K: not done.** Their per-block scales are already amortized over 256 values and the tile already reuses each unpacked block for 8 tokens; the analysis found little left to gain, and nothing was measured.
 - **f32-activation tile kernels: dropped.** With activations quantized on every path they would be dead code; the old f32-activation row kernels for these four formats were deleted too (`Q5_K`, PQ2, PTQ1 and the rest keep the f32 row path).
-- Tests changed on purpose: `regression_quant_matmul_matches_the_dequantized_f32_matmul` (bfi-core) and `fused_q1_matches_cpu_backend` / `gpu_q1_matches_cpu_when_device_present` (gpu) now feed their f32 reference the *effective* activations (quantized and dequantized the same way the CPU does), tolerances unchanged (1e-4 relative for the matmul test, 1e-3 for the two GPU tests). Against raw f32 activations the 8-bit error (for example 12.357 vs 12.400, relative error 0.0072 on the fused Q1_0 GEMV) exceeds those bounds by design.
+- Tests changed on purpose: `regression_quant_matmul_matches_the_dequantized_f32_matmul` (bfi-core) and `fused_q1_matches_cpu_backend` / `gpu_q1_matches_cpu_when_device_present` (gpu) now feed their f32 reference the *effective* activations (quantized and dequantized the same way the CPU does), tolerances unchanged (1e-4 relative for the matmul test, 1e-3 for the two GPU tests). Against raw f32 activations the 8-bit error (for example 12.357 vs 12.400, relative error 0.0072 on the fused Q1_0 GEMV) exceeds those bounds by design. Since the review fixes, both Q1_0 GPU tests ALSO compare the CPU result against raw-f32-activation results (what the GPU computes in production) and bound the difference by the 8-bit error bound `Σ|w_i|·d_i/2` per row, so the real CPU/GPU divergence is pinned rather than hidden.
+
+## Review follow-up (same day)
+
+- **Group repack threshold.** The `Q8_0`/`Q1_0` row-group repack ran at any prefill of 2+ tokens. Measured on AVX2, 4096², `bench-kernel --tokens N`, repack on vs off interleaved, medians. Unmarked cells are from a 7-run pass (loads 9–51 %), cells marked "(5 runs)" from an earlier 5-run pass (loads 9–37 % except where noted). That pass's q8_0 2-token cell ran at 85–99 % load and is discarded.
+
+  | tokens | q8_0 group / tiles (µs) | q1_0 group / tiles (µs) |
+  |---|---|---|
+  | 2 | 1446 / 1324 | 1880 / 1084 (5 runs, two at 97–98 % load) |
+  | 3 | 1382 / 1498 (5 runs) | 2175 / 1708 |
+  | 4 | 1488 / 1719 (5 runs) | 2317 / 2269 |
+  | 5 | — | 2655 / 2785 |
+  | 6 | — | 2598 / 2966 |
+  | 8 | 2280 / 3003 (5 runs) | 2387 / 3429 (5 runs) |
+
+  The group kernel now needs at least 3 tokens for `Q8_0` and 5 for `Q1_0` (`GroupDot::min_tokens`, `simd/repack.rs`); shorter prefills use the tiles. Results are unchanged bit for bit either way (same per-(row, token) operations).
+- **No per-matmul allocations.** The quantized activations, the prefill column buffer, each task's repack scratch and attention's per-row scores now live in per-thread reusable buffers (`crate::scratch`; buffers over 16 MiB are not kept between calls).
+- **NEON now runs in CI**: `.github/workflows/cpu-kernels.yml` runs `cargo test -p bfi-core -p bfi-gguf` on `ubuntu-24.04-arm` on every push to main that touches the crates. CI_RESULT

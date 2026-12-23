@@ -14,7 +14,9 @@ use core::arch::x86_64::*;
 use bfi_gguf::{TYPE_Q1_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
 
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::repack::{repack_q1_0, repack_q8_0, GROUP_ROWS};
+use super::repack::{
+    repack_q1_0, repack_q8_0, GROUP_ROWS, Q1_0_GROUP_MIN_TOKENS, Q8_0_GROUP_MIN_TOKENS,
+};
 use super::{GroupDot, Kernels, QuantDot, QuantTile, SimdLevel};
 
 mod float;
@@ -44,6 +46,7 @@ pub(super) static KERNELS: Kernels = Kernels {
                 GroupDot {
                     repack: repack_q1_0,
                     dot: group_q8,
+                    min_tokens: Q1_0_GROUP_MIN_TOKENS,
                 },
             ),
             max_tokens: 8,
@@ -55,6 +58,7 @@ pub(super) static KERNELS: Kernels = Kernels {
                 GroupDot {
                     repack: repack_q8_0,
                     dot: group_q8,
+                    min_tokens: Q8_0_GROUP_MIN_TOKENS,
                 },
             ),
             max_tokens: 8,
@@ -90,6 +94,14 @@ tile_dispatch!(tile_q1_0, BlockQ8_0, q1_0_tile);
 tile_dispatch!(tile_q8_0, BlockQ8_0, q8_0_tile);
 tile_dispatch!(tile_q4_k, BlockQ8K, q4_k_tile);
 tile_dispatch!(tile_q6_k, BlockQ8K, q6_k_tile);
+
+/// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn load32(p: *const u8) -> __m256i {
+    // SAFETY: the caller guarantees 32 readable bytes at `p`.
+    unsafe { _mm256_loadu_si256(p as *const __m256i) }
+}
 
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]

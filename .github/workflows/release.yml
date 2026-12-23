@@ -106,6 +106,13 @@ jobs:
             gh release create "$tag" --draft --target "$GITHUB_SHA" --latest=false --title "$title" \
               --notes "The bfi inference engine, bf-context local code-context service, and Teach-once helpers for Windows and macOS."
           fi
+      # The license and the third-party (ggml / llama.cpp / ik_llama.cpp) MIT notices
+      # ship with every release, next to the binaries that contain the ported kernels.
+      - name: Attach LICENSE and THIRD_PARTY_NOTICES
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ steps.t.outputs.tag }}" LICENSE THIRD_PARTY_NOTICES --clobber
 
   cli:
     needs: tag

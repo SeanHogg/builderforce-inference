@@ -11,7 +11,9 @@
 use bfi_gguf::{f16_to_f32, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
 
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::repack::{repack_q1_0, repack_q8_0, GROUP_ROWS};
+use super::repack::{
+    repack_q1_0, repack_q8_0, GROUP_ROWS, Q1_0_GROUP_MIN_TOKENS, Q8_0_GROUP_MIN_TOKENS,
+};
 use super::{GroupDot, Kernels, QuantDot, QuantTile, SimdLevel};
 
 mod float;
@@ -44,6 +46,7 @@ macro_rules! tiles {
                     GroupDot {
                         repack: repack_q1_0,
                         dot: $grp,
+                        min_tokens: Q1_0_GROUP_MIN_TOKENS,
                     },
                 ),
                 max_tokens: 8,
@@ -55,6 +58,7 @@ macro_rules! tiles {
                     GroupDot {
                         repack: repack_q8_0,
                         dot: $grp,
+                        min_tokens: Q8_0_GROUP_MIN_TOKENS,
                     },
                 ),
                 max_tokens: 8,

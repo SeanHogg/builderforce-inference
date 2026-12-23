@@ -6,17 +6,10 @@
 //! and the 8-row group kernel over repacked rows ([`q8_group`], `simd::repack`) both, so
 //! their results are bit-identical. Scheme from ggml's `ggml_vec_dot_q8_0_q8_0` (NEON,
 //! `ggml-cpu/arch/arm/quants.c`), the PrismML `Q1_0` fork and ik_llama.cpp's `q8_0_r8`
-//! (4 activation bytes broadcast against 4 rows × 4 weights per `sdot`). MIT:
+//! (4 activation bytes broadcast against 4 rows × 4 weights per `sdot`).
 //!
-//! Copyright (c) 2023-2026 The ggml authors; Copyright (c) 2024-2026 Iwan Kawrakow.
-//! Permission is hereby granted, free of charge, to any person obtaining a copy
-//! of this software and associated documentation files (the "Software"), to deal
-//! in the Software without restriction, including without limitation the rights
-//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//! copies of the Software, and to permit persons to whom the Software is
-//! furnished to do so, subject to the following conditions:
-//! The above copyright notice and this permission notice shall be included in
-//! all copies or substantial portions of the Software.
+//! Ported from ggml and ik_llama.cpp (MIT); the full copyright and permission notices, with
+//! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 
 use core::arch::aarch64::*;
 
@@ -26,10 +19,8 @@ use crate::simd::act::BlockQ8_0;
 use crate::simd::repack::{GROUP_BLOCK_BYTES, GROUP_ROWS};
 use crate::simd::tile::tile_blocks;
 
-const Q8_0_BYTES: usize = 34;
-const Q1_0_BYTES: usize = 18;
-/// `Q8_0` activation blocks per `Q1_0` weight block (128 / 32).
-const Q1_PER_BLOCK: usize = 4;
+use crate::simd::act::Q8_0_PER_Q1_0 as Q1_PER_BLOCK;
+use bfi_gguf::{BLOCK_Q1_0_BYTES as Q1_0_BYTES, BLOCK_Q8_0_BYTES as Q8_0_BYTES};
 
 /// 16 signed bytes at `p`. SAFETY (caller): `p..p+16` is in bounds.
 #[inline(always)]

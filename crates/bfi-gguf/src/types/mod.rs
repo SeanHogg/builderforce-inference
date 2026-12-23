@@ -27,7 +27,7 @@ pub use f32::dequant_f32;
 pub use k_scale::{get_scale_min_k4, unpack_scale_min_k4};
 pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0};
 pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0};
-pub use q1_0::{dequantize_row_q1_0, quantize_row_q1_0, vec_dot_q1_0};
+pub use q1_0::{dequantize_row_q1_0, BLOCK_Q1_0_BYTES, QK1_0, quantize_row_q1_0, vec_dot_q1_0};
 pub use q4_0::{dequant_q4_0, vec_dot_q4_0};
 pub use q4_k::{dequant_q4_k, vec_dot_q4_k};
 pub use q5_k::{dequant_q5_k, vec_dot_q5_k};
@@ -51,6 +51,17 @@ pub const TYPE_Q1_0: u32 = 41;
 pub const TYPE_PQ2_0: u32 = 142;
 /// PrismML packed ternary. Identical layout to llama.cpp `TQ1_0` (id 34) with QK=128.
 pub const TYPE_PTQ1_0: u32 = 143;
+
+/// Elements per K-quant super-block (`Q4_K`, `Q5_K`, `Q6_K`; ggml `QK_K`).
+pub const QK_K: usize = 256;
+/// Elements per `Q8_0` block (ggml `QK8_0`).
+pub const QK8_0: usize = 32;
+/// `Q8_0` block: f16 scale + 32 × i8.
+pub const BLOCK_Q8_0_BYTES: usize = 2 + QK8_0;
+/// `Q4_K` block: f16 d, f16 dmin, 12 scale bytes, 128 nibble bytes.
+pub const BLOCK_Q4_K_BYTES: usize = 4 + 12 + QK_K / 2;
+/// `Q6_K` block: 128 low-nibble bytes, 64 high-bit bytes, 16 i8 scales, f16 d.
+pub const BLOCK_Q6_K_BYTES: usize = QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
 
 /// A block format's fused dot product: packed blocks · f32 activations.
 pub type VecDot = fn(&[u8], &[f32]) -> f32;
@@ -134,16 +145,16 @@ pub static TYPES: &[GgmlType] = &[
     t(
         TYPE_Q8_0,
         "Q8_0",
-        32,
-        34,
+        QK8_0,
+        BLOCK_Q8_0_BYTES,
         crate::types::q8_0::dequant_q8_0,
         Some(crate::types::q8_0::vec_dot_q8_0),
     ),
     t(
         TYPE_Q4_K,
         "Q4_K",
-        256,
-        144,
+        QK_K,
+        BLOCK_Q4_K_BYTES,
         crate::types::q4_k::dequant_q4_k,
         Some(crate::types::q4_k::vec_dot_q4_k),
     ),
@@ -158,8 +169,8 @@ pub static TYPES: &[GgmlType] = &[
     t(
         TYPE_Q6_K,
         "Q6_K",
-        256,
-        210,
+        QK_K,
+        BLOCK_Q6_K_BYTES,
         crate::types::q6_k::dequant_q6_k,
         Some(crate::types::q6_k::vec_dot_q6_k),
     ),

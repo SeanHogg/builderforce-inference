@@ -7,36 +7,20 @@
 //! (`bsums`). Integer sums are exact; each token converts once per block and FMAs into
 //! its own 8-lane accumulator. Scheme from ggml's `ggml_vec_dot_q4_K_q8_K` /
 //! `ggml_vec_dot_q6_K_q8_K` (AVX2, `ggml-cpu/arch/x86/quants.c`) and ik_llama.cpp's
-//! multi-row `mul_mat_qX_K_q8_K_T`. MIT:
+//! multi-row `mul_mat_qX_K_q8_K_T`.
 //!
-//! Copyright (c) 2023-2026 The ggml authors; Copyright (c) 2024-2026 Iwan Kawrakow.
-//! Permission is hereby granted, free of charge, to any person obtaining a copy
-//! of this software and associated documentation files (the "Software"), to deal
-//! in the Software without restriction, including without limitation the rights
-//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//! copies of the Software, and to permit persons to whom the Software is
-//! furnished to do so, subject to the following conditions:
-//! The above copyright notice and this permission notice shall be included in
-//! all copies or substantial portions of the Software.
+//! Ported from ggml and ik_llama.cpp (MIT); the full copyright and permission notices, with
+//! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 
 use core::arch::x86_64::*;
 
 use bfi_gguf::unpack_scale_min_k4;
 
-use super::{f16_at, hsum};
+use super::{f16_at, hsum, load32};
 use crate::simd::act::BlockQ8K;
 use crate::simd::tile::tile_blocks;
 
-const Q4_K_BYTES: usize = 144;
-const Q6_K_BYTES: usize = 210;
-
-/// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn load32(p: *const u8) -> __m256i {
-    // SAFETY: the caller guarantees 32 readable bytes at `p`.
-    unsafe { _mm256_loadu_si256(p as *const __m256i) }
-}
+use bfi_gguf::{BLOCK_Q4_K_BYTES as Q4_K_BYTES, BLOCK_Q6_K_BYTES as Q6_K_BYTES};
 
 /// 32 activation bytes of `y` from `off`. SAFETY (caller): `off + 32 <= 256`.
 #[inline]

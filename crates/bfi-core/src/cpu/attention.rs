@@ -5,7 +5,14 @@
 //! computed by the same code whatever thread runs it, so the result is bit-identical at
 //! any thread count (and to the former single-threaded loop).
 
-use crate::{par, simd};
+use std::cell::Cell;
+
+use crate::{par, scratch, simd};
+
+thread_local! {
+    /// One (token, head) row's scores over the `tk` keys.
+    static SCORES: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+}
 
 /// `q` `[tq, hq, d]`, `k` / `v` `[tk, hkv, d]` (shapes already checked) → `[tq, hq, d]`.
 pub(super) fn attention_rows(
@@ -26,45 +33,47 @@ pub(super) fn attention_rows(
         let (t, h) = (i / hq, i % hq);
         let hkv_i = h / reps;
         let qv = &q[(t * hq + h) * d..(t * hq + h) * d + d];
-        let mut scores = vec![0.0f32; tk];
-        let qpos = if tq == tk {
-            t
-        } else {
-            tk.saturating_sub(tq) + t
-        };
-        let mut max = f32::NEG_INFINITY;
-        for s in 0..tk {
-            if causal && s > qpos {
-                scores[s] = f32::NEG_INFINITY;
-                continue;
-            }
-            let kv = &k[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
-            scores[s] = simd::dot_f32(qv, kv) * scale;
-            if scores[s] > max {
-                max = scores[s];
-            }
-        }
-        let mut sum = 0.0f32;
-        for score in scores.iter_mut() {
-            if score.is_finite() {
-                *score = (*score - max).exp();
-                sum += *score;
+        // Every score is written below before it is read.
+        scratch::with(&SCORES, tk, 0.0, |scores| {
+            let qpos = if tq == tk {
+                t
             } else {
-                *score = 0.0;
+                tk.saturating_sub(tq) + t
+            };
+            let mut max = f32::NEG_INFINITY;
+            for s in 0..tk {
+                if causal && s > qpos {
+                    scores[s] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let kv = &k[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
+                scores[s] = simd::dot_f32(qv, kv) * scale;
+                if scores[s] > max {
+                    max = scores[s];
+                }
             }
-        }
-        if sum > 0.0 {
-            for s in scores.iter_mut() {
-                *s /= sum;
+            let mut sum = 0.0f32;
+            for score in scores.iter_mut() {
+                if score.is_finite() {
+                    *score = (*score - max).exp();
+                    sum += *score;
+                } else {
+                    *score = 0.0;
+                }
             }
-        }
-        for (s, &w) in scores.iter().enumerate() {
-            if w == 0.0 {
-                continue;
+            if sum > 0.0 {
+                for s in scores.iter_mut() {
+                    *s /= sum;
+                }
             }
-            let vv = &v[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
-            simd::axpy(ov, w, vv);
-        }
+            for (s, &w) in scores.iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                let vv = &v[(s * hkv + hkv_i) * d..(s * hkv + hkv_i) * d + d];
+                simd::axpy(ov, w, vv);
+            }
+        });
     });
     out
 }

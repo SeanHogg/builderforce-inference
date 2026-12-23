@@ -50,9 +50,8 @@ mod wasm_tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-/// `Q1_0` block: f16 scale + 16 bytes of sign bits for 128 weights.
-const Q1_0_BLOCK_BYTES: usize = 18;
-const Q1_0_BLOCK_ELEMS: usize = 128;
+/// `Q1_0` block: f16 scale + 16 bytes of sign bits for 128 weights (sizes from `bfi_gguf`).
+use bfi_gguf::{BLOCK_Q1_0_BYTES as Q1_0_BLOCK_BYTES, QK1_0 as Q1_0_BLOCK_ELEMS};
 
 /// Which kernel table this process runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +89,8 @@ pub type GroupFn<B> = fn(packed: &[u8], xs: &[B], out: &mut [f32; repack::GROUP_
 pub(crate) struct GroupDot<B: 'static> {
     pub repack: repack::RepackFn,
     pub dot: GroupFn<B>,
+    /// Fewest prefill tokens for which repacking beats the 1-row tiles (measured).
+    pub min_tokens: usize,
 }
 
 impl<B> Clone for GroupDot<B> {
@@ -226,15 +227,13 @@ pub(crate) fn quant_dot(type_id: u32) -> Option<&'static QuantDot> {
 /// no-`vec_dot` fallback and wasm's K-quant rows both run it.
 pub(crate) fn dequant_dot(ty: &bfi_gguf::GgmlType, row: &[u8], x: &[f32]) -> f32 {
     thread_local! {
-        static ROW: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ROW: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
     }
     debug_assert_eq!(row.len() % ty.block_bytes, 0);
     let n = row.len() / ty.block_bytes * ty.block_elems;
-    ROW.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        buf.resize(n, 0.0);
-        bfi_gguf::dequant_tensor(ty, row, &mut buf[..n]).expect("whole blocks");
-        dot_f32(&buf[..n], x)
+    crate::scratch::with(&ROW, n, 0.0, |buf| {
+        bfi_gguf::dequant_tensor(ty, row, buf).expect("whole blocks");
+        dot_f32(buf, x)
     })
 }
 

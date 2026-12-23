@@ -1,4 +1,9 @@
 //! Shared K-quant scale/min nibble unpack (`get_scale_min_k4`, and all eight at once).
+//!
+//! Both follow ggml's `get_scale_min_k4` and the `kmask1..3` unpack of
+//! `ggml_vec_dot_q4_K_q8_K` (`ggml-cpu/quants.c`). Ported from ggml (MIT, Copyright (c)
+//! 2023-2026 The ggml authors); the full copyright and permission notice, with the
+//! warranty disclaimer, is in `THIRD_PARTY_NOTICES` at the repository root.
 
 /// The 6-bit `(scale, min)` of K-quant sub-block `j` (0..8) from a block's 12 packed
 /// scale bytes.
@@ -13,8 +18,8 @@ pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 }
 
 /// All eight `(scales, mins)` of a block's 12 packed scale bytes at once — the word-wide
-/// unpack of ggml's `ggml_vec_dot_q4_K_q8_K` (`kmask1..3`, `ggml-cpu/quants.c`, MIT,
-/// Copyright (c) 2023-2026 The ggml authors). Equal to [`get_scale_min_k4`] for each `j`.
+/// unpack of ggml's `ggml_vec_dot_q4_K_q8_K` (`kmask1..3`, see the module notice).
+/// Equal to [`get_scale_min_k4`] for each `j`.
 #[inline]
 pub fn unpack_scale_min_k4(q: &[u8]) -> ([u8; 8], [u8; 8]) {
     const KMASK1: u32 = 0x3f3f_3f3f;

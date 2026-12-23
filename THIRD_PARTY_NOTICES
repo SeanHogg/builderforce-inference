@@ -1,0 +1,73 @@
+Third-party notices for builderforce-inference
+==============================================
+
+Parts of the CPU kernels in this repository port data layouts and algorithms from the
+projects below. The Rust code is written from scratch; where a file follows one of these
+projects' layouts or algorithms, its header says so and points here. Both projects are
+MIT-licensed, and their notices are reproduced in full as that license requires.
+
+Files that port from them (crates/):
+- bfi-core/src/simd/act.rs            ggml block_q8_K / block_q8_0 layout and rounding (ggml)
+- bfi-core/src/simd/x86/q8.rs         Q8_0 / Q1_0 integer dots (ggml), row-group dot (ik_llama.cpp)
+- bfi-core/src/simd/x86/kquant.rs     Q4_K / Q6_K integer dots (ggml)
+- bfi-core/src/simd/neon/q8.rs        as x86/q8.rs, NEON (ggml, ik_llama.cpp)
+- bfi-core/src/simd/neon/kquant.rs    as x86/kquant.rs, NEON (ggml)
+- bfi-core/src/simd/repack.rs         q8_0_r8 run-time repack layout (ik_llama.cpp)
+- bfi-gguf/src/types/k_scale.rs       K-quant 6-bit scale/min unpacking (ggml)
+- bfi-gguf/src/types/*.rs             GGUF / GGML block formats (ggml)
+
+
+------------------------------------------------------------------------------
+ggml and llama.cpp — https://github.com/ggml-org/ggml, https://github.com/ggml-org/llama.cpp
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+------------------------------------------------------------------------------
+ik_llama.cpp — https://github.com/ikawrakow/ik_llama.cpp
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2023-2024 The ggml authors (https://github.com/ggml-org/ggml/blob/master/AUTHORS)
+Copyright (c) 2023-2024 The llama.cpp authors (https://github.com/ggml-org/llama.cpp/blob/master/AUTHORS)
+Copyright (c) 2024-2025 The ik_llama.cpp authors (https://github.com/ikawrakow/ik_llama.cpp/blob/main/AUTHORS)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
