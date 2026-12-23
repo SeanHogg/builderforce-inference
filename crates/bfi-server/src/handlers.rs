@@ -512,6 +512,16 @@ pub(crate) enum ApiError {
     Generate(String),
 }
 
+impl ApiError {
+    /// The error text a client sees.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            ApiError::NoModel => "no model loaded".into(),
+            ApiError::Generate(msg) => msg.clone(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {

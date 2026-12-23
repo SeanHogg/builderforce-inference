@@ -2,24 +2,32 @@
 //! ([`bfi_runtime::Engine::generate_text_stream`]), so the HTTP time to first token is
 //! the engine's, not the whole generation's.
 //!
-//! One [`Wire`] per API spells the frames (OpenAI chat / completion SSE, Anthropic
-//! Messages events, Ollama NDJSON). A request with tools enabled is still answered from
-//! the finished text: a tool call is only known once it has been parsed whole.
+//! [`Wire`] spells each API's frames. The response starts (HTTP 200) with the first
+//! piece of text, or when the generation ends, whichever comes first, so a request that
+//! fails before any text (no model, an over-long prompt) still gets its error status. A
+//! client that hangs up stops the generation at its next token, which frees the engine.
+//! A request with tools enabled is still answered from the finished text: a tool call is
+//! only known once it has been parsed whole.
+
+mod wire;
 
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::openai::chunk_value;
 use bfi_runtime::{render_prompt, ChatMessage, SampleParams};
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::handlers::{ensure_loaded, now_secs, ApiError};
+pub(crate) use self::wire::{Usage, Wire};
+use crate::handlers::{ensure_loaded, ApiError};
 use crate::AppState;
+
+/// Frames buffered between the generation and a slow client before the generation waits.
+const BUFFERED_FRAMES: usize = 32;
 
 /// What the model is given: chat messages through its template, or a raw prompt.
 pub(crate) enum Prompt {
@@ -36,148 +44,106 @@ impl Prompt {
     }
 }
 
-/// The frame format of one streaming API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wire {
-    OpenAiChat,
-    OpenAiCompletion,
-    Anthropic,
-    OllamaChat,
-    OllamaGenerate,
-}
-
-impl Wire {
-    fn content_type(self) -> &'static str {
-        match self {
-            Wire::OllamaChat | Wire::OllamaGenerate => "application/x-ndjson",
-            _ => "text/event-stream",
-        }
-    }
-
-    /// Frames before the first text.
-    pub(crate) fn start(self, model: &str) -> String {
-        match self {
-            Wire::OpenAiChat => sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "role": "assistant" }), None)),
-            Wire::Anthropic => {
-                let start = json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_bfi", "type": "message", "role": "assistant", "model": model,
-                        "content": [], "stop_reason": null, "usage": { "input_tokens": 0, "output_tokens": 0 }
-                    }
-                });
-                let block = json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } });
-                format!("{}{}", event("message_start", &start), event("content_block_start", &block))
-            }
-            Wire::OpenAiCompletion | Wire::OllamaChat | Wire::OllamaGenerate => String::new(),
-        }
-    }
-
-    /// One piece of generated text.
-    pub(crate) fn text(self, model: &str, text: &str) -> String {
-        match self {
-            Wire::OpenAiChat => sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({ "content": text }), None)),
-            Wire::OpenAiCompletion => sse(&completion_chunk(model, text, None)),
-            Wire::Anthropic => event(
-                "content_block_delta",
-                &json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
-            ),
-            Wire::OllamaChat => ndjson(&json!({ "model": model, "message": { "role": "assistant", "content": text }, "done": false })),
-            Wire::OllamaGenerate => ndjson(&json!({ "model": model, "response": text, "done": false })),
-        }
-    }
-
-    /// Frames after the last text.
-    pub(crate) fn end(self, model: &str) -> String {
-        match self {
-            Wire::OpenAiChat => {
-                format!("{}data: [DONE]\n\n", sse(&chunk_value("chatcmpl-bfi", now_secs(), model, json!({}), Some("stop"))))
-            }
-            Wire::OpenAiCompletion => format!("{}data: [DONE]\n\n", sse(&completion_chunk(model, "", Some("stop")))),
-            Wire::Anthropic => {
-                let delta = json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 0 } });
-                format!(
-                    "{}{}{}",
-                    event("content_block_stop", &json!({ "type": "content_block_stop", "index": 0 })),
-                    event("message_delta", &delta),
-                    event("message_stop", &json!({ "type": "message_stop" }))
-                )
-            }
-            Wire::OllamaChat => ndjson(&json!({ "model": model, "message": { "role": "assistant", "content": "" }, "done": true })),
-            Wire::OllamaGenerate => ndjson(&json!({ "model": model, "response": "", "done": true })),
-        }
-    }
-
-    /// A generation that failed after the stream started (the status is already sent).
-    pub(crate) fn error(self, msg: &str) -> String {
-        let err = json!({ "error": msg });
-        match self {
-            Wire::Anthropic => event("error", &json!({ "type": "error", "error": { "type": "api_error", "message": msg } })),
-            Wire::OllamaChat | Wire::OllamaGenerate => ndjson(&err),
-            Wire::OpenAiChat | Wire::OpenAiCompletion => format!("{}data: [DONE]\n\n", sse(&err)),
-        }
-    }
-}
-
-fn completion_chunk(model: &str, text: &str, finish: Option<&str>) -> serde_json::Value {
-    json!({
-        "id": "cmpl-bfi",
-        "object": "text_completion",
-        "model": model,
-        "choices": [{ "index": 0, "text": text, "finish_reason": finish }]
-    })
-}
-
-fn sse(v: &serde_json::Value) -> String {
-    format!("data: {v}\n\n")
-}
-
-fn event(name: &str, v: &serde_json::Value) -> String {
-    format!("event: {name}\ndata: {v}\n\n")
-}
-
-fn ndjson(v: &serde_json::Value) -> String {
-    format!("{v}\n")
-}
-
-/// Generate `prompt` on the loaded engine and stream its text in `wire` frames. A request
-/// that cannot start (no model, the load failed) gets its error status; a generation that
-/// fails mid-stream ends with an error frame.
+/// Generate `prompt` on the loaded engine and stream its text in `wire` frames.
 pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, params: SampleParams, wire: Wire) -> Response {
-    let (started_tx, started_rx) = oneshot::channel::<Result<String, ApiError>>();
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
     let state = state.clone();
     let model = model.to_string();
-    tokio::task::spawn_blocking(move || {
+    respond_with(wire, move |emit| {
         let mut slot = state.inner.engine.lock();
-        let loaded = match ensure_loaded(&mut slot, &state.inner, &model).and_then(|()| slot.as_mut().ok_or(ApiError::NoModel)) {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = started_tx.send(Err(e));
-                return;
-            }
-        };
-        let name = loaded.name.clone();
-        let _ = started_tx.send(Ok(name.clone()));
-        let _ = tx.send(wire.start(&name));
+        ensure_loaded(&mut slot, &state.inner, &model)?;
+        let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
+        emit.model(&loaded.name);
         let text = prompt.render(loaded.engine.chat_template());
-        // A client that hung up drops the receiver; the sends then fail and are ignored.
-        let done = loaded.engine.generate_text_stream(&text, params, |piece| {
-            let _ = tx.send(wire.text(&name, piece));
-        });
-        let _ = tx.send(match done {
-            Ok(_) => wire.end(&name),
-            Err(e) => wire.error(&e.to_string()),
-        });
+        loaded
+            .engine
+            .generate_text_stream(&text, params, |piece| emit.text(piece))
+            .map_err(|e| ApiError::Generate(e.to_string()))?;
+        Ok(Usage { prompt_tokens: loaded.engine.last_prompt_tokens(), completion_tokens: loaded.engine.last_generated_tokens() })
+    })
+    .await
+}
+
+/// Run `generate` on a blocking thread and stream what it emits. It reports the model
+/// name, then each piece of text; [`Emit::text`] says `Break` once the client is gone.
+pub(crate) async fn respond_with<G>(wire: Wire, generate: G) -> Response
+where
+    G: FnOnce(&mut Emit) -> Result<Usage, ApiError> + Send + 'static,
+{
+    let (started, started_rx) = oneshot::channel();
+    let (tx, rx) = mpsc::channel(BUFFERED_FRAMES);
+    tokio::task::spawn_blocking(move || {
+        let mut emit = Emit { wire, model: String::new(), started: Some(started), tx, open: true };
+        let result = generate(&mut emit);
+        emit.finish(result);
     });
     match started_rx.await {
-        Ok(Ok(_)) => stream_response(wire, rx),
+        Ok(Ok(())) => stream_response(wire, rx),
         Ok(Err(e)) => e.into_response(),
         Err(_) => ApiError::Generate("generation task ended before it started".into()).into_response(),
     }
 }
 
-fn stream_response(wire: Wire, rx: mpsc::UnboundedReceiver<String>) -> Response {
+/// Where a generation sends its text: frames to the client, the start of the response
+/// with the first of them.
+pub(crate) struct Emit {
+    wire: Wire,
+    model: String,
+    /// Fired once: `Ok` when the first frame is ready, `Err` for a failure before it.
+    started: Option<oneshot::Sender<Result<(), ApiError>>>,
+    tx: mpsc::Sender<String>,
+    /// False once the client is gone.
+    open: bool,
+}
+
+impl Emit {
+    /// The model name the frames carry.
+    pub(crate) fn model(&mut self, name: &str) {
+        self.model = name.to_string();
+    }
+
+    /// Send one piece of text; `Break` when the client has hung up.
+    pub(crate) fn text(&mut self, piece: &str) -> ControlFlow<()> {
+        let frame = self.wire.text(&self.model, piece);
+        self.send(frame)
+    }
+
+    fn send(&mut self, frame: String) -> ControlFlow<()> {
+        let frame = match self.started.take() {
+            Some(started) => {
+                let _ = started.send(Ok(()));
+                format!("{}{frame}", self.wire.start(&self.model))
+            }
+            None => frame,
+        };
+        // Waits while the client is BUFFERED_FRAMES behind; fails once it is gone.
+        self.open = self.open && self.tx.blocking_send(frame).is_ok();
+        if self.open {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn finish(mut self, result: Result<Usage, ApiError>) {
+        match result {
+            Ok(usage) => {
+                let end = self.wire.end(&self.model, usage);
+                let _ = self.send(end);
+            }
+            Err(e) => match self.started.take() {
+                Some(started) => {
+                    let _ = started.send(Err(e));
+                }
+                None => {
+                    let frame = self.wire.error(&e.message());
+                    let _ = self.send(frame);
+                }
+            },
+        }
+    }
+}
+
+fn stream_response(wire: Wire, rx: mpsc::Receiver<String>) -> Response {
     (
         [(header::CONTENT_TYPE, wire.content_type()), (header::CACHE_CONTROL, "no-cache")],
         Body::from_stream(Frames(rx)),
@@ -186,7 +152,7 @@ fn stream_response(wire: Wire, rx: mpsc::UnboundedReceiver<String>) -> Response 
 }
 
 /// The frames a generation sends, as a body stream that ends when the generation does.
-struct Frames(mpsc::UnboundedReceiver<String>);
+struct Frames(mpsc::Receiver<String>);
 
 impl futures_core::Stream for Frames {
     type Item = Result<String, Infallible>;
@@ -198,87 +164,114 @@ impl futures_core::Stream for Frames {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use axum::http::StatusCode;
     use http_body_util::BodyExt;
 
-    const WIRES: [Wire; 5] = [Wire::OpenAiChat, Wire::OpenAiCompletion, Wire::Anthropic, Wire::OllamaChat, Wire::OllamaGenerate];
+    use super::wire::tests::{frames, text_of, WIRES};
+    use super::*;
 
-    /// Every frame of `body` parsed: SSE `data:` payloads, or NDJSON lines.
-    fn frames(wire: Wire, body: &str) -> Vec<serde_json::Value> {
-        let lines = body.lines().filter(|l| !l.is_empty());
-        match wire {
-            Wire::OllamaChat | Wire::OllamaGenerate => lines.map(|l| serde_json::from_str(l).unwrap()).collect(),
-            _ => lines
-                .filter_map(|l| l.strip_prefix("data: "))
-                .filter(|d| *d != "[DONE]")
-                .map(|d| serde_json::from_str(d).unwrap())
-                .collect(),
-        }
-    }
-
-    /// The text a client reassembles from the frames.
-    fn text_of(wire: Wire, frames: &[serde_json::Value]) -> String {
-        frames
-            .iter()
-            .filter_map(|f| match wire {
-                Wire::OpenAiChat => f["choices"][0]["delta"]["content"].as_str().map(String::from),
-                Wire::OpenAiCompletion => f["choices"][0]["text"].as_str().map(String::from),
-                Wire::Anthropic => f["delta"]["text"].as_str().map(String::from),
-                Wire::OllamaChat => f["message"]["content"].as_str().map(String::from),
-                Wire::OllamaGenerate => f["response"].as_str().map(String::from),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn every_wire_frames_pieces_a_client_reassembles() {
-        for wire in WIRES {
-            let body = format!("{}{}{}{}", wire.start("m"), wire.text("m", "Hel"), wire.text("m", "lo \"x\""), wire.end("m"));
-            let f = frames(wire, &body);
-            assert_eq!(text_of(wire, &f), "Hello \"x\"", "{wire:?}");
-            match wire {
-                Wire::OpenAiChat | Wire::OpenAiCompletion => {
-                    assert!(body.ends_with("data: [DONE]\n\n"), "{wire:?}");
-                    assert_eq!(f.last().unwrap()["choices"][0]["finish_reason"], "stop");
-                }
-                Wire::Anthropic => {
-                    for e in ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"] {
-                        assert!(body.contains(&format!("event: {e}\n")), "{e}");
-                    }
-                }
-                Wire::OllamaChat | Wire::OllamaGenerate => {
-                    assert_eq!(f.last().unwrap()["done"], true);
-                    assert!(f[..f.len() - 1].iter().all(|x| x["done"] == false));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_failed_generation_ends_with_an_error_frame() {
-        for wire in WIRES {
-            let body = wire.error("boom");
-            assert!(body.contains("boom"), "{wire:?}");
-            assert!(frames(wire, &body).iter().any(|f| f.to_string().contains("boom")));
-        }
+    async fn next_frame(body: &mut Body) -> Option<String> {
+        let frame = body.frame().await?.expect("ok").into_data().expect("data");
+        Some(String::from_utf8(frame.to_vec()).unwrap())
     }
 
     #[tokio::test]
-    async fn regression_frames_reach_the_body_as_they_are_sent() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let res = stream_response(Wire::OllamaGenerate, rx);
+    async fn the_first_frame_is_readable_while_the_generation_runs() {
+        let gate = Arc::new(Barrier::new(2));
+        let g = Arc::clone(&gate);
+        let res = respond_with(Wire::OllamaGenerate, move |emit| {
+            emit.model("m");
+            let _ = emit.text("first");
+            g.wait(); // the generation is still running until the test has read the frame
+            let _ = emit.text(" second");
+            Ok(Usage { prompt_tokens: 3, completion_tokens: 2 })
+        })
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "application/x-ndjson");
         let mut body = res.into_body();
-        tx.send(Wire::OllamaGenerate.text("m", "first")).unwrap();
-        // The first frame is readable while the generation is still running.
-        let frame = body.frame().await.expect("a frame").expect("ok").into_data().expect("data");
-        assert!(String::from_utf8_lossy(&frame).contains("first"));
-        drop(tx);
-        assert!(body.frame().await.is_none(), "the body ends when the generation does");
+        let first = next_frame(&mut body).await.expect("a frame");
+        assert!(first.contains("first"), "{first}");
+        gate.wait();
+        let mut rest = String::new();
+        while let Some(f) = next_frame(&mut body).await {
+            rest.push_str(&f);
+        }
+        let all = format!("{first}{rest}");
+        assert_eq!(text_of(Wire::OllamaGenerate, &frames(Wire::OllamaGenerate, &all)), "first second");
+        assert!(rest.contains("\"eval_count\":2"), "{rest}");
     }
 
     #[tokio::test]
-    async fn regression_a_stream_that_cannot_start_gets_its_error_status() {
+    async fn a_client_that_hangs_up_stops_the_generation() {
+        let generated = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&generated);
+        let res = respond_with(Wire::OpenAiChat, move |emit| {
+            emit.model("m");
+            for _ in 0..10_000 {
+                n.fetch_add(1, Ordering::SeqCst);
+                if emit.text("tok").is_break() {
+                    break;
+                }
+            }
+            Ok(Usage::default())
+        })
+        .await;
+        let mut body = res.into_body();
+        assert!(next_frame(&mut body).await.is_some());
+        drop(body); // the client hangs up
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let made = generated.load(Ordering::SeqCst);
+        assert!(made < 10_000, "the generation must stop once nobody reads it: {made} pieces");
+        assert!(made <= BUFFERED_FRAMES + 3, "at most a channel's worth past the hang-up: {made}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_before_any_text_is_an_error_status_not_a_stream() {
+        for wire in WIRES {
+            let res = respond_with(wire, |emit| {
+                emit.model("m");
+                Err(ApiError::Generate("context_exceeded: prompt too long".into()))
+            })
+            .await;
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "{wire:?}");
+            assert_ne!(res.headers()[header::CONTENT_TYPE], "text/event-stream");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_text_ends_the_stream_with_an_error_frame() {
+        let res = respond_with(Wire::OpenAiChat, |emit| {
+            emit.model("m");
+            let _ = emit.text("partial");
+            Err(ApiError::Generate("boom".into()))
+        })
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        let f = frames(Wire::OpenAiChat, &body);
+        assert_eq!(text_of(Wire::OpenAiChat, &f), "partial");
+        assert_eq!(f.last().unwrap()["error"]["type"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn an_empty_generation_still_streams_its_start_and_end() {
+        let res = respond_with(Wire::Anthropic, |emit| {
+            emit.model("m");
+            Ok(Usage { prompt_tokens: 4, completion_tokens: 0 })
+        })
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.starts_with("event: message_start\n"), "{body}");
+        assert!(body.contains("event: message_stop\n"));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_cannot_start_gets_its_error_status() {
         use tower::ServiceExt;
         let requests = [
             ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#),
@@ -291,14 +284,14 @@ mod tests {
             let app = crate::router(AppState::new(crate::ServerConfig::default()));
             let req = axum::http::Request::post(uri).header("content-type", "application/json").body(Body::from(body)).unwrap();
             let res = app.oneshot(req).await.unwrap();
-            assert_eq!(res.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{uri}: no model is a status, not a stream");
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}: no model is a status, not a stream");
         }
     }
 
     #[test]
     fn a_raw_prompt_is_sent_as_is_and_chat_uses_the_template() {
         assert_eq!(Prompt::Raw("x <y>".into()).render(Some("ignored")), "x <y>");
-        let chat = Prompt::Chat(vec![ChatMessage { role: "user".into(), content: "hi".into() }]);
-        assert_eq!(chat.render(None), render_prompt(None, &[ChatMessage { role: "user".into(), content: "hi".into() }]));
+        let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into() }];
+        assert_eq!(Prompt::Chat(msgs.clone()).render(None), render_prompt(None, &msgs));
     }
 }
