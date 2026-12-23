@@ -146,7 +146,6 @@ mod tests {
         same_frames_as_a_live_stream(Wire::OpenAiChat, res, "hello", usage).await;
     }
 
-
     #[tokio::test]
     async fn regression_openai_responses_report_the_real_token_counts() {
         use crate::test_support::{assert_usage, post, serving};
@@ -166,5 +165,17 @@ mod tests {
         let (_, body) = post(&state, "/v1/chat/completions", &format!("{{{msgs},\"stream\":true}}")).await;
         let frames = crate::streaming::wire::tests::frames(Wire::OpenAiChat, &body);
         assert_eq!(crate::streaming::wire::tests::text_of(Wire::OpenAiChat, &frames), "Hello");
+    }
+
+    #[tokio::test]
+    async fn regression_a_streamed_completion_chunk_carries_created() {
+        let state = crate::test_support::serving(&["Hel", "lo"]);
+        let (_, body) = crate::test_support::post(&state, "/v1/completions", r#"{"prompt":"hi","stream":true}"#).await;
+        let frames = crate::streaming::wire::tests::frames(Wire::OpenAiCompletion, &body);
+        assert_eq!(crate::streaming::wire::tests::text_of(Wire::OpenAiCompletion, &frames), "Hello");
+        for f in &frames {
+            assert_eq!(f["object"], "text_completion", "{f}");
+            assert!(f["created"].is_u64(), "every streamed completion chunk carries created: {f}");
+        }
     }
 }

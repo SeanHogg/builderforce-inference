@@ -179,7 +179,20 @@ mod tests {
 
     #[test]
     fn pull_ndjson_has_status_total_completed() {
-        crate::test_support::assert_pull_progress(&pull_ndjson_body());
+        let body = pull_ndjson_body();
+        let mut last = None;
+        let mut saw_progress = false;
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let v: Value = serde_json::from_str(line).unwrap();
+            if v.get("total").and_then(Value::as_u64) == Some(1)
+                && v.get("completed").and_then(Value::as_u64).is_some()
+            {
+                saw_progress = true;
+            }
+            last = v.get("status").and_then(Value::as_str).map(str::to_string);
+        }
+        assert!(saw_progress);
+        assert_eq!(last.as_deref(), Some("success"));
     }
 
     /// `/api/ps` on `state`, as JSON.

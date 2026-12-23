@@ -85,17 +85,6 @@ pub(crate) async fn assert_usage(state: &AppState, route: &str, body: &str, expe
     v
 }
 
-/// Assert `body` is `/api/pull`'s NDJSON progress: a `{total, completed}` line, and
-/// `success` last.
-pub(crate) fn assert_pull_progress(body: &str) {
-    let lines: Vec<Value> = body.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert!(
-        lines.iter().any(|v| v["total"].as_u64() == Some(1) && v["completed"].as_u64().is_some()),
-        "{body}"
-    );
-    assert_eq!(lines.last().and_then(|v| v["status"].as_str()), Some("success"), "{body}");
-}
-
 /// Wait, at most [`PATIENCE`], until nothing holds the engine.
 pub(crate) async fn engine_freed(state: &AppState) {
     let s = state.clone();

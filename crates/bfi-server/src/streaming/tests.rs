@@ -31,8 +31,9 @@ async fn the_first_frame_is_readable_while_the_generation_runs() {
     // A regression fails at the timeout instead of hanging: the barrier is awaited off the
     // runtime, so the timeout can fire.
     tokio::time::timeout(PATIENCE, async {
+        let wire = Wire::Ollama(OllamaApi::Generate);
         let (gate, g) = gate();
-        let res = respond_with(Wire::Ollama(OllamaApi::Generate), move |emit| {
+        let res = respond_with(wire, move |emit| {
             emit.model("m");
             let _ = emit.text("first");
             g.wait(); // the generation is still running until the test has read the frame
@@ -51,7 +52,7 @@ async fn the_first_frame_is_readable_while_the_generation_runs() {
             rest.push_str(&f);
         }
         let all = format!("{first}{rest}");
-        assert_eq!(text_of(Wire::Ollama(OllamaApi::Generate), &frames(Wire::Ollama(OllamaApi::Generate), &all)), "first second");
+        assert_eq!(text_of(wire, &frames(wire, &all)), "first second");
         assert!(rest.contains("\"eval_count\":2"), "{rest}");
     })
     .await
