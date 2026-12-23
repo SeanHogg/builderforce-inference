@@ -4,6 +4,7 @@ use anyhow::{anyhow, Context};
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
+use crate::decoder::{self, Decoder};
 use crate::state::{Logits, SeqState, StateLayout};
 
 /// One registered architecture (qwen3, qwen35, …).
@@ -26,23 +27,38 @@ pub trait Model: Send + Sync {
     fn n_head(&self) -> usize;
     fn n_head_kv(&self) -> usize;
     fn head_dim(&self) -> usize;
+    /// The batched decoder pass, for an architecture that has one (qwen3, qwen35). The
+    /// default [`Model::forward`] and [`Model::forward_each`] run on it.
+    fn decoder(&self) -> Option<&dyn Decoder> {
+        None
+    }
+    /// Last-token logits for `tokens`; `state` advances by `tokens.len()`. The default runs
+    /// [`Model::decoder`]; an architecture without one must override this.
     fn forward(
         &self,
         tokens: &[u32],
         pos: &[i32],
         state: &mut SeqState,
-    ) -> anyhow::Result<Logits>;
+    ) -> anyhow::Result<Logits> {
+        let d = self
+            .decoder()
+            .ok_or_else(|| anyhow!("architecture '{}' has no forward pass", self.architecture()))?;
+        decoder::forward_last(d, tokens, pos, state)
+    }
     /// Logits for EVERY position of `tokens`: row `i` is the next-token distribution after
     /// `tokens[..=i]`, and `state` advances by `tokens.len()` exactly as [`Model::forward`]
-    /// does. Speculative decoding verifies a k-token draft with one call. The default runs
-    /// one `forward` per token — correct for any architecture, just no speedup; qwen3 and
-    /// qwen35 override it with one batched pass.
+    /// does. Speculative decoding verifies a k-token draft with one call. With a
+    /// [`Model::decoder`] this is one batched pass; otherwise one `forward` per token —
+    /// correct for any architecture, just no speedup.
     fn forward_each(
         &self,
         tokens: &[u32],
         pos: &[i32],
         state: &mut SeqState,
     ) -> anyhow::Result<Vec<Logits>> {
+        if let Some(d) = self.decoder() {
+            return decoder::forward_rows(d, tokens, pos, state);
+        }
         anyhow::ensure!(
             pos.len() == tokens.len(),
             "forward_each: pos len {} != tokens {}",

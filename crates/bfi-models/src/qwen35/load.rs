@@ -5,7 +5,8 @@ use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, MetaValue, ModelHeader};
 
 use super::{AttnKind, Qwen35Config, Qwen35Layer, ARCH_NAME};
-use crate::weights::{arch_usize, check_in_out, last_dim, load_weight};
+use crate::dense::{DenseWeights, LayerDims};
+use crate::weights::{arch_usize, check_in_out, load_weight};
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
@@ -119,44 +120,19 @@ pub(super) fn load_layer(
     };
     Qwen35Layer {
         attn,
-        attn_norm: load_weight(file, backend, &format!("{p}.attn_norm.weight"))?,
-        wq: load_weight(file, backend, &format!("{p}.attn_q.weight"))?,
-        wk: load_weight(file, backend, &format!("{p}.attn_k.weight"))?,
-        wv: load_weight(file, backend, &format!("{p}.attn_v.weight"))?,
-        wo: load_weight(file, backend, &format!("{p}.attn_output.weight"))?,
-        ffn_norm: load_weight(file, backend, &format!("{p}.ffn_norm.weight"))?,
-        gate: load_weight(file, backend, &format!("{p}.ffn_gate.weight"))?,
-        up: load_weight(file, backend, &format!("{p}.ffn_up.weight"))?,
-        down: load_weight(file, backend, &format!("{p}.ffn_down.weight"))?,
+        dense: DenseWeights::load(i, |name| load_weight(file, backend, name))?,
     }
     .checked(cfg, i)
 }
 
 impl Qwen35Layer {
     fn checked(self, cfg: &Qwen35Config, i: usize) -> anyhow::Result<Self> {
-        let q_out = cfg.n_head * cfg.head_dim;
-        let kv_out = cfg.n_head_kv * cfg.head_dim;
-        check_in_out(&self.wq, cfg.n_embd, q_out, i, "attn_q")?;
-        check_in_out(&self.wk, cfg.n_embd, kv_out, i, "attn_k")?;
-        check_in_out(&self.wv, cfg.n_embd, kv_out, i, "attn_v")?;
-        check_in_out(&self.wo, q_out, cfg.n_embd, i, "attn_output")?;
-        check_in_out(&self.gate, cfg.n_embd, cfg.n_ff, i, "ffn_gate")?;
-        check_in_out(&self.up, cfg.n_embd, cfg.n_ff, i, "ffn_up")?;
-        check_in_out(&self.down, cfg.n_ff, cfg.n_embd, i, "ffn_down")?;
+        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        self.dense.check(&dims, i)?;
+        let (q_out, kv_out) = (dims.q_out(), dims.kv_out());
         match &self.attn {
             AttnKind::Full { q_norm, k_norm } => {
-                ensure!(
-                    last_dim(q_norm) == cfg.head_dim,
-                    "blk.{i}.attn_q_norm last dim {} != head_dim {}",
-                    last_dim(q_norm),
-                    cfg.head_dim
-                );
-                ensure!(
-                    last_dim(k_norm) == cfg.head_dim,
-                    "blk.{i}.attn_k_norm last dim {} != head_dim {}",
-                    last_dim(k_norm),
-                    cfg.head_dim
-                );
+                dims.check_qk_norm(q_norm, k_norm, i)?;
             }
             AttnKind::Delta {
                 a_gate,

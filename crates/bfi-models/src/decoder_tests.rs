@@ -1,0 +1,135 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bfi_core::{Backend, CpuBackend, DType, Tensor};
+
+use super::*;
+use crate::arch::Model;
+use crate::state::StateLayout;
+
+const VOCAB: usize = 3;
+
+fn state(n_ctx: usize) -> SeqState {
+    SeqState::allocate(&StateLayout {
+        n_layer: 0,
+        n_ctx,
+        n_head_kv: 1,
+        head_dim: 1,
+        n_recurrent: 0,
+        recurrent_shape: [0, 0, 0],
+        kv_dtype: DType::F32,
+    })
+}
+
+/// A decoder whose hidden row is the token id, and whose head scores row `x` as
+/// `[x, 2x, 3x]`. It counts `hidden` calls, so a batched pass is visible.
+#[derive(Default)]
+struct Toy {
+    hidden_calls: AtomicUsize,
+    batched: bool,
+}
+
+impl Decoder for Toy {
+    fn hidden(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
+        let table = tutil::f32_tensor(vec![8, 1], (0..8).map(|i| i as f32).collect());
+        let x = embed_step(&CpuBackend, &table, tokens, pos, state.n, 8)?;
+        self.hidden_calls.fetch_add(1, Ordering::Relaxed);
+        state.n += tokens.len();
+        Ok(x)
+    }
+    fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
+        let rows = tutil::as_f32(x)?;
+        Ok(rows.iter().map(|&v| Logits { values: vec![v, 2.0 * v, 3.0 * v] }).collect())
+    }
+}
+
+impl Model for Toy {
+    fn architecture(&self) -> &'static str {
+        "toy"
+    }
+    fn n_layer(&self) -> usize {
+        0
+    }
+    fn n_embd(&self) -> usize {
+        1
+    }
+    fn n_vocab(&self) -> usize {
+        VOCAB
+    }
+    fn n_ctx(&self) -> usize {
+        8
+    }
+    fn n_head(&self) -> usize {
+        1
+    }
+    fn n_head_kv(&self) -> usize {
+        1
+    }
+    fn head_dim(&self) -> usize {
+        1
+    }
+    fn decoder(&self) -> Option<&dyn Decoder> {
+        if self.batched {
+            Some(self)
+        } else {
+            None
+        }
+    }
+    fn state_layout(&self) -> StateLayout {
+        unreachable!("the tests allocate their own state")
+    }
+}
+
+#[test]
+fn regression_forward_and_forward_each_default_to_the_decoder_pass() {
+    let toy = Toy { batched: true, ..Toy::default() };
+    let mut s = state(8);
+    let rows = toy.forward_each(&[1, 2, 5], &[0, 1, 2], &mut s).unwrap();
+    assert_eq!(rows.iter().map(|l| l.values.clone()).collect::<Vec<_>>(), [
+        vec![1.0, 2.0, 3.0],
+        vec![2.0, 4.0, 6.0],
+        vec![5.0, 10.0, 15.0]
+    ]);
+    assert_eq!(s.n, 3);
+    assert_eq!(toy.hidden_calls.load(Ordering::Relaxed), 1, "forward_each is ONE batched pass");
+
+    let last = toy.forward(&[4, 6], &[3, 4], &mut s).unwrap();
+    assert_eq!(last.values, [6.0, 12.0, 18.0], "forward scores only the last row");
+    assert_eq!(s.n, 5);
+}
+
+#[test]
+fn a_model_with_no_decoder_and_no_forward_is_refused() {
+    let toy = Toy::default();
+    let err = toy.forward(&[1], &[0], &mut state(8)).unwrap_err().to_string();
+    assert!(err.contains("architecture 'toy' has no forward pass"), "{err}");
+}
+
+#[test]
+fn embed_step_keeps_the_forward_errors_and_embeds_the_tokens() {
+    let table = tutil::f32_tensor(vec![4, 2], (0..8).map(|i| i as f32).collect());
+    let b = CpuBackend;
+    let err = |tokens: &[u32], pos: &[i32], n_past| {
+        embed_step(&b, &table, tokens, pos, n_past, 4).unwrap_err().to_string()
+    };
+    assert_eq!(err(&[], &[], 0), "forward: empty token list");
+    assert_eq!(err(&[1, 2], &[0], 0), "forward: pos len 1 != tokens 2");
+    assert_eq!(err(&[1, 2], &[0, 1], 3), "forward: KV overflow n=3 + t=2 > n_ctx=4");
+
+    let x = embed_step(&b, &table, &[3, 0], &[2, 3], 2, 4).unwrap();
+    assert_eq!(tutil::shape_of(&x), [2, 2]);
+    assert_eq!(tutil::as_f32(&x).unwrap(), [6.0, 7.0, 0.0, 1.0]);
+}
+
+#[test]
+fn norm_head_is_the_output_norm_then_the_lm_head_per_row() {
+    let b = CpuBackend;
+    let x = tutil::f32_tensor(vec![2, 2], vec![1.0, 2.0, -3.0, 0.5]);
+    let norm = tutil::f32_tensor(vec![2], vec![1.0, 0.5]);
+    let lm_head = tutil::f32_tensor(vec![VOCAB, 2], vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    let rows = norm_head(&b, &x, &norm, 1e-6, &lm_head, VOCAB).unwrap();
+
+    let normed = b.rms_norm(&x, &norm, 1e-6).unwrap();
+    let want = tutil::as_f32(&b.matmul_q(&lm_head, &normed).unwrap()).unwrap().to_vec();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().flat_map(|l| l.values.clone()).collect::<Vec<_>>(), want);
+}

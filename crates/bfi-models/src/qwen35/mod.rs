@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{ensure, Context};
 use bfi_core::{Backend, DType, GatedDeltaParams, RopeParams, Tensor};
 use bfi_gguf::GgufFile;
 
 use crate::arch::{ArchReg, Architecture, Model};
+use crate::decoder::{self, Decoder};
+use crate::dense::DenseWeights;
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::tutil;
 
@@ -60,15 +62,7 @@ enum AttnKind {
 
 struct Qwen35Layer {
     attn: AttnKind,
-    attn_norm: Tensor,
-    wq: Tensor,
-    wk: Tensor,
-    wv: Tensor,
-    wo: Tensor,
-    ffn_norm: Tensor,
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
+    dense: DenseWeights,
 }
 
 struct Qwen35Model {
@@ -152,27 +146,13 @@ impl Architecture for Qwen35Arch {
 }
 
 impl Qwen35Model {
-    /// Every layer over `tokens`, committing their K/V (and recurrent state) to `state`.
-    /// Returns the final hidden rows `[t, n_embd]`, before the output norm.
-    fn hidden(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
-        ensure!(!tokens.is_empty(), "forward: empty token list");
-        ensure!(
-            pos.len() == tokens.len(),
-            "forward: pos len {} != tokens {}",
-            pos.len(),
-            tokens.len()
-        );
-        let t = tokens.len();
-        ensure!(
-            state.n + t <= self.cfg.n_ctx,
-            "forward: KV overflow n={} + t={t} > n_ctx={}",
-            state.n,
-            self.cfg.n_ctx
-        );
+}
 
+impl Decoder for Qwen35Model {
+    fn hidden(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
         let b = self.backend.as_ref();
-        let ids: Vec<i32> = tokens.iter().map(|&tok| tok as i32).collect();
-        let mut x = b.get_rows(&self.tok_embd, &ids)?;
+        let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, self.cfg.n_ctx)?;
+        let t = tokens.len();
 
         let n_head = self.cfg.n_head;
         let n_kv = self.cfg.n_head_kv;
@@ -182,9 +162,9 @@ impl Qwen35Model {
         let eps = self.cfg.rms_eps;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
+            let h = b.rms_norm(&x, &layer.dense.attn_norm, eps)?;
             // Q, K, V (and a delta layer's gate / beta projections) in one region.
-            let mut ws = vec![&layer.wq, &layer.wk, &layer.wv];
+            let mut ws = vec![&layer.dense.wq, &layer.dense.wk, &layer.dense.wv];
             if let AttnKind::Delta { a_gate, beta, .. } = &layer.attn {
                 ws.extend(a_gate.iter().chain(beta.iter()));
             }
@@ -245,11 +225,11 @@ impl Qwen35Model {
                     tutil::reshape(attn, vec![t, q_dim])?
                 }
             };
-            x = b.matmul_add(&layer.wo, &attn, &x)?;
+            x = b.matmul_add(&layer.dense.wo, &attn, &x)?;
 
-            let h = b.rms_norm(&x, &layer.ffn_norm, eps)?;
-            let hidden = b.matmul_swiglu(&layer.gate, &layer.up, &h)?;
-            x = b.matmul_add(&layer.down, &hidden, &x)?;
+            let h = b.rms_norm(&x, &layer.dense.ffn_norm, eps)?;
+            let hidden = b.matmul_swiglu(&layer.dense.gate, &layer.dense.up, &h)?;
+            x = b.matmul_add(&layer.dense.down, &hidden, &x)?;
         }
 
         // MTP tensors live on `self.mtp` and are never forwarded.
@@ -258,14 +238,9 @@ impl Qwen35Model {
         Ok(x)
     }
 
-    /// Output norm + lm_head over every row of `x` (`[t, n_embd]`) → `t` logit rows.
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
-        let b = self.backend.as_ref();
-        let x = b.rms_norm(x, &self.output_norm, self.cfg.rms_eps)?;
-        let logits = b.matmul_q(&self.output, &x)?;
-        let rows = tutil::logit_rows(logits, self.cfg.n_vocab)?;
-        ensure!(rows.len() == tutil::shape_of(&x)[0], "lm_head rows {} != hidden rows", rows.len());
-        Ok(rows)
+        let (b, cfg) = (self.backend.as_ref(), &self.cfg);
+        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, &self.output, cfg.n_vocab)
     }
 }
 
@@ -298,26 +273,8 @@ impl Model for Qwen35Model {
         self.mtp.len()
     }
 
-    fn forward(
-        &self,
-        tokens: &[u32],
-        pos: &[i32],
-        state: &mut SeqState,
-    ) -> anyhow::Result<Logits> {
-        let x = self.hidden(tokens, pos, state)?;
-        self.head(&tutil::last_row(&x)?)?
-            .pop()
-            .ok_or_else(|| anyhow!("forward: lm_head produced no logits"))
-    }
-
-    fn forward_each(
-        &self,
-        tokens: &[u32],
-        pos: &[i32],
-        state: &mut SeqState,
-    ) -> anyhow::Result<Vec<Logits>> {
-        let x = self.hidden(tokens, pos, state)?;
-        self.head(&x)
+    fn decoder(&self) -> Option<&dyn Decoder> {
+        Some(self)
     }
 
     fn state_layout(&self) -> StateLayout {
