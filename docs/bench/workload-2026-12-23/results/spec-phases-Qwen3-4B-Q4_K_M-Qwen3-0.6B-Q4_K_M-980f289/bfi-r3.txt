@@ -1,0 +1,10 @@
+| model | size | backend | test | t/s |
+| models\Qwen3-4B-Q4_K_M.gguf | 2.33 GiB | cpu | pp1 | 2.18 |
+| models\Qwen3-4B-Q4_K_M.gguf | 2.33 GiB | cpu | tg128 | 5.36 |
+draft-model k=4: prompt "<|im_start|>user\nWrite a Rust function t"… accepted 86/168
+draft-model k=4: prompt "<|im_start|>user\nExplain the difference "… accepted 84/170
+| models\Qwen3-4B-Q4_K_M.gguf | 2.33 GiB | cpu | tg128 decode x3 (plain) | 4.74 |
+| models\Qwen3-4B-Q4_K_M.gguf | 2.33 GiB | cpu | tg128 decode x3 (draft-model k=4) | 6.79 |
+draft-model k=4: 1.43x, acceptance 58.6% (270/461 drafted over 119 verify passes, priming included), greedy output identical
+draft-model k=4: per verify pass 476.82 ms = propose 151.07 + forward_each 325.14 (1.54 plain steps) + judge 0.61 + rollback 0.00
+draft-model k=4: prompt "<|im_start|>user\nWrite a Python function"… accepted 97/120

@@ -1,0 +1,9 @@
+built from: git archive 980f28984ea51018b392b3a5b839a52a0cc9c523 (clean tree, cargo build --release -p bfi)
+bfi.exe sha256: 93ce15ebe218c8183d9eda1ff0b52251852a6abb9f1eec5860ea83b8a1d9104a
+git rev-parse HEAD: 980f28984ea51018b392b3a5b839a52a0cc9c523
+checkout git diff HEAD sha256 (not in the build): 758c54ec328cbae50c30c14d1cea3c5a6df292dcff493ada7dd43ad78a4c3178
+checkout git status --porcelain (not in the build):
+ M crates/bfi-core/src/cpu/matmul.rs
+ M docs/bench/cpu-decode-2026-12-23.md
+ M docs/bench/workload-2026-12-23/scripts/spec-phases.ps1
+ M llama.log
