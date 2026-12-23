@@ -1,0 +1,148 @@
+//! `bfi bench`: llama-bench style pp/tg, plus plain-vs-speculative decode comparisons
+//! (prompt lookup on a copy-heavy prompt, a draft model on ordinary prompts).
+
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use bfi_runtime::{Engine, EngineOptions, SampleParams};
+
+use crate::cli::EngineFlags;
+use crate::commands::{engine_options, resolve_local_model};
+use crate::fit::device_label;
+use crate::store::format_bytes;
+
+pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()> {
+    let path = resolve_local_model(model)?;
+    let opts = engine_options(flags);
+    let lookup = opts.spec_lookup;
+    // pp/tg are measured with plain decode; the speculative modes are compared below.
+    let mut engine = Engine::load_with(&path, EngineOptions { spec_lookup: None, ..opts })
+        .with_context(|| format!("load {}", path.display()))?;
+    let draft_len = flags.draft_len.max(1);
+    engine.set_draft_len(0)?;
+    let prompt: String = "The ".repeat(pp.max(1));
+
+    let pp_params = greedy(1);
+    let t0 = Instant::now();
+    let _ = engine.generate(&prompt, pp_params)?;
+    let pp_ts = pp as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+
+    let t1 = Instant::now();
+    let _ = engine.generate("Hi", greedy(tg))?;
+    let tg_ts = tg as f64 / t1.elapsed().as_secs_f64().max(1e-9);
+
+    let row = Row { model: path.display().to_string(), size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)) };
+    println!("| model | size | backend | test | t/s |");
+    row.print(&format!("pp{pp}"), pp_ts);
+    row.print(&format!("tg{tg}"), tg_ts);
+
+    if let Some(spec) = lookup {
+        let prompts = [copy_heavy_prompt()];
+        let label = format!("spec-lookup k={}", spec.draft_len);
+        compare(&mut engine, &prompts, tg, &row, &label, |e, on| e.set_spec_lookup(on.then_some(spec)))?;
+    }
+    if engine.has_draft_model() {
+        let prompts = ordinary_prompts();
+        let label = format!("draft-model k={draft_len}");
+        compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
+            e.set_draft_len(if on { draft_len } else { 0 }).expect("draft model is loaded")
+        })?;
+    }
+    Ok(())
+}
+
+struct Row {
+    model: String,
+    size: String,
+}
+
+impl Row {
+    fn print(&self, test: &str, ts: f64) {
+        println!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, device_label());
+    }
+}
+
+fn greedy(n: usize) -> SampleParams {
+    SampleParams { max_tokens: n as u32, temperature: 0.0, ..SampleParams::default() }
+}
+
+/// A prompt whose answer copies its input — where prompt lookup pays off.
+fn copy_heavy_prompt() -> String {
+    let mut code = String::new();
+    for i in 0..12 {
+        code.push_str(&format!(
+            "fn handler_{i}(req: &Request) -> Result<Response> {{\n    let body = parse_body(req)?;\n    validate(&body)?;\n    Ok(Response::json(&body))\n}}\n\n"
+        ));
+    }
+    format!("{code}Repeat the code above exactly, unchanged:\n\n{code}")
+}
+
+/// Chat-formatted coding questions: no copying, so a draft model has to earn its tokens.
+fn ordinary_prompts() -> Vec<String> {
+    [
+        "Write a Rust function that parses a semantic version string like 1.2.3 into a struct.",
+        "Explain the difference between a mutex and a read-write lock, with a short example.",
+        "Write a Python function that merges two sorted lists into one sorted list.",
+    ]
+    .iter()
+    .map(|q| format!("<|im_start|>user\n{q} /no_think<|im_end|>\n<|im_start|>assistant\n"))
+    .collect()
+}
+
+/// Decode time of one generation: from the first token (prompt already cached) to the end.
+fn timed_decode(engine: &mut Engine, prompt: &str, tg: usize) -> Result<(String, usize, f64)> {
+    let mut first = None;
+    let out = engine.generate_with_first(prompt, greedy(tg), |_| first = Some(Instant::now()))?;
+    let n = engine.last_generated_tokens();
+    let secs = first.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    Ok((out, n, secs))
+}
+
+/// `tg` greedy tokens per prompt with speculation off, then on (`toggle`), decode time
+/// only: each prompt is primed first (target prefix cache, and the draft's sequence), so
+/// neither run pays the prefill.
+fn compare(
+    engine: &mut Engine,
+    prompts: &[String],
+    tg: usize,
+    row: &Row,
+    label: &str,
+    toggle: impl Fn(&mut Engine, bool),
+) -> Result<()> {
+    let (mut plain_n, mut plain_s, mut fast_n, mut fast_s) = (0usize, 0.0f64, 0usize, 0.0f64);
+    let mut identical = true;
+    engine.reset_spec_stats();
+    for prompt in prompts {
+        toggle(engine, true);
+        let _ = engine.generate(prompt, greedy(2))?;
+        toggle(engine, false);
+        let (plain, n, s) = timed_decode(engine, prompt, tg)?;
+        plain_n += n.saturating_sub(1);
+        plain_s += s;
+        toggle(engine, true);
+        let before = engine.spec_stats();
+        let (fast, n, s) = timed_decode(engine, prompt, tg)?;
+        fast_n += n.saturating_sub(1);
+        fast_s += s;
+        identical &= plain == fast;
+        let after = engine.spec_stats();
+        let head: String = prompt.chars().take(40).collect();
+        eprintln!("{label}: prompt {head:?}… accepted {}/{}", after.accepted - before.accepted, after.drafted - before.drafted);
+    }
+    toggle(engine, false);
+    let plain_ts = plain_n as f64 / plain_s.max(1e-9);
+    let fast_ts = fast_n as f64 / fast_s.max(1e-9);
+    row.print(&format!("tg{tg} decode x{} (plain)", prompts.len()), plain_ts);
+    row.print(&format!("tg{tg} decode x{} ({label})", prompts.len()), fast_ts);
+    let st = engine.spec_stats();
+    println!(
+        "{label}: {:.2}x, acceptance {:.1}% ({}/{} drafted over {} verify passes, priming included), greedy output {}",
+        fast_ts / plain_ts.max(1e-9),
+        st.acceptance() * 100.0,
+        st.accepted,
+        st.drafted,
+        st.verify_passes,
+        if identical { "identical" } else { "DIFFERS" }
+    );
+    Ok(())
+}

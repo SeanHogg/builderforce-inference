@@ -19,7 +19,12 @@ pub struct EngineFlags {
     /// context and verify them in one forward pass. Off by default.
     #[arg(long)]
     pub spec_lookup: bool,
-    /// Tokens drafted per verify pass with `--spec-lookup`.
+    /// Draft-model speculative decoding: a smaller GGUF with the target's vocabulary
+    /// proposes `--draft-len` tokens, the target verifies them in one batched pass. Off by
+    /// default; exclusive with `--spec-lookup`.
+    #[arg(long)]
+    pub draft_model: Option<PathBuf>,
+    /// Tokens drafted per verify pass with `--spec-lookup` or `--draft-model`.
     #[arg(long, default_value_t = 4)]
     pub draft_len: usize,
     /// Prefix-cache budget in MiB (cached K/V of earlier prompts). Default 1024.
@@ -83,9 +88,9 @@ pub enum Commands {
     },
     /// List models in the store.
     Ls,
-    /// llama-bench metric names (`pp512`, `tg128`). With `--spec-lookup`, also times
-    /// generation with and without prompt-lookup speculative decoding on a prompt that
-    /// rewards copying, and reports both tok/s and the draft acceptance rate.
+    /// llama-bench metric names (`pp512`, `tg128`). With `--spec-lookup` (on a prompt that
+    /// rewards copying) or `--draft-model` (on ordinary prompts), also times generation
+    /// with and without speculative decoding and reports tok/s and the acceptance rate.
     Bench {
         /// Installed model name, path, or alias.
         model: String,
@@ -95,6 +100,30 @@ pub enum Commands {
         /// Token-generation count (metric `tg{N}`).
         #[arg(long, default_value_t = 128)]
         tg: usize,
+        #[command(flatten)]
+        engine: EngineFlags,
+    },
+    /// Agent-loop workload: every turn resends one long shared prefix (system prompt,
+    /// tools, repo context) plus a new short suffix. Reports time-to-first-token per turn
+    /// with prefix reuse and with the prefix cache cleared before every turn.
+    BenchAgent {
+        /// Installed model name, path, or alias.
+        model: String,
+        /// Tokens of the shared prefix (rounded up to whole lines of context).
+        #[arg(long, default_value_t = 2048)]
+        prefix_tokens: usize,
+        /// Turns per mode.
+        #[arg(long, default_value_t = 6)]
+        turns: usize,
+        /// Tokens generated per turn (greedy).
+        #[arg(long, default_value_t = 16)]
+        gen: usize,
+        /// Measure only `reuse` or only `cold` (default: both, interleaved per turn).
+        #[arg(long)]
+        only: Option<String>,
+        /// Write the exact prompts as JSON (to replay them against another server).
+        #[arg(long)]
+        dump_prompts: Option<PathBuf>,
         #[command(flatten)]
         engine: EngineFlags,
     },
@@ -226,6 +255,23 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        match parse(&["bfi", "bench", "m", "--draft-model", "d.gguf", "--draft-len", "5"]).cmd {
+            Commands::Bench { engine, .. } => {
+                assert_eq!(engine.draft_model, Some(PathBuf::from("d.gguf")));
+                assert_eq!(engine.draft_len, 5);
+                assert!(!engine.spec_lookup);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["bfi", "bench-agent", "m", "--prefix-tokens", "3000", "--turns", "4", "--only", "reuse"]).cmd {
+            Commands::BenchAgent { prefix_tokens, turns, gen, only, dump_prompts, engine, .. } => {
+                assert_eq!((prefix_tokens, turns, gen), (3000, 4, 16));
+                assert_eq!(only.as_deref(), Some("reuse"));
+                assert!(dump_prompts.is_none());
+                assert!(engine.draft_model.is_none(), "no draft model unless asked");
+            }
+            other => panic!("{other:?}"),
+        }
         match parse(&["bfi", "run", "m", "hi", "--spec-lookup"]).cmd {
             Commands::Run { engine, prompt, .. } => {
                 assert!(engine.spec_lookup);
@@ -267,6 +313,7 @@ mod tests {
             "rm",
             "ls",
             "bench",
+            "bench-agent",
             "bench-kernel",
             "import-ollama",
         ] {

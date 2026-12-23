@@ -2,10 +2,9 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::{aliases, model_path, models_dir, Engine, EngineOptions, SampleParams, SpecLookup};
+use bfi_runtime::{aliases, model_path, models_dir, Engine, EngineOptions, SampleParams, SpecDraft, SpecLookup};
 use bfi_server::ServerConfig;
 
 use crate::cli::{Commands, EngineFlags};
@@ -28,7 +27,18 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Fit { model, ctx, json } => cmd_fit(&model, ctx, json),
         Commands::Rm { model } => cmd_rm(&model),
         Commands::Ls => cmd_ls(),
-        Commands::Bench { model, pp, tg, engine } => cmd_bench(&model, pp, tg, &engine),
+        Commands::Bench { model, pp, tg, engine } => crate::bench::run(&model, pp, tg, &engine),
+        Commands::BenchAgent { model, prefix_tokens, turns, gen, only, dump_prompts, engine } => {
+            crate::bench_agent::run(crate::bench_agent::AgentBench {
+                model,
+                prefix_tokens,
+                turns,
+                gen,
+                only,
+                dump_prompts,
+                engine,
+            })
+        }
         Commands::BenchKernel {
             gguf,
             n_out,
@@ -72,6 +82,9 @@ pub(crate) fn engine_options(flags: &EngineFlags) -> EngineOptions {
     let mut opts = EngineOptions::default();
     if flags.spec_lookup {
         opts.spec_lookup = Some(SpecLookup { draft_len: flags.draft_len.max(1), ..SpecLookup::default() });
+    }
+    if let Some(path) = &flags.draft_model {
+        opts.spec_draft = Some(SpecDraft { path: path.clone(), draft_len: flags.draft_len.max(1) });
     }
     if let Some(mb) = flags.prefix_cache_mb {
         opts.prefix_cache_bytes = mb.saturating_mul(1 << 20);
@@ -257,96 +270,6 @@ fn cmd_rm(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_bench(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()> {
-    let path = resolve_local_model(model)?;
-    // pp/tg are measured with plain decode; `--spec-lookup` adds its own comparison below.
-    let opts = EngineOptions { spec_lookup: None, ..engine_options(flags) };
-    let mut engine = Engine::load_with(&path, opts).with_context(|| format!("load {}", path.display()))?;
-    let prompt: String = "The ".repeat(pp.max(1));
-
-    let pp_params = SampleParams { max_tokens: 1, temperature: 0.0, ..SampleParams::default() };
-    let t0 = Instant::now();
-    let _ = engine.generate(&prompt, pp_params)?;
-    let pp_s = t0.elapsed().as_secs_f64().max(1e-9);
-    let pp_ts = pp as f64 / pp_s;
-
-    let tg_params = SampleParams { max_tokens: tg as u32, temperature: 0.0, ..SampleParams::default() };
-    let t1 = Instant::now();
-    let _ = engine.generate("Hi", tg_params)?;
-    let tg_s = t1.elapsed().as_secs_f64().max(1e-9);
-    let tg_ts = tg as f64 / tg_s;
-
-    let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-    println!(
-        "| model | size | backend | test | t/s |"
-    );
-    println!(
-        "| {} | {} | {} | pp{pp} | {pp_ts:.2} |",
-        path.display(),
-        format_bytes(size),
-        device_label()
-    );
-    println!(
-        "| {} | {} | {} | tg{tg} | {tg_ts:.2} |",
-        path.display(),
-        format_bytes(size),
-        device_label()
-    );
-    if flags.spec_lookup {
-        let spec = engine_options(flags).spec_lookup.unwrap_or_default();
-        bench_spec_lookup(&mut engine, tg, spec, &path.display().to_string(), &format_bytes(size))?;
-    }
-    Ok(())
-}
-
-/// A prompt whose answer copies its input — where prompt lookup pays off.
-fn copy_heavy_prompt() -> String {
-    let mut code = String::new();
-    for i in 0..12 {
-        code.push_str(&format!(
-            "fn handler_{i}(req: &Request) -> Result<Response> {{\n    let body = parse_body(req)?;\n    validate(&body)?;\n    Ok(Response::json(&body))\n}}\n\n"
-        ));
-    }
-    format!("{code}Repeat the code above exactly, unchanged:\n\n{code}")
-}
-
-/// `tg` greedy tokens with plain decode, then with speculative lookup, same warm prefix
-/// cache for both (the prompt is primed first so neither run pays the prefill).
-fn bench_spec_lookup(engine: &mut Engine, tg: usize, spec: SpecLookup, model: &str, size: &str) -> Result<()> {
-    let prompt = copy_heavy_prompt();
-    let params = |n: usize| SampleParams { max_tokens: n as u32, temperature: 0.0, ..SampleParams::default() };
-    engine.set_spec_lookup(None);
-    let _ = engine.generate(&prompt, params(1))?;
-
-    let t0 = Instant::now();
-    let plain = engine.generate(&prompt, params(tg))?;
-    let plain_n = engine.last_generated_tokens();
-    let plain_ts = plain_n as f64 / t0.elapsed().as_secs_f64().max(1e-9);
-
-    engine.set_spec_lookup(Some(spec));
-    engine.reset_spec_stats();
-    let t1 = Instant::now();
-    let fast = engine.generate(&prompt, params(tg))?;
-    let fast_n = engine.last_generated_tokens();
-    let fast_ts = fast_n as f64 / t1.elapsed().as_secs_f64().max(1e-9);
-    let stats = engine.spec_stats();
-    engine.set_spec_lookup(None);
-
-    let device = device_label();
-    println!("| {model} | {size} | {device} | tg{tg} copy (plain) | {plain_ts:.2} |");
-    println!("| {model} | {size} | {device} | tg{tg} copy (spec-lookup k={}) | {fast_ts:.2} |", spec.draft_len);
-    println!(
-        "spec-lookup: {:.2}x, acceptance {:.1}% ({}/{} drafted over {} verify passes), greedy output {}",
-        fast_ts / plain_ts.max(1e-9),
-        stats.acceptance() * 100.0,
-        stats.accepted,
-        stats.drafted,
-        stats.verify_passes,
-        if plain == fast { "identical" } else { "DIFFERS" }
-    );
-    Ok(())
-}
-
 fn cmd_import_ollama(ollama_dir: Option<PathBuf>) -> Result<()> {
     let src = ollama_dir.unwrap_or_else(ollama_models_dir);
     let n = ollama::import_ollama(&src, &models_dir())?;
@@ -354,7 +277,7 @@ fn cmd_import_ollama(ollama_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn resolve_local_model(model: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_local_model(model: &str) -> Result<PathBuf> {
     let p = PathBuf::from(model);
     if p.exists() {
         return Ok(p);

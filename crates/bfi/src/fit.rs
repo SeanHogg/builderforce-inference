@@ -303,7 +303,7 @@ mod tests {
         let v = serde_json::to_value(&report).unwrap();
         assert_eq!(v["fits"], true);
         assert_eq!(v["budgetBytes"], BUDGET_36_GIB);
-        assert_eq!(v["maxCtxThatFits"].as_u64().unwrap() >= CTX as u64, true);
+        assert!(v["maxCtxThatFits"].as_u64().unwrap() >= CTX as u64);
     }
 
     #[test]
