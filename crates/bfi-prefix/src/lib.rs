@@ -154,6 +154,9 @@ impl PrefixCache {
             return;
         }
         let n = state.n;
+        if snapshot::borrowed_entry_bytes(tokens.len(), state, n, logits.values.len()) > self.budget_bytes {
+            return; // would be refused by insert_whole: skip the copy
+        }
         self.insert_whole(Entry::new(
             tokens.to_vec(),
             state.k.iter().map(|t| Kept::from_borrowed(t, n)).collect(),
@@ -355,6 +358,27 @@ mod tests {
         assert_eq!(c.len(), 1, "the prompt entry is a rewind of the completion entry");
         let hit = c.lookup(&prompt).unwrap();
         assert_eq!((hit.matched, hit.restore), (10, 9));
+    }
+
+    #[test]
+    fn borrowed_entry_bytes_match_what_an_entry_counts() {
+        for (state, n) in [(kv_state(7), 7), (recurrent_state(5), 5)] {
+            let estimate = snapshot::borrowed_entry_bytes(n, &state, n, 2);
+            let mut c = PrefixCache::new(1 << 20);
+            c.insert_copy(&seq(n, 9), &state, &logits());
+            assert_eq!(c.used_bytes(), estimate);
+        }
+    }
+
+    #[test]
+    fn regression_a_borrowed_state_that_cannot_fit_is_not_cached() {
+        // Disabled cache, and an entry larger than the budget: nothing cached either way.
+        let mut off = PrefixCache::new(0);
+        off.insert_copy(&seq(4, 0), &kv_state(4), &logits());
+        assert!(off.is_empty());
+        let mut tiny = PrefixCache::new(64);
+        tiny.insert_copy(&seq(100, 0), &kv_state(100), &logits());
+        assert!(tiny.is_empty());
     }
 
     #[test]

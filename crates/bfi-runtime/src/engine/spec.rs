@@ -1,18 +1,24 @@
-//! Prompt-lookup speculative decoding (PRD E4).
+//! Speculative decoding: prompt lookup (PRD E4) and a draft model (AI-15).
 //!
-//! Each step samples the next token as usual, then DRAFTS up to k more by finding the
-//! context's last n-gram (n = 3, falling back to 2) earlier in prompt + generated text and
-//! proposing what followed it. One `Model::forward_each` pass scores the token and the
-//! whole draft; the longest prefix of the draft the target agrees with is kept:
+//! Each step samples the next token as usual, then DRAFTS up to k more — either by
+//! finding the context's last n-gram (n = 3, falling back to 2) earlier in prompt +
+//! generated text and proposing what followed it ([`Proposer::Lookup`]), or by asking a
+//! small model that shares the vocabulary for k greedy tokens ([`Proposer::Draft`],
+//! [`super::draft`]). One `Model::forward_each` pass scores the token and the whole
+//! draft; the longest prefix of the draft the target agrees with is kept:
 //! - greedy: a drafted token is accepted iff it IS the argmax — output is identical to
 //!   plain decode;
 //! - sampling: standard speculative acceptance for a deterministic draft (q = point mass):
 //!   accept with probability p(d); on rejection the next token is drawn from p with d
 //!   removed, renormalized, which leaves the output distribution exactly p.
 //!
-//! A rejected suffix is rolled back: KV-only state just rewinds `n`; recurrent state is
-//! restored from a snapshot taken before the verify pass and the accepted tokens are
-//! re-forwarded (the cost of not being able to rewind a recurrence).
+//! A draft model's proposal is a point mass (greedy), so the sampling rule above is the
+//! standard speculative rejection rule for it too.
+//!
+//! A rejected suffix is rolled back: KV-only state rewinds ([`bfi_models::SeqState::rewind`]);
+//! recurrent state is restored from a snapshot taken before the verify pass and the
+//! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
+//! The draft model rolls itself back on its next proposal.
 
 use anyhow::Result;
 
@@ -20,12 +26,29 @@ use super::options::SpecLookup;
 use super::{Engine, GenSlot, Pushed};
 use crate::sample::{draw, target, Rng, SampleParams, Target};
 
+/// Where a speculative step's draft comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Proposer {
+    Lookup(SpecLookup),
+    /// The loaded draft model, `k` tokens per pass.
+    Draft(usize),
+}
+
+impl Proposer {
+    fn draft_len(&self) -> usize {
+        match self {
+            Self::Lookup(s) => s.draft_len,
+            Self::Draft(k) => *k,
+        }
+    }
+}
+
 /// Cumulative speculative-decode counters (for `bfi bench` and diagnostics).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpecStats {
     /// Multi-token verify passes run.
     pub verify_passes: u64,
-    /// Tokens proposed by the n-gram lookup.
+    /// Tokens proposed (n-gram lookup or draft model).
     pub drafted: u64,
     /// Drafted tokens the target accepted.
     pub accepted: u64,
@@ -43,7 +66,7 @@ impl SpecStats {
 
 /// Up to `k` tokens that followed the most recent earlier occurrence of `ctx`'s last
 /// n-gram, trying `n = ngram_max` down to `ngram_min`. Empty when nothing matches.
-pub fn draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u32> {
+pub fn lookup_draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u32> {
     if k == 0 {
         return Vec::new();
     }
@@ -99,7 +122,7 @@ pub(crate) fn judge(target: &Target, d: u32, u: f32, u2: f32) -> Verdict {
 
 impl Engine {
     /// One speculative decode step: emit the next token plus every accepted draft token.
-    pub(super) fn take_token_spec(&mut self, slot: &mut GenSlot, params: &SampleParams, spec: &SpecLookup) -> Result<()> {
+    pub(super) fn take_token_spec(&mut self, slot: &mut GenSlot, params: &SampleParams, how: Proposer) -> Result<()> {
         if self.budget_spent(slot) {
             return Ok(());
         }
@@ -113,8 +136,8 @@ impl Engine {
         let n0 = slot.state.n;
         let remaining = slot.max_tokens.saturating_sub(slot.all_ids.len() - slot.prompt_len);
         let room = self.model.n_ctx().saturating_sub(n0 + 1);
-        let k = spec.draft_len.min(remaining).min(room);
-        let drafted = draft(&slot.all_ids, k, spec.ngram_max, spec.ngram_min);
+        let k = how.draft_len().min(remaining).min(room);
+        let drafted = self.propose(&slot.all_ids, k, how)?;
         if drafted.is_empty() {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);
@@ -171,7 +194,7 @@ impl Engine {
                     slot.state.n = n0;
                     let _ = self.model.forward(&tokens[..1 + accepted], &pos[..1 + accepted], &mut slot.state)?;
                 }
-                None => slot.state.n = keep,
+                None => anyhow::ensure!(slot.state.rewind(keep), "speculative rollback to {keep} tokens failed"),
             }
         }
         slot.logits = rows.swap_remove(accepted);
@@ -179,6 +202,18 @@ impl Engine {
             slot.pending = correction;
         }
         Ok(())
+    }
+
+    /// Up to `k` drafted tokens to follow `ctx`.
+    fn propose(&mut self, ctx: &[u32], k: usize, how: Proposer) -> Result<Vec<u32>> {
+        match (how, self.draft.as_mut()) {
+            (Proposer::Lookup(s), _) => Ok(lookup_draft(ctx, k, s.ngram_max, s.ngram_min)),
+            (Proposer::Draft(_), Some(d)) => {
+                let k = k.min(d.n_ctx().saturating_sub(ctx.len()));
+                d.propose(ctx, k)
+            }
+            (Proposer::Draft(_), None) => Ok(Vec::new()),
+        }
     }
 }
 
@@ -195,20 +230,20 @@ mod tests {
     fn draft_copies_what_followed_the_last_trigram() {
         // … 1 2 3 4 5 6 … 1 2 3 → propose 4 5 6 7.
         let ctx = [9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3];
-        assert_eq!(draft(&ctx, 4, 3, 2), vec![4, 5, 6, 7]);
-        assert_eq!(draft(&ctx, 2, 3, 2), vec![4, 5]);
-        assert!(draft(&ctx, 0, 3, 2).is_empty());
+        assert_eq!(lookup_draft(&ctx, 4, 3, 2), vec![4, 5, 6, 7]);
+        assert_eq!(lookup_draft(&ctx, 2, 3, 2), vec![4, 5]);
+        assert!(lookup_draft(&ctx, 0, 3, 2).is_empty());
     }
 
     #[test]
     fn draft_prefers_most_recent_match_and_falls_back_to_bigram() {
         // Trigram 7 1 2 never repeats; bigram 1 2 does — the later occurrence wins.
         let ctx = [1, 2, 10, 11, 1, 2, 20, 21, 7, 1, 2];
-        assert_eq!(draft(&ctx, 2, 3, 2), vec![20, 21]);
+        assert_eq!(lookup_draft(&ctx, 2, 3, 2), vec![20, 21]);
         // No repeat at all → no draft.
-        assert!(draft(&[1, 2, 3, 4, 5], 4, 3, 2).is_empty());
+        assert!(lookup_draft(&[1, 2, 3, 4, 5], 4, 3, 2).is_empty());
         // The continuation may run into the tail (periodic text).
-        assert_eq!(draft(&[5, 6, 5, 6, 5, 6], 4, 3, 2), vec![5, 6]);
+        assert_eq!(lookup_draft(&[5, 6, 5, 6, 5, 6], 4, 3, 2), vec![5, 6]);
     }
 
     #[test]

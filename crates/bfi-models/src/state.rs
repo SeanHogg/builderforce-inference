@@ -74,4 +74,64 @@ impl SeqState {
             recurrent,
         }
     }
+
+    /// Whether [`Self::rewind`] can drop tokens: true for KV-only state. A recurrent
+    /// state folds every token in and cannot be un-folded.
+    pub fn is_rewindable(&self) -> bool {
+        self.recurrent.iter().all(Option::is_none)
+    }
+
+    /// Roll the sequence back to its first `n` tokens (a rejected speculative draft, a
+    /// prompt that diverges from what is held). K/V rows past `n` stay in memory and are
+    /// overwritten by the next forward, which only ever reads rows `..n + t`. Returns
+    /// false, changing nothing, when `n` is past the end or the state cannot rewind.
+    pub fn rewind(&mut self, n: usize) -> bool {
+        if n > self.n || !self.is_rewindable() {
+            return false;
+        }
+        self.n = n;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(n_recurrent: usize) -> StateLayout {
+        StateLayout {
+            n_layer: 2,
+            n_ctx: 8,
+            n_head_kv: 1,
+            head_dim: 2,
+            n_recurrent,
+            recurrent_shape: if n_recurrent > 0 { [1, 2, 2] } else { [0, 0, 0] },
+        }
+    }
+
+    #[test]
+    fn rewind_drops_tokens_of_a_kv_state() {
+        let mut s = SeqState::allocate(&layout(0));
+        s.n = 6;
+        assert!(s.is_rewindable());
+        assert!(s.rewind(4));
+        assert_eq!(s.n, 4);
+        assert!(s.rewind(4), "rewinding to the current length is a no-op");
+        assert!(s.rewind(0));
+        assert_eq!(s.n, 0);
+    }
+
+    #[test]
+    fn rewind_refuses_past_the_end_and_recurrent_state() {
+        let mut s = SeqState::allocate(&layout(0));
+        s.n = 3;
+        assert!(!s.rewind(5));
+        assert_eq!(s.n, 3, "unchanged");
+
+        let mut r = SeqState::allocate(&layout(1));
+        r.n = 3;
+        assert!(!r.is_rewindable());
+        assert!(!r.rewind(1));
+        assert_eq!(r.n, 3, "a recurrent state is never rewound");
+    }
 }

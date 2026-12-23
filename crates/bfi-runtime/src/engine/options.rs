@@ -1,5 +1,7 @@
 //! Engine knobs chosen at load time (and toggleable on a loaded engine).
 
+use std::path::PathBuf;
+
 pub use bfi_prefix::DEFAULT_PREFIX_CACHE_BYTES;
 
 /// Prompt-lookup speculative decoding (PRD E4). Drafts come from the context itself, so
@@ -20,16 +22,28 @@ impl Default for SpecLookup {
     }
 }
 
+/// Draft-model speculative decoding (AI-15): a smaller GGUF that shares the target's
+/// vocabulary proposes `draft_len` greedy tokens, the target verifies them in one batched
+/// pass. A draft whose vocabulary differs from the target's is refused at load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDraft {
+    pub path: PathBuf,
+    /// Tokens drafted per verify pass (k).
+    pub draft_len: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineOptions {
     /// `None` (default) = plain one-token-per-forward decode.
     pub spec_lookup: Option<SpecLookup>,
+    /// `None` (default) = no draft model. Exclusive with `spec_lookup`.
+    pub spec_draft: Option<SpecDraft>,
     /// Byte budget of the in-process prefix cache (0 disables it).
     pub prefix_cache_bytes: usize,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { spec_lookup: None, prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES }
+        Self { spec_lookup: None, spec_draft: None, prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES }
     }
 }

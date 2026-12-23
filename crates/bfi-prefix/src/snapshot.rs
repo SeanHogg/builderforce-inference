@@ -78,6 +78,19 @@ impl Kept {
     }
 }
 
+/// What [`Entry::new`] would count for an entry copied from `state`'s first `n` rows,
+/// computed without copying (so an entry that cannot fit costs nothing).
+pub(crate) fn borrowed_entry_bytes(tokens: usize, state: &bfi_models::SeqState, n: usize, logits: usize) -> usize {
+    let kept = |t: &Tensor| match &t.storage {
+        Storage::F32(d) if !t.shape.is_empty() => (n * Kept::row_len(&t.shape)).min(d.len()) * 4,
+        _ => tensor_bytes(t),
+    };
+    tokens * 4
+        + logits * 4
+        + state.k.iter().chain(&state.v).map(kept).sum::<usize>()
+        + state.recurrent.iter().flatten().map(tensor_bytes).sum::<usize>()
+}
+
 pub(crate) fn tensor_bytes(t: &Tensor) -> usize {
     match &t.storage {
         Storage::F32(v) => v.len() * 4,

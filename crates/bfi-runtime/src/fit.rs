@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(report.breakdown.weights, 32);
         assert_eq!(
             report.need_bytes,
-            32 + 524_288 + 0 + 65_792 + RUNTIME_OVERHEAD_BYTES
+            32 + 524_288 + 65_792 + RUNTIME_OVERHEAD_BYTES
         );
         assert!(report.fits);
         assert_eq!(report.device, "cpu");

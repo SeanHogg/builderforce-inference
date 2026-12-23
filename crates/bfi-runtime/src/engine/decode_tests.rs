@@ -10,14 +10,17 @@ use bfi_models::{Logits, Model, SeqState, StateLayout};
 
 use super::*;
 
-const V: usize = 6;
-const CTX: usize = 128;
+pub(super) const V: usize = 6;
+pub(super) const CTX: usize = 128;
 
 /// Next token = a function of the WHOLE history the state holds, so a wrong rollback
 /// shows up as divergent output. KV toy: history lives in K rows (rewound by `n`).
 /// Recurrent toy: additionally folds every token into a running sum.
-struct Toy {
-    recurrent: bool,
+pub(super) struct Toy {
+    pub(super) recurrent: bool,
+    /// Every `noise`-th position the next token is shifted (0 = never): a DRAFT toy that
+    /// disagrees with the target there.
+    pub(super) noise: usize,
 }
 
 fn rule(history: &[u32], acc: f32) -> u32 {
@@ -26,7 +29,7 @@ fn rule(history: &[u32], acc: f32) -> u32 {
     // A 1→2→3→4→1 cycle that prompt lookup drafts well, broken every 5th position
     // (and, for the recurrent toy, by the running sum) so some drafts are rejected.
     let cycle = [1, 2, 3, 4, 1, 1];
-    let mut next = if n % 5 == 0 { (last + 2) % V } else { cycle[last] };
+    let mut next = if n.is_multiple_of(5) { (last + 2) % V } else { cycle[last] };
     if acc as usize % 7 == 3 {
         next = (next + 1) % V;
     }
@@ -76,8 +79,12 @@ impl Model for Toy {
             }
         }
         let history: Vec<u32> = state.k[0].as_f32()?[..state.n].iter().map(|&x| x as u32).collect();
+        let mut next = rule(&history, acc) as usize;
+        if self.noise > 0 && history.len().is_multiple_of(self.noise) {
+            next = (next + 3) % V;
+        }
         let mut values = vec![0.0; V];
-        values[rule(&history, acc) as usize] = 10.0;
+        values[next] = 10.0;
         Ok(Logits { values })
     }
     /// A stand-in pool: (tokens fed, last token), so a test sees exactly what reached the model.
@@ -98,34 +105,40 @@ impl Model for Toy {
     }
 }
 
-fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
+/// The toy's six-piece vocabulary.
+pub(super) fn toy_tokenizer() -> Tokenizer {
     let tokens: Vec<String> = ["a", "b", "c", "d", "e", "f"].into_iter().map(String::from).collect();
+    Tokenizer::from_parts(tokens, Vec::new())
+}
+
+pub(super) fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
     Engine {
-        model: Box::new(Toy { recurrent }),
-        tokenizer: Tokenizer::from_parts(tokens, Vec::new()),
+        model: Box::new(Toy { recurrent, noise: 0 }),
+        tokenizer: toy_tokenizer(),
         _backend: backend,
         prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_BYTES),
         last_batch_decode_steps: 0,
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },
         spec_stats: SpecStats::default(),
         last_generated: 0,
+        draft: None,
     }
 }
 
-fn run(e: &mut Engine, prompt: &[u32], params: &SampleParams) -> Vec<u32> {
-    let mut slot = e.prefill_ids(prompt.to_vec(), params).unwrap();
+pub(super) fn run(e: &mut Engine, prompt: &[u32], params: &SampleParams) -> Vec<u32> {
+    let mut slot = e.prefill_ids(prompt.to_vec(), params, false).unwrap();
     while !slot.done {
         e.step(&mut slot, params).unwrap();
     }
     e.finish(slot)
 }
 
-fn greedy(max_tokens: u32) -> SampleParams {
+pub(super) fn greedy(max_tokens: u32) -> SampleParams {
     SampleParams { max_tokens, temperature: 0.0, ..SampleParams::default() }
 }
 
-const PROMPT: [u32; 9] = [1, 2, 3, 4, 1, 2, 3, 4, 1];
+pub(super) const PROMPT: [u32; 9] = [1, 2, 3, 4, 1, 2, 3, 4, 1];
 
 #[test]
 fn embed_ids_runs_the_model_pass_on_a_state_sized_to_the_input() {
@@ -185,6 +198,18 @@ fn spec_lookup_sampling_runs_to_length() {
     let out = run(&mut e, &PROMPT, &params);
     assert_eq!(out.len(), 30);
     assert!(out.iter().all(|&t| (t as usize) < V));
+}
+
+#[test]
+fn regression_a_recurrent_prompt_is_still_cached_at_prefill() {
+    // A KV prompt is served by the completion entry (rewound), so it is not copied at
+    // prefill; a recurrent state cannot rewind, so its prompt entry is still kept.
+    let params = greedy(5);
+    let mut e = engine(true, None);
+    let first = run(&mut e, &PROMPT, &params);
+    let before = e.forwarded_tokens();
+    assert_eq!(run(&mut e, &PROMPT, &params), first);
+    assert_eq!(e.forwarded_tokens() - before, 0, "the retry resumed from the prompt entry");
 }
 
 #[test]
