@@ -231,14 +231,17 @@ impl Qwen35Model {
         let eps = self.cfg.rms_eps;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            let residual = x.clone();
-            x = b.rms_norm(&x, &layer.attn_norm, eps)?;
+            let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
+            // Q, K, V (and a delta layer's gate / beta projections) in one region.
+            let mut ws = vec![&layer.wq, &layer.wk, &layer.wv];
+            if let AttnKind::Delta { a_gate, beta, .. } = &layer.attn {
+                ws.extend(a_gate.iter().chain(beta.iter()));
+            }
+            let mut proj = b.matmul_many(&ws, &h)?.into_iter();
+            let mut next = || proj.next().context("matmul_many: one output per weight");
+            let (q, k, v) = (next()?, next()?, next()?);
 
-            let q = b.matmul_q(&layer.wq, &x)?;
-            let k = b.matmul_q(&layer.wk, &x)?;
-            let v = b.matmul_q(&layer.wv, &x)?;
-
-            let attn_out = match &layer.attn {
+            let attn = match &layer.attn {
                 AttnKind::Delta {
                     conv,
                     a_gate,
@@ -257,11 +260,11 @@ impl Qwen35Model {
                     q = b.l2_norm(&q, eps)?;
                     k = b.l2_norm(&k, eps)?;
                     let g = match a_gate {
-                        Some(w) => b.softplus(&b.matmul_q(w, &x)?)?,
+                        Some(_) => b.softplus(&next()?)?,
                         None => tutil::zeros_f32(vec![t, n_kv]),
                     };
                     let beta_t = match beta {
-                        Some(w) => b.sigmoid(&b.matmul_q(w, &x)?)?,
+                        Some(_) => b.sigmoid(&next()?)?,
                         None => tutil::ones_f32(vec![t, n_kv]),
                     };
                     let rec = state.recurrent[i].get_or_insert_with(|| {
@@ -275,8 +278,7 @@ impl Qwen35Model {
                         beta: &beta_t,
                         state: rec,
                     })?;
-                    let attn = tutil::reshape(attn, vec![t, q_dim])?;
-                    b.matmul_q(&layer.wo, &attn)?
+                    tutil::reshape(attn, vec![t, q_dim])?
                 }
                 AttnKind::Full { q_norm, k_norm } => {
                     let mut q = tutil::reshape(q, vec![t, n_head, d])?;
@@ -289,11 +291,10 @@ impl Qwen35Model {
                     b.kv_store(&mut state.k[i], state.n, &k)?;
                     b.kv_store(&mut state.v[i], state.n, &v)?;
                     let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
-                    let attn = tutil::reshape(attn, vec![t, q_dim])?;
-                    b.matmul_q(&layer.wo, &attn)?
+                    tutil::reshape(attn, vec![t, q_dim])?
                 }
             };
-            x = b.add(&residual, &attn_out)?;
+            x = b.matmul_add(&layer.wo, &attn, &x)?;
 
             let h = b.rms_norm(&x, &layer.ffn_norm, eps)?;
             let hidden = b.matmul_swiglu(&layer.gate, &layer.up, &h)?;

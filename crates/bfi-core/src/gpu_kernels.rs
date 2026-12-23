@@ -6,7 +6,8 @@
 
 use cubecl::prelude::*;
 
-use crate::fused_gemv::{fused_gemv_pq2_0, fused_gemv_ptq1_0, fused_gemv_q1_0};
+use bfi_gguf::{TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0};
+use crate::row_gemv;
 use crate::kernels::{gemm::gemm_q1_0, gemm_cubes, lanes};
 
 #[cube(launch_unchecked)]
@@ -248,11 +249,11 @@ pub fn gemv_q1_or_cpu<R: Runtime>(
     }));
     match launched {
         Ok(y) => Ok(y),
-        Err(_) => fused_gemv_q1_0(weights, x, n_out, n_in),
+        Err(_) => row_gemv(TYPE_Q1_0, weights, x, n_out, n_in),
     }
 }
 
-/// Host packing + kernel launch. Falls back to the portable fused GEMV if the
+/// Host packing + kernel launch. Falls back to the CPU row GEMV (`row_gemv`) if the
 /// launch panics (missing compiler feature, device reset).
 pub fn gemv_pq2_or_cpu<R: Runtime>(
     client: &ComputeClient<R>,
@@ -268,7 +269,7 @@ pub fn gemv_pq2_or_cpu<R: Runtime>(
     }));
     match launched {
         Ok(y) => Ok(y),
-        Err(_) => fused_gemv_pq2_0(weights, x, n_out, n_in),
+        Err(_) => row_gemv(TYPE_PQ2_0, weights, x, n_out, n_in),
     }
 }
 
@@ -286,7 +287,7 @@ pub fn gemv_ptq1_or_cpu<R: Runtime>(
     }));
     match launched {
         Ok(y) => Ok(y),
-        Err(_) => fused_gemv_ptq1_0(weights, x, n_out, n_in),
+        Err(_) => row_gemv(TYPE_PTQ1_0, weights, x, n_out, n_in),
     }
 }
 

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use bfi_core::{fused_gemv_pq2_0, fused_gemv_ptq1_0, Backend, CpuBackend, DType, Tensor};
+use bfi_core::{row_gemv, Backend, CpuBackend, DType, Tensor};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats as activations, GgufFile};
 
 const SYNTH_LAYERS: usize = 48;
@@ -96,15 +96,10 @@ fn run_synthetic(
     Ok(())
 }
 
-/// The fused PQ2_0 / PTQ1_0 reference GEMV (`gemv_us` / `gemv_s` / `tok_s`, as in /1).
+/// The f32 row GEMV (`bfi_core::row_gemv`) on PQ2_0 / PTQ1_0 (`gemv_us` / `gemv_s` / `tok_s`, as in /1).
 fn time_fused(kind: DType, bytes: &[u8], n_out: usize, n_in: usize, iters: usize) -> Result<()> {
     let x = activations(n_in, 3);
-    let gemv = |b: &[u8]| -> Result<Vec<f32>> {
-        match kind {
-            DType::PQ2_0 => fused_gemv_pq2_0(b, &x, n_out, n_in),
-            _ => fused_gemv_ptq1_0(b, &x, n_out, n_in),
-        }
-    };
+    let gemv = |b: &[u8]| -> Result<Vec<f32>> { row_gemv(kind.ggml_id(), b, &x, n_out, n_in) };
     let _ = gemv(bytes)?;
     let t0 = Instant::now();
     for _ in 0..iters {

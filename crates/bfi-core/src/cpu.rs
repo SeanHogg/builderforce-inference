@@ -10,6 +10,7 @@ use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f};
 mod attention;
 mod elementwise;
 mod gemv;
+pub use gemv::row_gemv;
 mod kv;
 mod matmul;
 mod qmatmul;

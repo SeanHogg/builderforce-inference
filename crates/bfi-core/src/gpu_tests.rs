@@ -1,7 +1,7 @@
 //! Tests of the GPU backend and the fused GEMVs against the CPU backend.
 
 use super::*;
-use crate::fused_gemv::max_rel_err;
+use crate::{max_rel_err, row_gemv};
 use crate::simd::act::activation_error_bound;
 use crate::{open_backend, DEVICE_PROBE_ORDER};
 use bfi_gguf::quantize_row_pq2_0;
@@ -38,7 +38,7 @@ fn fused_gemv_matches_cpu_backend() {
     let w = cpu.upload_quant(&[4, 128], DType::PQ2_0, &bytes).unwrap();
     let xt = cpu.upload_f32(&[1, 128], &x).unwrap();
     let y_cpu = cpu.matmul_q(&w, &xt).unwrap();
-    let y_fused = fused_gemv_pq2_0(&bytes, &x, 4, 128).unwrap();
+    let y_fused = row_gemv(bfi_gguf::TYPE_PQ2_0, &bytes, &x, 4, 128).unwrap();
     let err = max_rel_err(y_cpu.as_f32().unwrap(), &y_fused);
     assert!(err <= 1e-3, "rel err {err}");
 }
@@ -128,11 +128,11 @@ fn fused_q1_matches_cpu_backend() {
     let y_cpu = cpu.matmul_q(&w, &xt).unwrap();
     // The CPU's integer path multiplies 8-bit activations: the reference sees them too.
     let x_seen = crate::simd::act::effective_activations(bfi_gguf::TYPE_Q1_0, &x, 256);
-    let y_fused = fused_gemv_q1_0(&bytes, &x_seen, 5, 256).unwrap();
+    let y_fused = row_gemv(bfi_gguf::TYPE_Q1_0, &bytes, &x_seen, 5, 256).unwrap();
     let err = max_rel_err(y_cpu.as_f32().unwrap(), &y_fused);
     assert!(err <= 1e-3, "rel err {err}");
     // Raw f32 activations, as the GPU sees them in production.
-    let y_raw = fused_gemv_q1_0(&bytes, &x, 5, 256).unwrap();
+    let y_raw = row_gemv(bfi_gguf::TYPE_Q1_0, &bytes, &x, 5, 256).unwrap();
     assert_cpu_within_activation_bound(y_cpu.as_f32().unwrap(), &y_raw, &bytes, &x);
 }
 

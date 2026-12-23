@@ -4,8 +4,10 @@
 //! A rotation angle depends only on the token's position and the pair index, never on
 //! the head, so each token's `(sin, cos)` pairs are computed ONCE into a small table and
 //! applied to every head (the angles were recomputed — a `powf` and a `sin_cos` per
-//! pair — for each head). Each angle is the same float expression as before, so the
-//! rotated values are the same bits.
+//! pair — for each head). `rope_multi` sections do the same per section: a section's
+//! angles depend on the position and the pair index within it, so one table per
+//! (token, section) serves every head. Each angle is the same float expression as
+//! before, so the rotated values are the same bits.
 
 use std::cell::Cell;
 
@@ -45,23 +47,19 @@ pub(super) fn rope_impl(x: &mut Tensor, pos: &[i32], params: &RopeParams, multi:
     for (t, rows) in data.chunks_mut(n_heads * head_dim).enumerate() {
         let p = pos[t] as f32;
         match (multi, params.sections) {
-            (true, Some(sections)) => {
-                for row in rows.chunks_mut(head_dim) {
-                    apply_rope_multi(row, p, n_rot, sections, fb, fs, attn);
-                }
-            }
-            (true, None) => rotate_heads(rows, head_dim, p, n_rot, fb, fs, attn, Pairing::Adjacent),
-            (false, _) if params.neox => rotate_heads(rows, head_dim, p, n_rot, fb, fs, attn, Pairing::Neox),
-            (false, _) => rotate_heads(rows, head_dim, p, n_rot, fb, fs, attn, Pairing::Adjacent),
+            (true, Some(sections)) => apply_rope_multi(rows, head_dim, p, n_rot, sections, fb, fs, attn),
+            (true, None) => rotate_heads(rows, head_dim, 0, p, n_rot, fb, fs, attn, Pairing::Adjacent),
+            (false, _) if params.neox => rotate_heads(rows, head_dim, 0, p, n_rot, fb, fs, attn, Pairing::Neox),
+            (false, _) => rotate_heads(rows, head_dim, 0, p, n_rot, fb, fs, attn, Pairing::Adjacent),
         }
     }
     Ok(())
 }
 
-/// Rotate the first `n_rot` dims of every `head_dim` row of one token.
+/// Rotate dims `offset..offset + n_rot` of every `head_dim` row of one token.
 #[allow(clippy::too_many_arguments)]
-fn rotate_heads(rows: &mut [f32], head_dim: usize, pos: f32, n_rot: usize, freq_base: f32, freq_scale: f32, attn: f32, pairing: Pairing) {
-    let n_rot = n_rot.min(head_dim);
+fn rotate_heads(rows: &mut [f32], head_dim: usize, offset: usize, pos: f32, n_rot: usize, freq_base: f32, freq_scale: f32, attn: f32, pairing: Pairing) {
+    let n_rot = n_rot.min(head_dim.saturating_sub(offset));
     let n_rot = match pairing {
         Pairing::Adjacent => n_rot - (n_rot % 2),
         Pairing::Neox => n_rot,
@@ -77,6 +75,7 @@ fn rotate_heads(rows: &mut [f32], head_dim: usize, pos: f32, n_rot: usize, freq_
             *sc = (sin * attn, cos * attn);
         }
         for row in rows.chunks_mut(head_dim) {
+            let row = &mut row[offset..];
             for (i, &(sin, cos)) in table.iter().enumerate() {
                 let (a, b) = match pairing {
                     Pairing::Adjacent => (2 * i, 2 * i + 1),
@@ -90,7 +89,10 @@ fn rotate_heads(rows: &mut [f32], head_dim: usize, pos: f32, n_rot: usize, freq_
     });
 }
 
-fn apply_rope_multi(row: &mut [f32], pos: f32, n_rot: usize, sections: [usize; 4], freq_base: f32, freq_scale: f32, attn: f32) {
+/// `rope_multi` with sections over every head of one token: each section's pairs are
+/// rotated with angles counted from the section start.
+#[allow(clippy::too_many_arguments)]
+fn apply_rope_multi(rows: &mut [f32], head_dim: usize, pos: f32, n_rot: usize, sections: [usize; 4], freq_base: f32, freq_scale: f32, attn: f32) {
     let sum: usize = sections.iter().sum();
     let pair_counts = if n_rot >= 2 && sum == n_rot / 2 {
         sections
@@ -105,11 +107,10 @@ fn apply_rope_multi(row: &mut [f32], pos: f32, n_rot: usize, sections: [usize; 4
         if ne == 0 {
             continue;
         }
-        if offset + ne > row.len() {
+        if offset + ne > head_dim {
             break;
         }
-        let seg = &mut row[offset..offset + ne];
-        rotate_heads(seg, ne, pos, ne, freq_base, freq_scale, attn, Pairing::Adjacent);
+        rotate_heads(rows, head_dim, offset, pos, ne, freq_base, freq_scale, attn, Pairing::Adjacent);
         offset += ne;
     }
 }
@@ -175,6 +176,45 @@ mod tests {
             for (a, b) in x.as_f32().unwrap().iter().zip(&want) {
                 assert_eq!(a.to_bits(), b.to_bits(), "neox={neox} n_rot={n_rot}");
             }
+        }
+    }
+
+    #[test]
+    fn regression_rope_multi_sections_share_one_table_per_section_and_keep_the_bits() {
+        // regression: each head recomputed every section's angles; one table per
+        // (token, section) must give the bits of rotating each head's sections alone.
+        let (t, h, d) = (2, 3, 64);
+        let sections = [8, 8, 8, 0]; // pairs per section (sum == n_rot / 2)
+        let xs = synthetic_floats(t * h * d, 10);
+        let pos = [3, 900];
+        let params = RopeParams {
+            n_dims: 48,
+            n_ctx: 4096,
+            freq_base: 10_000.0,
+            freq_scale: 1.0,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            n_rot: 48,
+            sections: Some(sections),
+            neox: false,
+        };
+        let mut x = Tensor::f32(vec![t, h, d], xs.clone());
+        rope_impl(&mut x, &pos, &params, true).unwrap();
+        let mut want = xs;
+        for (i, row) in want.chunks_mut(d).enumerate() {
+            let mut offset = 0;
+            for &pairs in &sections {
+                let ne = 2 * pairs;
+                if ne > 0 {
+                    reference(&mut row[offset..offset + ne], pos[i / h] as f32, ne, 10_000.0, 1.0, 1.0, false);
+                    offset += ne;
+                }
+            }
+        }
+        for (a, b) in x.as_f32().unwrap().iter().zip(&want) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 }

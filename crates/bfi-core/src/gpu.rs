@@ -25,7 +25,6 @@ use anyhow::Context;
 
 use crate::backend::{Backend, DeviceKind, GatedDeltaParams, RopeParams};
 use crate::cpu::CpuBackend;
-use crate::fused_gemv::{fused_gemv_pq2_0, fused_gemv_ptq1_0, fused_gemv_q1_0};
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::DType;
 
@@ -310,12 +309,7 @@ impl GpuBackend {
                 (CubeClient::Wgpu(c), DType::Q1_0) => {
                     gpu_kernels::gemv_q1_or_cpu(c, bytes, x, n_out, n_in)?
                 }
-                _ => match dtype {
-                    DType::PQ2_0 => fused_gemv_pq2_0(bytes, x, n_out, n_in)?,
-                    DType::PTQ1_0 => fused_gemv_ptq1_0(bytes, x, n_out, n_in)?,
-                    DType::Q1_0 => fused_gemv_q1_0(bytes, x, n_out, n_in)?,
-                    _ => unreachable!(),
-                },
+                _ => crate::row_gemv(dtype.ggml_id(), bytes, x, n_out, n_in)?,
             };
             return Ok(y);
         }
@@ -326,12 +320,7 @@ impl GpuBackend {
             feature = "metal"
         )))]
         {
-            match dtype {
-                DType::PQ2_0 => fused_gemv_pq2_0(bytes, x, n_out, n_in),
-                DType::PTQ1_0 => fused_gemv_ptq1_0(bytes, x, n_out, n_in),
-                DType::Q1_0 => fused_gemv_q1_0(bytes, x, n_out, n_in),
-                _ => anyhow::bail!("fused gemv: unsupported {dtype:?}"),
-            }
+            crate::row_gemv(dtype.ggml_id(), bytes, x, n_out, n_in)
         }
     }
 }

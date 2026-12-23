@@ -3,7 +3,7 @@
 //! GPU-less CI and is a real check on any machine with Vulkan/Metal/DX12.
 
 use super::*;
-use crate::fused_gemv::max_rel_err;
+use crate::max_rel_err;
 use crate::{Backend, CpuBackend, DType, RopeParams};
 use bfi_gguf::{f32_to_f16, quantize_row_q1_0};
 

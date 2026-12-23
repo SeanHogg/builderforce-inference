@@ -14,7 +14,7 @@
 //! ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit —
 //! and so a decode still equals the same token's prefill row.
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
@@ -229,6 +229,22 @@ pub(super) fn matmul_add(w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::R
     let ws = [w];
     let jobs = vec![Job { weights: &ws, epilogue: Epilogue::Add(r), out: &mut out }];
     Ok(run(xf, xf.len(), jobs)?.then(|| Tensor::f32(residual.shape.clone(), out)))
+}
+
+/// `n_out` rows of packed `bytes` (GGML type `ggml_id`) · the f32 row `x`, on the
+/// f32 row kernel (`RowKernel`: no activation quantization) in one parallel region:
+/// the host fallback and reference of the GPU backend's GEMVs.
+pub fn row_gemv(ggml_id: u32, bytes: &[u8], x: &[f32], n_out: usize, n_in: usize) -> anyhow::Result<Vec<f32>> {
+    let ty = ggml_ty(ggml_id)?;
+    ensure!(n_in.is_multiple_of(ty.block_elems), "row gemv: n_in {n_in} is not whole {} blocks", ty.name);
+    ensure!(x.len() == n_in, "row gemv: x len {} != n_in {n_in}", x.len());
+    let rb = n_in / ty.block_elems * ty.block_bytes;
+    ensure!(bytes.len() == n_out * rb, "row gemv: {} bytes != {n_out} rows of {rb}", bytes.len());
+    let mut out = vec![0.0f32; n_out];
+    let kernels = [[Some(Kernel::Row(RowKernel::new(ty), bytes, rb)), None]];
+    let acts = Acts { x, q8k: &[], q8_0: &[] };
+    run_tasks(&acts, &kernels, vec![Job { weights: &[], epilogue: Epilogue::Store, out: &mut out }]);
+    Ok(out)
 }
 
 #[cfg(test)]

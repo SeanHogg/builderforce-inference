@@ -10,7 +10,6 @@ mod compose;
 mod cpu;
 mod dtype;
 mod error;
-mod fused_gemv;
 mod gpu;
 #[cfg(feature = "cube")]
 pub mod kernels;
@@ -27,14 +26,23 @@ pub use backend::{
     device_available, open_backend, select_backend, select_backend_from, Backend, DeviceKind,
     GatedDeltaParams, RopeParams, DEVICE_PROBE_ORDER,
 };
-pub use cpu::CpuBackend;
+pub use cpu::{row_gemv, CpuBackend};
 pub use dtype::DType;
 pub use error::CoreError;
-pub use fused_gemv::{fused_gemv_pq2_0, fused_gemv_ptq1_0, fused_gemv_q1_0, max_rel_err};
 pub use gpu::GpuBackend;
 pub use par::{choose_threads, current_threads, init_global_pool, with_sequential, MAX_OVERSUBSCRIBE};
 pub use simd::{level as simd_level, SimdLevel};
 pub use tensor::{Pin, Storage, Tensor};
+
+/// `max_i |got - ref| / max(1e-6, max_i |ref|)` (`INFINITY` for mismatched or empty
+/// slices): how the GPU GEMVs are held to the CPU (PRD M1: ≤ 1e-3).
+pub fn max_rel_err(got: &[f32], reference: &[f32]) -> f32 {
+    if got.len() != reference.len() || got.is_empty() {
+        return f32::INFINITY;
+    }
+    let scale = reference.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    got.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / scale
+}
 
 /// Whether a run demands a real GPU (`BFI_REQUIRE_GPU` set). GPU tests skip silently when
 /// no device enumerates, so a CI or bench run on a GPU machine sets this to turn "no device"
