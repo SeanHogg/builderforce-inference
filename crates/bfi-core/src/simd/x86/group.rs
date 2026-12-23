@@ -7,11 +7,12 @@
 //!   `Σ w·y` of each row, `acc = fma(d_w · d_y, Σ, acc)` — the [`super::q8`] tiles'
 //!   operations. `SMALL` (codes within ±2: `Q1_0`, `PQ2_0`, `PTQ1_0`) keeps the eight
 //!   `maddubs` sums in i16 (|Σ| ≤ 8·2·2·127) and widens once.
-//! - [`k_group`] (k layout, `Q8_K` activations): the exact `S` and `M` of each row and
-//!   the two FMAs of [`super::kquant`]. `SUM4` (values below 32: `Q4_K`, `Q5_K`) sums a
-//!   16-weight sub-block's four `maddubs` in i16 (≤ 4·2·31·127) before one `madd` by
-//!   its scale; `Q6_K` (values below 64) widens every two. `MERGE` (`Q6_K`, `m = d`)
-//!   adds `S + M` as integers before its one FMA, as the `Q6_K` tile does.
+//! - [`k_group`] (k layout, `Q8_K` activations): the exact `S` and `M` of each row,
+//!   folded in f64 as [`super::kquant`] does (`tile::k_fold`). `SUM4` (values below 32:
+//!   `Q4_K`, `Q5_K`) sums a 16-weight sub-block's four `maddubs` in i16 (≤ 4·2·31·127)
+//!   before one `madd` by its scale; `Q6_K` (values below 64) widens every two.
+//!   `MERGE` (`Q6_K`, `m = d`) adds `S + M` as integers first (`tile::k_fold_merged`),
+//!   as the `Q6_K` tile does.
 //!
 //! Ported from ik_llama.cpp (MIT); the full copyright and permission notices, with the
 //! warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
@@ -83,7 +84,8 @@ pub(super) fn k_group<const SUM4: bool, const MERGE: bool, const T: usize>(
     out: &mut [[f32; GROUP_ROWS]],
 ) {
     let nb = group_blocks(packed, K_GROUP_BYTES, xs, stride, T);
-    let mut acc = [_mm256_setzero_ps(); T];
+    // Each row's accumulator in f64 (`tile::k_fold`): rows 0..4, 4..8.
+    let mut acc = [[_mm256_setzero_pd(); 2]; T];
     for b in 0..nb {
         let g = packed[b * K_GROUP_BYTES..].as_ptr();
         let mut s = [_mm256_setzero_si256(); T];
@@ -125,19 +127,41 @@ pub(super) fn k_group<const SUM4: bool, const MERGE: bool, const T: usize>(
         }
         // SAFETY: the group block starts with d[8] then m[8] (f32).
         let (d, mv) = unsafe { (_mm256_loadu_ps(g.add(K_D) as *const f32), _mm256_loadu_ps(g.add(K_M) as *const f32)) };
+        let (d, mv) = (wide_ps(d), wide_ps(mv));
         for t in 0..T {
-            let dy = _mm256_set1_ps(xs[t * stride + b].d);
+            // The per-lane operations of `tile::k_fold` / `k_fold_merged`.
+            let dy = _mm256_set1_pd(f64::from(xs[t * stride + b].d));
             if MERGE {
-                let sm = _mm256_add_epi32(s[t], m[t]);
-                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, dy), _mm256_cvtepi32_ps(sm), acc[t]);
+                let sm = wide_epi32(_mm256_add_epi32(s[t], m[t]));
+                for h in 0..2 {
+                    acc[t][h] = _mm256_fmadd_pd(_mm256_mul_pd(d[h], dy), sm[h], acc[t][h]);
+                }
             } else {
-                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, dy), _mm256_cvtepi32_ps(s[t]), acc[t]);
-                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(mv, dy), _mm256_cvtepi32_ps(m[t]), acc[t]);
+                let (sv, m2) = (wide_epi32(s[t]), wide_epi32(m[t]));
+                for h in 0..2 {
+                    acc[t][h] = _mm256_fmadd_pd(_mm256_mul_pd(d[h], dy), sv[h], acc[t][h]);
+                    acc[t][h] = _mm256_fmadd_pd(_mm256_mul_pd(mv[h], dy), m2[h], acc[t][h]);
+                }
             }
         }
     }
     for (o, a) in out.iter_mut().zip(acc) {
+        let v = _mm256_set_m128(_mm256_cvtpd_ps(a[1]), _mm256_cvtpd_ps(a[0]));
         // SAFETY: `o` is 8 floats.
-        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), a) };
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), v) };
     }
+}
+
+/// 8 f32 lanes as two f64 vectors (lanes 0..4, 4..8), exactly.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn wide_ps(v: __m256) -> [__m256d; 2] {
+    [_mm256_cvtps_pd(_mm256_castps256_ps128(v)), _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v))]
+}
+
+/// 8 i32 lanes as two f64 vectors (lanes 0..4, 4..8), exactly.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn wide_epi32(v: __m256i) -> [__m256d; 2] {
+    [_mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(v))]
 }

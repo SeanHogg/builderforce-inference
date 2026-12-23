@@ -35,11 +35,12 @@ pub(super) fn best() -> &'static Kernels {
 }
 
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
-/// All 8 while the ARM runner measures each width under `BFI_TILE_TOKENS`
-/// (`.github/workflows/cpu-kernels.yml`); the chosen widths replace these.
-const K_TILE_TOKENS: usize = 8;
+/// Measured on the ARM runner (`.github/workflows/cpu-kernels.yml`, sdot table, pp512
+/// medians in `docs/bench/cpu-kernels-phase3-2026-12-23.md`): 4 is the fastest group
+/// and K tile width for every type (8 is 3-7% slower).
+const K_TILE_TOKENS: usize = 4;
 const TILE_TOKENS: usize = 8;
-const GROUP_TOKENS: usize = 8;
+const GROUP_TOKENS: usize = 4;
 
 /// The seven entries of one byte dot (its tile and group dispatchers).
 macro_rules! tiles {

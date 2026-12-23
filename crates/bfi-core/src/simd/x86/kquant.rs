@@ -5,11 +5,12 @@
 //! `maddubs` (u8 weight × i8 activation) then `madd` by the scale. Per block and token
 //! the kernel forms two EXACT integers, `S = Σ_j a_j·Σ u·y` and `M = Σ_j b_j·Σ y`
 //! (`bfi_gguf::KBlock`: `Q4_K`/`Q5_K` mins; `Q6_K`'s −32 as `b = −32·sc`, through the
-//! activations' 16-wide `bsums`), then `acc = fma(d·d_y, S, acc)`,
-//! `acc = fma(m·d_y, M, acc)`. `Q6_K`'s offset shares `d` (`m = d`), so it adds the two
-//! as integers first, `acc = fma(d·d_y, S + M, acc)`: no f32 cancellation, as ggml.
-//! The 8-row group kernel over the repacked k layout (`super::group`) runs the same
-//! FMAs on the same integers, so the two paths agree bit for bit. Scheme from ggml's
+//! activations' 16-wide `bsums`), then folds them into a per-(row, token) f64
+//! accumulator, `acc += d·d_y·S + m·d_y·M` (`tile::k_fold`; `Q6_K`, whose offset
+//! shares `d`, adds `S + M` as integers first), rounded to f32 once at the end: the
+//! large, nearly cancelling mins terms lose nothing to f32. The 8-row group kernel over
+//! the repacked k layout (`super::group`) runs the same operations per lane, so the two
+//! paths agree bit for bit. Scheme from ggml's
 //! `ggml_vec_dot_q4_K_q8_K` / `ggml_vec_dot_q5_K_q8_K` /
 //! `ggml_vec_dot_q6_K_q8_K` (AVX2, `ggml-cpu/arch/x86/quants.c`) and ik_llama.cpp's
 //! multi-row `mul_mat_qX_K_q8_K_T`.
@@ -24,7 +25,7 @@ use bfi_gguf::unpack_scale_min_k4;
 use super::q8::hsum_i32;
 use super::{f16_at, load32};
 use crate::simd::act::BlockQ8K;
-use crate::simd::tile::tile_blocks;
+use crate::simd::tile::{k_fold, k_fold_merged, k_round, tile_blocks};
 
 use bfi_gguf::{BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES};
 
@@ -51,13 +52,6 @@ fn dot_scaled(u: __m256i, s: __m256i, scale: __m256i) -> __m256i {
     _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), scale)
 }
 
-/// Fold one block's exact `S` and `M` into a token's accumulator (the shared epilogue).
-#[inline(always)]
-fn fold(acc: &mut f32, d: f32, m: f32, dy: f32, s: i32, mm: i32) {
-    *acc = (d * dy).mul_add(s as f32, *acc);
-    *acc = (m * dy).mul_add(mm as f32, *acc);
-}
-
 /// `Q4_K` and `Q5_K`: 32-weight sub-blocks with 6-bit scales and mins, `m = −dmin`;
 /// `HIGH` adds the fifth bits from the block's 32 `qh` bytes at offset 16.
 #[inline(always)]
@@ -73,7 +67,7 @@ fn q45_tile<const HIGH: bool, const T: usize>(
     // SAFETY (whole body): the callers below are `avx2,fma,f16c` functions.
     unsafe {
         let m4 = _mm256_set1_epi8(0x0F);
-        let mut acc = [0.0f32; T];
+        let mut acc = [0.0f64; T];
         for b in 0..nb {
             let blk = &row[b * block_bytes..(b + 1) * block_bytes];
             let (d, m) = (f16_at(blk, 0), -f16_at(blk, 2));
@@ -113,10 +107,10 @@ fn q45_tile<const HIGH: bool, const T: usize>(
             for (t, (acc, sumi)) in acc.iter_mut().zip(sumi).enumerate() {
                 let y = &xs[t * stride + b];
                 let mm = hsum_i32(_mm256_madd_epi16(mins, bsums(y)));
-                fold(acc, d, m, y.d, hsum_i32(sumi), mm);
+                *acc = k_fold(*acc, d, m, y.d, hsum_i32(sumi), mm);
             }
         }
-        out.copy_from_slice(&acc);
+        k_round(&acc, out);
     }
 }
 
@@ -147,7 +141,7 @@ pub(super) fn q6_k_tile<const T: usize>(
     let nb = tile_blocks(row, BLOCK_Q6_K_BYTES, 1, xs, stride, T);
     let m4 = _mm256_set1_epi8(0x0F);
     let m2 = _mm256_set1_epi8(0x03);
-    let mut acc = [0.0f32; T];
+    let mut acc = [0.0f64; T];
     for b in 0..nb {
         let blk = &row[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
         let d = f16_at(blk, 208);
@@ -199,8 +193,8 @@ pub(super) fn q6_k_tile<const T: usize>(
             let y = &xs[t * stride + b];
             // w = d·sc·(q − 32): Σ sc·(q − 32)·y = S − 32 · Σ sc · bsum, exact.
             let mm = hsum_i32(_mm256_madd_epi16(sc16, bsums(y)));
-            *acc = (d * y.d).mul_add((hsum_i32(sumi) - 32 * mm) as f32, *acc);
+            *acc = k_fold_merged(*acc, d, y.d, hsum_i32(sumi) - 32 * mm);
         }
     }
-    out.copy_from_slice(&acc);
+    k_round(&acc, out);
 }

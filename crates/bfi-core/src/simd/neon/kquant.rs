@@ -2,10 +2,10 @@
 //! generic over the byte dot ([`I8Dot`]). Each weight block is unpacked once (unsigned
 //! 4- / 5- / 6-bit values in bytes) and dotted against every token of the tile. Per
 //! block and token the kernel forms the exact integers `S = Σ_j a_j·Σ u·y` and
-//! `M = Σ_j b_j·Σ y` (`bfi_gguf::KBlock`), then `acc = fma(d·d_y, S, acc)`,
-//! `acc = fma(m·d_y, M, acc)` (`Q6_K`, whose offset shares `d`: one
-//! `fma(d·d_y, S + M, acc)`) — the same operations as the 8-row group kernel
-//! (`super::group`), so the two agree bit for bit. Scheme from ggml's
+//! `M = Σ_j b_j·Σ y` (`bfi_gguf::KBlock`), then folds them into an f64 accumulator
+//! (`tile::k_fold`, `Q6_K`: `k_fold_merged` over `S + M`) rounded to f32 once — the
+//! same operations as the 8-row group kernel (`super::group`), so the two agree bit
+//! for bit. Scheme from ggml's
 //! `ggml_vec_dot_q4_K_q8_K` / `ggml_vec_dot_q5_K_q8_K` / `ggml_vec_dot_q6_K_q8_K`
 //! (NEON, `ggml-cpu/arch/arm/quants.c`) and ik_llama.cpp's multi-row
 //! `mul_mat_qX_K_q8_K_T`.
@@ -20,7 +20,7 @@ use bfi_gguf::unpack_scale_min_k4;
 use super::f16_at;
 use super::idot::I8Dot;
 use crate::simd::act::BlockQ8K;
-use crate::simd::tile::tile_blocks;
+use crate::simd::tile::{k_fold, k_fold_merged, k_round, tile_blocks};
 
 use bfi_gguf::{BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES};
 
@@ -72,13 +72,6 @@ unsafe fn dot16<D: I8Dot>(acc: int32x4_t, w: uint8x16_t, y: int8x16_t, scale: i3
     unsafe { vmlaq_n_s32(acc, p, scale) }
 }
 
-/// Fold one block's exact `S` and `M` into a token's accumulator (the shared epilogue).
-#[inline(always)]
-fn fold(acc: &mut f32, d: f32, m: f32, dy: f32, s: i32, mm: i32) {
-    *acc = (d * dy).mul_add(s as f32, *acc);
-    *acc = (m * dy).mul_add(mm as f32, *acc);
-}
-
 /// `Q4_K` and `Q5_K` (`HIGH`: the fifth bits from the 32 `qh` bytes at offset 16).
 /// SAFETY (caller): the CPU supports `D`.
 #[inline(always)]
@@ -95,7 +88,7 @@ unsafe fn q45_tile<D: I8Dot, const HIGH: bool, const T: usize>(
     // the caller guarantees `D`.
     unsafe {
         let m4 = vdupq_n_u8(0x0F);
-        let mut acc = [0.0f32; T];
+        let mut acc = [0.0f64; T];
         for b in 0..nb {
             let blk = &row[b * block_bytes..(b + 1) * block_bytes];
             let (d, m) = (f16_at(blk, 0), -f16_at(blk, 2));
@@ -136,10 +129,10 @@ unsafe fn q45_tile<D: I8Dot, const HIGH: bool, const T: usize>(
                 let (b0, b1) = bsums(y);
                 // Lane j of the pairwise sums is 32-weight sub-block j's Σ y.
                 let mm = vaddvq_s32(mul_sum_i16(mins, vpaddq_s16(b0, b1)));
-                fold(acc, d, m, y.d, vaddvq_s32(sumi), mm);
+                *acc = k_fold(*acc, d, m, y.d, vaddvq_s32(sumi), mm);
             }
         }
-        out.copy_from_slice(&acc);
+        k_round(&acc, out);
     }
 }
 
@@ -170,7 +163,7 @@ pub(super) unsafe fn q6_k_tile<D: I8Dot, const T: usize>(
     // caller guarantees `D`.
     unsafe {
         let (m4, m2) = (vdupq_n_u8(0x0F), vdupq_n_u8(0x03));
-        let mut acc = [0.0f32; T];
+        let mut acc = [0.0f64; T];
         for b in 0..nb {
             let blk = &row[b * BLOCK_Q6_K_BYTES..(b + 1) * BLOCK_Q6_K_BYTES];
             let d = f16_at(blk, 208);
@@ -209,9 +202,9 @@ pub(super) unsafe fn q6_k_tile<D: I8Dot, const T: usize>(
                 let (b0, b1) = bsums(y);
                 // w = d·sc·(q − 32): Σ sc·(q − 32)·y = S − 32 · Σ sc · bsum, exact.
                 let mm = vaddvq_s32(vaddq_s32(mul_sum_i16(sc_lo, b0), mul_sum_i16(sc_hi, b1)));
-                *acc = (d * y.d).mul_add((vaddvq_s32(sumi) - 32 * mm) as f32, *acc);
+                *acc = k_fold_merged(*acc, d, y.d, vaddvq_s32(sumi) - 32 * mm);
             }
         }
-        out.copy_from_slice(&acc);
+        k_round(&acc, out);
     }
 }

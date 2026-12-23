@@ -6,8 +6,8 @@
 //!
 //! - [`q8_group`] (q8 layout): per 32-weight sub-block each row's exact `Σ w·y`, then
 //!   `acc = fma(d_w · d_y, Σ, acc)` — the [`super::q8`] tiles' operations.
-//! - [`k_group`] (k layout): each row's exact `S` and `M`, then the FMAs of
-//!   [`super::kquant`]: two, or with `MERGE` (`Q6_K`, `m = d`) one over `S + M`.
+//! - [`k_group`] (k layout): each row's exact `S` and `M`, folded in f64 as
+//!   [`super::kquant`] does (`tile::k_fold`; with `MERGE`, `Q6_K`, one fold of `S + M`).
 //!
 //! Ported from ik_llama.cpp (MIT); the full copyright and permission notices, with the
 //! warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
@@ -20,7 +20,7 @@ use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::repack::{
     GROUP_BLOCK_BYTES, GROUP_ROWS, K_A, K_B, K_D, K_GROUP_BYTES, K_M, K_Q,
 };
-use crate::simd::tile::group_blocks;
+use crate::simd::tile::{group_blocks, MAX_TILE_TOKENS};
 
 /// 4 bytes at `p` in every 32-bit lane. SAFETY (caller): 4 readable bytes at `p`.
 #[inline(always)]
@@ -116,7 +116,8 @@ pub(super) unsafe fn k_group<D: I8Dot, const MERGE: bool, const T: usize>(
     out: &mut [[f32; GROUP_ROWS]],
 ) {
     let nb = group_blocks(packed, K_GROUP_BYTES, xs, stride, T);
-    let (mut lo, mut hi) = ([vdupq_n_f32(0.0); T], [vdupq_n_f32(0.0); T]);
+    // Each row's accumulator in f64 (`tile::k_fold`): rows 2q, 2q + 1 in `acc[t][q]`.
+    let mut acc = [[vdupq_n_f64(0.0); 4]; T];
     // SAFETY (whole body): every offset is inside its 2880-byte group block, 256-byte
     // `qs` or 32-byte `bsums` (noted); the caller guarantees `D`.
     unsafe {
@@ -156,22 +157,69 @@ pub(super) unsafe fn k_group<D: I8Dot, const MERGE: bool, const T: usize>(
                 }
             }
             // The group block starts with d[8] then m[8] (f32).
-            let (d0, d1) = (ldf(g.add(K_D)), ldf(g.add(K_D + 16)));
-            let (n0, n1) = (ldf(g.add(K_M)), ldf(g.add(K_M + 16)));
+            let d = wide_f32(ldf(g.add(K_D)), ldf(g.add(K_D + 16)));
+            let n = wide_f32(ldf(g.add(K_M)), ldf(g.add(K_M + 16)));
             for t in 0..T {
-                let yd = vdupq_n_f32(xs[t * stride + b].d);
+                // The per-lane operations of `tile::k_fold` / `k_fold_merged`.
+                let yd = vdupq_n_f64(f64::from(xs[t * stride + b].d));
                 if MERGE {
-                    // `Q6_K` (`m = d`): S + M as integers, one FMA, as its tile.
-                    lo[t] = vfmaq_f32(lo[t], vmulq_f32(d0, yd), vcvtq_f32_s32(vaddq_s32(s0[t], m0[t])));
-                    hi[t] = vfmaq_f32(hi[t], vmulq_f32(d1, yd), vcvtq_f32_s32(vaddq_s32(s1[t], m1[t])));
+                    let sm = wide_i32(vaddq_s32(s0[t], m0[t]), vaddq_s32(s1[t], m1[t]));
+                    for q in 0..4 {
+                        acc[t][q] = vfmaq_f64(acc[t][q], vmulq_f64(d[q], yd), sm[q]);
+                    }
                 } else {
-                    lo[t] = vfmaq_f32(lo[t], vmulq_f32(d0, yd), vcvtq_f32_s32(s0[t]));
-                    lo[t] = vfmaq_f32(lo[t], vmulq_f32(n0, yd), vcvtq_f32_s32(m0[t]));
-                    hi[t] = vfmaq_f32(hi[t], vmulq_f32(d1, yd), vcvtq_f32_s32(s1[t]));
-                    hi[t] = vfmaq_f32(hi[t], vmulq_f32(n1, yd), vcvtq_f32_s32(m1[t]));
+                    let (sv, mv) = (wide_i32(s0[t], s1[t]), wide_i32(m0[t], m1[t]));
+                    for q in 0..4 {
+                        acc[t][q] = vfmaq_f64(acc[t][q], vmulq_f64(d[q], yd), sv[q]);
+                        acc[t][q] = vfmaq_f64(acc[t][q], vmulq_f64(n[q], yd), mv[q]);
+                    }
                 }
             }
         }
     }
-    store(out, &lo, &hi);
+    narrow_store(out, &acc);
+}
+
+/// 8 f32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly.
+#[inline(always)]
+fn wide_f32(lo: float32x4_t, hi: float32x4_t) -> [float64x2_t; 4] {
+    // SAFETY: baseline NEON.
+    unsafe {
+        [
+            vcvt_f64_f32(vget_low_f32(lo)),
+            vcvt_high_f64_f32(lo),
+            vcvt_f64_f32(vget_low_f32(hi)),
+            vcvt_high_f64_f32(hi),
+        ]
+    }
+}
+
+/// 8 i32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly.
+#[inline(always)]
+fn wide_i32(lo: int32x4_t, hi: int32x4_t) -> [float64x2_t; 4] {
+    // SAFETY: baseline NEON.
+    unsafe {
+        [
+            vcvtq_f64_s64(vmovl_s32(vget_low_s32(lo))),
+            vcvtq_f64_s64(vmovl_high_s32(lo)),
+            vcvtq_f64_s64(vmovl_s32(vget_low_s32(hi))),
+            vcvtq_f64_s64(vmovl_high_s32(hi)),
+        ]
+    }
+}
+
+/// Round each token's eight f64 row accumulators to f32 once and store them.
+#[inline(always)]
+fn narrow_store(out: &mut [[f32; GROUP_ROWS]], acc: &[[float64x2_t; 4]]) {
+    // SAFETY: baseline NEON.
+    let (lo, hi): ([float32x4_t; MAX_TILE_TOKENS], [float32x4_t; MAX_TILE_TOKENS]) = unsafe {
+        let mut lo = [vdupq_n_f32(0.0); MAX_TILE_TOKENS];
+        let mut hi = lo;
+        for (t, a) in acc.iter().enumerate() {
+            lo[t] = vcvt_high_f32_f64(vcvt_f32_f64(a[0]), a[1]);
+            hi[t] = vcvt_high_f32_f64(vcvt_f32_f64(a[2]), a[3]);
+        }
+        (lo, hi)
+    };
+    store(out, &lo[..acc.len()], &hi[..acc.len()]);
 }

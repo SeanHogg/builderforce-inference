@@ -163,6 +163,43 @@ pub(crate) fn tile_blocks<B>(
     nb
 }
 
+/// The K-quant epilogue every tile and group kernel shares: fold one block's exact
+/// integers `S` and `M` into a (row, token) accumulator, `acc + d·d_y·S + m·d_y·M`, in
+/// f64. `d·d_y` is exact in f64, and `d·d_y·S` and `m·d_y·M` (large, nearly cancelling
+/// for the mins) lose nothing to f32. The vector group kernels perform the same IEEE
+/// operations per lane, so both paths give the same bits.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn k_fold(acc: f64, d: f32, m: f32, dy: f32, s: i32, mm: i32) -> f64 {
+    let acc = (f64::from(d) * f64::from(dy)).mul_add(f64::from(s), acc);
+    (f64::from(m) * f64::from(dy)).mul_add(f64::from(mm), acc)
+}
+
+/// [`k_fold`] for a format whose offset shares `d` (`Q6_K`): `S + M` as one integer.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn k_fold_merged(acc: f64, d: f32, dy: f32, s: i32) -> f64 {
+    (f64::from(d) * f64::from(dy)).mul_add(f64::from(s), acc)
+}
+
+/// A K-quant tile's f64 accumulators, rounded once to the f32 results.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn k_round(acc: &[f64], out: &mut [f32]) {
+    for (o, &a) in out.iter_mut().zip(acc) {
+        *o = a as f32;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
