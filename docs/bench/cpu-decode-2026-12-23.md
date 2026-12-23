@@ -43,12 +43,17 @@ What changed (all kept):
 1. **One decode matvec path, `cpu/gemv.rs`.** A one-token `matmul_q` and the new fused ops (`Backend::matmul_many`, `matmul_swiglu`, `matmul_add`) quantize the activation **once** per needed format (Q8_K and/or Q8_0). They then run every weight of the call (q+k+v, or gate+up) as **one** parallel region of row chunks, and apply the epilogue in the same task: store, `+ residual`, or `silu(g)·u`. The multi-token path in `matmul.rs`/`qmatmul.rs` no longer has a 1-token branch. In `qmatmul.rs` (KERNELS' file) I removed only its `n_tokens <= 1` decode branch.
 2. **Models use them** (`qwen3.rs`, `qwen35/mod.rs`): QKV is one region, gate+up+SiLU·mul is one, and o-proj+residual and down+residual are one each. The residual clones and the separate swiglu/add ops are gone.
 3. **rope** (`cpu/rope.rs`) builds one `(sin, cos)` table per token (scratch, reused across calls) instead of `powf`/`sin_cos` per head. Bit-identical to the old loop (regression test vs a verbatim copy of it).
-4. **A persistent spinning team** (`team.rs`, used by `par::for_each_task`) for the decode regions. Its workers spin for 2 ms between regions and then park. Tasks are claimed from one `epoch | index` atomic word. A nested or concurrent caller is refused and falls back to rayon.
+4. **A persistent spinning team** (`team.rs`, used by `par::for_each_task`) for the decode regions. Its workers spin for 2 ms between regions and then park. While spinning they `yield_now` after every 2048 spins, and so does the owner waiting for a region to finish, so a loaded machine is not starved. Tasks are claimed from one `epoch | index` atomic word. A nested or concurrent caller is refused and falls back to rayon. Oversubscription is avoided by choosing a pool per call (`par::Pool::for_tokens`): one-token (decode) regions run on the team, and multi-token (prefill) regions run on rayon only. So the two pools never run the same layer, and team tasks must not call rayon (documented in `team.rs`). A task's panic is re-raised on the caller with the task's own payload.
 5. **elementwise `map`/`zip_map` only split above 32 Ki elements** (`par::MIN_PAR_ELEMS`). Decode vectors (1–6 Ki) run serially instead of paying a fork-join.
 6. **Attention reads the KV cache in place** (`Backend::attention_cached`): no per-token prefix copy. It is parallel over (token, KV-head group) tasks on the team.
 7. **The LM head goes through gemv** (one region, Q8_K activation once), and `tutil::logit_rows` moves the logits Vec instead of copying a row.
 
-Numerics: the fused ops run the same tile call at T = 1 and the same float epilogue as `matmul_q` + `add`/`swiglu`. So they are **bit-identical** to the unfused ops and to the corresponding prefill row. Regression tests in `cpu/gemv_tests.rs` cover Q4_K, Q6_K, Q8_0, Q1_0, Q5_K, PQ2_0 and F32 mixed in one call, single-thread vs parallel, and decode vs prefill row.
+Numerics: the one-token gemv path quantizes the activation with the same quantizer as the multi-token path. It calls the same per-row dot kernel and applies the same float epilogue (store, `+ residual`, `silu(g)·u`) in the same order. What the tests check, in `cpu/gemv_tests.rs`:
+- the reference is the multi-token path called directly (`matmul_f32` / `matmul_quant`), not the backend's `matmul`, which would route a one-token call back through gemv;
+- every dtype (Q4_K, Q6_K, Q8_0, Q1_0, Q5_K, PQ2_0, F32) is covered in every test: gemv vs that reference, single thread vs parallel, and decode vs the matching row of a prefill;
+- `row_gemv` (the GPU host fallback) is checked against a dequantized dot.
+
+At model level, `regression_qwen3_prefill_rows_equal_single_token_decodes_bit_for_bit` (bfi-models) runs a prefill of n tokens and n single-token decodes, with the parallel and the sequential pool. It checks that the logits are identical bit for bit. The KV cache test `a_rewound_cache_overwritten_at_an_offset_equals_one_written_fresh` writes F32/F16/Q8_0 rows at an offset, rewinds, overwrites, and compares the result with a cache written fresh. One behaviour did change: the shared `softmax_row` gives a non-finite score weight 0 and turns a fully masked row into zeros, where the old copy produced NaN. Finite inputs give the same bits as before.
 
 Measured (forward tok/s, `decode_profile <gguf> 64`, interleaved):
 
@@ -56,7 +61,7 @@ Measured (forward tok/s, `decode_profile <gguf> 64`, interleaved):
 |---|---|---|---|---|
 | base (6731586) → s1 (fusions, rope table, swiglu/add fused, no clones), quiet round | 17.22 → **21.82** | 11.21 → **14.70** | 7.18 → **9.88** | load 17–31 % |
 | base → s3 (+ team, parallel in-place attention, lm_head via gemv), 5 rounds, median | 10.17 → **13.78** | 6.14 → **9.15** | 5.53 → **8.91** | load 17–100 % |
-| s2 (s1 + serial attention at short context) | 12.33 | 9.04 | 7.93 | same 5 rounds; **dropped**: parallel attention on the team (s3) was faster |
+| s2 (s1 + serial attention at short context) | 12.33 | 9.04 | 7.93 | same 5 rounds; **dropped**. The s2 vs s3 gap is within the noise of these rounds, so this is not evidence that serial attention is slower. s3 was kept because it is the simpler single path. |
 
 s3 runs, all values: Q4_K_M base [5.97 15.02 8.30 17.09 10.17], s3 [12.30 23.88 13.07 13.78 14.05]. Q8_0 base [5.47 6.19 7.73 1.05 6.14], s3 [9.15 13.05 10.87 8.39 8.92]. Bonsai base [5.53 4.25 9.86 4.59 7.13], s3 [14.16 5.18 7.50 15.25 8.91]. Loads per round: 89/80/79, 17/79/49, 96/88/17, 82/100/74, 65/66/64.
 
@@ -70,16 +75,16 @@ The golden greedy test panicked in `par::for_each_task` with "each task runs onc
 
 ## Step 3: quantized KV cache
 
-- `BFI_KV_TYPE=f32|f16|q8_0` (`crates/bfi-models/src/kv_cache.rs`, default **f32**). `Backend::kv_store` packs rows into the cache: f16, or ggml `block_q8_0` (34 bytes per 32 values, `d = amax/127`, round). `attention_cached` reads every format in place (`cpu/kv.rs`). For Q8_0, K is dotted as quantized rows through the gemv `Kernel`, and V rows are dequantized one at a time. A head dim that is not a multiple of 32 falls back to f32.
-- **GQA-group attention** (`cpu/attention.rs`, s4): one task per (token, KV head) computes the scores of all its query heads from each K row read once, and accumulates each V row once. Before, each query head re-read its K/V rows. The float op order per query head is unchanged; this is covered by a regression test vs the verbatim former loop, with group sizes 1, 2, 3 and 8.
+- `BFI_KV_TYPE=f32|f16|q8_0` (`crates/bfi-models/src/kv_cache.rs`, default **f32**). `Backend::kv_store` packs rows into the cache: f16, or ggml `block_q8_0` (34 bytes per 32 values). Q8_0 rows go through `BlockQ8_0::quantize`, the same quantizer the activations use, so both share one NaN policy: a non-finite block reads back as NaN. Since cf5a8d8 there is one KV type end to end. `LoadOptions.kvDtype` (`f32|f16|q8_0`) goes into `StateLayout.kv_dtype`, which sets both what the state allocates and what `kv_plan` budgets, so f16/q8_0 buy more CPU context in the same memory. `BFI_KV_TYPE` is parsed in one place (`kv_cache::parse_kv_type`), and an unknown value is reported on stderr and ignored. The resident (GPU) `import_kv` refuses a non-f32 state with an error rather than misreading it. `attention_cached` reads every format in place (`cpu/kv.rs`). For Q8_0, K is dotted as quantized rows through the gemv `Kernel`, and V rows are dequantized one at a time. A head dim that is not a multiple of 32 falls back to f32.
+- **GQA-group attention** (`cpu/attention.rs`, s4): one task per (token, KV head) computes the scores of all its query heads from each K row read once, and accumulates each V row once. Before, each query head re-read its K/V rows. When there are fewer (token, KV head) groups than threads (review fix #3, 5bff36a), a group's query heads are split across tasks: `split = threads.div_ceil(groups)`, capped at the group size. The float op order per query head is unchanged. This is covered by a regression test vs the verbatim former loop, with group sizes 1, 2, 3 and 8, and by an `hkv = 2` decode test that splits its groups and checks the bits. On the bench models (8 KV heads, 8 threads) the split does not fire (split = 1). Scores and V rows use per-thread scratch sized to the head dim, so any head width works (`regression_an_f32_head_wider_than_512_attends`, d = 576). The old 512-wide cap is gone.
 
 Decode at depth (`decode_profile <gguf> 32 2048`: 2048-token prompt, then 32 decodes), 3 interleaved rounds, forward tok/s:
 
 | variant | Q4_K_M runs | median | Bonsai Q1_0 runs | median |
 |---|---|---|---|---|
 | s3 attention (per query head), f32 KV | 4.81 7.89 6.07 | 6.07 | 4.94 2.48 4.37 | 4.37 |
-| **s4 GQA-group attention, f32 KV** | 6.87 3.25 7.44 | **6.87** (+13 %) | 8.13 4.99 5.02 | **5.02** (+15 %) |
-| s4, `BFI_KV_TYPE=q8_0` | 9.16 8.36 7.22 | **8.36** (+22 % over f32) | 5.59 5.53 4.91 | **5.53** (+10 %) |
+| **s4 GQA-group attention, f32 KV** | 6.87 3.25 7.44 | **6.87** (+13 %, within noise) | 8.13 4.99 5.02 | **5.02** (+15 %, within noise) |
+| s4, `BFI_KV_TYPE=q8_0` | 9.16 8.36 7.22 | **8.36** (+22 % over f32; the run ranges overlap) | 5.59 5.53 4.91 | **5.53** (+10 %, within noise) |
 
 Loads per round: 89/88, 66/68, 63/75 %. One earlier interleaved round also had f16: Q4_K_M f16 3.40 vs f32 6.42 and q8_0 6.40 (load 64 %). The f16 cache is slower because widening is a software half conversion per element.
 
@@ -93,7 +98,20 @@ Short-context check (s3 vs s4, `decode_profile 64`, 5 rounds, load 25–99 %): Q
 | f16 | 8/20 | 25.40 | ✓ |
 | q8_0 | 4/20 | 18.15 | ✗ |
 
-Decision: **f32 stays the default**, so numerics are exact and "prefill of n == n decodes" holds. f16 meets the floor but is slower on this CPU (no hardware half widening in the loop). q8_0 is the fastest at depth (+10–22 %) but misses the greedy floor, so it stays **opt-in** (`BFI_KV_TYPE=q8_0`) for long contexts where memory and bandwidth matter more than exact agreement. A second reason to keep it opt-in: the prefix cache (`bfi-prefix`) clones KV caches whole.
+At cf5a8d8 (after the review fixes, same test): **f32 8/20, 25.45 ✓** (unchanged), q8_0 5/20, 19.55.
+
+**Is q8_0's miss a format loss or a bfi bug?** To check, llama.cpp b13628 was run on the same 20 prompts with a q8_0 cache: `llama-server -t 8 -c 2048 -np 1 -fa on -ctk q8_0 -ctv q8_0`, captured by the fixture's own `capture.mjs`. Each comparison is greedy, 48 tokens:
+
+| A | B | identical | mean common prefix |
+|---|---|---|---|
+| llama.cpp f16 KV (the committed fixture) | llama.cpp q8_0 KV | 6/20 | 19.75 |
+| llama.cpp q8_0 KV | bfi q8_0 KV | 7/20 | 24.00 |
+| llama.cpp q8_0 KV | bfi f32 KV | 5/20 | 21.10 |
+| llama.cpp f16 KV (fixture) | bfi f32 KV | 8/20 | 25.45 |
+
+llama.cpp's own q8_0 cache misses the floor against its own f16 run, by about as much as bfi's q8_0 does (6/20, 19.75 vs 5/20, 19.55). bfi q8_0 agrees with llama.cpp q8_0 better (7/20, 24.00) than with llama.cpp f16. So the loss comes from the q8_0 format; it is not a bfi bug. The server log at this verbosity does not echo the cache type. The flags are recorded above, and the outputs differ from the f16 fixture, as they should.
+
+Decision: **f32 stays the default**, so numerics are exact and "prefill of n == n decodes" holds. f16 meets the floor but is slower on this CPU (no hardware half widening in the loop). q8_0 is the fastest at depth (the medians are higher, but the run ranges overlap). It misses the greedy floor, as llama.cpp's q8_0 cache does, so it stays **opt-in** (`BFI_KV_TYPE=q8_0`) for long contexts where memory and bandwidth matter more than exact agreement. A second reason to keep it opt-in: the prefix cache (`bfi-prefix`) clones KV caches whole.
 
 ## Step 4: LM head and logits
 
@@ -138,7 +156,7 @@ Reading it:
 - **tg128, this work alone (before → s4):** Q4_K_M 1.48×, Q8_0 1.52×, Bonsai 1.56×. With the KERNELS phase 3 kernels (before → head): 1.47×, 1.71×, 1.76×.
 - Inside these rounds bfi's tg128 median is at or above llama.cpp and ik for all three models. Bonsai is still behind ik's best single run (16.8 vs 11.4).
 - **This is not proof of parity on a quiet machine.** The references' own tg128 ran far below their quiet baseline numbers: llama.cpp 22.7 / ik 23.0 on Q4_K_M, and 21.7 / 22.2 on Bonsai. llama-bench with `-r 1` times one 128-token run, so a load spike sinks the whole run (Q8_0 round 3: 0.9 tok/s for both). bfi's tokens are timed the same way, so the per-round ratios are as fair as this machine allows. A quiet-machine rerun is the open check.
-- pp512 is not this workstream's target. s4 did not regress it (Q4_K_M 64.9 → 73.0); the head numbers include the KERNELS prefill work.
+- pp512 is not this workstream's target. These rounds show no pp512 regression from s4 (Q4_K_M median 64.9 → 73.0), but at this load that is consistent with "no change", not proof of one. The head numbers include the KERNELS prefill work.
 
 ## Tests and checks
 
@@ -149,9 +167,29 @@ Reading it:
 - `cargo clippy -p bfi-core --target wasm32-unknown-unknown -- -D warnings`, plain and `+simd128`: clean after 744a86c (which cfg-gates `MIN_PAR_ELEMS`).
 - `cargo check -p bfi-node`: clean.
 
+After the review fixes (5bff36a, 10b4c60, cf5a8d8):
+- `cargo test -p bfi-core -p bfi-models -p bfi-runtime -p bfi-engine -p bfi-prefix` (isolated tree): 320 passed, 0 failed.
+- `cargo clippy -p bfi-core -p bfi-gguf -p bfi -p bfi-models -p bfi-runtime -- -D warnings`: clean. `--tests --examples` for bfi-core/bfi-models/bfi-runtime: clean. `cargo check --workspace --tests`: clean.
+- `cargo clippy -p bfi-core --target aarch64-unknown-linux-gnu --tests -- -D warnings`: clean. CI "CPU kernels (aarch64)" passed on 5bff36a/10b4c60/cf5a8d8.
+- `cargo clippy -p bfi-core --target wasm32-unknown-unknown -- -D warnings`, plain and `+simd128`: clean.
+- Golden greedy at cf5a8d8, default (f32) KV: 8/20, 25.45 ✓.
+
+## Review fixes: decode A/B
+
+`decode_profile <gguf> 64`, `prof-r0` (daec64b, before the review fixes) vs `prof-r1` (cf5a8d8), 5 interleaved rounds, forward tok/s:
+
+| model | r0 runs | r0 median | r1 runs | r1 median |
+|---|---|---|---|---|
+| Qwen3-0.6B Q4_K_M | 19.50 19.26 21.99 18.50 16.16 | 19.26 | 19.54 23.68 18.99 22.64 22.54 | 22.54 |
+| Qwen3-0.6B Q8_0 | 13.43 12.34 14.63 11.90 11.34 | 12.34 | 12.81 16.56 13.47 15.39 14.17 | 14.17 |
+| Bonsai-1.7B Q1_0 | 11.63 12.71 12.33 10.34 9.11 | 11.63 | 10.89 12.33 11.85 10.57 7.12 | 10.89 |
+
+The load per round was 48–96 % (Bonsai's last round was at 96 %). The ranges overlap for all three models, so none of these differences is established. The Qwen3 medians are higher. Bonsai is lower in 4 of 5 paired rounds, by 0.4–2 tok/s; that could be the spin-loop yield on its longer per-token regions or the load, and a quiet rerun is needed to tell. The GQA split (#3) does not fire on these models, so any difference comes from the team's yield / rayon-for-prefill split (#2) and the other review changes.
+
 ## Open
 
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
-- q8_0 KV is below the greedy floor. A per-head f32 scale or Q8_1-style sums might recover it; not attempted.
+- q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.
+- `bfi-prefix` snapshot import/export of a quantized CPU state is WORKLOAD's file and was not changed here.
 - f16 KV needs a hardware widening path (F16C `vcvtph2ps`) to be worth using on x86.
