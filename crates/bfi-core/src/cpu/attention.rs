@@ -253,7 +253,7 @@ mod tests {
         // copied K/V with `dot_f32(q, k)`; the parallel in-place rows (`dot(k, q)`) must
         // produce the same bits, for prefill (tq == tk) and decode-like (tq < tk) shapes.
         // Group sizes 1 (MHA), 2, 3 and 8 (MQA); the last shape spans many tasks.
-        for (tq, hq, d, tk, hkv) in [(7, 4, 16, 7, 2), (1, 4, 16, 9, 2), (3, 6, 32, 11, 3), (5, 4, 16, 5, 4), (2, 8, 32, 9, 1), (8, 8, 64, 512, 4)] {
+        for (tq, hq, d, tk, hkv) in [(7, 4, 16, 7, 2), (1, 4, 16, 9, 2), (3, 6, 32, 11, 2), (5, 4, 16, 5, 4), (2, 8, 32, 9, 1), (8, 8, 64, 512, 4)] {
             let q = synthetic_floats(tq * hq * d, 1);
             let k = synthetic_floats(tk * hkv * d, 2);
             let v = synthetic_floats(tk * hkv * d, 3);
