@@ -25,6 +25,16 @@ The question: even though bfi's raw CPU kernels are slower than llama.cpp b13628
     - target Qwen3-0.6B Q4_K_M with a Qwen3-0.6B Q8_0 draft: speculative greedy == plain greedy on all 5 prompts × 48 tokens (acceptance 75–100 %);
     - prefix reuse: the turn-2 prompt (832 tokens, 10 forwarded) gives **bit-identical** logits (max |diff| = 0) and identical tokens compared with the same prompt run cold.
 
+## Review fixes after the first measurement (4cec4f8, f96e2de, c20f4e2)
+
+- One draft resync rule (`resync_keep`) and one vocabulary check (`check_draft_vocab`) in `bfi-runtime`, used by both the native engine and `bfi-engine`'s speculator. `Session::rewind` goes through `SeqState::rewind`.
+- The draft's KV cache is sized to min(draft, target) context. `bfi fit --draft-model` counts the draft's weights, KV and state. `--draft-len 0` loads the draft but leaves it unused.
+- `generate_batch` no longer uses the draft, which keeps one sequence and would thrash between the batch's sequences.
+- A failed generation still caches its prompt state.
+- `Engine::generate_stream` / `generate_text_stream` report tokens and text as they are chosen. Requests with no output constraint are sampled from the model's logits without a per-token copy.
+- `bfi-prefix` keeps only the used rows of an f16 / q8_0 KV cache (it used to keep all `n_ctx` rows). One `entry_bytes` formula counts every entry.
+- `bfi-server` streams for real (see Follow-ups).
+
 ## Machine, versions, load
 
 - AMD Ryzen 7 7735HS (8 cores / 16 threads, AVX2), 64 GB, Windows 11. 8 threads for every engine (`BFI_THREADS=8`, `-t 8`).
@@ -79,8 +89,29 @@ How to read the table:
 
 ## (b) Speculative decoding
 
-**Not measured with a larger target.** Downloads from Hugging Face ran at 30–150 KB/s from this machine (the CDN host did not resolve through the local DNS, so its IP was pinned by hand). Qwen3-4B Q4_K_M reached 587 MB of 2.5 GB and Qwen3-1.7B Q4_K_M reached 142 MB of 1.1 GB, and both were stopped. The partial ranges are kept in the scratch `models\*.parts` folders; `dl-ranges.sh` resumes them. Speculative decoding only pays off when the target is much more expensive than the draft, so **no speed claim of any kind can be made from this session**.
+### (b1) Larger target: Qwen3-4B Q4_K_M with a Qwen3-0.6B Q4_K_M draft
 
+The downloads finished later in the session (Hugging Face ran at about 1.2 MB/s per connection once DNS resolved the CDN again):
+
+- Qwen3-4B-Q4_K_M.gguf (Qwen/Qwen3-4B-GGUF) `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`
+- Qwen3-1.7B-Q4_K_M.gguf (unsloth/Qwen3-1.7B-GGUF) `b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897` (downloaded, not benchmarked)
+
+Both SHA-256s equal the files' Hugging Face LFS ids.
+
+`bfi bench Qwen3-4B-Q4_K_M.gguf --pp 1 --tg 128 --draft-model Qwen3-0.6B-Q4_K_M.gguf --draft-len 4`, 3 rounds, at bfi commit c20f4e2 built from the shared checkout (it held other agents' uncommitted kernel work). Plain and speculative decode are interleaved per prompt in one process, so both see the same load:
+
+| round | load % | plain tok/s | with draft tok/s | ratio | acceptance | greedy output |
+|---|---|---|---|---|---|---|
+| 1 | 61.8 | 2.62 | 1.70 | 0.65× | 58.6 % (270/461, 119 passes)¹ | identical |
+| 2 | 100 | 3.27 | 1.29 | 0.40× | 58.6 % | identical |
+| 3 | 99.6 | 3.57 | 1.78 | 0.50× | 58.6 % | identical |
+| median | | 3.27 | 1.70 | **0.50×** | | |
+
+**On bfi, a 0.6B draft makes a 4B target about 2× slower.** Exactness holds: the output is identical in every round, and acceptance is the same in every round because greedy decoding is deterministic. Each verify pass keeps 270 / 119 = 2.3 drafted tokens plus the target's own token, so 3.3 tokens per pass. Four 0.6B draft steps cost roughly 0.8 of a 4B step. To come out at 0.5×, one 5-token `forward_each` of the 4B target must cost about 5.7 single-token steps. So **bfi's small-batch forward is no cheaper per token than decode**: it does not amortise the weight reads over the 5 rows. Until it does, speculative decoding cannot pay off in bfi at any acceptance rate. This is kernel / forward-pass scope (qmatmul at t = 2–8), not speculation scope.
+
+**llama.cpp and ik were not measured on this pair.** The machine was saturated (99–100 % CPU) by work outside this benchmark: a long-running GLM-4.7-Flash llama-server and another agent's benchmark server. llama.cpp's plain decode fell to 0.35 tok/s on the second prompt, and the client's 300 s request timeout cut the round short. Only one prompt's result survives (`llamacpp-plain-partial.jsonl`: 2.52 tok/s). No cross-engine claim is made for the 4B pair.
+
+### (b2) Same-size pair (mechanics check)
 What was measured: Qwen3-0.6B Q8_0 as the target and Qwen3-0.6B Q4_K_M as the draft, both on disk. That is a **same-size pair**: the draft costs about as much as the target, so no engine is expected to gain. This run checks the mechanics (acceptance, overhead, exactness) across engines, not the speed-up.
 
 Setup: three chat prompts (the same text for every engine, from `bench.rs` / `llama-spec.mjs`), each primed first, then 128 greedy tokens; k = 4; 5 rounds. Decode tok/s:
@@ -116,16 +147,16 @@ Reading:
 
 Supported by this data:
 1. bfi's prefix reuse is wired into the engine path the CLI and `bfi-server` use. It resumes a 2.1k-token agent prompt by forwarding only the 28 new tokens, cuts bfi's own steady-state TTFT ~25–34× (72.6 s → 2.1 s, median of 3 rounds), and gives bit-identical logits.
-2. bfi's draft-model speculative decoding is exact: speculative greedy equals plain greedy on real Qwen3 GGUFs. It reaches 87.5 % acceptance with a 0.6B Q4_K_M draft, the same as llama.cpp and ik with the same pair.
+2. bfi's draft-model speculative decoding is exact: speculative greedy equals plain greedy on real Qwen3 GGUFs, including a 4B Q4_K_M target with a 0.6B draft (3 rounds). It reaches 87.5 % acceptance on the same-size 0.6B pair, the same as llama.cpp and ik, and 58.6 % on the 4B target.
 3. A draft with a different vocabulary is refused at load.
 
 Not supported (the data contradicts them):
 - "bfi has lower agent-loop TTFT than llama.cpp / ik". With their prompt caches on, llama.cpp is 2.4× and ik 5.2× faster in steady state; cold, both are about 3.9× faster. **llama.cpp's prompt cache gives the same TTFT benefit.**
-- Any speculative-decoding speed-up claim, against bfi itself or the other engines. It was not measured with a larger target (see above).
+- Any speculative-decoding speed-up claim. With a 4B target, bfi's draft decoding runs at **0.50×** plain decode (median of 3 rounds), because its 5-token verify pass costs about as much as 5 decode steps. The other engines could not be measured on that pair under the load at the time.
 
 ## Follow-ups
 
-- **Run the speculative benchmark with Qwen3-1.7B or 4B Q4_K_M as the target** once the downloads finish: `spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `stats-spec.mjs` (scratch `workload\`).
+- **Make a small-batch forward cheaper per token than decode** (qmatmul for t = 2–8 rows should read each weight block once for all rows). Until then, draft speculation costs bfi 2× on a 4B target. Then rerun (b1) and run the llama.cpp/ik rows on an idle machine: `scripts/spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `scripts/stats-spec.mjs`. `llama-spec.mjs` uses non-streamed requests, so a request over 300 s hits Node's fetch timeout; under heavy load, lower `-N` or stream.
 - bfi's TTFT and decode at 2k+ context are dominated by the forward pass (attention over the cached keys), which is decode-workstream scope.
 - `bfi-prefix` restore copies the used rows into a fresh full-capacity buffer on every hit (about 0.1 ms per token for 0.6B).
 - ~~`bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns.~~ Fixed (INF-G021, c20f4e2): every dialect now streams text as it is generated (`Engine::generate_text_stream`). Measured with `scripts/stream-ttft.mjs` against `bfi serve` on Qwen3-0.6B Q4_K_M, 48 tokens, warm: first text after 54–204 ms, against 1.4–2.8 s for the whole response (OpenAI chat 204 / 1504 ms, completions 66 / 2789, Anthropic messages 76 / 1502, Ollama chat 62 / 1420, Ollama generate 54 / 2565). Requests with tools enabled are still answered whole, because a tool call is only known once it has been parsed.

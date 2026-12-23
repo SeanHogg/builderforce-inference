@@ -1,0 +1,6 @@
+round 1 start-load 76.5 2026-12-23T02:53:30.8501889-05:00
+  bfi load 61.8
+  llamacpp load 63.7
+  ik load 100
+round 2 bfi-only load 100 2026-12-23T03:18:38.2022327-05:00
+round 3 bfi-only load 99.6 2026-12-23T03:26:37.5537333-05:00
