@@ -121,6 +121,10 @@ pub fn lock_if_requested(bytes: &[u8]) -> Option<MlockGuard> {
 }
 
 /// Lock the whole pages inside `bytes` into RAM, now, whatever the request.
+///
+/// The guard must not outlive `bytes`: dropping it unlocks the address range it
+/// recorded, which by then could belong to another allocation. Store it beside the
+/// buffer and drop it first (`bfi_core::Storage::Quant` declares `pin` before `bytes`).
 pub fn lock_resident(bytes: &[u8]) -> io::Result<MlockGuard> {
     let (start, span) = inner_pages(bytes.as_ptr() as usize, bytes.len(), sys::page_size());
     if span > 0 {
@@ -204,6 +208,16 @@ mod sys {
         }
         resize(-(span as isize))
     }
+
+    /// The process's current working-set minimum (tests read the ratchet through it).
+    #[cfg(test)]
+    pub(super) fn working_set_min() -> usize {
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: plain Win32 call on the current process; the out-pointers are locals.
+        let ok = unsafe { GetProcessWorkingSetSize(GetCurrentProcess(), &mut min, &mut max) };
+        assert_ne!(ok, 0, "GetProcessWorkingSetSize: {}", io::Error::last_os_error());
+        min
+    }
 }
 
 #[cfg(unix)]
@@ -263,6 +277,14 @@ mod sys {
 mod tests {
     use super::*;
 
+    /// The locking tests share the process working set; run them one at a time so one
+    /// test's lock never shows up in another's reading.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     #[test]
     fn the_flag_accepts_the_usual_spellings_of_on() {
         for v in ["1", "true", "ON", " yes "] {
@@ -289,6 +311,7 @@ mod tests {
     #[cfg(any(windows, unix))]
     #[test]
     fn a_lock_is_released_when_its_guard_drops() {
+        let _s = serial();
         let page = sys::page_size();
         let buf = vec![7u8; 4 * page];
         match lock_resident(&buf[1..]) {
@@ -311,17 +334,22 @@ mod tests {
     fn regression_reloading_does_not_grow_the_working_set_minimum() {
         // A model reloaded many times must not ratchet the minimum (the old lock never
         // gave its growth back, until every lock was refused).
+        let _s = serial();
         let page = sys::page_size();
         let buf = vec![1u8; 64 * page];
+        let start = sys::working_set_min();
         let first = lock_resident(&buf).expect("lock");
+        assert!(sys::working_set_min() >= start + first.locked_len(), "the lock grows the minimum");
         drop(first);
         for _ in 0..256 {
             drop(lock_resident(&buf).expect("a relock after an unlock is not refused"));
         }
+        assert_eq!(sys::working_set_min(), start, "every unlock gives its growth back");
     }
 
     #[test]
     fn set_mlock_overrides_the_request_and_off_locks_nothing() {
+        let _s = serial();
         set_mlock(false);
         assert!(!mlock_requested());
         let before = mlock_report();
