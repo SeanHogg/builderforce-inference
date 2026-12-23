@@ -20,7 +20,7 @@
 //! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
 //! The draft model rolls itself back on its next proposal.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -74,6 +74,13 @@ impl SpecStats {
         } else {
             self.accepted as f64 / self.drafted as f64
         }
+    }
+
+    /// One proposal, and the time it took: the count and the time move together, so
+    /// the per-proposal figure divides by the right number.
+    pub(crate) fn note_proposal(&mut self, took: Duration) {
+        self.proposals += 1;
+        self.propose_ns += took.as_nanos() as u64;
     }
 }
 
@@ -152,10 +159,8 @@ impl Engine {
         let k = how.draft_len().min(remaining).min(room);
         let clock = Instant::now();
         let drafted = self.propose(&slot.all_ids, k, how)?;
-        let proposed = clock.elapsed();
         // A proposal that found nothing still cost its time (a draft model's resync).
-        self.spec_stats.proposals += 1;
-        self.spec_stats.propose_ns += proposed.as_nanos() as u64;
+        self.spec_stats.note_proposal(clock.elapsed());
         if drafted.is_empty() {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);

@@ -194,13 +194,22 @@ mod tests {
     #[test]
     fn the_phase_line_is_per_pass_and_counts_forward_each_in_plain_steps() {
         let ms = 1_000_000;
-        // Four proposals, two of which drafted nothing, so only two verify passes.
-        let st = SpecStats { verify_passes: 2, proposals: 4, propose_ns: 8 * ms, verify_ns: 40 * ms, judge_ns: 2 * ms, ..SpecStats::default() };
+        let st = SpecStats { verify_passes: 2, proposals: 2, propose_ns: 8 * ms, verify_ns: 40 * ms, judge_ns: 2 * ms, rollback_ns: 0, ..SpecStats::default() };
         let line = phase_line(&st, 0.010);
         assert_eq!(
             line,
-            "per verify pass 21.00 ms = forward_each 20.00 (2.00 plain steps) + judge 1.00 + rollback 0.00; per proposal 2.00 ms (4 proposals, 2 verify passes)"
+            "per verify pass 21.00 ms = forward_each 20.00 (2.00 plain steps) + judge 1.00 + rollback 0.00; per proposal 4.00 ms (2 proposals, 2 verify passes)"
         );
+    }
+
+    #[test]
+    fn regression_the_propose_time_is_per_proposal_not_per_verify_pass() {
+        let ms = 1_000_000;
+        // Four proposals, two of which drafted nothing, so only two verify passes.
+        let st = SpecStats { verify_passes: 2, proposals: 4, propose_ns: 8 * ms, verify_ns: 40 * ms, ..SpecStats::default() };
+        let line = phase_line(&st, 0.010);
+        assert!(line.starts_with("per verify pass 20.00 ms = forward_each 20.00"), "{line}");
+        assert!(line.ends_with("; per proposal 2.00 ms (4 proposals, 2 verify passes)"), "{line}");
     }
 
     #[test]

@@ -261,4 +261,11 @@ fn regression_a_proposal_that_drafts_nothing_is_still_counted() {
     let _ = run(&mut e, &PROMPT, &greedy(40));
     let st = e.spec_stats();
     assert!(st.proposals >= st.verify_passes && st.verify_passes > 0, "{st:?}");
+    assert!(st.propose_ns > 0, "the proposals' time is summed with their count: {st:?}");
+
+    // The count and the time are noted together, never one without the other.
+    let mut s = SpecStats::default();
+    s.note_proposal(std::time::Duration::from_nanos(7));
+    s.note_proposal(std::time::Duration::ZERO);
+    assert_eq!((s.proposals, s.propose_ns), (2, 7), "{s:?}");
 }

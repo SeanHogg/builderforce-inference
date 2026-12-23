@@ -64,22 +64,52 @@ fn regression_a_stopped_generation_leaves_the_engine_as_a_finished_one_would() {
     }
 }
 
+/// What a text or token event said, owned: the prompt's length, or one piece of output.
+enum Seen<P> {
+    Prompt(usize),
+    Piece(P),
+}
+
+/// `generate` streams [`PROMPT_TEXT`] on `e`, handing each event to `seen`. The first
+/// event must be the prompt's length, and every later one a piece; the pieces, put
+/// together by `join`, must be the output. Returns the output.
+fn assert_events_report_the_prompt_then_the_output<P>(
+    e: &mut Engine,
+    generate: impl FnOnce(&mut Engine, &mut dyn FnMut(Seen<P>)) -> String,
+    join: impl Fn(&Engine, Vec<P>) -> String,
+) -> String {
+    let ids = prompt_ids(e);
+    let mut seen = Vec::new();
+    let out = generate(e, &mut |s| seen.push(s));
+    let mut seen = seen.into_iter();
+    assert!(matches!(seen.next(), Some(Seen::Prompt(n)) if n == ids.len()), "the prompt's length comes first");
+    let pieces = seen
+        .map(|s| match s {
+            Seen::Piece(p) => p,
+            Seen::Prompt(_) => panic!("one prompt event, first"),
+        })
+        .collect();
+    assert_eq!(join(e, pieces), out);
+    out
+}
+
 #[test]
 fn text_events_report_the_prompt_length_before_any_text() {
     let mut e = engine(false, None);
-    let ids = prompt_ids(&e);
-    let mut seen = Vec::new();
-    let out = e
-        .generate_text_events(PROMPT_TEXT, greedy(20), |ev| {
-            seen.push(match ev {
-                TextEvent::Prompt(n) => format!("prompt {n}"),
-                TextEvent::Text(s) => s.to_string(),
-            });
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    assert_eq!(seen[0], format!("prompt {}", ids.len()));
-    assert_eq!(seen[1..].concat(), out);
+    let out = assert_events_report_the_prompt_then_the_output(
+        &mut e,
+        |e, seen| {
+            e.generate_text_events(PROMPT_TEXT, greedy(20), |ev| {
+                seen(match ev {
+                    TextEvent::Prompt(n) => Seen::Prompt(n),
+                    TextEvent::Text(s) => Seen::Piece(s.to_string()),
+                });
+                ControlFlow::Continue(())
+            })
+            .unwrap()
+        },
+        |_, pieces: Vec<String>| pieces.concat(),
+    );
     assert_eq!(out, engine(false, None).generate(PROMPT_TEXT, greedy(20)).unwrap());
 }
 
@@ -110,21 +140,20 @@ fn regression_a_break_on_the_prompt_event_decodes_nothing() {
 #[test]
 fn regression_token_events_report_the_prompt_and_a_break_there_decodes_nothing() {
     for make in MAKERS {
-        let mut e = make();
-        let ids = prompt_ids(&e);
-        let mut seen = Vec::new();
-        let out = e
-            .generate_events(PROMPT_TEXT, greedy(20), |ev| {
-                seen.push(ev);
-                ControlFlow::Continue(())
-            })
-            .unwrap();
-        assert_eq!(seen[0], TokenEvent::Prompt(ids.len()));
-        let tokens: Vec<u32> = seen[1..].iter().map(|ev| match ev {
-            TokenEvent::Token(t) => *t,
-            TokenEvent::Prompt(_) => panic!("one prompt event, first"),
-        }).collect();
-        assert_eq!(e.tokenizer().decode(&tokens).unwrap(), out);
+        assert_events_report_the_prompt_then_the_output(
+            &mut make(),
+            |e, seen| {
+                e.generate_events(PROMPT_TEXT, greedy(20), |ev| {
+                    seen(match ev {
+                        TokenEvent::Prompt(n) => Seen::Prompt(n),
+                        TokenEvent::Token(t) => Seen::Piece(t),
+                    });
+                    ControlFlow::Continue(())
+                })
+                .unwrap()
+            },
+            |e, tokens: Vec<u32>| e.tokenizer().decode(&tokens).unwrap(),
+        );
 
         assert_a_break_on_the_prompt_decodes_nothing(make, |e| {
             e.generate_events(PROMPT_TEXT, greedy(20), |ev| match ev {
