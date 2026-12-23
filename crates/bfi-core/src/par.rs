@@ -111,6 +111,7 @@ impl<T> TaskSlots<T> {
 
 /// Fewest elements [`map`] / [`zip_map`] split across threads: below it a fork-join
 /// costs more than the elementwise work it shares (a decode step's vectors).
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 pub(crate) const MIN_PAR_ELEMS: usize = 1 << 15;
 
 /// `xs.map(f).collect()`.
