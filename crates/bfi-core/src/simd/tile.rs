@@ -5,6 +5,8 @@
 //! - the K-quant epilogue ([`k_fold`]);
 //! - the two tuning knobs (`BFI_TILE_TOKENS`, `BFI_GROUP_MIN_TOKENS`).
 
+use std::ops::RangeInclusive;
+
 /// Widest tile any kernel instantiates ([`width_dispatch!`]).
 pub(crate) const MAX_TILE_TOKENS: usize = 8;
 
@@ -15,16 +17,8 @@ pub(crate) const MAX_TILE_TOKENS: usize = 8;
 pub(crate) fn tile_width(max_tokens: usize) -> usize {
     use std::sync::OnceLock;
     static CAP: OnceLock<usize> = OnceLock::new();
-    let cap = *CAP.get_or_init(|| parse_tile_cap(std::env::var("BFI_TILE_TOKENS").ok().as_deref()));
+    let cap = *CAP.get_or_init(|| env_usize("BFI_TILE_TOKENS", 1..=MAX_TILE_TOKENS).unwrap_or(MAX_TILE_TOKENS));
     max_tokens.min(cap)
-}
-
-/// `BFI_TILE_TOKENS` as a cap: an integer in 1..=[`MAX_TILE_TOKENS`], else no cap.
-fn parse_tile_cap(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| (1..=MAX_TILE_TOKENS).contains(n))
-        .unwrap_or(MAX_TILE_TOKENS)
 }
 
 /// Fewest tokens for which a matmul repacks into groups: the entry's measured
@@ -35,16 +29,26 @@ fn parse_tile_cap(value: Option<&str>) -> usize {
 pub(crate) fn group_min_tokens(min_tokens: usize) -> usize {
     use std::sync::OnceLock;
     static FORCED: OnceLock<Option<usize>> = OnceLock::new();
-    FORCED
-        .get_or_init(|| parse_group_min(std::env::var("BFI_GROUP_MIN_TOKENS").ok().as_deref()))
-        .unwrap_or(min_tokens)
+    FORCED.get_or_init(|| env_usize("BFI_GROUP_MIN_TOKENS", 1..=usize::MAX)).unwrap_or(min_tokens)
 }
 
-/// `BFI_GROUP_MIN_TOKENS` as an override: an integer ≥ 1, else none.
-fn parse_group_min(value: Option<&str>) -> Option<usize> {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n >= 1)
+/// A tuning knob from the environment: `None` when unset; when set but not an integer
+/// in `range`, one line on stderr (each knob is read once per process) and `None`.
+fn env_usize(name: &str, range: RangeInclusive<usize>) -> Option<usize> {
+    let value = std::env::var(name).ok();
+    parse_env_usize(value.as_deref(), &range).unwrap_or_else(|bad| {
+        eprintln!("bfi: {name}={bad:?} is not an integer in {}..={}; ignored", range.start(), range.end());
+        None
+    })
+}
+
+/// `value` as an integer in `range`: `Ok(None)` when unset, `Err(value)` when set but
+/// unparseable or out of range.
+fn parse_env_usize(value: Option<&str>, range: &RangeInclusive<usize>) -> Result<Option<usize>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) => v.trim().parse::<usize>().ok().filter(|n| range.contains(n)).map(Some).ok_or_else(|| v.to_string()),
+    }
 }
 
 /// `fn $name(…, out)` over the const-generic kernel `$kernel::<[$g,]* T>` for
@@ -208,23 +212,35 @@ mod tests {
 
     #[test]
     fn tile_cap_accepts_only_widths_the_kernels_instantiate() {
-        assert_eq!(parse_tile_cap(None), MAX_TILE_TOKENS);
-        assert_eq!(parse_tile_cap(Some("1")), 1);
-        assert_eq!(parse_tile_cap(Some(" 4 ")), 4);
-        assert_eq!(parse_tile_cap(Some("8")), 8);
-        assert_eq!(parse_tile_cap(Some("0")), MAX_TILE_TOKENS);
-        assert_eq!(parse_tile_cap(Some("9")), MAX_TILE_TOKENS);
-        assert_eq!(parse_tile_cap(Some("wide")), MAX_TILE_TOKENS);
+        let cap = |v| parse_env_usize(v, &(1..=MAX_TILE_TOKENS)).ok().flatten().unwrap_or(MAX_TILE_TOKENS);
+        assert_eq!(cap(None), MAX_TILE_TOKENS);
+        assert_eq!(cap(Some("1")), 1);
+        assert_eq!(cap(Some(" 4 ")), 4);
+        assert_eq!(cap(Some("8")), 8);
+        assert_eq!(cap(Some("0")), MAX_TILE_TOKENS);
+        assert_eq!(cap(Some("9")), MAX_TILE_TOKENS);
+        assert_eq!(cap(Some("wide")), MAX_TILE_TOKENS);
         assert!(tile_width(4) <= 4 && tile_width(4) >= 1);
     }
 
     #[test]
     fn the_group_threshold_override_takes_only_a_positive_integer() {
-        assert_eq!(parse_group_min(None), None);
-        assert_eq!(parse_group_min(Some("1")), Some(1));
-        assert_eq!(parse_group_min(Some(" 9999 ")), Some(9999));
-        assert_eq!(parse_group_min(Some("0")), None);
-        assert_eq!(parse_group_min(Some("-3")), None);
-        assert_eq!(parse_group_min(Some("many")), None);
+        let min = |v| parse_env_usize(v, &(1..=usize::MAX)).ok().flatten();
+        assert_eq!(min(None), None);
+        assert_eq!(min(Some("1")), Some(1));
+        assert_eq!(min(Some(" 9999 ")), Some(9999));
+        assert_eq!(min(Some("0")), None);
+        assert_eq!(min(Some("-3")), None);
+        assert_eq!(min(Some("many")), None);
+    }
+
+    #[test]
+    fn regression_a_set_but_invalid_knob_is_reported_not_silently_ignored() {
+        // regression: an unparseable BFI_TILE_TOKENS / BFI_GROUP_MIN_TOKENS fell back
+        // without a word; it is now an Err (printed once by `env_usize`).
+        assert_eq!(parse_env_usize(Some("wide"), &(1..=8)), Err("wide".to_string()));
+        assert_eq!(parse_env_usize(Some("9"), &(1..=8)), Err("9".to_string()));
+        assert_eq!(parse_env_usize(Some("0"), &(1..=usize::MAX)), Err("0".to_string()));
+        assert_eq!(parse_env_usize(None, &(1..=8)), Ok(None));
     }
 }
