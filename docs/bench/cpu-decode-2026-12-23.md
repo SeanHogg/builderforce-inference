@@ -211,7 +211,7 @@ What changed:
 - **Past one token, `matmul_swiglu` / `matmul_add` run one fused tiled region** (`qmatmul::matmul_tiled_fused`). Its epilogue is applied per task, and the bits match the composed path (test over Q4_K/Q4_K, Q4_K/Q6_K, Q8_0/Q8_0, Q1_0/Q1_0 and Q8_0/Q4_K at t = 2, 5, 9 and 40).
 - **The fit** (`bfi-runtime/src/fit.rs`) sizes the KV cache as `layers × 2 × ctx × kv_cache::row_bytes(dtype, hkv, d)` in the load's KV type. `RECURRENT_STATE_BYTES` and `ACTIVATION_BYTES` are named constants. `crates/bfi/src/fit.rs` only prints the breakdown and has no second sizing.
 
-Hot-spot measurements (8 threads):
+Hot-spot measurements. These ran on rayon's default pool: 16 threads, the logical cores. The bfi-core test binary does not call `par::init_global_pool`, so it ignores `BFI_THREADS=8`; the next section measures at the engine's 8 instead.
 
 `matmul_swiglu`, 4B FFN shape (Q4_K, [9728, 2560]), fused vs composed, interleaved in one process (ignored test `time_fused_vs_composed_swiglu`), medians:
 
@@ -239,8 +239,7 @@ Attention microbench, Qwen3-4B shape (32 query heads over 8 K/V heads of 128). I
 
 - The new t=5 verify costs 2.2–2.6× its t=1 at 4096 and 3.5–4.2× at 70. Before, it cost 11× and 15×, because the old path ran t>1 on rayon with one task per token and K/V head, and every token re-read the head's K/V rows.
 - The 4096 q8_0 t=1 outlier in new r1 is not in r2.
-- **512 f32 at t=5/8 is slower in both new rounds (1.2–1.9×).** At 8 K/V heads and 8 threads the plan makes 8 units, against the old path's 40–64 tasks. On a loaded machine a single straggling unit then sets the time.
-- A plan with more units per thread is open. It would re-read K/V per head chunk, so it only pays when K/V fits in cache, and it has not been measured.
+- **512 f32 at t=5/8 is slower in both new rounds (1.2–1.9×).** The plan makes one unit per thread there, against the old path's one task per (token, K/V head). A single slow thread then sets the step's time. The next section fixes this.
 
 `verify_profile` on the 4B (prompt 64, `vp-vb` = 25dfd57 vs `vp-vn` = 31ab4bf, 5 interleaved reps, load 75–99 %). Medians in ms, old → new:
 
@@ -260,11 +259,85 @@ Checks (on 81dbad6, `git archive` tree):
 - `cargo clippy -p bfi-core --target wasm32-unknown-unknown -- -D warnings`, plain and `+simd128`: clean.
 - `cargo check -p bfi-node`: clean. `cargo check --workspace --tests`: clean.
 
+## Second re-review fixes (148b66a, 9eae2bd)
+
+**Attention: the short-context F32 regression (148b66a).** There were two causes.
+1. **The unit loop was slower per row than the former `attend_rows`.** Running single-piece units through a verbatim copy of `attend_rows` brought ctx 512, t=1 back to the old time (old 447, unit loop 547, copy 446 µs). The F32 key loop called `Kernel::dot` per (key, row), with the kernel `match` inside the loop. The former small function let the compiler hoist that match; the larger unit function did not. F32 keys now get a loop of their own: `dot_f32(row, q)` on the row in place, the same call and argument order the F32 kernel ends in, so the bits are unchanged. Keys are walked in runs that share their first seeing row, with no per-key search.
+2. **One unit per thread at t>1.** F32 K/V, which are read in place, are now cut into `IN_PLACE_UNITS_PER_THREAD = 4` units a thread by making the token blocks finer. F16 and packed V keep one block, because re-reading them means dequantizing again (measured: 4 a thread made an F16 verify 1.4-2.3x slower than one block). A decode (t=1) is unchanged.
+
+The bits are unchanged: every existing bit-exact test passes. `regression_a_short_f32_verify_has_slack_units_and_keeps_the_bits` asserts at least 2 units a thread for t = 5 and 8, the same plan for a decode, and the reference bits on an 8-thread pool from a split plan.
+
+The measurement used `time_decode_attention` (Qwen3-4B shape: 32 query heads over 8 K/V heads of 128), now driven by `BFI_ATT_N/DT/TQ`.
+- Binaries: old = 25dfd57 with the same timing test patched in; new = 148b66a's code.
+- Pool: `RAYON_NUM_THREADS=8`, the physical cores, which is the engine's pool.
+- Rounds: 6. Within a round the two binaries run back to back per cell, and the order reverses on even rounds.
+- Load: 6.7–100 %. Round 3 ran at 100 %.
+- Each cell is a median of 5 samples of about 50 ms each.
+
+| context, KV | t | old (µs) | new (µs) | median per-round new/old | rounds new < old |
+|---|---|---|---|---|---|
+| 70, f32 | 1 | 58 | 55 | 0.94 | 4/6 |
+| 70, f32 | 5 | 381 | 210 | 0.57 | 6/6 |
+| 70, f32 | 8 | 691 | 499 | 0.68 | 6/6 |
+| 70, f16 | 1 | 1025 | 389 | 0.36 | 6/6 |
+| 70, f16 | 5 | 4998 | 668 | 0.13 | 6/6 |
+| 70, f16 | 8 | 6670 | 921 | 0.13 | 6/6 |
+| 512, f32 | 1 | 314 | 345 | 0.95 | 4/6 |
+| 512, f32 | 5 | 1689 | 1478 | 0.90 | 4/6 |
+| 512, f32 | 8 | 2286 | 2443 | 0.94 | 3/6 |
+| 512, f16 | 1 | 7354 | 3470 | 0.45 | 6/6 |
+| 512, f16 | 5 | 35607 | 4936 | 0.15 | 6/6 |
+| 512, f16 | 8 | 53740 | 5108 | 0.10 | 6/6 |
+| 4096, f32 | 1 | 3997 | 4256 | 1.05 | 2/6 |
+| 4096, f32 | 5 | 21866 | 14160 | 0.64 | 6/6 |
+| 4096, f32 | 8 | 32297 | 19891 | 0.61 | 6/6 |
+| 4096, f16 | 1 | 46966 | 21705 | 0.43 | 6/6 |
+| 4096, f16 | 5 | 259152 | 29463 | 0.11 | 6/6 |
+| 4096, f16 | 8 | 425884 | 40120 | 0.09 | 6/6 |
+
+- **4096 f32 t=1, the one cell above 1.00, was rerun alone.** At 12 rounds and load 5.8–19.8 %, old was 3942 and new 3917 µs (median ratio 0.99), and new was faster in 8 of 12 rounds. Its per-round spread (3557–4366 µs) is wider than the 5 % in the first table.
+- **On rayon's default 16-thread pool** (two earlier 5-round runs, always old first, load up to 100 %), f32 t=1 measured 1.09 at context 70 and 1.07 at 4096. Run alone on one thread, new is not slower: context 70 is about 164 vs 178 µs, and 4096 is 12.9 vs 13.4 ms. The engine runs 8 threads, not 16.
+- Raw data is in the session scratchpad: `att-ab16.txt` and `att-ab17.txt`, summarized by `att-pair.mjs`.
+
+**Splits, by moving code only (9eae2bd):**
+- `cpu/matmul.rs` → its tests moved to `cpu/matmul_tests.rs`. Now 184 + 216 lines.
+- `bfi-models/src/lib_tests.rs` → the qwen35 tests moved to `lib_qwen35_tests.rs`. Now 352 + 80.
+- `qwen3.rs` → `parse_config` and the layer checks moved to `qwen3/config.rs`. Now 351 + 79.
+- `gpu.rs` → the device probes moved to `gpu_probe.rs`. Now 290 + 177. It compiles with `--features vulkan`.
+- `bfi-runtime/src/fit.rs` → its tests moved to `fit/tests.rs`. Now 305 + 362; the tests are byte-identical once dedented.
+
+**Duplicates (9eae2bd).** Scope: every file touched by 5bff36a, 10b4c60, cf5a8d8, 31ab4bf, 81dbad6 and 56e63cd. Hand count of function names defined in 2+ of those files, then each group read. Trait-method impls, per-arch configs and the two test toys (different rules) are excluded.
+
+Before (5bff36a^): 6 groups.
+1. `last_dim`: qwen3.rs and qwen35.
+2. `check_in_out`: qwen3.rs and qwen35.
+3. `arch_usize`: qwen3.rs and qwen35.
+4. `load_weight`: qwen3.rs and qwen35. The qwen35 copy lacked the 1-D widening to F32.
+5. `last_row`: qwen3.rs and qwen35/mod.rs.
+6. The layer-kind reading: bfi-runtime fit.rs (`layer_is_recurrent` / `parse_layer_types` / `layer_kind_from_str` / `default_is_recurrent`) and qwen35/load.rs (`parse_layer_kinds` / `is_*_kind` / `default_is_recurrent`).
+
+After: 0 groups. Each now has one owner:
+- `bfi-models/src/weights.rs` holds `load_weight`, `weight_from_bytes`, `check_in_out`, `last_dim` and `arch_usize`.
+- `tutil::last_row`.
+- `bfi_models::layer_kinds::recurrent_layers` is called by the qwen35 load and by the fit. The 3+1 rule stays in qwen35 and is called from there.
+
+Behaviour change: a qwen35 1-D quantized tensor is now widened to F32, as qwen3 does (`regression_a_1d_quantized_tensor_is_widened_to_f32_for_every_loader`).
+
+Checks (working tree at 9eae2bd):
+- `cargo test -p bfi-core -p bfi-models -p bfi-runtime`: 110 + 2, 43 and 115 passed, 0 failed, plus the integration suites.
+- Builds:
+  - `cargo check -p bfi-models --features webgpu --tests`: clean.
+  - `cargo check -p bfi-core --features vulkan --tests`: clean.
+  - `cargo check -p bfi-node`: clean.
+- Clippy:
+  - `cargo clippy -p bfi-core -p bfi-gguf -p bfi -p bfi-models -p bfi-runtime -- -D warnings`: clean. `--tests --examples` for bfi-core/bfi-models/bfi-runtime: clean.
+  - aarch64 `-p bfi-core --tests`: clean.
+  - wasm32 plain and `+simd128`: clean.
+
 ## Open
 
 - **Matmul kernel throughput at T = 1** is now most of the token (gate/up, the LM head, Q1_0 at ~3 GB/s). That work is in KERNELS' scope.
 - `Engine::masked` copies the logits once per token (WORKLOAD's file).
 - q8_0 KV is below the greedy floor, as llama.cpp's q8_0 cache is (see Step 3). A per-head f32 scale or Q8_1-style sums might recover it; not attempted.
 - `bfi-prefix` snapshot import/export of a quantized CPU state is WORKLOAD's file and was not changed here.
-- Attention at a short context (512, f32) on 8 K/V heads: 8 units on 8 threads loses slack (see the re-review microbench); more, smaller units are unmeasured.
 - f16 KV needs a hardware widening path (F16C `vcvtph2ps`) to be worth using on x86.
