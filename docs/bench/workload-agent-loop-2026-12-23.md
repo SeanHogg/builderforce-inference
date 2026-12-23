@@ -1,0 +1,129 @@
+# Workload benchmarks: agent-loop prefix reuse and draft-model speculative decoding (AI-15, 2026-12-23)
+
+The question: even though bfi's raw CPU kernels are slower than llama.cpp b13628 and ik_llama.cpp (`cpu-prefill-2026-12-22.md`), does bfi win at the **workload** level for agent use? Two workloads were checked:
+
+- (a) **time to first token (TTFT)** when an agent resends a long shared prefix every turn, with bfi-prefix reuse;
+- (b) **decode tok/s with draft-model speculative decoding**.
+
+**Short answer: no.** The data does not support a workload-level advantage over either engine on this machine. Both reference engines have the same two features, and each of them is faster in absolute terms. Details, numbers and the claims that *are* supported are below.
+
+## What was built (commits 92bcfa7, 6731586)
+
+- **Draft-model speculative decoding** in `bfi-runtime` (`crates/bfi-runtime/src/engine/draft.rs`, `spec.rs`):
+  - A smaller GGUF with the target's vocabulary proposes `k` greedy tokens, and the target scores them in one batched `forward_each` pass. This is the same verify path prompt-lookup decoding already used.
+  - Greedy acceptance reproduces plain greedy output exactly. Sampling uses the standard rejection rule for a point-mass draft.
+  - A draft is refused at load if its vocabulary differs (logit count or token pieces), or if it has recurrent state. Example: `Bonsai-1.7B` (151669 logits) with a `Qwen3-0.6B` (151936) draft is refused, as observed.
+  - Rejected tokens are rolled back on the target with `SeqState::rewind`, or with the existing snapshot path for recurrent targets. The draft rolls itself back on its next proposal (it rewinds to the shared prefix).
+  - Off by default. `EngineOptions::spec_draft` / `--draft-model <gguf> --draft-len k` work on `run`, `serve` and `bench`. `Engine::set_draft_len(0)` switches the draft off on a loaded engine.
+  - `bfi-node` already exposes draft-model speculation through `bfi-engine` (`draftModel` load option, `speculative: { draftLen }` per request), so its API was not changed.
+- **Agent-loop benchmark**, `bfi bench-agent <gguf> --prefix-tokens N --turns T --gen G [--dump-prompts f.json]`. It loads two engines side by side, one with the prefix cache and one with the cache disabled, and interleaves them turn by turn. Every turn sends `<system: shared prefix> + <new user question>`. TTFT is measured with `Engine::generate_with_first`: it fires when the first token is chosen, before that token is forwarded, which is what a streaming client sees.
+- **Prefix-reuse wiring.** Every `Engine::generate` (the CLI and the `bfi-server` path) already went through `bfi-prefix`. One wasted cost was removed: a KV-only prompt state is no longer copied into the cache at prefill, because the completion entry serves it by rewinding. That copy was about 0.5 GB for a 2k-token 0.6B prompt and sat inside TTFT. Batch prefill and recurrent states still copy. `bfi-prefix` now also skips building an entry that cannot fit its budget; a disabled cache used to copy it and then discard it.
+- **Correctness tests:**
+  - Toy-model unit tests (`engine/draft_tests.rs`): draft greedy == plain greedy for 5 noise/k settings, on KV and recurrent targets; resync by rewinding; vocab and recurrent refusal.
+  - Rewind unit tests in `bfi-models`.
+  - `tests/workload_live.rs`, run on real GGUFs:
+    - target Qwen3-0.6B Q4_K_M with a Qwen3-0.6B Q8_0 draft: speculative greedy == plain greedy on all 5 prompts × 48 tokens (acceptance 75–100 %);
+    - prefix reuse: the turn-2 prompt (832 tokens, 10 forwarded) gives **bit-identical** logits (max |diff| = 0) and identical tokens compared with the same prompt run cold.
+
+## Machine, versions, load
+
+- AMD Ryzen 7 7735HS (8 cores / 16 threads, AVX2), 64 GB, Windows 11. 8 threads for every engine (`BFI_THREADS=8`, `-t 8`).
+- bfi: commit 6731586, built `--release` from a clean clone of that commit. The shared checkout had other agents' uncommitted kernel work in it; that work is not in this binary.
+- llama.cpp b13628 prebuilt `llama-server.exe`. ik_llama.cpp 4b410dc `llama-server.exe` / `llama-speculative.exe`, built with MSVC as in `vs-llama-cpp-2026-12-22.md`, with the server enabled (`-DLLAMA_BUILD_SERVER=ON`).
+- Models (SHA-256):
+  - Qwen3-0.6B-Q4_K_M.gguf `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`
+  - Qwen3-0.6B-Q8_0.gguf `e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c`
+- **The machine was heavily loaded.** Other agents were compiling Rust and running tests. Total CPU sampled before each engine in each round ranged from 13 % to 100 % (logged per round below). Single runs vary by up to 5×. Engines were rotated per round (round r starts with a different engine), and medians are reported.
+
+## (a) Agent-loop TTFT with a shared prefix
+
+Workload:
+- Qwen3-0.6B Q4_K_M, shared prefix of instructions, 24 tool JSON schemas and repo code.
+- Prompt: **2110 tokens on turn 1, 2111 on turns 2–5**; each new turn differs in its last **28** tokens.
+- 16 greedy tokens per turn, 5 turns, 3 rounds.
+- The prompts are identical across engines (dumped by `bfi bench-agent --dump-prompts`). Both tokenizers produce the same counts: llama-server reported `prompt_n` 2110/2111, and 28 after the cache hit.
+
+Commands:
+
+```
+bfi bench-agent Qwen3-0.6B-Q4_K_M.gguf --prefix-tokens 2048 --turns 5 --gen 16 --dump-prompts prompts.json
+llama-server -m Qwen3-0.6B-Q4_K_M.gguf -c 8192 -t 8 -np 1     # fresh server per (engine, mode, round)
+node llama-agent.mjs http://127.0.0.1:8091 prompts.json reuse|cold   # POST /completion, stream, temperature 0, cache_prompt true|false
+```
+
+TTFT for llama-server is measured client side, to the first streamed token (its own `prompt_ms` agrees within 10–80 ms). bfi is measured in process, so it does not pay HTTP. That favours bfi by a few ms, which is negligible at these magnitudes.
+
+Round loads (% CPU before each engine): r1 bfi 17.8 / llama.cpp 58.5 / ik 30.4; r2 llama.cpp 55.5 / ik 50.1 / bfi 67.4; r3 ik 17.2 / bfi 18.5 (it rose during the run: two bfi turns took 54–68 s instead of about 6 s) / llama.cpp 100.
+
+Medians over 3 rounds. "Turns 2–5" is the median within a round, then the median of the three rounds; per-round values are in brackets.
+
+| engine | mode | turn-1 TTFT (cache miss) | TTFT turns 2–5 | Σ TTFT, 5 turns | Σ turn time, 5 turns |
+|---|---|---|---|---|---|
+| bfi | reuse | 64.0 s [47.6, 64.0, 80.1] | **2.11 s** [2.11, 1.65, 6.83] | 70.6 s | 93.7 s |
+| bfi | cold | 50.7 s | 72.6 s [72.6, 50.5, 95.7] | 337.7 s | 377.1 s |
+| llama.cpp b13628 | reuse (`cache_prompt`) | 17.1 s | **0.87 s** [0.61, 0.87, 1.01] | 20.6 s | 35.9 s |
+| llama.cpp b13628 | cold | 18.1 s | 18.6 s [15.0, 18.6, 27.8] | 95.9 s | 112.8 s |
+| ik_llama.cpp 4b410dc | reuse (`cache_prompt`) | 18.2 s | **0.40 s** [0.40, 0.45, 0.40] | 22.8 s | 29.8 s |
+| ik_llama.cpp 4b410dc | cold | 19.5 s | 18.9 s [18.9, 22.3, 16.0] | 95.0 s | 103.0 s |
+
+How to read the table:
+
+- **Reuse works in bfi.** After turn 1, bfi prefills 28 of 2111 tokens, and steady-state TTFT drops about 34× (72.6 → 2.1 s). The logits are bit-identical to a cold run (test above).
+- **llama.cpp's prompt cache gives the same kind of benefit:** 21× for llama.cpp and 47× for ik. Their absolute TTFT is lower: in steady state, bfi takes **2.4× as long as llama.cpp and 5.2× as long as ik**. Cold, bfi takes about 3.9× as long as either. bfi's larger reuse ratio comes only from its slower cold path.
+- Why bfi's 28-token resume costs about 2 s:
+  - the 28-token forward attends over 2.1k cached tokens, and bfi's long-context attention/decode is slow (16 tokens of decode at 2.1k context took about 4–6 s, against about 1.3 s for llama.cpp);
+  - restoring the cached state copies the used K/V rows into a full-capacity buffer (measured 70 ms for a 734-token entry, about 0.2 s here).
+
+  The first is forward-pass work owned by the decode workstream. The second is a known bfi-prefix cost (llama-server keeps the KV in its slot and copies nothing).
+- A single-slot llama-server keeps only the last prompt in its slot, but b13628 and ik also keep a host-RAM prompt cache (`--cache-ram`, 8 GiB by default). bfi's multi-entry LRU is therefore not a structural advantage either.
+
+## (b) Speculative decoding
+
+**Not measured with a larger target.** Downloads from Hugging Face ran at 30–150 KB/s from this machine (the CDN host did not resolve through the local DNS, so its IP was pinned by hand). Qwen3-4B Q4_K_M reached 587 MB of 2.5 GB and Qwen3-1.7B Q4_K_M reached 142 MB of 1.1 GB, and both were stopped. The partial ranges are kept in the scratch `models\*.parts` folders; `dl-ranges.sh` resumes them. Speculative decoding only pays off when the target is much more expensive than the draft, so **no speed claim of any kind can be made from this session**.
+
+What was measured: Qwen3-0.6B Q8_0 as the target and Qwen3-0.6B Q4_K_M as the draft, both on disk. That is a **same-size pair**: the draft costs about as much as the target, so no engine is expected to gain. This run checks the mechanics (acceptance, overhead, exactness) across engines, not the speed-up.
+
+Setup: three chat prompts (the same text for every engine, from `bench.rs` / `llama-spec.mjs`), each primed first, then 128 greedy tokens; k = 4; 5 rounds. Decode tok/s:
+- bfi: (tokens − 1) / time after the first token, plain and speculative interleaved per prompt in one process;
+- llama-server: `predicted_per_second` from `timings`.
+
+Commands:
+
+```
+bfi bench Qwen3-0.6B-Q8_0.gguf --pp 1 --tg 128 --draft-model Qwen3-0.6B-Q4_K_M.gguf --draft-len 4
+llama-server(b13628) -m <target> -c 4096 -t 8 -np 1 -md <draft> --spec-type draft-simple --spec-draft-n-max 4 --spec-draft-n-min 0 --spec-draft-p-min 0
+llama-server(ik)     -m <target> -c 4096 -t 8 -np 1 -md <draft> --spec-type draft:n_max=4,n_min=0,p_min=0
+```
+
+Round loads: 100 / 82 / 26.6, 54.6 / 34.7 / 97.4, 18.5 / 71.4 / 41.3, 94.9 / 99.5 / 64.4, 84.6 / 66.3 / 72.4 (%). In rounds 1–2 the llama.cpp draft server ran **without** speculation: b13628 needs `--spec-type draft-simple`, and `-md` alone loads the draft but does not use it; it reported 0 drafted tokens. Those two rounds were dropped, so llama.cpp-draft has n = 3.
+
+| engine | plain tok/s (median, per round) | with draft (median, per round) | acceptance |
+|---|---|---|---|
+| bfi | 6.81 [6.03, 7.58, 10.87, 2.58, 6.81] | 6.48 [6.48, 9.78, 8.62, 1.90, 5.44] | 87.5 % (300/343) |
+| llama.cpp b13628 | 7.76 [7.76, 15.91, 16.74, 0.93, 2.81] | 9.20 [12.08, 9.20, 4.04] | 88.9 % |
+| ik_llama.cpp | 13.75 [13.75, 10.51, 15.63, 15.77, 7.48] | 5.79 [5.79, 3.00, 13.60, 5.99, 5.42] | 85.2 % |
+
+Reading:
+- **Exactness holds on real models.** bfi's speculative output was **identical** to its plain greedy output in all 5 rounds (the bench compares the texts), and in the live test above.
+- **Acceptance is the same in all three engines** (85–89 %), as expected for the same draft and target.
+- The bfi speed ratio per round (0.74–1.29×, median 0.80×) is at the noise level, and on a same-size pair it is not expected to be above 1. The load swings (llama.cpp plain ranged 0.93–16.7 tok/s) make every row of this table too noisy to rank engines. No claim is drawn from it.
+
+## Claims
+
+Supported by this data:
+1. bfi's prefix reuse is wired into the engine path the CLI and `bfi-server` use. It resumes a 2.1k-token agent prompt by forwarding only the 28 new tokens, cuts bfi's own steady-state TTFT about 34× (72.6 s → 2.1 s, median of 3 rounds), and gives bit-identical logits.
+2. bfi's draft-model speculative decoding is exact: speculative greedy equals plain greedy on real Qwen3 GGUFs. It reaches 87.5 % acceptance with a 0.6B Q4_K_M draft, the same as llama.cpp and ik with the same pair.
+3. A draft with a different vocabulary is refused at load.
+
+Not supported (the data contradicts them):
+- "bfi has lower agent-loop TTFT than llama.cpp / ik". With their prompt caches on, llama.cpp is 2.4× and ik 5.2× faster in steady state; cold, both are about 3.9× faster. **llama.cpp's prompt cache gives the same TTFT benefit.**
+- Any speculative-decoding speed-up claim, against bfi itself or the other engines. It was not measured with a larger target (see above).
+
+## Follow-ups
+
+- **Run the speculative benchmark with Qwen3-1.7B or 4B Q4_K_M as the target** once the downloads finish: `spec-round.ps1 -Round r -Target Qwen3-4B-Q4_K_M -Draft Qwen3-0.6B-Q4_K_M`, then `stats-spec.mjs` (scratch `workload\`).
+- bfi's TTFT and decode at 2k+ context are dominated by the forward pass (attention over the cached keys), which is decode-workstream scope.
+- `bfi-prefix` restore copies the used rows into a fresh full-capacity buffer on every hit (about 0.1 ms per token for 0.6B).
+- `bfi-server`'s `stream: true` responses are produced after `Engine::generate` returns, so their TTFT over HTTP equals the whole generation. Streaming through `Engine::generate_with_first`, or a per-token callback, would fix that. The editor's agent path, `bfi-node` → `bfi-engine`, streams for real and uses the same bfi-prefix cache.
+
+Raw outputs are in the session scratchpad `workload\results\` (`agent-Qwen3-0.6B-Q4_K_M\`, `spec-Qwen3-0.6B-Q8_0-Qwen3-0.6B-Q4_K_M\`, with `load.txt`), along with the scripts `agent-round.ps1`, `spec-round.ps1`, `llama-agent.mjs`, `llama-spec.mjs`, `stats-agent.mjs` and `stats-spec.mjs`.
