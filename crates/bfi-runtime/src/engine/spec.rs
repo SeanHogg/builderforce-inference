@@ -54,9 +54,13 @@ pub struct SpecStats {
     pub drafted: u64,
     /// Drafted tokens the target accepted.
     pub accepted: u64,
-    /// Where a verify pass spends its time, in nanoseconds summed over the passes: the
-    /// proposal (draft model steps or n-gram lookup), the target's `forward_each`, judging
-    /// the drafted tokens against its rows, and rolling back the rejected suffix.
+    /// Proposals made, one per speculative step, including those that drafted nothing
+    /// (so no verify pass followed).
+    pub proposals: u64,
+    /// Where the time goes, in nanoseconds: summed over every proposal, the proposing
+    /// (draft model steps or n-gram lookup); summed over the verify passes, the target's
+    /// `forward_each`, judging the drafted tokens against its rows, and rolling back the
+    /// rejected suffix.
     pub propose_ns: u64,
     pub verify_ns: u64,
     pub judge_ns: u64,
@@ -150,6 +154,7 @@ impl Engine {
         let drafted = self.propose(&slot.all_ids, k, how)?;
         let proposed = clock.elapsed();
         // A proposal that found nothing still cost its time (a draft model's resync).
+        self.spec_stats.proposals += 1;
         self.spec_stats.propose_ns += proposed.as_nanos() as u64;
         if drafted.is_empty() {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;

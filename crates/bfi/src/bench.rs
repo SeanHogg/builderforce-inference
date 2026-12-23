@@ -153,19 +153,22 @@ fn compare(
     Ok(())
 }
 
-/// Where a verify pass's time goes, per pass, and the target's `forward_each` in plain
-/// decode steps (`plain_step_s` seconds each).
+/// Where the time goes: per verify pass, the target's `forward_each` (also in plain
+/// decode steps of `plain_step_s` seconds), judging and rollback; per proposal (empty
+/// ones included, which no pass follows), the proposing.
 fn phase_line(st: &SpecStats, plain_step_s: f64) -> String {
-    let passes = st.verify_passes.max(1) as f64;
-    let ms = |ns: u64| ns as f64 / passes / 1e6;
-    let total = ms(st.propose_ns) + ms(st.verify_ns) + ms(st.judge_ns) + ms(st.rollback_ns);
+    let per = |ns: u64, n: u64| ns as f64 / n.max(1) as f64 / 1e6;
+    let pass = |ns: u64| per(ns, st.verify_passes);
+    let total = pass(st.verify_ns) + pass(st.judge_ns) + pass(st.rollback_ns);
     format!(
-        "per verify pass {total:.2} ms = propose {:.2} + forward_each {:.2} ({:.2} plain steps) + judge {:.2} + rollback {:.2}",
-        ms(st.propose_ns),
-        ms(st.verify_ns),
-        ms(st.verify_ns) / 1e3 / plain_step_s.max(1e-12),
-        ms(st.judge_ns),
-        ms(st.rollback_ns),
+        "per verify pass {total:.2} ms = forward_each {:.2} ({:.2} plain steps) + judge {:.2} + rollback {:.2}; per proposal {:.2} ms ({} proposals, {} verify passes)",
+        pass(st.verify_ns),
+        pass(st.verify_ns) / 1e3 / plain_step_s.max(1e-12),
+        pass(st.judge_ns),
+        pass(st.rollback_ns),
+        per(st.propose_ns, st.proposals),
+        st.proposals,
+        st.verify_passes,
     )
 }
 
@@ -191,11 +194,12 @@ mod tests {
     #[test]
     fn the_phase_line_is_per_pass_and_counts_forward_each_in_plain_steps() {
         let ms = 1_000_000;
-        let st = SpecStats { verify_passes: 2, propose_ns: 8 * ms, verify_ns: 40 * ms, judge_ns: 2 * ms, rollback_ns: 0, ..SpecStats::default() };
+        // Four proposals, two of which drafted nothing, so only two verify passes.
+        let st = SpecStats { verify_passes: 2, proposals: 4, propose_ns: 8 * ms, verify_ns: 40 * ms, judge_ns: 2 * ms, ..SpecStats::default() };
         let line = phase_line(&st, 0.010);
         assert_eq!(
             line,
-            "per verify pass 25.00 ms = propose 4.00 + forward_each 20.00 (2.00 plain steps) + judge 1.00 + rollback 0.00"
+            "per verify pass 21.00 ms = forward_each 20.00 (2.00 plain steps) + judge 1.00 + rollback 0.00; per proposal 2.00 ms (4 proposals, 2 verify passes)"
         );
     }
 

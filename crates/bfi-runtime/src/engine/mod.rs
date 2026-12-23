@@ -349,3 +349,5 @@ fn should_stop_tool(params: &SampleParams, tokenizer: &Tokenizer, generated: &[u
 mod decode_tests;
 #[cfg(test)]
 mod draft_tests;
+#[cfg(test)]
+mod event_tests;
