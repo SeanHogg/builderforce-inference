@@ -1,54 +1,15 @@
 //! qwen35 loading: the header (config, layer kinds, rope sections) and the weights.
 
-use anyhow::{anyhow, ensure, Context};
-use bfi_core::{Backend, DType, Tensor};
+use anyhow::ensure;
+use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, MetaValue, ModelHeader};
 
 use super::{AttnKind, Qwen35Config, Qwen35Layer, ARCH_NAME};
-use crate::tutil;
+use crate::weights::{arch_usize, check_in_out, last_dim, load_weight};
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
     !(il + 1).is_multiple_of(4)
-}
-
-fn is_linear_kind(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "linear_attention" | "recurrent" | "gated_delta" | "delta_net" | "ssm" | "linear"
-    )
-}
-
-fn is_full_kind(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "full_attention" | "attention" | "full" | "mha" | "softmax"
-    )
-}
-
-fn parse_layer_kinds(h: &ModelHeader, n_layer: usize) -> Vec<bool> {
-    let key = format!("{ARCH_NAME}.attention.layer_types");
-    if let Some(v) = h.get(&key) {
-        if let Some(ss) = v.as_string_array() {
-            return (0..n_layer)
-                .map(|i| match ss.get(i) {
-                    Some(s) if is_full_kind(s) => false,
-                    Some(s) if is_linear_kind(s) => true,
-                    _ => default_is_recurrent(i),
-                })
-                .collect();
-        }
-        if let MetaValue::Array(items) = v {
-            return (0..n_layer)
-                .map(|i| match items.get(i).and_then(|x| x.as_u64()) {
-                    Some(0) => false,
-                    Some(_) => true,
-                    None => default_is_recurrent(i),
-                })
-                .collect();
-        }
-    }
-    (0..n_layer).map(default_is_recurrent).collect()
 }
 
 pub(super) fn rope_sections(h: &ModelHeader, n_rot: usize) -> [usize; 4] {
@@ -66,11 +27,11 @@ pub(super) fn rope_sections(h: &ModelHeader, n_rot: usize) -> [usize; 4] {
 }
 
 pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
-    let n_layer = arch_usize(h, "block_count")?;
-    let n_embd = arch_usize(h, "embedding_length")?;
-    let n_ff = arch_usize(h, "feed_forward_length")?;
-    let n_ctx = arch_usize(h, "context_length")?;
-    let n_head = arch_usize(h, "attention.head_count")?;
+    let n_layer = arch_usize(h, ARCH_NAME, "block_count")?;
+    let n_embd = arch_usize(h, ARCH_NAME, "embedding_length")?;
+    let n_ff = arch_usize(h, ARCH_NAME, "feed_forward_length")?;
+    let n_ctx = arch_usize(h, ARCH_NAME, "context_length")?;
+    let n_head = arch_usize(h, ARCH_NAME, "attention.head_count")?;
     let n_head_kv = h
         .arch_u64("attention.head_count_kv")
         .map(|v| v as usize)
@@ -93,7 +54,7 @@ pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
         .arch_u64("rope.dimension_count")
         .map(|v| v as usize)
         .unwrap_or(head_dim);
-    let layer_recurrent = parse_layer_kinds(h, n_layer);
+    let layer_recurrent = crate::layer_kinds::recurrent_layers(h, ARCH_NAME, n_layer);
     ensure!(
         layer_recurrent.len() == n_layer,
         "layer_types len {} != block_count {n_layer}",
@@ -114,12 +75,6 @@ pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
         layer_recurrent,
         kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
     })
-}
-
-fn arch_usize(h: &ModelHeader, field: &str) -> anyhow::Result<usize> {
-    h.arch_u64(field)
-        .map(|v| v as usize)
-        .ok_or_else(|| anyhow!("missing GGUF metadata {}.{field}", ARCH_NAME))
 }
 
 pub(super) fn load_layer(
@@ -232,32 +187,6 @@ impl Qwen35Layer {
     }
 }
 
-fn check_in_out(
-    w: &Tensor,
-    n_in: usize,
-    n_out: usize,
-    layer: usize,
-    name: &str,
-) -> anyhow::Result<()> {
-    ensure!(
-        w.shape.len() >= 2,
-        "blk.{layer}.{name} expected rank >= 2, got {:?}",
-        w.shape
-    );
-    let got_in = *w.shape.last().unwrap();
-    let got_out = w.n_elems() / got_in;
-    ensure!(
-        got_in == n_in && got_out == n_out,
-        "blk.{layer}.{name} shape {:?} (in={got_in} out={got_out}) != expected in={n_in} out={n_out}",
-        w.shape
-    );
-    Ok(())
-}
-
-fn last_dim(t: &Tensor) -> usize {
-    t.shape.last().copied().unwrap_or(0)
-}
-
 fn load_optional(
     file: &GgufFile,
     backend: &dyn Backend,
@@ -298,26 +227,6 @@ pub(super) fn load_mtp(
         }
     }
     Ok(out)
-}
-
-pub(super) fn load_weight(file: &GgufFile, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-    let info = file
-        .tensor_info(name)
-        .with_context(|| format!("missing tensor {name}"))?;
-    let shape = tutil::logical_shape(&info.dims);
-    let bytes = file.tensor_bytes(name)?;
-    if tutil::is_f32(info.ggml_type) {
-        let data = tutil::f32_from_le_bytes(bytes)?;
-        backend.upload_f32(&shape, &data)
-    } else {
-        let dtype = DType::from_ggml(info.ggml_type).ok_or_else(|| {
-            anyhow!(
-                "unsupported ggml type {} for tensor {name}",
-                info.ggml_type
-            )
-        })?;
-        backend.upload_quant(&shape, dtype, bytes)
-    }
 }
 
 #[cfg(test)]

@@ -12,7 +12,8 @@ use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 
 use crate::kv_plan::KvShape;
-use crate::qwen3::{assemble, dense_config, weight_from_bytes, Qwen3Config, ARCH_NAME};
+use crate::qwen3::{assemble, dense_config, Qwen3Config, ARCH_NAME};
+use crate::weights::weight_from_bytes;
 use crate::session::Session;
 
 pub struct Qwen3StreamLoader {

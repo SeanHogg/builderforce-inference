@@ -167,3 +167,17 @@ pub fn logit_rows(t: Tensor, n_vocab: usize) -> anyhow::Result<Vec<crate::Logits
         .map(|row| crate::Logits { values: row.to_vec() })
         .collect())
 }
+
+/// The last row of a `[t, d]` F32 tensor, as `[1, d]`.
+pub(crate) fn last_row(x: &Tensor) -> anyhow::Result<Tensor> {
+    let s = shape_of(x);
+    ensure!(s.len() == 2, "expected [t, d], got {s:?}");
+    let t = s[0];
+    let d = s[1];
+    ensure!(t > 0, "empty sequence");
+    let data = as_f32(x)?;
+    Ok(f32_tensor(
+        vec![1, d],
+        data[(t - 1) * d..t * d].to_vec(),
+    ))
+}

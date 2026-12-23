@@ -14,7 +14,9 @@ use crate::tutil;
 
 mod load;
 
-use load::{load_layer, load_mtp, load_weight, parse_config, rope_sections};
+pub(crate) use load::default_is_recurrent;
+use crate::weights::load_weight;
+use load::{load_layer, load_mtp, parse_config, rope_sections};
 
 pub const ARCH_NAME: &str = "qwen35";
 
@@ -303,7 +305,7 @@ impl Model for Qwen35Model {
         state: &mut SeqState,
     ) -> anyhow::Result<Logits> {
         let x = self.hidden(tokens, pos, state)?;
-        self.head(&last_row(&x)?)?
+        self.head(&tutil::last_row(&x)?)?
             .pop()
             .ok_or_else(|| anyhow!("forward: lm_head produced no logits"))
     }
@@ -342,15 +344,3 @@ impl Model for Qwen35Model {
 }
 
 
-fn last_row(x: &Tensor) -> anyhow::Result<Tensor> {
-    let s = tutil::shape_of(x);
-    ensure!(s.len() == 2, "expected [t, d], got {s:?}");
-    let t = s[0];
-    let d = s[1];
-    ensure!(t > 0, "empty sequence");
-    let data = tutil::as_f32(x)?;
-    Ok(tutil::f32_tensor(
-        vec![1, d],
-        data[(t - 1) * d..t * d].to_vec(),
-    ))
-}

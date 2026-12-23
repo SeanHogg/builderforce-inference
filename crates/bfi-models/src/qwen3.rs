@@ -5,13 +5,17 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{anyhow, ensure};
 use bfi_core::{Backend, DType, RopeParams, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::tutil;
+use crate::weights::{check_in_out, load_weight};
+
+mod config;
+use config::parse_config;
 
 pub const ARCH_NAME: &str = "qwen3";
 
@@ -294,7 +298,7 @@ impl Model for Qwen3Model {
         state: &mut SeqState,
     ) -> anyhow::Result<Logits> {
         let x = self.hidden(tokens, pos, state)?;
-        self.head(&last_row(&x)?)?
+        self.head(&tutil::last_row(&x)?)?
             .pop()
             .ok_or_else(|| anyhow!("forward: lm_head produced no logits"))
     }
@@ -316,7 +320,7 @@ impl Model for Qwen3Model {
         state: &mut SeqState,
     ) -> anyhow::Result<Vec<f32>> {
         let x = self.hidden(tokens, pos, state)?;
-        let last = last_row(&x)?;
+        let last = tutil::last_row(&x)?;
         let normed = self
             .backend
             .as_ref()
@@ -345,153 +349,3 @@ impl Model for Qwen3Model {
     }
 }
 
-pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen3Config> {
-    let n_layer = arch_usize(h, "block_count")?;
-    let n_embd = arch_usize(h, "embedding_length")?;
-    let n_ff = arch_usize(h, "feed_forward_length")?;
-    let n_ctx = arch_usize(h, "context_length")?;
-    let n_head = arch_usize(h, "attention.head_count")?;
-    let n_head_kv = h
-        .arch_u64("attention.head_count_kv")
-        .map(|v| v as usize)
-        .unwrap_or(n_head);
-    ensure!(n_head > 0 && n_head_kv > 0, "head counts must be > 0");
-    ensure!(
-        n_head % n_head_kv == 0,
-        "GQA: n_head {n_head} % n_head_kv {n_head_kv} != 0"
-    );
-    // Qwen3 head_dim is `attention.key_length` (often 128), NOT n_embd/n_head.
-    let head_dim = h
-        .arch_u64("attention.key_length")
-        .map(|v| v as usize)
-        .unwrap_or_else(|| n_embd / n_head);
-    ensure!(head_dim > 0, "head_dim must be > 0");
-    let rms_eps = h
-        .arch_f64("attention.layer_norm_rms_epsilon")
-        .unwrap_or(1e-6) as f32;
-    let rope_freq_base = h.arch_f64("rope.freq_base").unwrap_or(1_000_000.0) as f32;
-    let n_rot = h
-        .arch_u64("rope.dimension_count")
-        .map(|v| v as usize)
-        .unwrap_or(head_dim);
-    Ok(Qwen3Config {
-        n_layer,
-        n_embd,
-        n_ff,
-        n_vocab: 0,
-        n_ctx,
-        n_head,
-        n_head_kv,
-        head_dim,
-        rms_eps,
-        rope_freq_base,
-        n_rot,
-        kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
-    })
-}
-
-fn arch_usize(h: &ModelHeader, field: &str) -> anyhow::Result<usize> {
-    h.arch_u64(field)
-        .map(|v| v as usize)
-        .ok_or_else(|| anyhow!("missing GGUF metadata {}.{}", ARCH_NAME, field))
-}
-
-impl Qwen3Layer {
-    fn checked(self, cfg: &Qwen3Config, i: usize) -> anyhow::Result<Self> {
-        let q_out = cfg.n_head * cfg.head_dim;
-        let kv_out = cfg.n_head_kv * cfg.head_dim;
-        check_in_out(&self.wq, cfg.n_embd, q_out, i, "attn_q")?;
-        check_in_out(&self.wk, cfg.n_embd, kv_out, i, "attn_k")?;
-        check_in_out(&self.wv, cfg.n_embd, kv_out, i, "attn_v")?;
-        check_in_out(&self.wo, q_out, cfg.n_embd, i, "attn_output")?;
-        check_in_out(&self.gate, cfg.n_embd, cfg.n_ff, i, "ffn_gate")?;
-        check_in_out(&self.up, cfg.n_embd, cfg.n_ff, i, "ffn_up")?;
-        check_in_out(&self.down, cfg.n_ff, cfg.n_embd, i, "ffn_down")?;
-        ensure!(
-            last_dim(&self.q_norm) == cfg.head_dim,
-            "blk.{i}.attn_q_norm last dim {} != head_dim {}",
-            last_dim(&self.q_norm),
-            cfg.head_dim
-        );
-        ensure!(
-            last_dim(&self.k_norm) == cfg.head_dim,
-            "blk.{i}.attn_k_norm last dim {} != head_dim {}",
-            last_dim(&self.k_norm),
-            cfg.head_dim
-        );
-        Ok(self)
-    }
-}
-
-fn check_in_out(
-    w: &Tensor,
-    n_in: usize,
-    n_out: usize,
-    layer: usize,
-    name: &str,
-) -> anyhow::Result<()> {
-    ensure!(
-        w.shape.len() >= 2,
-        "blk.{layer}.{name} expected rank >= 2, got {:?}",
-        w.shape
-    );
-    let got_in = *w.shape.last().unwrap();
-    let got_out = w.n_elems() / got_in;
-    ensure!(
-        got_in == n_in && got_out == n_out,
-        "blk.{layer}.{name} shape {:?} (in={got_in} out={got_out}) != expected in={n_in} out={n_out}",
-        w.shape
-    );
-    Ok(())
-}
-
-fn last_dim(t: &Tensor) -> usize {
-    t.shape.last().copied().unwrap_or(0)
-}
-
-fn load_weight(file: &GgufFile, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-    let info = file
-        .tensor_info(name)
-        .with_context(|| format!("missing tensor {name}"))?;
-    weight_from_bytes(backend, name, info.ggml_type, &info.dims, file.tensor_bytes(name)?)
-}
-
-/// One GGUF tensor onto `backend`: F32 as is, a 1-D vector (a norm) widened to F32 (the
-/// kernels read norms as F32), any other matrix uploaded PACKED (`Q1_0` stays 18 bytes
-/// per 128 weights). Shared by the file loader and the streaming one.
-pub(crate) fn weight_from_bytes(
-    backend: &dyn Backend,
-    name: &str,
-    ggml_type: u32,
-    dims: &[u64],
-    bytes: &[u8],
-) -> anyhow::Result<Tensor> {
-    let shape = tutil::logical_shape(dims);
-    if tutil::is_f32(ggml_type) {
-        let data = tutil::f32_from_le_bytes(bytes)?;
-        return backend.upload_f32(&shape, &data);
-    }
-    if dims.len() <= 1 {
-        let ty = bfi_gguf::require_type(ggml_type, name)?;
-        let n: usize = shape.iter().product();
-        let mut data = vec![0.0f32; n];
-        bfi_gguf::dequant_tensor(ty, bytes, &mut data).with_context(|| format!("dequant {name}"))?;
-        return backend.upload_f32(&shape, &data);
-    }
-    let dtype = DType::from_ggml(ggml_type)
-        .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;
-    backend.upload_quant(&shape, dtype, bytes)
-}
-
-fn last_row(x: &Tensor) -> anyhow::Result<Tensor> {
-    let s = tutil::shape_of(x);
-    ensure!(s.len() == 2, "expected [t, d], got {s:?}");
-    let t = s[0];
-    let d = s[1];
-    ensure!(t > 0, "empty sequence");
-    let data = tutil::as_f32(x)?;
-    Ok(tutil::f32_tensor(
-        vec![1, d],
-        data[(t - 1) * d..t * d].to_vec(),
-    ))
-}

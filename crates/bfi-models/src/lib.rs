@@ -5,6 +5,7 @@
 //!
 //! M2: `qwen3` (dense, all full attention, Q/K-norm per head, GQA, SwiGLU).
 //! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, multi-section RoPE.
+//! [`layer_kinds`]: which layers are recurrent, read once for the load and the fit.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
 //! Always: `Qwen3StreamLoader` → [`Session`], the same qwen3 streamed onto a host-tensor
@@ -14,6 +15,7 @@ mod arch;
 mod embed;
 pub mod kv_cache;
 pub mod kv_plan;
+pub mod layer_kinds;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;
@@ -24,6 +26,7 @@ mod state;
 #[cfg(test)]
 mod test_fixtures;
 mod tutil;
+mod weights;
 
 pub use arch::{architecture_for, load_model, ArchReg, Architecture, Model};
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
