@@ -48,9 +48,13 @@ export interface BfiLoadOptions {
    *  so a repeated or extended conversation skips its prefill). Default 1 GiB natively,
    *  256 MiB in wasm (requests above 1 GiB are clamped there). `0` disables reuse. */
   prefixCacheBudgetBytes?: number;
-  /** KV-cache element type. Overrides the adapter's choice; `f16` on a GPU without
-   *  `shader-f16` falls back to `f32` (no error). The CPU backend's cache is always f32. */
-  kvDtype?: "f16" | "f32";
+  /** KV-cache element type. On the CPU it is the cache's type (`f16` halves it; `q8_0`, CPU
+   *  only, stores 34 bytes per 32 values), so the same `kvBudgetBytes` serves more context;
+   *  a head dim that is not whole blocks stays f32. On the GPU `f16` / `f32` override the
+   *  adapter's choice (`f16` without `shader-f16` falls back to `f32`, no error) and `q8_0`
+   *  keeps the adapter's choice. Unset: `BFI_KV_TYPE` (native) or f32 on the CPU, the
+   *  adapter's choice on the GPU. */
+  kvDtype?: "f16" | "f32" | "q8_0";
   /** Tokens per KV page of the prefix cache. `0` (default) keeps whole snapshots; above 0 a
    *  KV-only model's cached sequences are fixed-size pages shared between conversations
    *  (stored once, evicted per page), and `reusedPrefixTokens` is a whole number of pages.

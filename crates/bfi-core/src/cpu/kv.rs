@@ -248,6 +248,8 @@ mod timing {
     #[test]
     #[ignore]
     fn time_decode_attention() {
+        // Qwen3-4B's shape: 32 query heads over 8 K/V heads of 128; tq = 1 is a decode,
+        // 2..=8 a spec-decode verify.
         for n in [70usize, 512, 4096] {
             for dtype in [DType::F32, DType::F16, DType::Q8_0] {
                 let mut k = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
@@ -255,12 +257,21 @@ mod timing {
                 let rows = Tensor::f32(vec![n, 8, 128], bfi_gguf::synthetic_floats(n * 8 * 128, 1));
                 store(&mut k, 0, &rows).unwrap();
                 store(&mut v, 0, &rows).unwrap();
-                let q = Tensor::f32(vec![1, 16, 128], bfi_gguf::synthetic_floats(16 * 128, 2));
-                let t0 = std::time::Instant::now();
-                for _ in 0..200 {
-                    std::hint::black_box(attention(&q, &k, &v, n).unwrap());
+                for tq in [1usize, 2, 5, 8] {
+                    let q = Tensor::f32(vec![tq, 32, 128], bfi_gguf::synthetic_floats(tq * 32 * 128, 2));
+                    let reps = 200;
+                    let mut times: Vec<f64> = (0..5)
+                        .map(|_| {
+                            let t0 = std::time::Instant::now();
+                            for _ in 0..reps {
+                                std::hint::black_box(attention(&q, &k, &v, n).unwrap());
+                            }
+                            t0.elapsed().as_secs_f64() * 1e6 / reps as f64
+                        })
+                        .collect();
+                    times.sort_by(f64::total_cmp);
+                    eprintln!("n={n} {dtype:?} tq={tq}: median {:.1} us", times[2]);
                 }
-                eprintln!("n={n} {dtype:?}: {:.1} us", t0.elapsed().as_secs_f64() * 1e6 / 200.0);
             }
         }
     }

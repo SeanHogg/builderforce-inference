@@ -12,6 +12,18 @@ use crate::test_fixtures::bonsai_toy;
 use crate::SeqState;
 
 #[test]
+fn regression_import_kv_takes_only_export_kv_shaped_layers() {
+    // regression: import_kv checked only the dtype and the word count, so an F32 CPU
+    // cache ([cap, hkv, d]) or another model's rows were read as this cache's words.
+    assert!(is_export_shape(&[5, 64], 5, 64));
+    assert!(is_export_shape(&[9, 64], 5, 64), "more rows than imported");
+    assert!(!is_export_shape(&[4, 64], 5, 64), "fewer rows");
+    assert!(!is_export_shape(&[5, 32], 5, 64), "another row width (f16 vs f32 words)");
+    assert!(!is_export_shape(&[5, 1, 64], 5, 64), "a CPU cache [cap, hkv, d]");
+    assert!(!is_export_shape(&[320], 5, 64), "flat words");
+}
+
+#[test]
 fn context_budget_is_bounded_by_kv_binding_and_training() {
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
     let bytes = bonsai_toy(false);

@@ -9,7 +9,8 @@
 //!     + activations(n_embd, n_ctx)
 //!     + RUNTIME_OVERHEAD_BYTES
 //!
-//! KV          = full_attn_layers × 2 × n_kv_heads × head_dim × n_ctx × 4
+//! KV          = full_attn_layers × 2 × n_ctx × row_bytes(kv_dtype, n_kv_heads, head_dim)
+//!               (f32: n_kv_heads × head_dim × 4; q8_0: 34 bytes per 32 values)
 //! recurrent   = delta_net_layers × n_kv_heads × head_dim × head_dim × 4
 //! activations = (4 × n_embd × 4)           // reused decode buffers
 //!             + (n_embd × n_ctx × 4)       // prefill residual of n_ctx tokens
@@ -19,15 +20,23 @@
 //! that key uses the 3+1 hybrid (`(il+1)%4==0` is full attention). Other archs default
 //! to all full-attention. Header-only: no weight mapping, no network.
 //!
+//! The KV row size is `bfi_models::kv_cache::row_bytes`, the one sizing the load and
+//! `kv_plan` use; the header estimate takes the cache type a native CPU load uses
+//! (`BFI_KV_TYPE`, else f32) or an explicit one ([`FitReport::from_header_as`]).
+//!
 //! [`FitShape`] is the same formula without a GGUF (synthetic tests).
 
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
+use bfi_core::DType;
 use bfi_gguf::{MetaValue, ModelHeader};
+use bfi_models::kv_cache;
 
-/// f32 KV / recurrent / activation working set (matches `SeqState` f32 tensors).
-const KV_DTYPE_BYTES: u64 = 4;
+/// Bytes per value of the recurrent (gated-delta) state, always f32 in `SeqState`.
+const RECURRENT_STATE_BYTES: u64 = 4;
+/// Bytes per value of the f32 activation working set.
+const ACTIVATION_BYTES: u64 = 4;
 /// Runtime code + allocator + buffers. Kept as data (PRD: measured per backend later).
 pub const RUNTIME_OVERHEAD_BYTES: u64 = 100 * 1024 * 1024;
 /// Decode/prefill batch used for the activations term.
@@ -82,16 +91,17 @@ pub struct FitShape {
     pub head_dim: usize,
     pub n_embd: usize,
     pub n_ctx: usize,
+    /// The KV cache type (`kv_cache::effective` applies: a head dim that is not whole
+    /// blocks is sized as f32, as it is allocated).
+    pub kv_dtype: DType,
 }
 
 impl FitShape {
     pub fn kv_cache_bytes(&self) -> u64 {
         (self.full_attn_layers as u64)
             .saturating_mul(2)
-            .saturating_mul(self.n_kv_heads as u64)
-            .saturating_mul(self.head_dim as u64)
             .saturating_mul(self.n_ctx as u64)
-            .saturating_mul(KV_DTYPE_BYTES)
+            .saturating_mul(kv_cache::row_bytes(self.kv_dtype, self.n_kv_heads, self.head_dim))
     }
 
     pub fn recurrent_bytes(&self) -> u64 {
@@ -99,17 +109,17 @@ impl FitShape {
             .saturating_mul(self.n_kv_heads as u64)
             .saturating_mul(self.head_dim as u64)
             .saturating_mul(self.head_dim as u64)
-            .saturating_mul(KV_DTYPE_BYTES)
+            .saturating_mul(RECURRENT_STATE_BYTES)
     }
 
     pub fn activations_bytes(&self) -> u64 {
         let decode_ws = BATCH
             .saturating_mul(self.n_embd as u64)
-            .saturating_mul(KV_DTYPE_BYTES)
+            .saturating_mul(ACTIVATION_BYTES)
             .saturating_mul(ACT_BUFFERS);
         let prefill_ws = (self.n_embd as u64)
             .saturating_mul(self.n_ctx as u64)
-            .saturating_mul(KV_DTYPE_BYTES);
+            .saturating_mul(ACTIVATION_BYTES);
         decode_ws.saturating_add(prefill_ws)
     }
 
@@ -146,17 +156,29 @@ pub struct FitReport {
 }
 
 impl FitReport {
-    /// PRD §5.7 estimate from a GGUF header (no weights, no I/O).
+    /// PRD §5.7 estimate from a GGUF header (no weights, no I/O), the KV cache in the
+    /// type a native CPU load uses without an explicit `kvDtype` (`BFI_KV_TYPE`, else f32).
     pub fn from_header(
         header: &ModelHeader,
         ctx: usize,
         budget_bytes: u64,
         device: &str,
     ) -> Result<Self> {
+        Self::from_header_as(header, ctx, budget_bytes, device, kv_cache::kv_dtype())
+    }
+
+    /// [`FitReport::from_header`] with the KV cache in `kv_dtype`.
+    pub fn from_header_as(
+        header: &ModelHeader,
+        ctx: usize,
+        budget_bytes: u64,
+        device: &str,
+        kv_dtype: DType,
+    ) -> Result<Self> {
         let weights = header
             .weight_bytes()
             .map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
-        let layout = model_layout(header)?;
+        let layout = ModelLayout { kv_dtype, ..model_layout(header)? };
         let breakdown = breakdown_at(&layout, weights, ctx);
         let need_bytes = breakdown.total();
         Ok(Self {
@@ -188,6 +210,7 @@ struct ModelLayout {
     n_embd: usize,
     #[allow(dead_code)]
     n_layer: usize,
+    kv_dtype: DType,
 }
 
 fn model_layout(header: &ModelHeader) -> Result<ModelLayout> {
@@ -227,6 +250,7 @@ fn model_layout(header: &ModelHeader) -> Result<ModelLayout> {
         head_dim,
         n_embd,
         n_layer,
+        kv_dtype: DType::F32,
     })
 }
 
@@ -309,6 +333,7 @@ fn as_shape(layout: &ModelLayout, weights: u64, ctx: usize) -> FitShape {
         head_dim: layout.head_dim,
         n_embd: layout.n_embd,
         n_ctx: ctx,
+        kv_dtype: layout.kv_dtype,
     }
 }
 
@@ -518,6 +543,7 @@ mod tests {
             head_dim: 128,
             n_embd: 1024,
             n_ctx: 4096,
+            kv_dtype: DType::F32,
         };
         assert_eq!(shape.kv_cache_bytes(), 1_073_741_824);
         let b = shape.breakdown();
@@ -532,6 +558,35 @@ mod tests {
     }
 
     #[test]
+    fn regression_fit_sizes_a_q8_0_cache_at_34_of_128_f32_bytes() {
+        // regression: the fit sized every KV cache at 4 bytes a value, so a q8_0 / f16
+        // load (LoadOptions.kvDtype, BFI_KV_TYPE) was budgeted as f32. The row size is
+        // now `kv_cache::row_bytes`, the load's own: q8_0 is 34 bytes per 32 values.
+        let shape = |kv_dtype| FitShape {
+            weights: 0,
+            full_attn_layers: 28,
+            delta_net_layers: 2,
+            n_kv_heads: 8,
+            head_dim: 128,
+            n_embd: 1024,
+            n_ctx: 4096,
+            kv_dtype,
+        };
+        let f32_kv = shape(DType::F32).kv_cache_bytes();
+        assert_eq!(f32_kv, 28 * 2 * 4096 * 8 * 128 * 4);
+        assert_eq!(shape(DType::Q8_0).kv_cache_bytes() * 128, f32_kv * 34);
+        assert_eq!(shape(DType::F16).kv_cache_bytes() * 2, f32_kv);
+        assert_eq!(shape(DType::Q8_0).recurrent_bytes(), shape(DType::F32).recurrent_bytes(), "the recurrent state stays f32");
+        let odd = FitShape { head_dim: 100, ..shape(DType::Q8_0) };
+        assert_eq!(odd.kv_cache_bytes(), FitShape { head_dim: 100, ..shape(DType::F32) }.kv_cache_bytes(), "not whole blocks: allocated (and sized) as f32");
+        let h = header_qwen35_27b();
+        let at = |kv| FitReport::from_header_as(&h, 8192, 20 << 30, "cpu", kv).unwrap();
+        let (f32_report, q8_report) = (at(DType::F32), at(DType::Q8_0));
+        assert_eq!(q8_report.breakdown.kv_cache * 128, f32_report.breakdown.kv_cache * 34);
+        assert!(q8_report.max_ctx_that_fits > f32_report.max_ctx_that_fits, "the same budget serves more q8_0 context");
+    }
+
+    #[test]
     fn synthetic_hybrid_shape_splits_kv_and_state() {
         let shape = FitShape {
             weights: 64,
@@ -541,6 +596,7 @@ mod tests {
             head_dim: 8,
             n_embd: 16,
             n_ctx: 1024,
+            kv_dtype: DType::F32,
         };
         // KV = 1 × 2 × 2 × 8 × 1024 × 4 = 131_072
         assert_eq!(shape.kv_cache_bytes(), 131_072);
@@ -570,6 +626,7 @@ mod tests {
             head_dim: 128,
             n_embd: 5120,
             n_ctx,
+            kv_dtype: DType::F32,
         }
     }
 

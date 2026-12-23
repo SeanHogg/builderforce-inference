@@ -64,7 +64,7 @@ const final = await engine.chat(JSON.stringify({
   stream: true, max_tokens: 256, temperature: 0.7,
 }), (chunkJson) => console.log(JSON.parse(chunkJson)), ac.signal);
 // final = chat.completion JSON with usage + finish_reason + reusedPrefixTokens (prompt tokens
-// served from the prefix cache; load option prefixCacheBudgetBytes sizes it, 0 disables; kvDtype: "f16"|"f32")
+// served from the prefix cache; load option prefixCacheBudgetBytes sizes it, 0 disables; kvDtype: "f16"|"f32"|"q8_0")
 
 engine.unload();
 ```
@@ -130,7 +130,7 @@ the conversation so far only prefills the new suffix.
 | Option | Default | Meaning |
 |---|---|---|
 | `kvBudgetBytes` | 2 GiB WebGPU / 512 MiB CPU | total KV-cache budget; sets the served context |
-| `kvDtype` | the adapter's choice | `"f16"` \| `"f32"` KV element type. `f16` on a GPU without `shader-f16` falls back to `f32` (no error); the CPU cache is always f32 |
+| `kvDtype` | CPU: `BFI_KV_TYPE` (native) or f32; GPU: the adapter's choice | `"f16"` \| `"f32"` \| `"q8_0"` KV element type. On the CPU the cache's type (`f16` halves it; `q8_0`, CPU only, stores 34 bytes per 32 values), so the same budget serves more context; a head dim that is not whole blocks stays f32. On the GPU `f16` / `f32` override the adapter's choice (`f16` without `shader-f16` falls back to `f32`, no error) and `q8_0` keeps it |
 | `prefixCacheBudgetBytes` | 1 GiB native / 256 MiB wasm (clamped to 1 GiB there) | host memory of the prefix cache (K/V rows + logits of earlier prompts). `0` disables reuse |
 | `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
 | `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |

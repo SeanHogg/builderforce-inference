@@ -183,6 +183,7 @@ impl Qwen3Resident {
             self.k.len()
         );
         let words = self.kv_words(n)?;
+        let row_words = self.kv_words(1)?;
         for (i, (kt, vt)) in state.k.iter().zip(&state.v).enumerate() {
             // Only this model's own export (raw storage words held as F32) imports; a CPU
             // cache in F16 / Q8_0 has another layout and is refused, not reinterpreted.
@@ -192,6 +193,14 @@ impl Qwen3Resident {
                 kt.dtype,
                 vt.dtype
             );
+            // export_kv's shape: [rows, words per row], rows >= n. A CPU cache
+            // ([cap, hkv, d], even in F32) or another model's rows are refused.
+            for (name, s) in [("K", &kt.shape), ("V", &vt.shape)] {
+                ensure!(
+                    is_export_shape(s, n, row_words),
+                    "import_kv: layer {i} {name} is {s:?}; export_kv rows are [>= {n}, {row_words}]"
+                );
+            }
             let (kd, vd) = (kt.as_f32()?, vt.as_f32()?);
             ensure!(
                 kd.len() >= words && vd.len() >= words,
@@ -282,6 +291,13 @@ impl Qwen3Resident {
         let h = g.rms_norm(&last, &self.output_norm, 1, e, eps);
         Some(g.matmul(&self.output, &h, 1))
     }
+}
+
+
+/// Whether `shape` is an [`Qwen3Resident::export_kv`] layer of at least `n` rows of
+/// `row_words` storage words: `[rows, row_words]`, `rows >= n`.
+fn is_export_shape(shape: &[usize], n: usize, row_words: usize) -> bool {
+    matches!(*shape, [rows, w] if w == row_words && rows >= n)
 }
 
 #[cfg(test)]
