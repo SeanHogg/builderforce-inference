@@ -9,12 +9,13 @@ use anyhow::Context;
 use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::Router;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 
 mod auth;
 mod config;
 mod discovery;
+mod engine_port;
 mod handlers;
 mod net;
 mod streaming;
@@ -27,7 +28,8 @@ pub use discovery::{
 pub use net::bind_next_free;
 
 use auth::require_api_key;
-use bfi_runtime::{Engine, EngineOptions};
+use bfi_runtime::EngineOptions;
+use engine_port::ServeEngine;
 use handlers::{
     api_chat, api_delete, api_generate, api_ps, api_pull, api_show, api_tags, api_version, health,
     v1_chat_completions, v1_completions, v1_embeddings, v1_messages, v1_models,
@@ -35,15 +37,26 @@ use handlers::{
 
 pub(crate) struct Loaded {
     pub name: String,
-    pub engine: Engine,
+    pub engine: Box<dyn ServeEngine>,
 }
 
 pub(crate) struct Inner {
+    /// Held for a whole generation.
     pub engine: Mutex<Option<Loaded>>,
+    /// The loaded model's name and context, readable while a generation holds `engine`.
+    pub published: RwLock<Option<(String, usize)>>,
     pub api_key: Option<String>,
     pub model_path: Option<PathBuf>,
     /// Passed to every `Engine::load_with`.
     pub engine_options: EngineOptions,
+}
+
+impl Inner {
+    /// Put `loaded` in the engine slot (whose lock the caller holds) and publish it.
+    pub(crate) fn install(&self, slot: &mut Option<Loaded>, loaded: Loaded) {
+        *self.published.write() = Some((loaded.name.clone(), loaded.engine.n_ctx()));
+        *slot = Some(loaded);
+    }
 }
 
 /// Shared server state. Clone is cheap (`Arc`).
@@ -57,6 +70,7 @@ impl AppState {
         Self {
             inner: Arc::new(Inner {
                 engine: Mutex::new(None),
+                published: RwLock::new(None),
                 api_key: cfg.api_key,
                 model_path: cfg.model_path,
                 engine_options: cfg.engine,

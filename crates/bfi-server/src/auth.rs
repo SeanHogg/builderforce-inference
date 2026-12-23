@@ -4,10 +4,9 @@
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::json;
+use axum::response::Response;
 
+use crate::handlers::json_error;
 use crate::AppState;
 
 pub(crate) async fn require_api_key(
@@ -17,11 +16,7 @@ pub(crate) async fn require_api_key(
 ) -> Response {
     if let Some(expected) = state.api_key() {
         if !presented_key_matches(req.headers(), expected) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "unauthorized" })),
-            )
-                .into_response();
+            return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     }
     next.run(req).await

@@ -14,24 +14,7 @@ async fn body_json(res: axum::http::Response<Body>) -> (StatusCode, serde_json::
     (status, v)
 }
 
-async fn send(
-    app: Router,
-    method: &str,
-    uri: &str,
-    body: &str,
-    auth: Option<&str>,
-) -> axum::http::Response<Body> {
-    let mut b = Request::builder().method(method).uri(uri);
-    if !body.is_empty() {
-        b = b.header("content-type", "application/json");
-    }
-    if let Some(t) = auth {
-        b = b.header("authorization", format!("Bearer {t}"));
-    }
-    app.oneshot(b.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap()
-}
+use crate::engine_port::scripted::request as send;
 
 #[test]
 fn router_builds() {

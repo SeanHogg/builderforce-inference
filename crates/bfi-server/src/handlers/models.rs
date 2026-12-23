@@ -7,10 +7,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use super::bad_request;
 use super::engine::installed;
 use super::requests::ModelNameRequest;
-use crate::streaming::stream_headers;
+use super::{bad_request, json_error};
+use crate::streaming::{ndjson, stream_headers, Wire};
 use crate::AppState;
 
 pub async fn v1_models() -> Json<Value> {
@@ -45,13 +45,10 @@ pub async fn api_tags() -> Json<Value> {
 }
 
 pub async fn api_ps(State(state): State<AppState>) -> Json<Value> {
-    // The engine mutex is held for a whole generation: wait for it off the async workers.
-    let models = tokio::task::spawn_blocking(move || match state.inner.engine.lock().as_ref() {
-        Some(loaded) => vec![ps_model_entry(&loaded.name, loaded.engine.n_ctx())],
-        None => Vec::new(),
-    })
-    .await
-    .unwrap_or_default();
+    // The engine mutex is held for a whole generation; the loaded model is published
+    // beside it, so this never waits on one.
+    let models: Vec<Value> =
+        state.inner.published.read().iter().map(|(name, n_ctx)| ps_model_entry(name, *n_ctx)).collect();
     Json(json!({ "models": models }))
 }
 
@@ -98,11 +95,7 @@ pub async fn api_show(Json(req): Json<ModelNameRequest>) -> Response {
             }))
             .into_response()
         }
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("model '{name}' not found") })),
-        )
-            .into_response(),
+        None => json_error(StatusCode::NOT_FOUND, format!("model '{name}' not found")),
     }
 }
 
@@ -120,7 +113,7 @@ pub async fn api_pull(Json(req): Json<ModelNameRequest>) -> Response {
     }
     let stream = req.stream.unwrap_or(true);
     if stream {
-        (stream_headers("application/x-ndjson"), pull_ndjson_body()).into_response()
+        (stream_headers(Wire::OllamaGenerate.content_type()), pull_ndjson_body()).into_response()
     } else {
         Json(json!({ "status": "success" })).into_response()
     }
@@ -137,13 +130,15 @@ pub async fn api_delete(Json(req): Json<ModelNameRequest>) -> Response {
 
 /// NDJSON progress `{status,total,completed}` — the shape Ollama clients parse.
 fn pull_ndjson_body() -> String {
-    format!(
-        "{}\n{}\n{}\n{}\n",
+    [
         json!({ "status": "pulling manifest" }),
         json!({ "status": "downloading", "total": 1, "completed": 0 }),
         json!({ "status": "downloading", "total": 1, "completed": 1 }),
-        json!({ "status": "success" })
-    )
+        json!({ "status": "success" }),
+    ]
+    .iter()
+    .map(ndjson)
+    .collect()
 }
 
 #[cfg(test)]
@@ -199,5 +194,30 @@ mod tests {
         }
         assert!(saw_progress);
         assert_eq!(last.as_deref(), Some("success"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn regression_api_ps_answers_while_a_generation_holds_the_engine() {
+        use crate::engine_port::scripted::{get, serving};
+        let state = serving(&["x"]);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let _engine = state.inner.engine.lock();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            })
+        };
+        held_rx.recv().unwrap();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(2), get(&state, "/api/ps")).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let (status, body) = answered.expect("/api/ps waited on the engine");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["models"][0]["name"], "m", "{body}");
+        assert_eq!(v["models"][0]["context_length"], 4096, "{body}");
     }
 }

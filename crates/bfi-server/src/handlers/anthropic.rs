@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use super::bad_request;
 use super::engine::generate;
 use super::requests::{sample_params, AnthropicRequest};
-use crate::streaming::{self, anthropic_message_start, event, stream_headers, Prompt, Usage, Wire};
+use crate::streaming::{
+    self, anthropic_envelope, anthropic_message_end, anthropic_message_start, event, stream_headers, Prompt, Usage, Wire,
+};
 use crate::AppState;
 
 pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<AnthropicRequest>) -> Response {
@@ -39,37 +41,21 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
             if req.stream {
                 sse_anthropic(&g.name, &g.text, tools_on, g.usage)
             } else {
-                Json(anthropic_message(&g.name, &g.text, tools_on)).into_response()
+                Json(anthropic_message(&g.name, &g.text, tools_on, g.usage)).into_response()
             }
         }
         Err(err) => err.into_response(),
     }
 }
 
-fn anthropic_message(model: &str, text: &str, tools_on: bool) -> Value {
+fn anthropic_message(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
     if tools_on {
         if let Some(calls) = parse_tool_calls(text) {
             let content: Vec<Value> = calls.iter().map(|c| c.anthropic_json()).collect();
-            return json!({
-                "id": "msg_bfi",
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": content,
-                "stop_reason": "tool_use",
-                "usage": { "input_tokens": 0, "output_tokens": 0 }
-            });
+            return anthropic_envelope(model, json!(content), Some("tool_use"), usage);
         }
     }
-    json!({
-        "id": "msg_bfi",
-        "type": "message",
-        "role": "assistant",
-        "model": model,
-        "content": [{ "type": "text", "text": text }],
-        "stop_reason": "end_turn",
-        "usage": { "input_tokens": 0, "output_tokens": 0 }
-    })
+    anthropic_envelope(model, json!([{ "type": "text", "text": text }]), Some("end_turn"), usage)
 }
 
 /// Anthropic Messages streaming events (not OpenAI SSE) for an answer known only once
@@ -99,13 +85,7 @@ fn anthropic_sse_tool_use(model: &str, calls: &[bfi_runtime::ParsedToolCall], us
         body.push_str(&event("content_block_start", &block_start));
         body.push_str(&event("content_block_stop", &json!({ "type": "content_block_stop", "index": i })));
     }
-    let msg_delta = json!({
-        "type": "message_delta",
-        "delta": { "stop_reason": "tool_use" },
-        "usage": { "input_tokens": usage.prompt_tokens, "output_tokens": usage.completion_tokens }
-    });
-    body.push_str(&event("message_delta", &msg_delta));
-    body.push_str(&event("message_stop", &json!({ "type": "message_stop" })));
+    body.push_str(&anthropic_message_end("tool_use", usage));
     body
 }
 
@@ -151,7 +131,7 @@ mod tests {
 
     #[test]
     fn anthropic_message_emits_tool_use() {
-        let v = anthropic_message("m", r#"{"name":"lookup","arguments":{}}"#, true);
+        let v = anthropic_message("m", r#"{"name":"lookup","arguments":{}}"#, true, Usage::default());
         assert_eq!(v["stop_reason"], "tool_use");
         assert_eq!(v["content"][0]["type"], "tool_use");
         assert_eq!(v["content"][0]["name"], "lookup");
@@ -171,5 +151,17 @@ mod tests {
         assert!(body.contains(r#""input_tokens":6"#), "{body}");
         assert!(body.contains(r#""output_tokens":3"#), "{body}");
         assert!(body.contains("tool_use"));
+    }
+
+    #[tokio::test]
+    async fn regression_anthropic_responses_report_the_real_token_counts() {
+        use crate::engine_port::scripted::{post, serving};
+        let state = serving(&["Hel", "lo"]);
+        let (status, body) = post(&state, "/v1/messages", r#"{"messages":[{"role":"user","content":"hi"}]}"#).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["content"][0]["text"], "Hello");
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!((v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()), (Some(7), Some(2)));
     }
 }

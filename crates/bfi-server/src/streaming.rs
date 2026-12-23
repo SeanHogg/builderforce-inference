@@ -7,29 +7,32 @@
 //! fails before any text (no model, an over-long prompt) still gets its error status.
 //!
 //! A client that hangs up, or stops reading for [`SEND_DEADLINE`], stops the generation,
-//! which frees the engine. Limits: a hang-up is noticed once the prompt is processed and
-//! then each time the stable text advances; loading the model and processing the prompt
-//! cannot be interrupted. A request with tools enabled is answered from the finished
-//! text (a tool call is only known once it has been parsed whole); its generation stops
-//! at the next token once the client is gone ([`crate::handlers`]' `generate`).
+//! which frees the engine. Limits: a hang-up is noticed when the engine becomes free
+//! (before any load or prefill), once the prompt is processed, and then each time the
+//! stable text advances; loading the model and processing the prompt themselves cannot
+//! be interrupted. A request with tools enabled is answered from the finished text (a
+//! tool call is only known once it has been parsed whole); its generation stops at the
+//! next token once the client is gone ([`crate::handlers`]' `generate`).
 
-mod wire;
+pub(crate) mod wire;
 
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::{render_prompt, ChatMessage, SampleParams, TextEvent};
-use tokio::runtime::Handle;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
-pub(crate) use self::wire::{anthropic_message_start, event, Usage, Wire};
-use crate::handlers::{ensure_loaded, ApiError};
+pub(crate) use self::wire::{
+    anthropic_envelope, anthropic_message_end, anthropic_message_start, event, ndjson, ollama_body, sse, sse_done, Usage, Wire,
+};
+use crate::handlers::{with_loaded, ApiError};
 use crate::AppState;
 
 /// Frames buffered between the generation and a slow client before the generation waits.
@@ -64,16 +67,16 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
     let state = state.clone();
     let model = model.to_string();
     respond_with(wire, move |emit| {
-        let mut slot = state.inner.engine.lock();
-        ensure_loaded(&mut slot, &state.inner, &model)?;
-        let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
-        emit.model(&loaded.name);
-        let text = prompt.render(loaded.engine.chat_template());
-        loaded
-            .engine
-            .generate_text_events(&text, params, |ev| emit.event(ev))
-            .map_err(|e| ApiError::Generate(e.to_string()))?;
-        Ok(Usage { prompt_tokens: loaded.engine.last_prompt_tokens(), completion_tokens: loaded.engine.last_generated_tokens() })
+        let probe = emit.probe();
+        with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
+            emit.model(&loaded.name);
+            let text = prompt.render(loaded.engine.chat_template());
+            loaded
+                .engine
+                .generate_text_events(&text, params, &mut |ev| emit.event(ev))
+                .map_err(|e| ApiError::Generate(e.to_string()))?;
+            Ok(loaded.engine.usage())
+        })
     })
     .await
 }
@@ -94,9 +97,8 @@ where
 {
     let (started, started_rx) = oneshot::channel();
     let (tx, rx) = mpsc::channel(BUFFERED_FRAMES);
-    let handle = Handle::current();
     tokio::task::spawn_blocking(move || {
-        let mut emit = Emit { wire, model: String::new(), prompt_tokens: 0, started: Some(started), tx, handle, deadline, open: true };
+        let mut emit = Emit { wire, model: String::new(), prompt_tokens: 0, started: Some(started), tx, deadline, open: true };
         let result = generate(&mut emit);
         emit.finish(result);
     });
@@ -118,8 +120,6 @@ pub(crate) struct Emit {
     /// Fired once: `Ok` when the first frame is ready, `Err` for a failure before it.
     started: Option<oneshot::Sender<Result<(), ApiError>>>,
     tx: mpsc::Sender<String>,
-    /// The server's runtime, to wait on a send with a deadline from the blocking thread.
-    handle: Handle,
     deadline: Duration,
     /// False once the client is gone.
     open: bool,
@@ -129,6 +129,11 @@ impl Emit {
     /// The model name the frames carry.
     pub(crate) fn model(&mut self, name: &str) {
         self.model = name.to_string();
+    }
+
+    /// Something that can tell, before the generation starts, whether the client is gone.
+    pub(crate) fn probe(&self) -> mpsc::Sender<String> {
+        self.tx.clone()
     }
 
     /// One report from the engine; `Break` when the client is gone.
@@ -165,10 +170,7 @@ impl Emit {
             }
             None => frame,
         };
-        // Waits while the client is BUFFERED_FRAMES behind, at most `deadline`; fails at
-        // once when it is gone. Either way the client is closed for this generation.
-        self.open = self.open
-            && matches!(self.handle.block_on(tokio::time::timeout(self.deadline, self.tx.send(frame))), Ok(Ok(())));
+        self.open = self.open && deliver(&self.tx, frame, self.deadline);
         self.flow()
     }
 
@@ -187,6 +189,29 @@ impl Emit {
                     let _ = self.send(frame);
                 }
             },
+        }
+    }
+}
+
+/// Hand `frame` to the client: waits while the client is [`BUFFERED_FRAMES`] behind, at
+/// most `deadline`; false at once when it is gone (the receiver was dropped, which is also
+/// what a runtime shutting down does). Polls the channel rather than awaiting it, so it
+/// needs no runtime (and no timer) on this blocking thread.
+fn deliver(tx: &mpsc::Sender<String>, mut frame: String, deadline: Duration) -> bool {
+    let until = Instant::now() + deadline;
+    let mut nap = Duration::from_micros(100);
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(back)) => {
+                if Instant::now() >= until {
+                    return false;
+                }
+                frame = back;
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(Duration::from_millis(5));
+            }
         }
     }
 }
