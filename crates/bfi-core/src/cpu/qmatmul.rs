@@ -91,8 +91,10 @@ fn matmul_int<B: ActBlock>(
             None => rows,
         };
         let cols = Columns::new(out, s.n_out);
-        let mut tasks = vec![(); s.n_out.div_ceil(rows)];
-        par::for_each_indexed(&mut tasks, |c, _| {
+        // Tile-only calls (spec-decode verify, small chunks) are decode-sized: they run on
+        // the spinning decode team like the 1-token GEMV, not on rayon, whose wake-up per
+        // call cost more than the matmul on a busy machine. Groups (prefill) stay on rayon.
+        let task = |c: usize| {
             let (r0, r1) = (c * rows, ((c + 1) * rows).min(s.n_out));
             let grouped = match group {
                 Some(g) => {
@@ -103,7 +105,12 @@ fn matmul_int<B: ActBlock>(
                 None => 0,
             };
             run_tiles(tile, tile_max, &row, r0 + grouped..r1, xs, s, &cols);
-        });
+        };
+        let n_tasks = s.n_out.div_ceil(rows);
+        match group {
+            Some(_) => par::for_each_indexed(&mut vec![(); n_tasks], |c, _| task(c)),
+            None => par::for_each_task(par::Pool::Team, (0..n_tasks).collect(), task),
+        }
     });
 }
 
