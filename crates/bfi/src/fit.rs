@@ -71,8 +71,9 @@ pub fn fit_from_header(
 }
 
 /// [`fit_from_header`] with a speculative draft model resident beside the target: its
-/// weights, KV and state at the same context (the engine caps the draft's KV at the
-/// target's context) are added; activations and overhead are shared, one pass at a time.
+/// weights and KV are added, the KV at the context the engine gives it (the smaller of
+/// its own trained context and the target's); activations and overhead are shared, one
+/// pass at a time. A draft with recurrent state is refused, as the engine refuses it.
 pub fn fit_with_draft(
     target: &ModelHeader,
     draft: &ModelHeader,
@@ -80,10 +81,16 @@ pub fn fit_with_draft(
     budget_bytes: u64,
     device: &str,
 ) -> Result<FitJson> {
+    let trained = draft.arch_u64("context_length").map_or(usize::MAX, |n| n as usize);
     let draft_at = |c: usize| -> Result<u64> {
-        let b = FitReport::from_header(draft, c, budget_bytes, device)?.breakdown;
-        Ok(b.weights + b.kv_cache + b.recurrent_state)
+        let b = FitReport::from_header(draft, c.min(trained).max(1), budget_bytes, device)?.breakdown;
+        Ok(b.weights + b.kv_cache)
     };
+    anyhow::ensure!(
+        FitReport::from_header(draft, 1, budget_bytes, device)?.breakdown.recurrent_state == 0,
+        "draft architecture '{}' has recurrent state and cannot roll back a rejected draft",
+        draft.architecture().unwrap_or("?")
+    );
     let need_at = |c: usize| -> Result<u64> {
         Ok(FitReport::from_header(target, c, budget_bytes, device)?.need_bytes + draft_at(c)?)
     };
@@ -282,13 +289,34 @@ mod tests {
         assert!(report.fits);
     }
 
+    /// A small qwen3 draft (attention only, like the engine accepts) with an optional
+    /// trained context.
+    fn qwen3_draft_header(context_length: Option<u32>) -> ModelHeader {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "general.architecture".into(),
+            MetaValue::String("qwen3".into()),
+        );
+        meta.insert("qwen3.block_count".into(), MetaValue::U32(2));
+        meta.insert("qwen3.embedding_length".into(), MetaValue::U32(8));
+        meta.insert("qwen3.attention.head_count".into(), MetaValue::U32(2));
+        meta.insert("qwen3.attention.head_count_kv".into(), MetaValue::U32(1));
+        meta.insert("qwen3.attention.key_length".into(), MetaValue::U32(4));
+        if let Some(n) = context_length {
+            meta.insert("qwen3.context_length".into(), MetaValue::U32(n));
+        }
+        let bytes = write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap();
+        ModelHeader::from_bytes(&bytes).unwrap()
+    }
+
     #[test]
-    fn regression_fit_counts_the_draft_model_beside_the_target() {
-        let (t, d) = (qwen3_header(), qwen35_header());
+    fn fit_counts_the_draft_model_beside_the_target() {
+        let (t, d) = (qwen3_header(), qwen3_draft_header(None));
         let alone = fit_from_header(&t, 1024, 10 << 30, "cpu").unwrap();
         let draft = fit_from_header(&d, 1024, 10 << 30, "cpu").unwrap();
         let both = fit_with_draft(&t, &d, 1024, 10 << 30, "cpu").unwrap();
-        let share = draft.breakdown.weights + draft.breakdown.kv + draft.breakdown.state;
+        assert!(draft.breakdown.kv > 0);
+        let share = draft.breakdown.weights + draft.breakdown.kv;
         assert_eq!(both.breakdown.draft, share);
         assert_eq!(both.need_bytes, alone.need_bytes + share, "activations and overhead are not doubled");
         assert!(both.max_ctx_that_fits <= alone.max_ctx_that_fits);
@@ -304,6 +332,26 @@ mod tests {
         assert!(at_max < 1024);
         assert!(fit_with_draft(&t, &d, at_max, budget, "cpu").unwrap().fits);
         assert!(!fit_with_draft(&t, &d, at_max + 1, budget, "cpu").unwrap().fits);
+    }
+
+    #[test]
+    fn the_draft_kv_is_counted_at_its_own_trained_context_when_that_is_smaller() {
+        let t = qwen3_header();
+        let short = qwen3_draft_header(Some(64));
+        let both = fit_with_draft(&t, &short, 1024, 10 << 30, "cpu").unwrap();
+        let at_64 = fit_from_header(&short, 64, 10 << 30, "cpu").unwrap().breakdown;
+        assert_eq!(both.breakdown.draft, at_64.weights + at_64.kv);
+        // Below its trained context the target's context is the cap.
+        let small = fit_with_draft(&t, &short, 16, 10 << 30, "cpu").unwrap();
+        let at_16 = fit_from_header(&short, 16, 10 << 30, "cpu").unwrap().breakdown;
+        assert_eq!(small.breakdown.draft, at_16.weights + at_16.kv);
+    }
+
+    #[test]
+    fn a_draft_with_recurrent_state_is_refused_as_the_engine_refuses_it() {
+        let err = fit_with_draft(&qwen3_header(), &qwen35_header(), 1024, 10 << 30, "cpu")
+            .expect_err("a recurrent draft cannot roll back");
+        assert!(err.to_string().contains("recurrent state"), "{err}");
     }
 
     #[test]
