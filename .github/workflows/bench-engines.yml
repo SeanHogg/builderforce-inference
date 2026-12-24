@@ -42,8 +42,13 @@ on:
         description: 'ik_llama.cpp commit'
         required: true
         default: '4b410dc16a0a1a2857d2744f7e29f3e4a2145273'
+      engines:
+        description: 'Run the three-engine bench (false skips building bfi A, llama.cpp, ik_llama.cpp and the bench itself)'
+        type: boolean
+        required: false
+        default: true
       profile:
-        description: 'After the engines bench, run the per-op decode profile (decode_profile, bfi B) on the same runner and threads'
+        description: 'Run the per-op decode profile (decode_profile, bfi B) on the same runner and threads (after the engines bench when both are on)'
         type: boolean
         required: false
         default: true
@@ -78,6 +83,12 @@ jobs:
       BONSAI_REV: 210a9e99f79cb184909d49595906526eb2b3dd9a
       CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON
     steps:
+      - name: Fail fast when both inputs are off
+        if: ${{ !inputs.engines && !inputs.profile }}
+        run: |
+          echo "::error::engines and profile are both false: nothing to run. Set at least one to true."
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -114,6 +125,7 @@ jobs:
           uptime
 
       - name: Build bfi A and bfi B (release, as shipped)
+        if: inputs.engines
         run: |
           set -euo pipefail
           cargo build --release -p bfi --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
@@ -122,6 +134,7 @@ jobs:
           ./target-b/release/bfi --version
 
       - name: Official prebuilt llama.cpp (CPU)
+        if: inputs.engines
         run: |
           set -euo pipefail
           mkdir -p llama-prebuilt-dl llama-prebuilt
@@ -138,6 +151,7 @@ jobs:
       # binary never runs on another CPU or toolchain.
       - name: Fingerprint the CPU and toolchain for the source-build caches
         id: fp
+        if: inputs.engines
         run: |
           set -euo pipefail
           cpu=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)
@@ -149,13 +163,14 @@ jobs:
 
       - name: Cache llama.cpp source build
         id: cache-llama
+        if: inputs.engines
         uses: actions/cache@v4
         with:
           path: llama-src/build/bin
           key: llama-src-${{ inputs.llama_tag }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v2
 
       - name: Build llama.cpp from source (same gcc / OpenMP / flags as ik_llama.cpp)
-        if: steps.cache-llama.outputs.cache-hit != 'true'
+        if: inputs.engines && steps.cache-llama.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp llama-src
@@ -164,13 +179,14 @@ jobs:
 
       - name: Cache ik_llama.cpp build
         id: cache-ik
+        if: inputs.engines
         uses: actions/cache@v4
         with:
           path: ik-src/build/bin
           key: ik-src-${{ inputs.ik_sha }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v2
 
       - name: Build ik_llama.cpp (same gcc / OpenMP / flags as llama.cpp source)
-        if: steps.cache-ik.outputs.cache-hit != 'true'
+        if: inputs.engines && steps.cache-ik.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir ik-src && cd ik-src
@@ -214,6 +230,7 @@ jobs:
           echo "THREADS=$THREADS" >> "$GITHUB_ENV"
 
       - name: Run the benchmark (interleaved rounds, A/B order alternated)
+        if: inputs.engines
         run: |
           set -euo pipefail
           node repo/bench/engines-bench.mjs \
@@ -268,7 +285,7 @@ jobs:
           if [ -f profile-out/index.md ]; then cat profile-out/index.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.engines
         with:
           name: engines-bench-${{ matrix.arch }}
           path: |

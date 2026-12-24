@@ -142,7 +142,7 @@ test('regression: a short run that was also loaded is retried for the load, and 
 test('regression: kv and the load limit are exported for bench/decode-profile.mjs', async () => {
   const m = await import('./engines-bench.mjs');
   assert.deepEqual(m.kv('a=b'), ['a', 'b']);
-  assert.equal(m.LOAD_LIMIT_PCT, 25);
+  assert.equal(m.LOAD_LIMIT_PCT, 25, 'the limit decode-profile.mjs redoes a run above');
   assert.equal(typeof m.machineBusyPct, 'function');
   assert.equal(typeof m.loadavg, 'function');
 });
