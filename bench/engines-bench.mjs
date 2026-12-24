@@ -31,7 +31,7 @@ import { join } from 'node:path';
 
 const PP = 512;
 const TG = 128;
-const RUN_TIMEOUT_MS = 15 * 60 * 1000;
+export const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 export const LOAD_LIMIT_PCT = 25; // a run with other load above this (before, during or after it) is redone (up to MAX_ATTEMPTS)
 const LOAD_SAMPLE_MS = 1000; // other-load sampling interval while a run is in flight
@@ -178,6 +178,28 @@ function runOnce(name, exe, gguf, threads) {
     : ['-m', gguf, '-p', String(PP), '-n', String(TG), '-t', String(threads), '-r', '1'];
   const env = { ...process.env };
   if (isBfi) env.BFI_THREADS = String(threads);
+  // Other load while the run is in flight: the machine's busy time minus the run's own.
+  let during = null;
+  let sampler;
+  const onSpawn = (p) => {
+    let prev = loadSample(p.pid);
+    sampler = setInterval(() => {
+      const cur = loadSample(p.pid);
+      const pct = prev && cur ? otherBusyPct(prev, cur) : null;
+      if (pct !== null) during = Math.max(during ?? 0, pct);
+      prev = cur;
+    }, LOAD_SAMPLE_MS);
+  };
+  return spawnCapture(exe, args, env, RUN_TIMEOUT_MS, onSpawn).then((r) => {
+    clearInterval(sampler);
+    return { ...r, during_load_pct: during, args };
+  });
+}
+
+/// Run `exe args` to completion: `{ code, out, err, seconds }`. SIGKILLed after `timeoutMs`; a spawn
+/// error is code -1 with the error text in `err`. `onSpawn(child)` runs once the process exists
+/// (the engines bench starts its load sampler there). Shared by bench/decode-profile.mjs.
+export function spawnCapture(exe, args, env = process.env, timeoutMs = RUN_TIMEOUT_MS, onSpawn = () => {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
     const p = spawn(exe, args, { env });
@@ -185,23 +207,14 @@ function runOnce(name, exe, gguf, threads) {
     let err = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => (err += d));
-    const timer = setTimeout(() => p.kill('SIGKILL'), RUN_TIMEOUT_MS);
-    // Other load while the run is in flight: the machine's busy time minus the run's own.
-    let during = null;
-    let prev = loadSample(p.pid);
-    const sampler = setInterval(() => {
-      const cur = loadSample(p.pid);
-      const pct = prev && cur ? otherBusyPct(prev, cur) : null;
-      if (pct !== null) during = Math.max(during ?? 0, pct);
-      prev = cur;
-    }, LOAD_SAMPLE_MS);
+    const timer = setTimeout(() => p.kill('SIGKILL'), timeoutMs);
+    onSpawn(p);
     const done = (r) => {
       clearTimeout(timer);
-      clearInterval(sampler);
-      resolve({ ...r, during_load_pct: during, args });
+      resolve({ out, err, seconds: (Date.now() - t0) / 1000, ...r });
     };
-    p.on('close', (code) => done({ code, out, err, seconds: (Date.now() - t0) / 1000 }));
-    p.on('error', (e) => done({ code: -1, out, err: String(e), seconds: 0 }));
+    p.on('close', (code) => done({ code }));
+    p.on('error', (e) => done({ code: -1, err: String(e), seconds: 0 }));
   });
 }
 

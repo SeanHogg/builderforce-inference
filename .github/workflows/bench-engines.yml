@@ -260,23 +260,25 @@ jobs:
       # the candidate build B on this same runner, thread count and models, 3 interleaved rounds.
       # Built after the benchmark so the compile never overlaps a measured run.
       - name: Build decode_profile (bfi B, release)
-        if: inputs.profile
+        if: always() && inputs.profile
         run: |
           set -euo pipefail
           cargo build --release -p bfi-models --example decode_profile --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-b"
           test -x target-b/release/examples/decode_profile
 
       - name: Per-op decode profile (decode_profile 64, 3 interleaved rounds)
-        if: inputs.profile
+        if: always() && inputs.profile
         run: |
           set -euo pipefail
+          # first, so a failed run's artifact still records its commit
+          mkdir -p profile-out
+          echo "bfi_b=$BFI_B_SHA runner=${{ matrix.runner }} arch=${{ matrix.arch }} threads=$THREADS" > profile-out/meta.txt
           node repo/bench/decode-profile.mjs \
             --out profile-out --threads "$THREADS" --rounds 3 \
-            --engine "decode_profile=$PWD/target-b/release/examples/decode_profile" \
+            --exe "$PWD/target-b/release/examples/decode_profile" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
             --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf"
-          echo "bfi_b=$BFI_B_SHA runner=${{ matrix.runner }} threads=$THREADS" > profile-out/meta.txt
 
       - name: Job summary
         if: always()
@@ -294,7 +296,7 @@ jobs:
             models.sha256
 
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.profile
+        if: always()
         with:
           name: decode-profile-${{ matrix.arch }}
           path: profile-out/
