@@ -51,13 +51,7 @@ impl Platform for MacPlatform {
     }
 
     fn poll(&mut self, timeout: Duration) -> Option<Observed> {
-        match input::next(timeout) {
-            Ok(ev) => Some(match ev {
-                input::Input::Click { x, y } => Observed::Click { x, y },
-                input::Input::Key { key, text, ctrl, alt, shift, meta } => Observed::Key { key: input::map_key(key), text, ctrl, alt, shift, meta },
-            }),
-            Err(_) => None,
-        }
+        input::poll(timeout)
     }
 
     fn element_at(&mut self, x: i32, y: i32) -> Option<Box<dyn Element>> {

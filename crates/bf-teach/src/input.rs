@@ -7,7 +7,7 @@
 //! their position and key presses with the modifier state. Mouse movement is kept here,
 //! as the position of the next click, and never forwarded.
 
-use crate::platform::KeyName;
+use crate::platform::{KeyName, Observed};
 use rdev::{Button, EventType, Key};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,15 @@ pub fn next(timeout: Duration) -> Result<Input, std::sync::mpsc::RecvTimeoutErro
         }
         let (guard, _) = WAKE.wait_timeout(q, deadline - now).unwrap();
         q = guard;
+    }
+}
+
+/// The next observed input as the platform-neutral [`Observed`] every platform's
+/// `Platform::poll` returns; `None` on timeout.
+pub fn poll(timeout: Duration) -> Option<Observed> {
+    match next(timeout).ok()? {
+        Input::Click { x, y } => Some(Observed::Click { x, y }),
+        Input::Key { key, text, ctrl, alt, shift, meta } => Some(Observed::Key { key: map_key(key), text, ctrl, alt, shift, meta }),
     }
 }
 
