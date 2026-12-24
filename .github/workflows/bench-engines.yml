@@ -19,13 +19,13 @@ on:
   workflow_dispatch:
     inputs:
       bfi_a:
-        # 2c581c7 is the first commit whose `bfi bench` times tg decode-only from the first token
-        # over the tokens actually decoded, divides pp by the prompt tokens actually read, and
-        # prints the "generated N of M" shortfall line this script rejects. An older A (d238ad6,
-        # the released build) still reports tg as 128 / (prefill + decode): not comparable with B.
-        description: 'bfi commit A (baseline), any rev git can resolve in this repo (older than 2c581c7 = old tg definition)'
+        # cd67a87 is the first commit with the final `bfi bench` definitions: pp over the prompt
+        # tokens actually read; tg = generated tokens over first token chosen -> last token's
+        # forward (decode only); a "generated N of M" line on a short run. An older A has another
+        # tg definition (d238ad6, the released build: 128 / (prefill + decode)): not comparable with B.
+        description: 'bfi commit A (baseline), any rev git can resolve in this repo (older than cd67a87 = another tg definition)'
         required: true
-        default: '2c581c7406a96a5446c7a98c07cd14845fa3135c'
+        default: 'cd67a8749ae0f91df28b9fd7d74c61ceafb17f13'
       bfi_b:
         description: 'bfi commit B (candidate), any rev git can resolve in this repo'
         required: true
