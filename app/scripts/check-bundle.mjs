@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Fails unless the bundled `bfi` CLI (with LICENSE and THIRD_PARTY_NOTICES) is at `<appRoot>/bfi/`, both in
 // the packaged app (where it is also run: `bfi --version`) and inside the installer made from it
-// (.deb listed with dpkg-deb; .dmg mounted read-only). The Windows setup .exe has no listing tool on the
-// runner; the Inno script packs the whole packaged folder checked here.
+// (.deb listed with dpkg-deb; .dmg mounted read-only; the Windows setup .exe installed silently into a
+// scratch folder, as there is no Inno listing tool on the runner).
 //   node app/scripts/check-bundle.mjs --platform <p> --arch <a> --version <v>
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
@@ -73,9 +73,26 @@ function checkDmg(dmg, platform) {
   requireBundle(dmg, platform, present); // after the detach: a failure exits the process
 }
 
+/**
+ * The Inno setup has no listing tool on the runner, so it is installed: silently, per user, into a
+ * scratch folder, without launching the app afterwards. The runner is thrown away after the job.
+ */
+function checkSetup(setup, platform) {
+  const dir = mkdtempSync(join(tmpdir(), 'synapse-setup-'));
+  const args = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', `/DIR=${dir}`, '/MERGETASKS=!runcode'];
+  const r = spawnSync(setup, args, { stdio: 'inherit', timeout: 15 * 60_000 });
+  if (r.status !== 0) fail(`${setup} ${args.join(' ')} failed (exit ${r.status ?? r.error?.message})`);
+  // `{app}\resources\app`, or one level down if the installer lays the app out in a versioned folder.
+  const roots = [join(dir, 'resources', 'app'), ...readdirSync(dir).map((d) => join(dir, d, 'resources', 'app'))];
+  const appRoot = roots.find((p) => existsSync(p));
+  if (!appRoot) fail(`${setup} installed no resources/app under ${dir}`);
+  requireBundle(`${setup} (installed at ${appRoot})`, platform, listBfiDir(appRoot));
+}
+
 function main() {
   const ctx = parseArgs(process.argv.slice(2));
   checkPackaged(ctx);
+  if (ctx.platform === 'win32') checkSetup(join(OUT, installerName(ctx.version, 'win32', ctx.arch, 'setup')), ctx.platform);
   if (ctx.platform === 'linux') checkDeb(join(OUT, installerName(ctx.version, 'linux', ctx.arch, 'deb')), ctx.platform);
   if (ctx.platform === 'darwin') checkDmg(join(OUT, installerName(ctx.version, 'darwin', ctx.arch, 'dmg')), ctx.platform);
 }

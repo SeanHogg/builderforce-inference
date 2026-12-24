@@ -16,7 +16,7 @@ extensions, and runs upstream's own packaging. Design: `Builderforce.ai/docs/spe
 | `scripts/lib.mjs` | Pure helpers: `mergeProduct`, `installerName`, `gulpTask`, `appRootPath`, the bundled-`bfi` paths. |
 | `scripts/lib.test.mjs`, `scripts/bundle.test.mjs` | `node:test` tests for the helpers (`node --test app/scripts`). |
 | `scripts/build.mjs` | The build CLI. |
-| `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE` and `THIRD_PARTY_NOTICES` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg`. |
+| `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE` and `THIRD_PARTY_NOTICES` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg` / the silently installed Windows setup. |
 | `scripts/sign-macos.mjs` | Inside-out macOS signing of the packaged `.app` (tested in `sign-macos.test.mjs`). |
 | `../.github/workflows/synapse.yml` | CI matrix: win32-x64, darwin-arm64, darwin-x64, linux-x64. |
 
