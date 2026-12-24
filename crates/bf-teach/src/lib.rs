@@ -46,6 +46,14 @@ pub mod mac_layout_probe {
     pub fn capture_main_thread() {
         crate::mac::layout::capture_main_thread()
     }
+    /// Re-capture on every input-source change, as the helper does (main thread only).
+    pub fn watch_layout_changes() {
+        crate::mac::main_loop::watch_layout_changes()
+    }
+    /// Run the main thread's run loop for up to `secs`, delivering pending notifications.
+    pub fn pump(secs: f64) {
+        crate::mac::main_loop::pump(secs)
+    }
     /// The keycode replay uses for `c` (the captured table when there is one).
     pub fn code(c: char) -> Option<u16> {
         crate::mac::layout::Layout::current().code(c)

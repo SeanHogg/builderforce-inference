@@ -1,4 +1,5 @@
-//! Proves the macOS keyboard-layout lookup against real layouts: select French AZERTY (and
+//! Proves the macOS keyboard-layout lookup against real layouts: a live US → French switch
+//! picked up through the change notification alone, then French AZERTY (and
 //! Dvorak when installed) as the input source, check which key types `a`, `q` and `o`, then
 //! restore the original source. Runs on the CI's macOS runners (release.yml); `harness =
 //! false` so `main` — and every Text Input Sources call — is on the process's main thread.
@@ -90,14 +91,70 @@ mod mac {
             if status != 0 {
                 println!("mac_layout: TISSelectInputSource({id}) returned {status}");
             }
-            for _ in 0..20 {
-                if current_id() == id {
-                    return true;
-                }
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0);
-            }
         }
-        current_id() == id
+        wait_for(|| current_id() == id)
+    }
+
+    /// Pump the run loop (delivering notifications) until `done`, for up to 2 s.
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..20 {
+            if done() {
+                return true;
+            }
+            // SAFETY: running this (the main) thread's run loop in the default mode.
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 0) };
+        }
+        done()
+    }
+
+    /// Selects the original input source again when dropped — also when a check panics.
+    struct Restore {
+        original: Raw,
+        id: String,
+    }
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.original.is_null() {
+                return;
+            }
+            // SAFETY: `original` is the +1 source copied at the start, released here.
+            unsafe { TISSelectInputSource(self.original) };
+            let restored = wait_for(|| current_id() == self.id);
+            unsafe { CFRelease(self.original as CFTypeRef) };
+            println!("mac_layout: restored {} ({})", self.id, if restored { "ok" } else { "did not land" });
+        }
+    }
+
+    /// The helper's mid-session path: with the change notification watched, a switch made
+    /// after the capture reaches the table through the run loop alone — no capture call.
+    fn prove_live_switch() -> usize {
+        let (Some(us), Some(french)) = (source("com.apple.keylayout.US"), source("com.apple.keylayout.French")) else {
+            println!("mac_layout: live switch: US or French is not installed — FAIL");
+            return 1;
+        };
+        if !select(&us, "com.apple.keylayout.US") {
+            println!("mac_layout: live switch: could not select US — FAIL");
+            return 1;
+        }
+        probe::capture_main_thread();
+        probe::watch_layout_changes();
+        let before = probe::code('a');
+        if !select(&french, "com.apple.keylayout.French") {
+            println!("mac_layout: live switch: could not select French — FAIL");
+            return 1;
+        }
+        let ok = wait_for(|| {
+            probe::pump(0.05);
+            probe::code('a') == Some(0x0C)
+        });
+        println!(
+            "mac_layout: live switch US -> French without restarting: 'a' {} -> {} (want 0x0c) {}",
+            hex(before),
+            hex(probe::code('a')),
+            if ok { "ok" } else { "FAIL" }
+        );
+        usize::from(!ok)
     }
 
     fn hex(code: Option<u16>) -> String {
@@ -132,23 +189,17 @@ mod mac {
     }
 
     pub fn run() -> i32 {
-        // SAFETY: +1 source, kept to restore and released at the end.
+        // SAFETY: +1 source, owned by the guard, which restores and releases it.
         let original = unsafe { TISCopyCurrentKeyboardInputSource() };
-        let original_id = if original.is_null() { String::new() } else { source_id(original) };
-        println!("mac_layout: current input source {original_id}");
-        let mut failures = 0;
+        let id = if original.is_null() { String::new() } else { source_id(original) };
+        println!("mac_layout: current input source {id}");
+        let _restore = Restore { original, id };
+        let mut failures = prove_live_switch();
         // AZERTY: `a` is the key at kVK_ANSI_Q, `q` the key at kVK_ANSI_A.
         failures += prove("com.apple.keylayout.French", &[('a', 0x0C), ('q', 0x00)], true);
         // Dvorak: `a` stays at kVK_ANSI_A, `o` is the key at kVK_ANSI_S.
         failures += prove("com.apple.keylayout.Dvorak", &[('a', 0x00), ('o', 0x01)], false);
-        if !original.is_null() {
-            // SAFETY: `original` is the live source copied above.
-            unsafe {
-                TISSelectInputSource(original);
-                CFRelease(original as CFTypeRef);
-            }
-        }
-        println!("mac_layout: restored {original_id}; {failures} failure(s)");
+        println!("mac_layout: {failures} failure(s)");
         i32::from(failures > 0)
     }
 }

@@ -6,7 +6,7 @@
 //! 1. The layout's own `uchr` table through `UCKeyTranslate`. Text Input Sources must be read
 //!    on the main thread on current macOS, and replay runs on its own thread, so the table is
 //!    captured on the main thread ([`capture_main_thread`], called by the helper before it
-//!    starts serving) and `UCKeyTranslate` — a pure function over that table — runs anywhere.
+//!    starts serving, and again on every input-source change — [`super::main_loop`]) and `UCKeyTranslate` — a pure function over that table — runs anywhere.
 //! 2. Without a capture: one Quartz keyboard event per keycode, reading back the string "the
 //!    system translates … based on the keyboard ID in the event source" (CGEvent.h).
 //!
@@ -70,7 +70,7 @@ static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Capture the current layout's table. Call on the main thread only (Text Input Sources
-/// assert it); a layout switched to afterwards is seen at the next capture.
+/// assert it). The helper re-runs it on every input-source change ([`super::main_loop`]).
 pub(crate) fn capture_main_thread() {
     // SAFETY: TIS calls on the main thread; the input source is released here, and the
     // layout data (owned by the source) is copied out before that.

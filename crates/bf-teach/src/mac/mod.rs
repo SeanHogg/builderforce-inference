@@ -11,6 +11,7 @@ mod ax;
 mod inject;
 mod keys;
 pub(crate) mod layout;
+pub(crate) mod main_loop;
 
 use crate::input;
 use crate::platform::{Element, Observed, Platform, Window};

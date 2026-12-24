@@ -168,6 +168,7 @@ jobs:
       # types each letter, then restores it: the layout lookup proven on real layouts.
       - name: Prove the macOS keyboard-layout lookup (AZERTY, Dvorak)
         if: runner.os == 'macOS'
+        timeout-minutes: 5
         run: cargo test --locked -p bf-teach --test mac_layout --target ${{ matrix.target }}
       - name: Build bfi and bf-context
         run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}

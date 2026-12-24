@@ -144,6 +144,17 @@ pub fn prepare_main_thread() {
     crate::mac::layout::capture_main_thread();
 }
 
+/// Run `work` while the main thread does what the platform needs of it. On macOS `work` runs
+/// on a worker thread and the main thread runs its CFRunLoop, which delivers the
+/// keyboard-layout change notification; it returns when `work` does. Elsewhere `work` simply
+/// runs here.
+pub fn serve_with_main_thread(work: impl FnOnce() + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    crate::mac::main_loop::serve(work);
+    #[cfg(not(target_os = "macos"))]
+    work();
+}
+
 /// The platform this binary runs on.
 ///
 /// macOS gets a real implementation (Accessibility + CGEvent); Windows keeps its UI
