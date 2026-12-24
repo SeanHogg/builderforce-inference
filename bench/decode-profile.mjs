@@ -72,24 +72,45 @@ export function engineGapLine(forwardMs, tgTokensPerSec) {
   return `${label}: ${engineMs.toFixed(3)} ms/token vs decode_profile forward ${forwardMs.toFixed(3)} ms/token, engine - forward = ${sign}${Math.abs(gap).toFixed(3)} ms/token (${sign}${pct.toFixed(1)}% of the forward)`;
 }
 
-/// The engine-path section appended to a run's file, or '' without `--bfi`.
+/// The engine-path section appended to a run's file, or '' without `--bfi` (or when the bench was
+/// skipped). A short tg run (stopped before TG tokens) is no reading, as the engines bench leaves
+/// its tg out.
 export function engineSection(bench, forwardMs) {
   if (!bench) return '';
   const parsed = parseBenchOutput(bench.out);
   const head = `\n## engine path: bfi bench --pp ${PP} --tg ${TG} (exit ${bench.code}, other load during ${bench.during_load_pct ?? 'n/a'}%)\n\n`;
   const err = bench.err ? `\n--- stderr ---\n${bench.err}` : '';
-  return `${head}${bench.out}${err}\n${engineGapLine(forwardMs, parsed.tg)}\n`;
+  const line =
+    parsed.tg_generated !== undefined
+      ? `engine path (bfi bench tg${TG}): no reading (short tg: generated ${parsed.tg_generated} of ${TG})`
+      : engineGapLine(forwardMs, parsed.tg);
+  return `${head}${bench.out}${err}\n${line}\n`;
 }
 
-/// decode_profile, then (with `--bfi`) the engine path on the same model and threads.
-async function profileOnce(o, gguf) {
-  const pre = await machineBusyPct();
-  const run = await spawnCapture(o.exe, [gguf, String(DECODE_TOKENS)], { ...process.env, BFI_THREADS: String(o.threads) });
-  const bench = o.bfi ? await runOnce('bfi', o.bfi, gguf, o.threads) : null;
-  const post = await machineBusyPct(1000);
-  const code = run.code !== 0 ? run.code : (bench?.code ?? 0);
-  const outcome = classifyProfileRun(code, [pre, bench?.during_load_pct, post]);
-  return { pre, post, code, run, bench, outcome };
+/// The exit code a profile pair is judged by: decode_profile's, else the bench's; a bench that
+/// exited 0 without a tg row is a failure (as the engines bench's classifyRun counts it).
+export function pairCode(run, bench) {
+  if (run.code !== 0) return run.code;
+  if (!bench) return 0;
+  if (bench.code !== 0) return bench.code;
+  return parseBenchOutput(bench.out).tg === null ? 1 : 0;
+}
+
+const DEFAULT_DEPS = { spawnCapture, runOnce, machineBusyPct };
+
+/// decode_profile, then (with `--bfi`, and only when decode_profile succeeded) the engine path on
+/// the same model and threads. Load is sampled before decode_profile, right after it, during the
+/// bench and after the bench, so load on either run is seen. `deps` is for tests.
+export async function profileOnce(o, gguf, deps = DEFAULT_DEPS) {
+  const pre = await deps.machineBusyPct();
+  const run = await deps.spawnCapture(o.exe, [gguf, String(DECODE_TOKENS)], { ...process.env, BFI_THREADS: String(o.threads) });
+  const mid = await deps.machineBusyPct(1000);
+  const bench = o.bfi && run.code === 0 ? await deps.runOnce('bfi', o.bfi, gguf, o.threads) : null;
+  const post = bench ? await deps.machineBusyPct(1000) : mid;
+  const code = pairCode(run, bench);
+  const loads = bench ? [pre, mid, bench.during_load_pct, post] : [pre, mid];
+  const outcome = classifyProfileRun(code, loads);
+  return { pre, post, code, run, bench, outcome, loads };
 }
 
 async function main() {

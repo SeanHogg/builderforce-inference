@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyProfileRun, runHeader, parseProfileArgs, DECODE_TOKENS } from './decode-profile.mjs';
 import { parseForwardMs, engineGapLine, engineSection } from './decode-profile.mjs';
+import { pairCode, profileOnce } from './decode-profile.mjs';
 import { shouldRetry, machineBusyPct, loadavg, kv, spawnCapture, LOAD_LIMIT_PCT } from './engines-bench.mjs';
 import { runOnce, PP, TG } from './engines-bench.mjs';
 
@@ -80,6 +81,57 @@ test('regression: the engine-path run is the engines bench launcher, bfi bench -
   const r = await runOnce('bfi', process.execPath, '/m/x.gguf', 2);
   assert.deepEqual(r.args, ['bench', '/m/x.gguf', '--pp', String(PP), '--tg', String(TG)]);
   assert.deepEqual([PP, TG], [512, 128]);
+});
+
+/// Fake deps for profileOnce: scripted load readings in call order, canned run results.
+function fakeDeps({ loads, run, bench }) {
+  const calls = [];
+  const queue = [...loads];
+  return {
+    calls,
+    deps: {
+      machineBusyPct: async () => queue.shift() ?? null,
+      spawnCapture: async (exe) => (calls.push(`spawn ${exe}`), run),
+      runOnce: async (name, exe) => (calls.push(`bench ${exe}`), bench),
+    },
+  };
+}
+
+test('regression: load right after decode_profile is classified, even when it stopped before the bench ended', async () => {
+  const over = LOAD_LIMIT_PCT + 10;
+  const { deps } = fakeDeps({ loads: [0, over, 0], run: { code: 0, out: PROFILE_OUT }, bench: { code: 0, out: BENCH_OUT, during_load_pct: 0 } });
+  const r = await profileOnce({ exe: '/p/dp', bfi: '/p/bfi', threads: 2 }, '/m/x.gguf', deps);
+  assert.deepEqual(r.loads, [0, over, 0, 0], 'pre, after decode_profile, during the bench, after the bench');
+  assert.equal(r.outcome.loaded, true, 'a forward measured under load is never marked clean');
+  const alone = await profileOnce({ exe: '/p/dp', threads: 2 }, '/m/x.gguf', fakeDeps({ loads: [0, over], run: { code: 0, out: PROFILE_OUT } }).deps);
+  assert.equal(alone.outcome.loaded, true, 'without --bfi too');
+});
+
+test('regression: a short tg run gives no gap reading', () => {
+  const short = `${BENCH_OUT}tg128: generated 33 of 128 requested tokens (stopped early); its t/s is over the 33 forwarded\n`;
+  const s = engineSection({ code: 0, out: short, err: '' }, 30.152);
+  assert.equal(s.trimEnd().split('\n').pop(), 'engine path (bfi bench tg128): no reading (short tg: generated 33 of 128)');
+});
+
+test('regression: a failed decode_profile skips the bench', async () => {
+  const { calls, deps } = fakeDeps({ loads: [0, 0, 0], run: { code: 2, out: '' }, bench: { code: 0, out: BENCH_OUT } });
+  const r = await profileOnce({ exe: '/p/dp', bfi: '/p/bfi', threads: 2 }, '/m/x.gguf', deps);
+  assert.deepEqual(calls, ['spawn /p/dp'], 'no bench after a failed profile');
+  assert.equal(r.bench, null);
+  assert.equal(r.code, 2);
+  assert.equal(r.outcome.failed, true);
+  assert.equal(engineSection(r.bench, null), '');
+});
+
+test('regression: a bench that exits 0 without a tg128 row is a failed pair, and is redone', async () => {
+  const noRow = { code: 0, out: '| model | size | backend | test | t/s |\n', during_load_pct: 0 };
+  assert.equal(pairCode({ code: 0 }, noRow), 1);
+  assert.equal(pairCode({ code: 0 }, { code: 0, out: BENCH_OUT }), 0);
+  assert.equal(pairCode({ code: 0 }, null), 0, 'no --bfi: only decode_profile counts');
+  assert.equal(pairCode({ code: 3 }, null), 3);
+  const r = await profileOnce({ exe: '/p/dp', bfi: '/p/bfi', threads: 2 }, '/m/x.gguf', fakeDeps({ loads: [0, 0, 0], run: { code: 0, out: PROFILE_OUT }, bench: noRow }).deps);
+  assert.equal(r.outcome.failed, true);
+  assert.equal(shouldRetry(r.outcome, 1), true);
 });
 
 test('regression: the load helpers the profile reuses are exported from engines-bench', async () => {
