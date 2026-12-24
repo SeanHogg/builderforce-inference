@@ -181,25 +181,33 @@ pub(super) fn replace_text_steps(
 /// released, newest first and best effort, and that first error is returned — a failed
 /// key never leaves a modifier held, and a failed release never masks the original error.
 pub(super) fn run_steps<E: std::fmt::Display>(steps: &[Step], mut post: impl FnMut(&Step) -> Result<(), E>) -> Result<(), E> {
-    let mut held: Vec<CGKeyCode> = Vec::new();
+    // The key-up still owed for every key that went down — virtual keys and typed text alike.
+    let mut held: Vec<Step> = Vec::new();
     for step in steps {
         if let Err(first) = post(step) {
-            for &code in held.iter().rev() {
-                if let Err(e) = post(&Step::Key { code, down: false, flags: 0 }) {
-                    eprintln!("bf-teach: could not release key {code:#04x} after a failed key event: {e}");
+            for release in held.iter().rev() {
+                if let Err(e) = post(release) {
+                    eprintln!("bf-teach: could not release {release:?} after a failed key event: {e}");
                 }
             }
             return Err(first);
         }
-        if let Step::Key { code, down, .. } = *step {
-            if down {
-                held.push(code);
-            } else {
-                held.retain(|&c| c != code);
-            }
+        match *step {
+            Step::Key { code, down: true, .. } => held.push(Step::Key { code, down: false, flags: 0 }),
+            Step::Text { ch, down: true } => held.push(Step::Text { ch, down: false }),
+            up => held.retain(|h| !same_key(h, &up)),
         }
     }
     Ok(())
+}
+
+/// The same key (or typed character), ignoring direction and flags.
+fn same_key(a: &Step, b: &Step) -> bool {
+    match (a, b) {
+        (Step::Key { code: x, .. }, Step::Key { code: y, .. }) => x == y,
+        (Step::Text { ch: x, .. }, Step::Text { ch: y, .. }) => x == y,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +284,23 @@ mod tests {
         assert_eq!(modifier(Modifier::Alt), (0x3A, FLAG_ALTERNATE));
         assert_eq!(modifier(Modifier::Shift), (0x38, FLAG_SHIFT));
         assert_eq!(combo_steps("Meta+A", ansi), None);
+        assert_eq!(
+            combo_steps("Delete", ansi).unwrap(),
+            vec![Step::Key { code: 0x75, down: true, flags: 0 }, Step::Key { code: 0x75, down: false, flags: 0 }]
+        );
+    }
+
+    #[test]
+    fn regression_a_failed_text_key_up_is_retried_before_returning() {
+        let steps = [Step::Text { ch: 'x', down: true }, Step::Text { ch: 'x', down: false }];
+        let mut posted = Vec::new();
+        let r = run_steps(&steps, |s| {
+            posted.push(*s);
+            if posted.len() == 2 { Err("key up failed") } else { Ok(()) }
+        });
+        assert_eq!(r, Err("key up failed"));
+        // The failed key-up is still owed, so it is posted once more.
+        assert_eq!(posted, vec![steps[0], steps[1], steps[1]]);
     }
 
     #[test]

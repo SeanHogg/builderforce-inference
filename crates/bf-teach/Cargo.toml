@@ -35,3 +35,9 @@ cocoa = "0.25"
 core-foundation = "0.10"
 core-graphics = "0.24"
 objc = "0.2"
+
+# Proves the macOS keyboard-layout lookup against real layouts on the CI's macOS runners.
+# No libtest harness: its `main` must run on the main thread (Text Input Sources assert it).
+[[test]]
+name = "mac_layout"
+harness = false

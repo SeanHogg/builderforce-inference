@@ -11,17 +11,18 @@ use std::collections::VecDeque;
 /// before a full walk.
 pub const MAX_NODES: usize = 6000;
 
-/// Whether an element is the one `target` recorded: the same control type, then its
-/// automation id when one was recorded, else its name. An empty control type on either side
-/// is no evidence either way. `id` and `name` are read lazily — on a 6000-node walk each
-/// attribute is a cross-process call.
+/// Whether an element is the one `target` recorded: the same control type when the target
+/// recorded one (an element whose type is empty or unreadable then does not match — a
+/// name-only target must not land on a same-named label instead of its button), then its
+/// automation id when one was recorded, else its name. `id` and `name` are read lazily — on
+/// a 6000-node walk each attribute is a cross-process call.
 pub fn identity_matches(
     target: &ElementRef,
     control_type: &str,
     id: impl FnOnce() -> String,
     name: impl FnOnce() -> String,
 ) -> bool {
-    if !control_type.is_empty() && !target.control_type.is_empty() && control_type != target.control_type {
+    if !target.control_type.is_empty() && control_type != target.control_type {
         return false;
     }
     if !target.automation_id.is_empty() {
@@ -73,9 +74,15 @@ mod tests {
         assert!(identity_matches(&t, "Button", || "save".into(), || "Other".into()));
         assert!(!identity_matches(&t, "Button", || "other".into(), || "Save".into()));
         assert!(!identity_matches(&t, "Edit", || "save".into(), || "Save".into()));
-        // An element exposing no control type is not ruled out by it.
-        assert!(identity_matches(&t, "", || "save".into(), || String::new()));
+        // The target recorded a type: an element exposing none does not match.
+        assert!(!identity_matches(&t, "", || "save".into(), || "Save".into()));
+        // The target recorded none: any element type matches by id / name.
+        let untyped = target("", "Save", "");
+        assert!(identity_matches(&untyped, "Text", || String::new(), || "Save".into()));
+        assert!(identity_matches(&untyped, "", || String::new(), || "Save".into()));
+        // A name-only target finds its Button, not the same-named Text label.
         let by_name = target("", "Save", "Button");
+        assert!(!identity_matches(&by_name, "Text", || String::new(), || "Save".into()));
         assert!(identity_matches(&by_name, "Button", || unreachable!("id is not read without a recorded id"), || "Save".into()));
         assert!(!identity_matches(&ElementRef::default(), "Button", || String::new(), || String::new()));
     }

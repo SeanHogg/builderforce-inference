@@ -10,7 +10,7 @@
 mod ax;
 mod inject;
 mod keys;
-mod layout;
+pub(crate) mod layout;
 
 use crate::input;
 use crate::platform::{Element, Observed, Platform, Window};
@@ -19,14 +19,31 @@ use accessibility::{AXUIElement, AXUIElementActions};
 use anyhow::Result;
 use std::any::Any;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How often a lookup error is repeated on stderr: recording looks up an element per click,
+/// and a missing permission fails every one of them the same way.
+const REPORT_EVERY_SECS: u64 = 30;
+static LAST_REPORT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an error at `now` (epoch seconds) is reported, given the last report time; claims
+/// the slot when it is.
+fn due(last: &AtomicU64, now: u64) -> bool {
+    let prev = last.load(Ordering::Relaxed);
+    (prev == 0 || now.saturating_sub(prev) >= REPORT_EVERY_SECS)
+        && last.compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
 
 /// An element lookup for a [`Platform`] method that can only answer "none": a real error
-/// (above all a missing Accessibility permission) is reported on stderr, the helper's log,
-/// instead of passing for "no element there".
+/// (above all a missing Accessibility permission) is reported on stderr, the helper's log —
+/// at most once per [`REPORT_EVERY_SECS`] — instead of passing for "no element there".
 fn reported(lookup: Result<Option<AXUIElement>>) -> Option<AXUIElement> {
     lookup.unwrap_or_else(|e| {
-        eprintln!("bf-teach: {e:#}");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1);
+        if due(&LAST_REPORT, now) {
+            eprintln!("bf-teach: {e:#}");
+        }
         None
     })
 }
@@ -178,5 +195,20 @@ impl Window for MacWindow {
     }
     fn origin(&self) -> (i32, i32) {
         self.origin
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_lookup_errors_are_reported_at_most_every_30_seconds() {
+        let last = AtomicU64::new(0);
+        assert!(due(&last, 1000), "the first error is reported");
+        assert!(!due(&last, 1001));
+        assert!(!due(&last, 1029));
+        assert!(due(&last, 1030));
+        assert!(!due(&last, 1031));
     }
 }

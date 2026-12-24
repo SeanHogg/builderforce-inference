@@ -40,11 +40,16 @@ pub(super) fn combo(combo: &str) -> Result<Vec<Step>> {
     keys::combo_steps(combo, |c| layout.code(c)).ok_or_else(|| anyhow!("unknown key “{combo}”"))
 }
 
-/// replace_text's plan, mapped through the current keyboard layout.
+/// replace_text's plan. The layout is looked up only for the Cmd+A fallback — typed text and
+/// Backspace need none.
 pub(super) fn replace_text(text: &str, select_all_by_key: bool) -> Result<Vec<Step>> {
-    let layout = Layout::current();
-    keys::replace_text_steps(text, select_all_by_key, |c| layout.code(c))
-        .ok_or_else(|| anyhow!("this keyboard layout has no key for Cmd+A"))
+    let steps = if select_all_by_key {
+        let layout = Layout::current();
+        keys::replace_text_steps(text, true, |c| layout.code(c))
+    } else {
+        keys::replace_text_steps(text, false, |_| None)
+    };
+    steps.ok_or_else(|| anyhow!("this keyboard layout has no key for Cmd+A"))
 }
 
 /// A left click at a screen point, while the input hook ignores injected input.

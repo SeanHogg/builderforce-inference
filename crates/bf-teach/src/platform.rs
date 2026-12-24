@@ -136,6 +136,14 @@ pub trait Platform: Send {
     fn capture(&mut self, x: i32, y: i32, dir: &Path, name: &str) -> Result<String>;
 }
 
+/// Work that must happen on the process's main thread, before recording or replay start on
+/// their own threads. macOS captures the keyboard layout here (Text Input Sources assert the
+/// main thread); elsewhere there is nothing to do.
+pub fn prepare_main_thread() {
+    #[cfg(target_os = "macos")]
+    crate::mac::layout::capture_main_thread();
+}
+
 /// The platform this binary runs on.
 ///
 /// macOS gets a real implementation (Accessibility + CGEvent); Windows keeps its UI

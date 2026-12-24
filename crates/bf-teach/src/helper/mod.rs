@@ -57,6 +57,8 @@ pub fn read_line<R: BufRead>(r: &mut R, max: usize) -> io::Result<Line> {
 
 /// Serve the protocol on this process's stdin/stdout until stdin closes.
 pub fn run_stdio() {
+    // The helper's main thread: the only place main-thread-only platform setup can run.
+    crate::platform::prepare_main_thread();
     let emit: Emitter = Arc::new(|v| {
         let mut out = io::stdout().lock();
         let _ = writeln!(out, "{v}");

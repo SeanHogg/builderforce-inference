@@ -159,14 +159,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.target }}
-      - name: Build bfi and bf-context
-        run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
-      # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
       # The platform modules (crates/bf-teach/src/win, src/mac) and the shared input module
       # compile only on their own OS, so their unit tests run here rather than in `test`.
       - name: Test bf-teach on its own platform
         if: runner.os != 'Linux'
         run: cargo test --locked -p bf-teach --lib --target ${{ matrix.target }}
+      # Switches the runner's input source to French AZERTY (and Dvorak) and checks which key
+      # types each letter, then restores it: the layout lookup proven on real layouts.
+      - name: Prove the macOS keyboard-layout lookup (AZERTY, Dvorak)
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p bf-teach --test mac_layout --target ${{ matrix.target }}
+      - name: Build bfi and bf-context
+        run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
+      # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
       - name: Build bf-teach-helper
         if: runner.os != 'Linux'
         run: cargo build --release --locked -p bf-teach --bin bf-teach-helper --target ${{ matrix.target }}
@@ -200,7 +205,17 @@ jobs:
           helper="target/${{ matrix.target }}/release/bf-teach-helper"
           zip="$RUNNER_TEMP/bf-teach-helper-${{ matrix.target }}.zip"
           ditto -c -k --keepParent "$helper" "$zip"
-          xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          if ! result=$(xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json); then
+            echo "$result"
+            echo "::error::notarytool submit failed for bf-teach-helper-${{ matrix.target }}"
+            exit 1
+          fi
+          echo "$result"
+          status=$(jq -r '.status' <<< "$result")
+          if [[ "$status" != "Accepted" ]]; then
+            echo "::error::bf-teach-helper-${{ matrix.target }} notarization status is ${status}, not Accepted"
+            exit 1
+          fi
       - name: Note an unnotarized macOS Teach helper
         if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_SIGNING_IDENTITY != '' && (env.APPLE_ID == '' || env.APPLE_PASSWORD == '' || env.APPLE_TEAM_ID == '')
         shell: bash

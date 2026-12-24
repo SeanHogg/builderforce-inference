@@ -37,6 +37,25 @@ pub(crate) mod win;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
 
+/// The macOS keyboard-layout lookup, for `tests/mac_layout.rs`, which proves it against
+/// real layouts (French AZERTY, Dvorak) on the CI's macOS runners. Not an API.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod mac_layout_probe {
+    /// Capture the current layout's table (main thread only), as the helper does at start.
+    pub fn capture_main_thread() {
+        crate::mac::layout::capture_main_thread()
+    }
+    /// The keycode replay uses for `c` (the captured table when there is one).
+    pub fn code(c: char) -> Option<u16> {
+        crate::mac::layout::Layout::current().code(c)
+    }
+    /// The keycode the Quartz-readback fallback finds for `c`.
+    pub fn readback_code(c: char) -> Option<u16> {
+        crate::mac::layout::Layout::from_readback().code(c)
+    }
+}
+
 /// What a run tells its owner as it goes, and asks it.
 pub trait RunHooks {
     fn step_started(&mut self, idx: usize);

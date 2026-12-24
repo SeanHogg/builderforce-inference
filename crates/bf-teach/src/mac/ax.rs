@@ -47,6 +47,11 @@ pub(super) fn ensure_trusted() -> Result<()> {
     }
 }
 
+/// The AXErrors that mean "nothing there": kAXErrorInvalidUIElement, kAXErrorCannotComplete,
+/// kAXErrorAttributeUnsupported, kAXErrorActionUnsupported, kAXErrorNoValue,
+/// kAXErrorParameterizedAttributeUnsupported.
+const ABSENT: [AXError; 6] = [-25202, -25204, -25205, -25206, -25212, -25213];
+
 /// What an AXError means for a lookup: success, "nothing there" (`Ok(false)`), or an error
 /// worth reporting — above all a missing Accessibility permission, which would otherwise
 /// look exactly like "no element".
@@ -54,8 +59,9 @@ pub(super) fn lookup_outcome(err: AXError) -> Result<bool> {
     match err {
         e if e == kAXErrorSuccess => Ok(true),
         e if e == kAXErrorAPIDisabled => Err(anyhow!("{PERMISSION}")),
-        // No element, no value, unsupported attribute, a busy or dead app: nothing to act on.
-        -25214..=-25200 => Ok(false),
+        // A dead element, a busy app (cannot complete), an unsupported attribute or action,
+        // no value: nothing to act on. Anything else — a failure, a bad argument — is an error.
+        e if ABSENT.contains(&e) => Ok(false),
         other => Err(anyhow!("accessibility error {}", error_string(other))),
     }
 }
@@ -131,9 +137,26 @@ pub(super) fn set_value(el: &AXUIElement, value: &str) -> bool {
     el.set_value(CFString::new(value).as_CFType()).is_ok()
 }
 
+/// Whether a read-back selection covers a field of `count` characters entirely.
+pub(super) fn selection_covers_all(location: CFIndex, length: CFIndex, count: CFIndex) -> bool {
+    location == 0 && length == count
+}
+
 /// Select a text field's whole contents through its selected-text range — no keystroke, so
-/// no keyboard layout involved. False when the element has no settable range.
+/// no keyboard layout involved. Some apps (Electron/Chromium) accept the set and ignore it,
+/// so the range is read back: true only when it now covers the whole field, else the
+/// caller falls back to Cmd+A.
 pub(super) fn select_all(el: &AXUIElement) -> bool {
+    set_selection(el) && {
+        let count = raw_attribute(el, kAXNumberOfCharactersAttribute)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64());
+        let read = ax_value(el, kAXSelectedTextRangeAttribute, kAXValueTypeCFRange, CFRange { location: -1, length: -1 });
+        matches!((count, read), (Some(n), Some(r)) if selection_covers_all(r.location, r.length, n as CFIndex))
+    }
+}
+
+fn set_selection(el: &AXUIElement) -> bool {
     let Some(len) = raw_attribute(el, kAXNumberOfCharactersAttribute)
         .and_then(|v| v.downcast::<CFNumber>())
         .and_then(|n| n.to_i64())
@@ -164,8 +187,8 @@ pub(super) fn pid(el: &AXUIElement) -> Option<u32> {
     (err == kAXErrorSuccess && pid > 0).then_some(pid as u32)
 }
 
-/// Read an AXValue attribute (position, size) into its C struct.
-fn ax_value<T: Default>(el: &AXUIElement, name: &'static str, kind: AXValueType) -> Option<T> {
+/// Read an AXValue attribute (position, size, range) into its C struct, starting from `init`.
+fn ax_value<T>(el: &AXUIElement, name: &'static str, kind: AXValueType, init: T) -> Option<T> {
     let v = raw_attribute(el, name)?;
     // SAFETY: the type check guarantees `v` is an AXValue; `AXValueGetValue` writes a `T`
     // only when the value holds `kind`, which the callers pair with the matching struct.
@@ -173,15 +196,15 @@ fn ax_value<T: Default>(el: &AXUIElement, name: &'static str, kind: AXValueType)
         if v.type_of() != AXValueGetTypeID() {
             return None;
         }
-        let mut out = T::default();
+        let mut out = init;
         AXValueGetValue(v.as_CFTypeRef() as AXValueRef, kind, &mut out as *mut T as *mut c_void).then_some(out)
     }
 }
 
 /// ((x, y), (w, h)) of an element's frame, in screen coordinates.
 pub(super) fn frame(el: &AXUIElement) -> Option<((i32, i32), (i32, i32))> {
-    let o: CGPoint = ax_value(el, kAXPositionAttribute, kAXValueTypeCGPoint)?;
-    let s: CGSize = ax_value(el, kAXSizeAttribute, kAXValueTypeCGSize)?;
+    let o: CGPoint = ax_value(el, kAXPositionAttribute, kAXValueTypeCGPoint, CGPoint::default())?;
+    let s: CGSize = ax_value(el, kAXSizeAttribute, kAXValueTypeCGSize, CGSize::default())?;
     Some(((o.x as i32, o.y as i32), (s.width as i32, s.height as i32)))
 }
 
@@ -260,6 +283,23 @@ mod tests {
         // kAXErrorNoValue / kAXErrorCannotComplete: nothing under the point, not a failure.
         assert!(!lookup_outcome(-25212).unwrap());
         assert!(!lookup_outcome(-25204).unwrap());
+        for absent in [-25202, -25205, -25206, -25213] {
+            assert!(!lookup_outcome(absent).unwrap(), "{absent}");
+        }
+        // kAXErrorFailure and kAXErrorIllegalArgument are failures, not "no element".
+        assert!(lookup_outcome(-25200).is_err());
+        assert!(lookup_outcome(-25201).is_err());
+        assert!(lookup_outcome(-25214).is_err());
         assert!(lookup_outcome(-1).is_err());
+    }
+
+    #[test]
+    fn regression_a_selection_counts_only_when_it_covers_the_whole_field() {
+        assert!(selection_covers_all(0, 12, 12));
+        assert!(selection_covers_all(0, 0, 0));
+        // Set "successfully" but ignored (Electron): the caret range stays.
+        assert!(!selection_covers_all(5, 0, 12));
+        assert!(!selection_covers_all(0, 11, 12));
+        assert!(!selection_covers_all(-1, -1, 12));
     }
 }
