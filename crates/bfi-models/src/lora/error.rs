@@ -24,7 +24,7 @@ pub enum LoraError {
     #[error("lora: malformed adapter: {0}")]
     Malformed(String),
     /// `adapter_config.json` is not JSON, or not an object.
-    #[error("{}: {0}", ADAPTER_CONFIG_INVALID)]
+    #[error("{code}: {0}", code = ADAPTER_CONFIG_INVALID)]
     ConfigInvalid(String),
     /// A PEFT feature bfi does not apply (DoRA, `fan_in_fan_out`, trained biases, …).
     #[error("lora: unsupported adapter option: {0}")]
@@ -59,7 +59,7 @@ pub enum LoraError {
     /// (`tenant/<artifactId>` or the hfRepo), nothing after the ref, since a host takes the
     /// rest as the ref to download. Answered as its Display (the
     /// code leading, 503 in `bfi serve`), not as [`LoraError::refused_message`].
-    #[error("{}: {0}", ADAPTER_BASE_MISSING)]
+    #[error("{code}: {0}", code = ADAPTER_BASE_MISSING)]
     BaseMissing(String),
 }
 
@@ -109,6 +109,22 @@ mod tests {
         // Display, never under an `adapter_refused:` prefix.
         let missing = LoraError::BaseMissing("tenant/b1".into());
         assert_eq!(missing.to_string(), "adapter_base_missing: tenant/b1");
+    }
+
+    #[test]
+    fn regression_tuple_variants_render_prefix_constant_colon_payload() {
+        // thiserror 2 rejects `{}` mixed with `{0}`; the named `code` arg must keep the
+        // rendered message byte-for-byte: constant + ": " + payload.
+        assert_eq!(
+            LoraError::ConfigInvalid("not an object".into()).to_string(),
+            format!("{ADAPTER_CONFIG_INVALID}: not an object")
+        );
+        assert_eq!(
+            LoraError::BaseMissing("tenant/b1".into()).to_string(),
+            format!("{ADAPTER_BASE_MISSING}: tenant/b1")
+        );
+        assert_eq!(LoraError::ConfigInvalid("x".into()).to_string(), "adapter_config_invalid: x");
+        assert_eq!(LoraError::BaseMissing("org/repo".into()).to_string(), "adapter_base_missing: org/repo");
     }
 
     #[test]
