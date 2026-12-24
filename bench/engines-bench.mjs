@@ -29,8 +29,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const PP = 512;
-const TG = 128;
+export const PP = 512;
+export const TG = 128;
 export const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 export const LOAD_LIMIT_PCT = 25; // a run with other load above this (before, during or after it) is redone (up to MAX_ATTEMPTS)
@@ -171,7 +171,10 @@ export function loadavg() {
   }
 }
 
-function runOnce(name, exe, gguf, threads) {
+/// One measured run of engine `name` (a `bfi*` name runs `bfi bench --pp PP --tg TG` with
+/// BFI_THREADS; any other is llama-bench `-t threads`), with the other load sampled while it is in
+/// flight. Also the engine-path run of bench/decode-profile.mjs, so both measure the same command.
+export function runOnce(name, exe, gguf, threads) {
   const isBfi = name.startsWith('bfi');
   const args = isBfi
     ? ['bench', gguf, '--pp', String(PP), '--tg', String(TG)]

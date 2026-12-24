@@ -2,7 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyProfileRun, runHeader, parseProfileArgs, DECODE_TOKENS } from './decode-profile.mjs';
+import { parseForwardMs, engineGapLine, engineSection } from './decode-profile.mjs';
 import { shouldRetry, machineBusyPct, loadavg, kv, spawnCapture, LOAD_LIMIT_PCT } from './engines-bench.mjs';
+import { runOnce, PP, TG } from './engines-bench.mjs';
 
 test('parseProfileArgs takes one --exe and the models, and rejects anything else', () => {
   const o = parseProfileArgs(['--exe', '/p/dp', '--model', 'a=/m/a.gguf', '--model', 'b=/m/b.gguf', '--threads', '4', '--rounds', '3', '--out', 'o']);
@@ -39,6 +41,45 @@ test('runHeader names the model, round, threads, decode count and load', () => {
   const h = runHeader({ model: 'm', round: 2, attempt: 1, threads: 4, pre: 3.5, post: null, code: 0, loaded: true });
   assert.match(h, /^# m round 2 attempt 1: threads 4, decode 64, exit 0, other load before 3.5% after n\/a%, LOADED\n\n$/);
   assert.equal(DECODE_TOKENS, 64);
+});
+
+const PROFILE_OUT = 'model m.gguf\nthreads 2, simd Avx2Fma, 64 decodes after a 4-token prompt, KV F32\nforward 30.152 ms/token (33.17 tok/s), greedy sampler 1.029 ms/token\n| op | calls/token |\n';
+const BENCH_OUT = '| model | size | backend | test | t/s |\n| m.gguf | 610 MiB | cpu | pp512 | 136.08 |\n| m.gguf | 610 MiB | cpu | tg128 | 25.17 |\nrates: pp = ...\n';
+
+test('parseProfileArgs takes an optional --bfi for the engine-path run', () => {
+  const o = parseProfileArgs(['--exe', '/p/dp', '--bfi', '/p/bfi', '--model', 'a=/m/a.gguf', '--threads', '2']);
+  assert.equal(o.bfi, '/p/bfi');
+  assert.equal(parseProfileArgs(['--exe', '/p/dp']).bfi, undefined, 'no --bfi: no engine-path run');
+});
+
+test('parseForwardMs reads decode_profile forward line, null without one', () => {
+  assert.equal(parseForwardMs(PROFILE_OUT), 30.152);
+  assert.equal(parseForwardMs('greedy sampler 1.0 ms/token'), null);
+});
+
+test('regression: the engine-path gap is the same-job bfi bench tg against the same-job forward', () => {
+  // The x64 numbers the gap was first read from (forward 30.152 ms, tg128 25.17 t/s), here in one job.
+  const line = engineGapLine(30.152, 25.17);
+  assert.match(line, /^engine path \(bfi bench tg128\): 39\.730 ms\/token vs decode_profile forward 30\.152 ms\/token/);
+  assert.match(line, /engine - forward = \+9\.578 ms\/token \(\+31\.8% of the forward\)$/);
+  assert.match(engineGapLine(17.6, 1000 / 17.1), /= -0\.500 ms\/token \(-2\.8% of the forward\)$/, 'an engine faster than the forward is a negative gap');
+  assert.match(engineGapLine(null, 25), /no reading/);
+  assert.match(engineGapLine(30, null), /no reading/);
+});
+
+test('regression: the engine section is the engines bench output plus the gap line, empty without --bfi', () => {
+  assert.equal(engineSection(null, 30.152), '');
+  const s = engineSection({ code: 0, out: BENCH_OUT, err: '', during_load_pct: 1.5 }, parseForwardMs(PROFILE_OUT));
+  assert.match(s, new RegExp(`^\\n## engine path: bfi bench --pp ${PP} --tg ${TG} \\(exit 0, other load during 1.5%\\)\\n\\n`));
+  assert.ok(s.includes(BENCH_OUT), 'the raw bfi bench output is kept');
+  assert.equal(s.trimEnd().split('\n').pop(), engineGapLine(30.152, 25.17));
+});
+
+test('regression: the engine-path run is the engines bench launcher, bfi bench --pp 512 --tg 128', async () => {
+  // A stand-in exe: only the arguments runOnce builds are checked (node exits non-zero on them).
+  const r = await runOnce('bfi', process.execPath, '/m/x.gguf', 2);
+  assert.deepEqual(r.args, ['bench', '/m/x.gguf', '--pp', String(PP), '--tg', String(TG)]);
+  assert.deepEqual([PP, TG], [512, 128]);
 });
 
 test('regression: the load helpers the profile reuses are exported from engines-bench', async () => {
