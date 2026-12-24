@@ -2,6 +2,7 @@
 //!
 //! Bind with [`serve`] or build a [`router`] for tests (`oneshot` without a socket).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -88,13 +89,33 @@ impl AppState {
 /// Writes `~/.builderforce/bfi.json` (`{port, pid, version, token}`) after the
 /// chosen address is known. `BFI_HOST` overrides the host.
 pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
-    let mut cfg = cfg;
+    serve_with_ready(cfg, |_, _| {}).await
+}
+
+/// [`serve`], calling `on_ready` once the socket is bound and `bfi.json` is written.
+///
+/// `on_ready` gets the bound address and the record just written, so a caller that
+/// prints the port prints the one clients will find (the requested port may have
+/// been taken and walked past).
+pub async fn serve_with_ready(
+    cfg: ServerConfig,
+    on_ready: impl FnOnce(SocketAddr, &Discovery),
+) -> anyhow::Result<()> {
+    serve_at(cfg, discovery_path(), on_ready).await
+}
+
+pub(crate) async fn serve_at(
+    mut cfg: ServerConfig,
+    discovery_file: PathBuf,
+    on_ready: impl FnOnce(SocketAddr, &Discovery),
+) -> anyhow::Result<()> {
     cfg.apply_env();
     let host = resolve_host(None, &cfg.host);
     let (listener, addr) = bind_next_free(&host, cfg.port).await?;
     let token = cfg.api_key.clone().unwrap_or_default();
-    let discovery = publish_discovery(addr.port(), &token)?;
-    let _guard = DiscoveryGuard::new(discovery);
+    let discovery = publish_discovery_to(&discovery_file, addr.port(), &token)?;
+    let guard = DiscoveryGuard::at(discovery_file, discovery);
+    on_ready(addr, &guard.discovery);
     let app = router(AppState::new(cfg));
     axum::serve(listener, app).await.context("server")?;
     Ok(())
@@ -132,3 +153,5 @@ pub fn router(state: AppState) -> Router {
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod serve_tests;

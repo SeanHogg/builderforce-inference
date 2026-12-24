@@ -146,10 +146,22 @@ fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineF
         model_path: None,
         engine: engine_options(flags),
     };
-    eprintln!("bfi serve on 127.0.0.1:{port}");
     let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
-    rt.block_on(bfi_server::serve(cfg))?;
+    // Printed after bind: the requested port may be taken (Ollama on 11434) and walked past.
+    rt.block_on(bfi_server::serve_with_ready(cfg, |addr, d| {
+        eprintln!("{}", serve_banner(addr, d))
+    }))?;
     Ok(())
+}
+
+/// The `bfi serve` start line: the bound host and the port written to `bfi.json`.
+pub(crate) fn serve_banner(addr: std::net::SocketAddr, d: &bfi_server::Discovery) -> String {
+    format!(
+        "bfi serve on {}:{} (written to {})",
+        addr.ip(),
+        d.port,
+        bfi_server::discovery_path().display()
+    )
 }
 
 fn api_key_for_auth() -> String {
@@ -297,4 +309,24 @@ pub(crate) fn resolve_local_model(model: &str) -> Result<PathBuf> {
     Err(anyhow!(
         "model not found: {model} (try `bfi pull` or `bfi ls`)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_serve_banner_prints_the_discovery_port_not_the_requested_one() {
+        // Asked for 11434 (taken), bound and wrote 11435: the line must say 11435.
+        let addr: std::net::SocketAddr = "127.0.0.1:11435".parse().unwrap();
+        let d = bfi_server::Discovery {
+            port: 11435,
+            pid: 1,
+            version: "x".into(),
+            token: String::new(),
+        };
+        let line = serve_banner(addr, &d);
+        assert!(line.starts_with("bfi serve on 127.0.0.1:11435 "), "{line}");
+        assert!(!line.contains("11434"), "{line}");
+    }
 }
