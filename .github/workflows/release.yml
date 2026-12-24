@@ -11,7 +11,7 @@
 # --latest=false, so releases/latest stays on Synapse.
 #
 # Assets are named `bfi-<target><ext>` and `bf-context-<target><ext>`, plus
-# `bf-teach-helper-<target><ext>` for Windows and macOS, LICENSE, THIRD_PARTY_NOTICES and
+# `bf-teach-helper-<target><ext>` for Windows, LICENSE, THIRD_PARTY_NOTICES and
 # SHA256SUMS (sha256sum format over every other asset).
 #
 # Dry run: dispatch with dry_run=true. It runs the tests and the four builds and uploads the
@@ -122,7 +122,7 @@ jobs:
           else
             # --latest=false: releases/latest links on builderforce.ai must keep resolving to the Synapse release.
             gh release create "$tag" --draft --target "$GITHUB_SHA" --latest=false --title "$title" \
-              --notes "The standalone bfi inference CLI (CPU build, unsigned), the bf-context local code-context service, and Teach-once helpers for Windows and macOS. Verify a download against SHA256SUMS. The desktop app is Synapse: see the latest v<version> release."
+              --notes "The standalone bfi inference CLI (CPU build, unsigned), the bf-context local code-context service, and the Teach-once helper for Windows. Verify a download against SHA256SUMS. The desktop app is Synapse: see the latest v<version> release."
           fi
 
   cli:
@@ -154,38 +154,20 @@ jobs:
           key: cli-${{ matrix.target }}
       - name: Build bfi and bf-context
         run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
-      # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
+      # The teach helper drives the desktop (UI Automation / Accessibility): Windows only for now.
+      # No Linux implementation exists, and the macOS one (crates/bf-teach/src/mac) does not compile
+      # against accessibility 0.2 (21 errors on the first macOS build); when it does, build it on
+      # macOS again here, signed with ./.github/actions/macos-signing when a certificate is set.
       - name: Build bf-teach-helper
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: cargo build --release --locked -p bf-teach --bin bf-teach-helper --target ${{ matrix.target }}
-      - name: Import macOS signing certificate
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/macos-signing
-        with:
-          certificate: ${{ secrets.APPLE_CERTIFICATE }}
-          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          import-for-codesign: 'true'
-      # Signed when the Developer ID certificate is configured; until then the helper ships unsigned.
-      - name: Sign and verify the macOS Teach helper
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_SIGNING_IDENTITY != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          helper="target/${{ matrix.target }}/release/bf-teach-helper"
-          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp "$helper"
-          codesign --verify --strict "$helper"
-      - name: Note an unsigned macOS Teach helper
-        if: runner.os == 'macOS' && (env.APPLE_CERTIFICATE == '' || env.APPLE_SIGNING_IDENTITY == '')
-        shell: bash
-        run: echo "::warning::No Apple signing certificate; bf-teach-helper-${{ matrix.target }} ships unsigned."
       - name: Stage the assets
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           bins="bfi bf-context"
-          if [[ "${{ runner.os }}" != "Linux" ]]; then bins="$bins bf-teach-helper"; fi
+          if [[ "${{ runner.os }}" == "Windows" ]]; then bins="$bins bf-teach-helper"; fi
           for bin in $bins; do
             cp "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "dist/${bin}-${{ matrix.target }}${{ matrix.ext }}"
           done
