@@ -1,6 +1,7 @@
 //! `bfi bench`: llama-bench style pp/tg, plus plain-vs-speculative decode comparisons
 //! (prompt lookup on a copy-heavy prompt, a draft model on ordinary prompts).
 
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -81,14 +82,16 @@ fn tokens_per_sec(tokens: usize, secs: f64) -> f64 {
 /// line has no `|`, so it is never taken for a table row.
 fn shortfall_line(requested: usize, generated: usize) -> Option<String> {
     (generated < requested).then(|| {
-        let decoded = generated.saturating_sub(1);
-        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {decoded} decoded after the first")
+        let forwards = decode_forwards(generated);
+        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {forwards} forwarded")
     })
 }
 
 /// Printed under the table: what the two rows divide (no `|`, so never a table row).
-const RATE_DEFINITION: &str = "rates: pp = prompt tokens the engine read / seconds from the call to the first token; \
-     tg = tokens decoded after the first / seconds from the first token to the end (decode only, as llama-bench tg)";
+const RATE_DEFINITION: &str = "rates: pp = prompt tokens the engine read / seconds from the call to the first token chosen; \
+     tg = generated tokens / seconds from the first token chosen to the last token's forward (each token forwarded once; \
+     no prefill, cache insert or detokenize). Unlike llama-bench tg, bfi's tg includes greedy sampling over the vocab per \
+     token and starts a few prompt tokens deep in the KV cache; llama-bench decodes from an empty cache without sampling";
 
 /// What the pp and tg runs reported: the engine's own token counts and the two windows.
 struct Measured {
@@ -106,11 +109,11 @@ struct Rates {
 }
 
 /// pp over the prompt tokens actually read (BOS included, truncation honoured), tg over the
-/// tokens actually decoded after the first, never over the counts asked for.
+/// forwards actually inside the decode window, never over the counts asked for.
 fn rates(m: &Measured) -> Rates {
     Rates {
         pp_ts: tokens_per_sec(m.prompt_tokens, m.prefill_secs),
-        tg_ts: tokens_per_sec(m.generated.saturating_sub(1), m.decode_secs),
+        tg_ts: tokens_per_sec(decode_forwards(m.generated), m.decode_secs),
         shortfall: shortfall_line(m.requested, m.generated),
     }
 }
@@ -144,8 +147,13 @@ fn ordinary_prompts(template: Option<&str>) -> Vec<String> {
 }
 
 /// One timed greedy generation of up to `n` tokens: the engine's token counts, the prefill
-/// window (call → first token) and the decode window (first token → end; zero when nothing
-/// came out). The one timer behind pp, tg and the speculative comparisons.
+/// window (call → first token chosen) and the decode window (first token chosen → last
+/// token reported). The one timer behind pp, tg and the speculative comparisons.
+///
+/// The engine reports the first token before forwarding it and every later token after its
+/// forward (`Engine::generate_stream`), so the decode window holds the forwards of all
+/// `generated` tokens and ends with the last one: the prefix-cache insert and the
+/// detokenize after the loop, and the pick of a closing EOS, fall outside it.
 struct Timed {
     text: String,
     prompt_tokens: usize,
@@ -156,16 +164,30 @@ struct Timed {
 
 fn timed_generation(engine: &mut Engine, prompt: &str, n: usize) -> Result<Timed> {
     let t0 = Instant::now();
-    let mut first = None;
-    let text = engine.generate_with_first(prompt, greedy(n), |_| first = Some(Instant::now()))?;
+    let (mut first, mut last) = (None, None);
+    let text = engine.generate_stream(prompt, greedy(n), |_| {
+        let now = Instant::now();
+        first.get_or_insert(now);
+        last = Some(now);
+        ControlFlow::Continue(())
+    })?;
     let end = Instant::now();
     Ok(Timed {
         text,
         prompt_tokens: engine.last_prompt_tokens(),
         generated: engine.last_generated_tokens(),
         prefill_secs: first.unwrap_or(end).duration_since(t0).as_secs_f64(),
-        decode_secs: first.map_or(0.0, |t| end.duration_since(t).as_secs_f64()),
+        decode_secs: match (first, last) {
+            (Some(a), Some(b)) => b.duration_since(a).as_secs_f64(),
+            _ => 0.0,
+        },
     })
+}
+
+/// Forwards inside the decode window of a `generated`-token run: all of them once a second
+/// token closes the window, none when one token (or none) came out and the window is empty.
+fn decode_forwards(generated: usize) -> usize {
+    if generated >= 2 { generated } else { 0 }
 }
 
 /// `tg` greedy tokens per prompt with speculation off, then on (`toggle`), decode time
@@ -187,12 +209,12 @@ fn compare(
         let _ = engine.generate(prompt, greedy(2))?;
         toggle(engine, false);
         let plain = timed_generation(engine, prompt, tg)?;
-        plain_n += plain.generated.saturating_sub(1);
+        plain_n += decode_forwards(plain.generated);
         plain_s += plain.decode_secs;
         toggle(engine, true);
         let before = engine.spec_stats();
         let fast = timed_generation(engine, prompt, tg)?;
-        fast_n += fast.generated.saturating_sub(1);
+        fast_n += decode_forwards(fast.generated);
         fast_s += fast.decode_secs;
         identical &= plain.text == fast.text;
         let after = engine.spec_stats();
@@ -289,17 +311,33 @@ mod tests {
 
     #[test]
     fn regression_bench_rates_use_the_counts_the_engine_reports_not_the_counts_requested() {
-        // pp512 read 513 prompt tokens (BOS) in 1 s; tg128 stopped after 33 tokens, the 32
-        // after the first decoded in 0.5 s.
+        // pp512 read 513 prompt tokens (BOS) in 1 s; tg128 stopped after 33 tokens, all 33
+        // forwarded inside the 0.5 s decode window.
         let r = rates(&Measured { prompt_tokens: 513, prefill_secs: 1.0, requested: 128, generated: 33, decode_secs: 0.5 });
         assert_eq!(r.pp_ts, 513.0, "pp over the prompt tokens read, not the 512 asked for");
-        assert_eq!(r.tg_ts, 64.0, "tg over the 32 decoded, not 128 / 0.5 = 256 nor 33 / 0.5");
+        assert_eq!(r.tg_ts, 66.0, "tg over the 33 forwarded, not 128 / 0.5 = 256");
         assert!(r.shortfall.expect("a short run is named").contains("generated 33 of 128 requested tokens"));
 
-        let full = rates(&Measured { prompt_tokens: 512, prefill_secs: 2.0, requested: 128, generated: 128, decode_secs: 1.27 });
+        let full = rates(&Measured { prompt_tokens: 512, prefill_secs: 2.0, requested: 128, generated: 128, decode_secs: 1.28 });
         assert!((full.tg_ts - 100.0).abs() < 1e-9, "{}", full.tg_ts);
         assert!(full.shortfall.is_none());
         assert!(!RATE_DEFINITION.contains('|'), "the definition line is never parsed as a table row");
+    }
+
+    #[test]
+    fn regression_tg_divides_by_every_forward_in_the_window_not_generated_minus_one() {
+        // The window runs from the first token chosen (before its forward) to the last
+        // token reported (after its forward): all `generated` forwards are inside it.
+        assert_eq!(decode_forwards(128), 128);
+        assert_eq!(decode_forwards(2), 2);
+        // One token: reported before its forward, so the window is empty and holds none.
+        assert_eq!(decode_forwards(1), 0);
+        assert_eq!(decode_forwards(0), 0);
+        let one = rates(&Measured { prompt_tokens: 4, prefill_secs: 1.0, requested: 128, generated: 1, decode_secs: 0.0 });
+        assert_eq!(one.tg_ts, 0.0, "an empty window is no rate, not 1 / 1e-9");
+        let full = rates(&Measured { prompt_tokens: 4, prefill_secs: 1.0, requested: 128, generated: 128, decode_secs: 1.0 });
+        assert_eq!(full.tg_ts, 128.0, "127 / window would understate it by 1/128");
+        assert!(RATE_DEFINITION.contains("generated tokens / seconds from the first token chosen to the last token's forward"));
     }
 
     #[test]

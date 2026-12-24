@@ -9,11 +9,12 @@
 // median, min, max and cv per cell plus a verdict per (engine pair, model, metric).
 //
 // Verdict bar: X is "faster" than Y only when min(X) > max(Y); "slower" only when
-// max(X) < min(Y); anything else is "within spread". A cell with fewer than MIN_SAMPLES clean
-// samples gets "insufficient samples". Clean = not failed (exit, no row, a bfi tg run that
-// stopped short) and not loaded: other load (the machine's busy time minus the run's own) is
-// sampled before, during (every LOAD_SAMPLE_MS) and after each run; a loaded run is redone, and
-// one still loaded after its retries is excluded.
+// max(X) < min(Y); anything else is "within spread". A cell with fewer than DEFAULT_MIN_SAMPLES
+// clean samples gets "insufficient samples". Clean = not failed (exit, no row) and not loaded:
+// other load (the machine's busy time minus the run's own) is sampled before, during (every
+// LOAD_SAMPLE_MS) and after each run; a loaded run is redone, and one still loaded after its
+// retries is excluded. A bfi tg run that stopped short is not redone (greedy decode would stop
+// at the same token): its tg is excluded, its pp kept.
 //
 // Usage:
 //   node bench/engines-bench.mjs --out out --threads 4 --rounds 5 \
@@ -34,7 +35,8 @@ const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 const LOAD_LIMIT_PCT = 25; // a run with other load above this (before, during or after it) is redone (up to MAX_ATTEMPTS)
 const LOAD_SAMPLE_MS = 1000; // other-load sampling interval while a run is in flight
-export const MIN_SAMPLES = 3; // a cell needs this many clean samples before it gets a faster/slower verdict
+export const DEFAULT_MIN_SAMPLES = 3; // the CLI's floor: clean samples a cell needs before a faster/slower verdict
+const NO_MIN_SAMPLES = 1; // verdict()/buildReport() without a floor argument: any sample counts
 
 export function parseArgs(argv) {
   const o = { engine: [], model: [], pair: [], meta: [], rounds: 5, threads: 0, out: 'bench-out' };
@@ -73,8 +75,8 @@ export function stats(a) {
   return { n, median: median(a), min: Math.min(...a), max: Math.max(...a), cv_pct: mean ? (100 * sd) / mean : NaN };
 }
 
-/// `minSamples`: below it on either side the verdict is "insufficient samples" (main passes MIN_SAMPLES).
-export function verdict(x, y, minSamples = 1) {
+/// `minSamples`: below it on either side the verdict is "insufficient samples" (main passes DEFAULT_MIN_SAMPLES).
+export function verdict(x, y, minSamples = NO_MIN_SAMPLES) {
   if (!x || !y || !x.n || !y.n) return 'not run';
   if (x.n < minSamples || y.n < minSamples) return 'insufficient samples';
   if (x.min > y.max) return 'faster';
@@ -90,18 +92,20 @@ export function parseBenchOutput(text) {
   return { pp: pp ? Number(pp[1]) : null, tg: tg ? Number(tg[1]) : null, ...(short ? { tg_generated: Number(short[1]) } : {}) };
 }
 
-/// One run's outcome: failed (exit, a missing row, or a tg run that stopped short of TG tokens)
-/// and loaded (other load above the limit before, during or after it).
+/// One run's outcome: failed (exit or a missing row), short (a bfi tg run that stopped before
+/// TG tokens: its tg is not a tg128 sample, its pp still is) and loaded (other load above the
+/// limit before, during or after it).
 export function classifyRun(code, parsed, loadPcts) {
   const short = parsed.tg_generated !== undefined;
-  const failed = code !== 0 || parsed.pp === null || parsed.tg === null || short;
+  const failed = code !== 0 || parsed.pp === null || parsed.tg === null;
   const loaded = loadPcts.some((p) => (p ?? 0) > LOAD_LIMIT_PCT);
   return { failed, loaded, short };
 }
 
-/// Redo a failed or loaded run, up to MAX_ATTEMPTS; a run that failed twice is not going to pass.
-export function shouldRetry({ failed, loaded }, attempt) {
-  if (attempt >= MAX_ATTEMPTS || (!failed && !loaded)) return false;
+/// Redo a failed or loaded run, up to MAX_ATTEMPTS; a run that failed twice is not going to pass,
+/// and a short one never is (greedy decode stops at the same token every time).
+export function shouldRetry({ failed, loaded, short }, attempt) {
+  if (short || attempt >= MAX_ATTEMPTS || (!failed && !loaded)) return false;
   return !(failed && attempt >= 2);
 }
 
@@ -129,8 +133,9 @@ function readStat() {
   }
 }
 
-/// utime + stime of a process (all its threads), in jiffies; 0 once it is gone.
+/// utime + stime of a process (all its threads), in jiffies; 0 once it is gone or without one.
 function childTicks(pid) {
+  if (pid === undefined) return 0;
   try {
     const f = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const rest = f.slice(f.lastIndexOf(')') + 2).split(' ');
@@ -140,6 +145,7 @@ function childTicks(pid) {
   }
 }
 
+/// A /proc/stat sample plus `pid`'s own ticks (none without a pid): the input of otherBusyPct.
 function loadSample(pid) {
   const s = readStat();
   return s ? { ...s, child: childTicks(pid) } : null;
@@ -147,13 +153,13 @@ function loadSample(pid) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/// Machine busy % over `ms` with no benchmark running: the same math as during a run.
 async function machineBusyPct(ms = 2000) {
-  const a = readStat();
+  const a = loadSample();
   if (!a) return null;
   await sleep(ms);
-  const b = readStat();
-  const dt = b.total - a.total;
-  return dt > 0 ? Math.round((1000 * (1 - (b.idle - a.idle) / dt))) / 10 : null;
+  const b = loadSample();
+  return b ? otherBusyPct(a, b) : null;
 }
 
 function loadavg() {
@@ -198,21 +204,24 @@ function runOnce(name, exe, gguf, threads) {
   });
 }
 
-/// Stats per cell over the clean samples only: a failed run (incl. a short tg) and a run still
-/// loaded after its retries are counted but kept out of the stats and the verdicts.
-export function buildReport(meta, engines, models, samples, pairs, { minSamples = 1 } = {}) {
+/// Stats per cell over the clean samples only: a failed run and a run still loaded after its
+/// retries are counted but kept out of the stats and the verdicts; a short tg run keeps its pp.
+/// The load columns cover every attempt (`tries`), the excluded ones included.
+export function buildReport(meta, engines, models, samples, pairs, { minSamples = NO_MIN_SAMPLES } = {}) {
   const cells = {};
   for (const m of models) {
     cells[m] = {};
     for (const e of engines) {
       const all = samples.filter((s) => s.model === m && s.engine === e);
       const rows = all.filter((s) => !s.failed && !s.flagged_loaded);
-      const pcts = (k) => rows.map((r) => r[k]).filter((x) => x !== null && x !== undefined);
-      const pre = pcts('pre_load_pct');
-      const during = pcts('during_load_pct');
+      const tries = all.flatMap((s) => s.tries ?? [{ pre: s.pre_load_pct, during: s.during_load_pct }]);
+      const pcts = (k) => tries.map((t) => t[k]).filter((x) => x !== null && x !== undefined);
+      const pre = pcts('pre');
+      const during = pcts('during');
       cells[m][e] = {
         pp512: stats(rows.map((r) => r.pp).filter((v) => v !== null)),
-        tg128: stats(rows.map((r) => r.tg).filter((v) => v !== null)),
+        tg128: stats(rows.filter((r) => !r.short_tg).map((r) => r.tg).filter((v) => v !== null)),
+        short_tg_runs: all.filter((s) => s.short_tg).length,
         failed_runs: all.filter((s) => s.failed).length,
         flagged_loaded_runs: all.filter((s) => !s.failed && s.flagged_loaded).length,
         mean_pre_load_pct: pre.length ? Math.round((10 * pre.reduce((s, x) => s + x, 0)) / pre.length) / 10 : null,
@@ -244,7 +253,7 @@ export function toMarkdown(r) {
     for (const e of r.engines) {
       const c = r.cells[m][e];
       L.push(
-        `| ${e} | ${c.pp512.n}/${c.tg128.n} | ${f2(c.pp512.median)} (${f2(c.pp512.min)}-${f2(c.pp512.max)}) | ${f2(c.pp512.cv_pct)} | ${f2(c.tg128.median)} (${f2(c.tg128.min)}-${f2(c.tg128.max)}) | ${f2(c.tg128.cv_pct)} | ${c.mean_pre_load_pct ?? 'n/a'} | ${c.max_during_load_pct ?? 'n/a'} | ${c.failed_runs} | ${c.flagged_loaded_runs} |`,
+        `| ${e} | ${c.pp512.n}/${c.tg128.n} | ${f2(c.pp512.median)} (${f2(c.pp512.min)}-${f2(c.pp512.max)}) | ${f2(c.pp512.cv_pct)} | ${f2(c.tg128.median)} (${f2(c.tg128.min)}-${f2(c.tg128.max)}) | ${f2(c.tg128.cv_pct)} | ${c.mean_pre_load_pct ?? 'n/a'} | ${c.max_during_load_pct ?? 'n/a'} | ${c.failed_runs}${c.short_tg_runs ? ` (+${c.short_tg_runs} short tg)` : ''} | ${c.flagged_loaded_runs} |`,
       );
     }
     L.push('', '| X vs Y | metric | verdict (X relative to Y) |', '|---|---|---|');
@@ -253,8 +262,9 @@ export function toMarkdown(r) {
   }
   L.push(
     'Verdict bar: "faster" only if min(X) > max(Y); "slower" only if max(X) < min(Y); otherwise "within spread". ' +
-      `"insufficient samples" when either cell has fewer than ${r.meta.min_samples ?? 1} clean samples. ` +
-      'Failed runs (non-zero exit, no row, or a bfi tg run that stopped short of tg128) and runs still loaded after their retries are excluded.',
+      `"insufficient samples" when either cell has fewer than ${r.meta.min_samples ?? NO_MIN_SAMPLES} clean samples. ` +
+      'Failed runs (non-zero exit, no row) and runs still loaded after their retries are excluded; a bfi tg run that stopped short of tg128 is not redone and only its tg is excluded. ' +
+      'Load columns cover every attempt, excluded ones included.',
     '',
   );
   return L.join('\n');
@@ -278,7 +288,8 @@ async function main() {
   meta.rounds = o.rounds;
   meta.pp = PP;
   meta.tg = TG;
-  meta.min_samples = MIN_SAMPLES;
+  meta.min_samples = DEFAULT_MIN_SAMPLES;
+  if (o.rounds < DEFAULT_MIN_SAMPLES) console.warn(`--rounds ${o.rounds} is below ${DEFAULT_MIN_SAMPLES}: every verdict will be "insufficient samples"`);
   meta.loadavg_start = loadavg();
   meta.busy_pct_start = await machineBusyPct();
   meta.started = new Date().toISOString();
@@ -294,6 +305,7 @@ async function main() {
     for (const model of modelNames) {
       for (const engine of order) {
         let rec = null;
+        const tries = [];
         for (let attempt = 1; ; attempt++) {
           const pre = await machineBusyPct();
           const run = await runOnce(engine, engines[engine], models[model], o.threads);
@@ -301,7 +313,8 @@ async function main() {
           const parsed = parseBenchOutput(run.out);
           const during = run.during_load_pct;
           const outcome = classifyRun(run.code, parsed, [pre, during, post]);
-          rec = { round, model, engine, attempt, ...parsed, seconds: run.seconds, pre_load_pct: pre, during_load_pct: during, post_load_pct: post, failed: outcome.failed, short_tg: outcome.short, flagged_loaded: outcome.loaded, exit: run.code };
+          tries.push({ pre, during, post });
+          rec = { round, model, engine, attempt, ...parsed, seconds: run.seconds, pre_load_pct: pre, during_load_pct: during, post_load_pct: post, failed: outcome.failed, short_tg: outcome.short, flagged_loaded: outcome.loaded, exit: run.code, tries };
           if (outcome.failed) rec.stderr_tail = run.err.slice(-400);
           console.log(`${engine} ${model} r${round} a${attempt}: pp=${parsed.pp} tg=${parsed.tg} pre=${pre} during=${during} post=${post}${outcome.failed ? ' FAILED' : ''}${outcome.short ? ` SHORT(${parsed.tg_generated})` : ''}${outcome.loaded ? ' LOADED' : ''}`);
           if (!shouldRetry(outcome, attempt)) break;
@@ -313,7 +326,7 @@ async function main() {
   meta.loadavg_end = loadavg();
   meta.busy_pct_end = await machineBusyPct();
   meta.finished = new Date().toISOString();
-  const report = buildReport(meta, names, modelNames, samples, pairs, { minSamples: MIN_SAMPLES });
+  const report = buildReport(meta, names, modelNames, samples, pairs, { minSamples: DEFAULT_MIN_SAMPLES });
   writeFileSync(join(o.out, 'results.json'), JSON.stringify(report, null, 2));
   writeFileSync(join(o.out, 'results.md'), toMarkdown(report));
   console.log(toMarkdown(report));
