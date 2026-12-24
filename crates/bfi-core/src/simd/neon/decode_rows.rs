@@ -17,11 +17,12 @@
 //! one sub-block).
 
 use core::arch::aarch64::*;
+use core::marker::PhantomData;
 
 use super::idot::{I8Dot, Mull, Sdot};
 use super::q8::{lanes32, ld, Q1_LANE_BIT};
 use crate::simd::act::BlockQ8_0;
-use crate::simd::decode_rows::{self as dr, drive, DecodeRows, Format, PASS_ROWS};
+use crate::simd::decode_rows::{self as dr, Format, Pass, PASS_ROWS};
 
 /// One format's NEON integer dot of one 32-weight sub-block, eight rows at once.
 pub(super) trait RowsDot {
@@ -44,25 +45,28 @@ pub(super) trait RowsDot {
     ) -> [int32x4_t; 2];
 }
 
-/// The baseline table's decode entry of format `P` ([`DecodeRows`]).
-pub(super) const fn entry_mull<P: RowsDot>() -> DecodeRows {
-    DecodeRows { format: P::FORMAT, rows: decode_mull::<P> }
+/// The NEON pass of format `R` on byte dot `D`, as a table registers it
+/// (`decode_rows::entry`): `Neon<R, Mull>` in the baseline table, `Neon<R, Sdot>` in
+/// the `dotprod` one.
+pub(super) struct Neon<R, D>(PhantomData<(R, D)>);
+
+impl<R: RowsDot> Pass for Neon<R, Mull> {
+    const FORMAT: &'static Format = R::FORMAT;
+    /// SAFETY (caller): [`Pass::pass`]'s shape (NEON is baseline on aarch64).
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
+        // SAFETY: forwarded from the caller.
+        unsafe { pass::<R, Mull>(rows, ysum, xs) }
+    }
 }
 
-/// The `dotprod` table's decode entry of format `P`.
-pub(super) const fn entry_sdot<P: RowsDot>() -> DecodeRows {
-    DecodeRows { format: P::FORMAT, rows: decode_sdot::<P> }
-}
-
-fn decode_mull<P: RowsDot>(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
-    // SAFETY: NEON is baseline on aarch64; `drive` hands `pass` rows of
-    // `xs.len() / subs` whole blocks and, with sums, one sum per activation block.
-    drive(P::FORMAT, rows, xs, ysum, out, &|r, ysum, xs| unsafe { pass::<P, Mull>(r, ysum, xs) })
-}
-
-fn decode_sdot<P: RowsDot>(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
-    // SAFETY: as above; this table is installed only after `dotprod` was detected.
-    drive(P::FORMAT, rows, xs, ysum, out, &|r, ysum, xs| unsafe { pass_sdot::<P>(r, ysum, xs) })
+impl<R: RowsDot> Pass for Neon<R, Sdot> {
+    const FORMAT: &'static Format = R::FORMAT;
+    /// SAFETY (caller): `dotprod` present (the table is installed only after it was
+    /// detected), plus [`Pass::pass`]'s shape.
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
+        // SAFETY: forwarded from the caller.
+        unsafe { pass_sdot::<R>(rows, ysum, xs) }
+    }
 }
 
 /// [`pass`] on `sdot`, compiled with `dotprod` on so the instruction inlines.

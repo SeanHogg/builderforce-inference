@@ -34,11 +34,12 @@
 //!   reduction tail per row).
 
 use core::arch::x86_64::*;
+use core::marker::PhantomData;
 
 use super::load32;
 use super::q8::{pair_sums, q1_lane_bits};
 use crate::simd::act::BlockQ8_0;
-use crate::simd::decode_rows::{self as dr, drive, DecodeRows, Format, PASS_ROWS};
+use crate::simd::decode_rows::{self as dr, Format, Pass, PASS_ROWS};
 
 /// One format's AVX2 integer dot of one 32-weight sub-block, eight rows at once.
 pub(super) trait RowsDot {
@@ -50,16 +51,17 @@ pub(super) trait RowsDot {
     unsafe fn dots(ptr: &[*const u8; PASS_ROWS], off: usize, y: __m256i, ysum: i32) -> __m256i;
 }
 
-/// The table's decode entry of format `P` ([`DecodeRows`]).
-pub(super) const fn entry<P: RowsDot>() -> DecodeRows {
-    DecodeRows { format: P::FORMAT, rows: decode::<P> }
-}
+/// The AVX2 pass of format `R`, as the table registers it (`decode_rows::entry`).
+pub(super) struct Avx2<R>(PhantomData<R>);
 
-fn decode<P: RowsDot>(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
-    // SAFETY: this table is installed only after `available()` confirmed AVX2 + FMA +
-    // F16C; `drive` hands `pass` rows of `xs.len() / subs` whole blocks of `P::FORMAT`
-    // and, for a format with sums, one sum per activation block.
-    drive(P::FORMAT, rows, xs, ysum, out, &|r, ysum, xs| unsafe { pass::<P>(r, ysum, xs) })
+impl<R: RowsDot> Pass for Avx2<R> {
+    const FORMAT: &'static Format = R::FORMAT;
+    /// SAFETY (caller): AVX2 + FMA + F16C present (the table is installed only after
+    /// `available()`), plus [`Pass::pass`]'s shape.
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
+        // SAFETY: forwarded from the caller.
+        unsafe { pass::<R>(rows, ysum, xs) }
+    }
 }
 
 /// The eight rows' f16 scales at byte `off`, widened exactly (F16C). The halves are

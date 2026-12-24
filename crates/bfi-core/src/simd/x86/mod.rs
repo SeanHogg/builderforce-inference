@@ -24,7 +24,9 @@ mod q8;
 
 use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
+use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
+use super::decode_rows::entry as rows_entry;
 
 /// AVX2, FMA and F16C all present on this CPU.
 pub(super) fn available() -> bool {
@@ -54,7 +56,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[decode_rows::entry::<decode_rows::Q1>(), decode_rows::entry::<decode_rows::Q8>()],
+    decode_rows: &[rows_entry::<Avx2<RowsQ1>>(), rows_entry::<Avx2<RowsQ8>>()],
 };
 
 // Safe entry points for the table. SAFETY (all): the table is only installed, and the

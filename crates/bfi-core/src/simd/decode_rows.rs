@@ -86,6 +86,27 @@ pub(crate) struct DecodeRows {
     pub rows: RowsFn,
 }
 
+/// One ISA's pass of one format, as a table registers it ([`entry`]).
+pub(crate) trait Pass {
+    const FORMAT: &'static Format;
+    /// Rows `rows[r]` (each `xs.len() / subs` whole blocks of [`Pass::FORMAT`]) · `xs`,
+    /// whose per-block activation sums are `ysum` (`xs.len()` of them for a
+    /// [`Format::sums`] format, else empty). Returns each row's dot.
+    /// SAFETY (caller): the CPU has the features the implementing table requires.
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS];
+}
+
+/// The `decode_rows` registry entry of pass `P`.
+pub(crate) const fn entry<P: Pass>() -> DecodeRows {
+    DecodeRows { format: P::FORMAT, rows: run::<P> }
+}
+
+fn run<P: Pass>(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
+    // SAFETY: an entry sits only in a table that is installed after its features were
+    // detected; `drive` hands the pass the shape [`Pass::pass`] takes.
+    drive(P::FORMAT, rows, xs, ysum, out, &|r, ysum, xs| unsafe { P::pass(r, ysum, xs) })
+}
+
 /// `out[i] = Σ xs[i].qs`: the activation sums a [`Format::sums`] kernel takes, computed
 /// once per activation row.
 pub(crate) fn act_sums(xs: &[BlockQ8_0], out: &mut [i32]) {

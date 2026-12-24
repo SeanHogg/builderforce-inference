@@ -24,7 +24,8 @@ mod decode_rows;
 mod q8;
 
 use idot::{Mull, Sdot};
-use decode_rows::{entry_mull, entry_sdot, Q1 as RowsQ1, Q8 as RowsQ8};
+use super::decode_rows::entry as rows_entry;
+use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
 /// The dotprod table when the CPU has `sdot`, else the baseline one.
@@ -61,7 +62,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[entry_mull::<RowsQ1>(), entry_mull::<RowsQ8>()],
+    decode_rows: &[rows_entry::<Neon<RowsQ1, Mull>>(), rows_entry::<Neon<RowsQ8, Mull>>()],
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -75,7 +76,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[entry_sdot::<RowsQ1>(), entry_sdot::<RowsQ8>()],
+    decode_rows: &[rows_entry::<Neon<RowsQ1, Sdot>>(), rows_entry::<Neon<RowsQ8, Sdot>>()],
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the
