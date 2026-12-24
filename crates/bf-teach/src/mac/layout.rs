@@ -5,8 +5,9 @@
 //! Two sources, best first:
 //! 1. The layout's own `uchr` table through `UCKeyTranslate`. Text Input Sources must be read
 //!    on the main thread on current macOS, and replay runs on its own thread, so the table is
-//!    captured on the main thread ([`capture_main_thread`], called by the helper before it
-//!    starts serving, and again on every input-source change — [`super::main_loop`]) and `UCKeyTranslate` — a pure function over that table — runs anywhere.
+//!    captured on the main thread ([`capture_main_thread`]: by the helper before it starts
+//!    serving, and again on every input-source change, see [`super::main_loop`]).
+//!    `UCKeyTranslate`, a pure function over that table, then runs on any thread.
 //! 2. Without a capture: one Quartz keyboard event per keycode, reading back the string "the
 //!    system translates … based on the keyboard ID in the event source" (CGEvent.h).
 //!

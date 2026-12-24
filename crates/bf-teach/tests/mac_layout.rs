@@ -126,6 +126,48 @@ mod mac {
         }
     }
 
+    /// The helper's thread split: Accessibility is queried from a worker thread while the
+    /// main thread pumps its run loop — it must answer (success, or kAXErrorAPIDisabled on a
+    /// runner without the permission; kAXErrorNoValue when nothing has focus), not crash or
+    /// hang.
+    fn prove_ax_from_a_worker() -> usize {
+        use accessibility_sys::{kAXFocusedApplicationAttribute, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide};
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: AX calls are thread-safe; the system-wide element and any value
+            // returned are +1 references released here.
+            let err = unsafe {
+                let sys = AXUIElementCreateSystemWide();
+                let attr = CFString::from_static_string(kAXFocusedApplicationAttribute);
+                let mut value: CFTypeRef = std::ptr::null();
+                let err = AXUIElementCopyAttributeValue(sys, attr.as_concrete_TypeRef(), &mut value);
+                if !value.is_null() {
+                    CFRelease(value);
+                }
+                CFRelease(sys as CFTypeRef);
+                err
+            };
+            let _ = tx.send(err);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let answer = loop {
+            if let Ok(err) = rx.try_recv() {
+                break Some(err);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            probe::pump(0.05);
+        };
+        let ok = matches!(answer, Some(0) | Some(-25211) | Some(-25212));
+        println!(
+            "mac_layout: AX from a worker thread while the main loop runs: {} {}",
+            answer.map(|e| format!("AXError {e}")).unwrap_or_else(|| "no answer in 10 s".into()),
+            if ok { "ok" } else { "FAIL" }
+        );
+        usize::from(!ok)
+    }
+
     /// The helper's mid-session path: with the change notification watched, a switch made
     /// after the capture reaches the table through the run loop alone — no capture call.
     fn prove_live_switch() -> usize {
@@ -194,7 +236,8 @@ mod mac {
         let id = if original.is_null() { String::new() } else { source_id(original) };
         println!("mac_layout: current input source {id}");
         let _restore = Restore { original, id };
-        let mut failures = prove_live_switch();
+        let mut failures = prove_ax_from_a_worker();
+        failures += prove_live_switch();
         // AZERTY: `a` is the key at kVK_ANSI_Q, `q` the key at kVK_ANSI_A.
         failures += prove("com.apple.keylayout.French", &[('a', 0x0C), ('q', 0x00)], true);
         // Dvorak: `a` stays at kVK_ANSI_A, `o` is the key at kVK_ANSI_S.

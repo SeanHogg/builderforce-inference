@@ -23,6 +23,7 @@ pub mod model;
 pub mod platform;
 pub mod procs;
 pub mod search;
+pub(crate) mod serve_loop;
 pub mod shot;
 
 // Only the Windows and macOS implementations observe input; elsewhere there is no hook to build.
