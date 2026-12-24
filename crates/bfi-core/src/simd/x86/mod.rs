@@ -5,7 +5,8 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`q1_rows`]: the one-token `Q1_0` pass, eight rows at a time (`simd::q1_rows`).
+//! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
+//!   (`simd::decode_rows`).
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -18,7 +19,7 @@ use super::{Kernels, SimdLevel};
 mod float;
 mod group;
 mod kquant;
-mod q1_rows;
+mod decode_rows;
 mod q8;
 
 use group::{k_group, q8_group};
@@ -53,7 +54,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[(bfi_gguf::TYPE_Q1_0, q1_rows::rows_q1_0)],
+    decode_rows: &[decode_rows::entry::<decode_rows::Q1>(), decode_rows::entry::<decode_rows::Q8>()],
 };
 
 // Safe entry points for the table. SAFETY (all): the table is only installed, and the
@@ -141,7 +142,16 @@ mod tests {
             skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
             return;
         }
-        super::super::q1_rows_tests::assert_decode_rows_match_reference(&KERNELS);
+        super::super::decode_rows_tests::assert_decode_rows_match_reference(&KERNELS);
+    }
+
+    #[test]
+    fn avx2_q8_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+        if !available() {
+            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
+            return;
+        }
+        super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference(&KERNELS);
     }
 
     #[test]

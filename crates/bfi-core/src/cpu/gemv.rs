@@ -21,7 +21,7 @@ use anyhow::{bail, ensure};
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
-use crate::simd::q1_rows::{self, RowsFn};
+use crate::simd::decode_rows::{self as rows_decode, DecodeRows};
 use crate::simd::{QuantTile, TileFn};
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, scratch, simd};
@@ -52,7 +52,7 @@ pub(super) enum Kernel<'a> {
     /// A type with a multi-row decode kernel (`simd::decode_rows`): [`Kernel::dots`]
     /// runs it over many rows per call; a single row ([`Kernel::dot`]) keeps the type's
     /// `Q8_0` tile. Both give the same bits.
-    Q8_0Rows(TileFn<BlockQ8_0>, RowsFn, &'a [u8], usize),
+    Q8_0Rows(TileFn<BlockQ8_0>, &'static DecodeRows, &'a [u8], usize),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
 }
@@ -62,8 +62,8 @@ pub(super) struct Acts<'a> {
     pub x: &'a [f32],
     pub q8k: &'a [BlockQ8K],
     pub q8_0: &'a [BlockQ8_0],
-    /// `Σ qs` of each `q8_0` block (`q1_rows::act_sums`), for [`Kernel::Q8_0Rows`]'s
-    /// [`Kernel::dots`]; empty when no kernel of the call needs it.
+    /// `Σ qs` of each `q8_0` block (`decode_rows::act_sums`), for a [`Kernel::Q8_0Rows`]
+    /// whose format reads them (`Format::sums`); empty when no kernel of the call does.
     pub q8_0_sums: &'a [i32],
 }
 
@@ -102,8 +102,8 @@ impl<'a> Kernel<'a> {
     #[inline]
     pub(super) fn dots(&self, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
         match *self {
-            Kernel::Q8_0Rows(_, rows, w, rb) => {
-                rows(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, a.q8_0_sums, out)
+            Kernel::Q8_0Rows(_, entry, w, rb) => {
+                (entry.rows)(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, a.q8_0_sums, out)
             }
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
@@ -170,10 +170,11 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
     let needs = |f: fn(&Kernel<'_>) -> bool| kernels.iter().flatten().flatten().any(f);
     let n_q8k = if needs(|k| matches!(k, Kernel::Q8K(..))) { n_in / BlockQ8K::ELEMS } else { 0 };
     let n_q8_0 = if needs(|k| k.reads_q8_0()) { n_in / BlockQ8_0::ELEMS } else { 0 };
-    let n_sums = if needs(|k| matches!(k, Kernel::Q8_0Rows(..))) { n_q8_0 } else { 0 };
+    // Only a format whose decode pass reads `Σy` (`Format::sums`) has them computed.
+    let n_sums = if needs(|k| matches!(k, Kernel::Q8_0Rows(_, d, ..) if d.format.sums)) { n_q8_0 } else { 0 };
     scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
         scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
-            scratch::with(q1_rows::sums_scratch(), n_sums, 0, |q8_0_sums| {
+            scratch::with(rows_decode::sums_scratch(), n_sums, 0, |q8_0_sums| {
                 if n_q8k > 0 {
                     quantize_rows_into(x, 1, n_in, q8k);
                 }
@@ -182,7 +183,7 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
                 }
                 // Once per call: every task and SwiGLU chunk shares the sums.
                 if n_sums > 0 {
-                    q1_rows::act_sums(q8_0, q8_0_sums);
+                    rows_decode::act_sums(q8_0, q8_0_sums);
                 }
                 let acts = Acts { x, q8k, q8_0, q8_0_sums };
                 run_tasks(&acts, &kernels, jobs);

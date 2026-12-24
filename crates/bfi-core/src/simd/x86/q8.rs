@@ -39,8 +39,15 @@ pub(super) trait Codes {
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) fn dot32(abs_w: __m256i, sy: __m256i) -> i32 {
-    let p = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, sy), _mm256_set1_epi16(1));
-    hsum_i32(p)
+    hsum_i32(pair_sums(abs_w, sy))
+}
+
+/// [`dot32`]'s eight i32 lane sums before the horizontal sum: the integer ops the 1-row
+/// tile and the decode pass (`super::decode_rows`) share, so both get the same i32.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) fn pair_sums(abs_w: __m256i, sy: __m256i) -> __m256i {
+    _mm256_madd_epi16(_mm256_maddubs_epi16(abs_w, sy), _mm256_set1_epi16(1))
 }
 
 /// The sum of 8 i32 lanes.
@@ -103,7 +110,7 @@ impl Codes for Q8_0 {
 
 /// The 32 bits `bits` (LSB first) one per byte, in place: byte `k` is nonzero exactly
 /// when bit `k` is set. The 1-row tile ([`q1_signs`]) and the decode pass
-/// (`super::q1_rows`) both expand `Q1_0` bits through it.
+/// (`super::decode_rows`) both expand `Q1_0` bits through it.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) fn q1_lane_bits(bits: u32) -> __m256i {

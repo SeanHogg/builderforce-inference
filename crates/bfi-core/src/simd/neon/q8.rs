@@ -47,10 +47,16 @@ pub(super) unsafe fn ld(p: *const i8) -> int8x16_t {
 #[inline(always)]
 unsafe fn dot32<D: I8Dot>(w0: int8x16_t, w1: int8x16_t, y: &BlockQ8_0) -> i32 {
     // SAFETY: `y.qs` is 32 bytes; the caller guarantees `D`.
-    unsafe {
-        let (y0, y1) = (ld(y.qs.as_ptr()), ld(y.qs.as_ptr().add(16)));
-        vaddvq_s32(D::dot(D::dot(vdupq_n_s32(0), w0, y0), w1, y1))
-    }
+    unsafe { vaddvq_s32(lanes32::<D>(w0, w1, (ld(y.qs.as_ptr()), ld(y.qs.as_ptr().add(16))))) }
+}
+
+/// [`dot32`] before the horizontal sum: four exact i32 lane sums of `w · y` (`y` as two
+/// 16-byte halves). The 1-row tile and the decode pass (`super::decode_rows`) share it.
+/// SAFETY (caller): the CPU supports `D`.
+#[inline(always)]
+pub(super) unsafe fn lanes32<D: I8Dot>(w0: int8x16_t, w1: int8x16_t, y: (int8x16_t, int8x16_t)) -> int32x4_t {
+    // SAFETY: the caller guarantees `D`.
+    unsafe { D::dot(D::dot(vdupq_n_s32(0), w0, y.0), w1, y.1) }
 }
 
 /// The tile every [`Codes`] format runs: decode each block once, dot it per token.
@@ -97,7 +103,7 @@ impl Codes for Q8_0 {
 
 /// Lane `k`'s own bit (`1 << k % 8`) when bytes `k / 8` of `Q1_0` bits are spread one per
 /// lane: what `cmtst` tests each lane against, in the 1-row tile ([`q1_signs`]) and the
-/// decode pass (`super::q1_rows`).
+/// decode pass (`super::decode_rows`).
 pub(super) const Q1_LANE_BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
 /// Sign bytes of 16 weights (bits of `lo` then `hi`, LSB first): `+1` set, `-1` clear.

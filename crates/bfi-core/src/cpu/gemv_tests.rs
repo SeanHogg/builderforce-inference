@@ -131,18 +131,42 @@ fn regression_q1_0_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
     // (`simd::decode_rows`) must give the same bits as the multi-token path, at row
     // counts off the 8-row pass (tails), for every epilogue, and against a prefill
     // batch long enough to run the repacked group kernels.
+    assert_multi_row_decode_equals_the_multi_token_path(DType::Q1_0);
+}
+
+#[test]
+fn regression_q8_0_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
+    // regression: the Q8_0 decode ran the 1-row tile once per output row; it now runs
+    // the 8-row decode pass (`simd::decode_rows`), which must keep the tile's bits. A
+    // call mixing Q8_0 (no activation sums) with Q1_0 (sums) must too: the sums are
+    // computed for the call only because Q1_0 reads them.
+    assert_multi_row_decode_equals_the_multi_token_path(DType::Q8_0);
+    let n_in = 1024;
+    let xs = synthetic_floats(n_in, 34);
+    let x = Tensor::f32(vec![1, n_in], xs.clone());
+    let ws = [weight(DType::Q8_0, 41, n_in, 35), weight(DType::Q1_0, 17, n_in, 36)];
+    let got = CpuBackend.matmul_many(&[&ws[0], &ws[1]], &x).unwrap();
+    for (g, w) in got.iter().zip(&ws) {
+        assert_eq!(bits(g), unfused(w, &xs), "mixed call, {:?}", w.dtype);
+    }
+}
+
+/// A one-token matmul / SwiGLU / residual add of `dtype` (a type with a multi-row decode
+/// kernel) equals the multi-token path bit for bit, at row counts off the 8-row pass
+/// (tails), and against a prefill batch long enough to run the repacked group kernels.
+fn assert_multi_row_decode_equals_the_multi_token_path(dtype: DType) {
     use crate::simd::{decode_rows, level, SimdLevel};
     if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
         // Else this would compare the tile with itself.
-        assert!(decode_rows(bfi_gguf::TYPE_Q1_0).is_some(), "{} runs the multi-row Q1_0 decode", level().name());
+        assert!(decode_rows(dtype.ggml_id()).is_some(), "{} runs the multi-row {dtype:?} decode", level().name());
     }
     let t = 64;
     for (n_in, n_out) in [(128, 1), (384, 7), (512, 9), (2048, 33), (1024, 150)] {
         let xs = synthetic_floats(t * n_in, 30);
         let one = &xs[..n_in];
         let x = Tensor::f32(vec![1, n_in], one.to_vec());
-        let (w, up) = (weight(DType::Q1_0, n_out, n_in, 31), weight(DType::Q1_0, n_out, n_in, 32));
-        let case = format!("{n_out}x{n_in}");
+        let (w, up) = (weight(dtype, n_out, n_in, 31), weight(dtype, n_out, n_in, 32));
+        let case = format!("{dtype:?} {n_out}x{n_in}");
         let want = unfused(&w, one);
         let got = CpuBackend.matmul_many(&[&w, &up], &x).unwrap();
         assert_eq!(bits(&got[0]), want, "{case} matmul_many");
