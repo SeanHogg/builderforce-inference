@@ -25,16 +25,21 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()>
     let pp_params = greedy(1);
     let t0 = Instant::now();
     let _ = engine.generate(&prompt, pp_params)?;
-    let pp_ts = pp as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+    let pp_ts = tokens_per_sec(pp, t0.elapsed().as_secs_f64());
 
     let t1 = Instant::now();
     let _ = engine.generate("Hi", greedy(tg))?;
-    let tg_ts = tg as f64 / t1.elapsed().as_secs_f64().max(1e-9);
+    let tg_secs = t1.elapsed().as_secs_f64();
+    let tg_generated = engine.last_generated_tokens();
+    let tg_ts = tokens_per_sec(tg_generated, tg_secs);
 
     let row = Row { model: path.display().to_string(), size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)) };
     println!("| model | size | backend | test | t/s |");
     row.print(&format!("pp{pp}"), pp_ts);
     row.print(&format!("tg{tg}"), tg_ts);
+    if let Some(line) = shortfall_line(tg, tg_generated) {
+        println!("{line}");
+    }
 
     if let Some(spec) = lookup {
         let prompts = [copy_heavy_prompt()];
@@ -64,6 +69,20 @@ impl Row {
     fn print(&self, test: &str, ts: f64) {
         println!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, device_label());
     }
+}
+
+/// Tokens per second over `secs`, counting the tokens actually decoded and timed, never
+/// the count asked for: a generation can stop early (EOS, a stop token).
+fn tokens_per_sec(tokens: usize, secs: f64) -> f64 {
+    tokens as f64 / secs.max(1e-9)
+}
+
+/// Names a short `tg` run, so its rate is not read as one over `requested` tokens. The
+/// line has no `|`, so it is never taken for a table row.
+fn shortfall_line(requested: usize, generated: usize) -> Option<String> {
+    (generated < requested).then(|| {
+        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {generated} generated")
+    })
 }
 
 fn greedy(n: usize) -> SampleParams {
@@ -135,8 +154,8 @@ fn compare(
         eprintln!("{label}: prompt {head:?}… accepted {}/{}", after.accepted - before.accepted, after.drafted - before.drafted);
     }
     toggle(engine, false);
-    let plain_ts = plain_n as f64 / plain_s.max(1e-9);
-    let fast_ts = fast_n as f64 / fast_s.max(1e-9);
+    let plain_ts = tokens_per_sec(plain_n, plain_s);
+    let fast_ts = tokens_per_sec(fast_n, fast_s);
     row.print(&format!("tg{tg} decode x{} (plain)", prompts.len()), plain_ts);
     row.print(&format!("tg{tg} decode x{} ({label})", prompts.len()), fast_ts);
     let st = engine.spec_stats();
@@ -210,6 +229,16 @@ mod tests {
         let line = phase_line(&st, 0.010);
         assert!(line.starts_with("per verify pass 20.00 ms = forward_each 20.00"), "{line}");
         assert!(line.ends_with("; per proposal 2.00 ms (4 proposals, 2 verify passes)"), "{line}");
+    }
+
+    #[test]
+    fn regression_the_tg_rate_divides_by_the_tokens_actually_decoded_not_the_count_requested() {
+        // 32 of 128 requested tokens came out in 0.5 s: 64 t/s, not 256.
+        assert_eq!(tokens_per_sec(32, 0.5), 64.0);
+        let line = shortfall_line(128, 32).expect("a short run is reported");
+        assert!(line.contains("generated 32 of 128 requested tokens"), "{line}");
+        assert!(!line.contains('|'), "never parsed as a table row: {line}");
+        assert_eq!(shortfall_line(128, 128), None, "a full run prints no extra line");
     }
 
     #[test]
