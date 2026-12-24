@@ -35,6 +35,9 @@ impl ArtifactFile {
             return refuse("is absolute (a root, drive or stream)");
         }
         let segments: Vec<&str> = path.split('/').collect();
+        if segments[0].trim_end_matches(['.', ' ']).eq_ignore_ascii_case(MANIFEST_FILE) {
+            return refuse("conflicts with the artifact completion marker");
+        }
         if segments.contains(&"..") {
             return refuse("leaves the artifact directory");
         }

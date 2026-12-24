@@ -14,7 +14,7 @@ use crate::cli::{Commands, EngineFlags};
 use crate::fit::{self, cpu_budget_bytes, device_label};
 use crate::hf::{self, dest_path, download_resumable, parse_spec};
 use crate::ollama::{self, ollama_models_dir};
-use crate::store::{format_bytes, ls_line, remove_from_store, resolve_local_model};
+use crate::store::{format_bytes, ls_line, ls_refusal_line, remove_from_store, resolve_local_model};
 
 pub fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
@@ -313,9 +313,7 @@ fn cmd_ls() -> Result<()> {
     }
     // A directory the store cannot serve is named with the reason, never silently skipped.
     for r in &scan.refused {
-        // The coded reason is exactly `adapter_base_missing: <base ref>`; the hint is here.
-        let hint = if r.adapter_refusal().is_some() { "; install the base artifact, or bfi pull a GGUF of it" } else { "" };
-        eprintln!("bfi ls: not served: {} ({}{hint})", r.path.display(), r.reason);
+        eprintln!("{}", ls_refusal_line(r));
     }
     Ok(())
 }

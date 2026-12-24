@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use bfi_runtime::serve_metrics::{timed_load, GenerationClock};
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
+    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
     TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
@@ -373,10 +373,16 @@ fn refused_model(refusal: &StoreRefusal) -> ApiError {
     }
 }
 
-/// The store's models; a scan that fails is written to the server log and lists nothing.
+/// The store's models ([`installed_in`] the store, [`models_dir`]).
 pub(super) fn installed() -> Vec<InstalledModel> {
-    list_models().unwrap_or_else(|e| {
-        eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
+    installed_in(&models_dir())
+}
+
+/// The models of the store at `dir`; a scan that fails is written to the server log and
+/// lists nothing.
+pub(super) fn installed_in(dir: &Path) -> Vec<InstalledModel> {
+    list_models_in(dir).unwrap_or_else(|e| {
+        eprintln!("bfi serve: scan {}: {e:#}", dir.display());
         Vec::new()
     })
 }

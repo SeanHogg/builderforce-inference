@@ -39,13 +39,6 @@ concurrency:
   group: release-${{ github.ref }}-${{ inputs.dry_run || false }}
   cancel-in-progress: false
 
-env:
-  # The Builderforce.ai ref the shared golden manifest fixture is read at (the test job).
-  # `main` by default, as manifest-parity.yml reads it; bump it deliberately (to a tag or
-  # SHA) to freeze the spec a release is held to. Not a SHA by default: one would block on
-  # a Builderforce.ai push that has not happened yet.
-  GOLDEN_REF: main
-
 jobs:
   test:
     # 24.04: bf-teach's screenshot crate (xcap) builds libspa, which needs PipeWire >= 1.0
@@ -53,6 +46,24 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # The Builderforce.ai ref the shared golden manifest fixture is read at: a tag build
+      # (a release) reads the commit pinned in .github/golden-ref (how to bump it is written
+      # there), so a release is held to a fixed spec; any other run reads main, as
+      # manifest-parity.yml does.
+      - name: Pick the golden fixture ref
+        id: golden
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ref="$(grep -v '^[[:space:]]*#' .github/golden-ref | tr -d '[:space:]')"
+            if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error file=.github/golden-ref::must hold one 40-hex Builderforce.ai commit SHA, got '${ref}'"
+              exit 1
+            fi
+          else
+            ref=main
+          fi
+          echo "golden fixture ref: ${ref}"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
       # The shared golden manifest fixture (the manifest parity spec both readers hold to):
       # bfi-runtime's tests/manifest_golden.rs reads it from BF_MANIFEST_GOLDEN and fails
       # when it is missing there.
@@ -61,7 +72,7 @@ jobs:
           repository: SeanHogg/Builderforce.ai
           path: .parity/Builderforce.ai
           sparse-checkout: packages/model-artifact/test-fixtures
-          ref: ${{ env.GOLDEN_REF }}
+          ref: ${{ steps.golden.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p bf-index -p bf-context --no-default-features

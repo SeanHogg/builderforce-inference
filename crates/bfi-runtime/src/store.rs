@@ -50,12 +50,11 @@ pub(crate) fn store_path(name: &str, store: &Path) -> PathBuf {
     }
 
     // Try resolving alias
-    if let Ok(aliases) = aliases_in(store) {
-        if let Some(resolved) = aliases.get(name) {
-            let resolved_path = store.join(resolved);
-            if resolved_path.exists() {
-                return resolved_path;
-            }
+    let aliases = aliases_for_resolve(store, |line| eprintln!("{line}"));
+    if let Some(resolved) = aliases.get(name) {
+        let resolved_path = store.join(resolved);
+        if resolved_path.exists() {
+            return resolved_path;
         }
     }
 
@@ -224,14 +223,27 @@ pub fn aliases() -> Result<AliasMap> {
     aliases_in(&models_dir())
 }
 
+/// The alias file's name in the store.
+const ALIASES_FILE: &str = "aliases.toml";
+
+/// The store's aliases for resolving a name ([`store_path`]): one `aliases.toml` that cannot
+/// be read is reported (`report`, one line) and resolution goes on without aliases, never
+/// silently.
+fn aliases_for_resolve(store: &Path, report: impl FnOnce(String)) -> AliasMap {
+    aliases_in(store).unwrap_or_else(|e| {
+        report(format!("bfi: aliases not read ({e:#}); resolving without aliases"));
+        AliasMap::new()
+    })
+}
+
 /// Load `aliases.toml` from the store `store`; an empty map if the file doesn't exist.
 fn aliases_in(store: &Path) -> Result<AliasMap> {
-    let path = store.join("aliases.toml");
+    let path = store.join(ALIASES_FILE);
     if !path.exists() {
         return Ok(AliasMap::new());
     }
 
-    let content = std::fs::read_to_string(&path)?;
+    let content = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let mut map = AliasMap::new();
 
     // Simple TOML parser for aliases section

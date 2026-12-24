@@ -1,0 +1,12 @@
+# The Builderforce.ai commit whose shared golden manifest fixture
+# (packages/model-artifact/test-fixtures/manifest-golden.json) a TAGGED release build
+# (release.yml, `bfi-v*`) is tested against, so a release is held to a fixed spec and never
+# to whatever Builderforce.ai's main holds that day. Non-tag runs (manifest-parity.yml, a
+# workflow_dispatch release) read main.
+#
+# To bump: once the Builderforce.ai commit that changes the fixture is on its main, replace
+# the SHA below with that commit's full 40-hex SHA
+#   git -C ../Builderforce.ai log -1 --format=%H origin/main -- packages/model-artifact/test-fixtures/manifest-golden.json
+# and commit it with the bfi change that meets the new cases. Lines starting with # are
+# comments; the one other line is the SHA.
+311c6774efdddfe541655f1de68bcf1e07f41375

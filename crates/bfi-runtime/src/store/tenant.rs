@@ -77,8 +77,8 @@ pub(super) fn resolve(store: &Path, plain: Vec<InstalledModel>, artifact_dirs: V
 }
 
 /// A `lora-adapter` artifact as a servable model over its installed base. Its two files
-/// (`adapter_config.json`, `adapter_model.safetensors`) must be listed in the manifest at
-/// the artifact's root, and be on disk inside it at their listed sizes ([`listed_on_disk`]):
+/// (`adapter_config.json`, `adapter_model.safetensors`) must be listed in the manifest in
+/// one directory, and be on disk inside it with their listed sizes ([`listed_on_disk`]):
 /// the engine reads exactly those two paths of the directory.
 fn adapter_model(
     store: &Path,
@@ -88,12 +88,15 @@ fn adapter_model(
     tenant_ggufs: &HashMap<String, InstalledModel>,
 ) -> Result<InstalledModel, String> {
     let mut weights = 0;
+    let mut folder = None;
     for name in [ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE] {
-        let file = m
-            .files
-            .iter()
-            .find(|f| f.path == name)
-            .ok_or_else(|| format!("lora-adapter artifact does not list {name} in its {MANIFEST_FILE}"))?;
+        let mut matches = m.files.iter().filter(|f| f.path.rsplit('/').next() == Some(name));
+        let file = matches.next().ok_or_else(|| format!("lora-adapter artifact does not list {name} in its {MANIFEST_FILE}"))?;
+        let parent = Path::new(&file.path).parent().unwrap_or(Path::new(""));
+        if matches.next().is_some() || folder.is_some_and(|first| first != parent) {
+            return Err(format!("lora-adapter artifact does not list a unique {name} beside its other members"));
+        }
+        folder = Some(parent);
         let (_, size) = listed_on_disk(dir, file)?.ok_or_else(|| format!("lora-adapter artifact has no {name}"))?;
         if name == ADAPTER_WEIGHTS_FILE {
             weights = size;
@@ -115,7 +118,7 @@ fn adapter_model(
         name: m.model_name(),
         path: base.path.clone(),
         size: base.size + weights,
-        adapter: Some(LoraDir { dir: dir.to_path_buf(), architecture: Some(m.architecture.clone()) }),
+        adapter: Some(LoraDir { dir: dir.join(folder.unwrap_or(Path::new(""))), architecture: Some(m.architecture.clone()) }),
         provenance: Some(Provenance { manifest: m, dir: dir.to_path_buf() }),
     })
 }

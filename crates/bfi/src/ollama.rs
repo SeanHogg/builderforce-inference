@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 const MODEL_LAYER: &str = "application/vnd.ollama.image.model";
@@ -112,6 +112,9 @@ impl Dest<'_> {
     }
 }
 
+/// Import one manifest: `Ok(true)` when its model is linked (already, newly, or repaired),
+/// `Ok(false)` (logged) when the manifest has no layer at all, so names no model. A model
+/// layer with no digest, or whose blob is missing, is an error: the walk counts it failed.
 fn import_one(root: &Path, manifest_path: &Path, blobs: &Path, dest_root: &Path, hard_link: HardLink) -> Result<bool> {
     let text = fs::read_to_string(manifest_path)?;
     let man: Manifest = serde_json::from_str(&text)
@@ -122,24 +125,65 @@ fn import_one(root: &Path, manifest_path: &Path, blobs: &Path, dest_root: &Path,
         .find(|l| l.media_type == MODEL_LAYER)
         .or_else(|| man.layers.last());
     let Some(layer) = layer else {
+        eprintln!("bfi import-ollama: {}: no model layer (the manifest lists no layers); skipped", manifest_path.display());
         return Ok(false);
     };
-    if layer.digest.is_empty() {
-        return Ok(false);
+    if layer.digest.trim().is_empty() {
+        bail!("the model layer ({}) has no digest", layer.media_type);
     }
     let blob = blob_path(blobs, &layer.digest);
-    if !blob.exists() {
-        eprintln!("missing blob {} for {}", blob.display(), manifest_path.display());
-        return Ok(false);
+    if !blob.is_file() {
+        bail!("missing blob {} (the model layer's digest {})", blob.display(), layer.digest);
     }
     let name = model_name_from_manifest(root, manifest_path);
     let dest = dest_root.join(format!("{name}.gguf"));
-    if dest.exists() {
-        return Ok(true);
+    match link_state(&dest, &blob)? {
+        LinkState::Current => return Ok(true),
+        LinkState::Absent => {
+            link_file(&blob, &dest, hard_link)?;
+            eprintln!("linked {name} -> {}", dest.display());
+        }
+        LinkState::Stale(why) => {
+            fs::remove_file(&dest).with_context(|| format!("remove the stale {}", dest.display()))?;
+            link_file(&blob, &dest, hard_link)?;
+            eprintln!("repaired {name} ({why}) -> {}", dest.display());
+        }
     }
-    link_file(&blob, &dest, hard_link)?;
-    eprintln!("linked {name} -> {}", dest.display());
     Ok(true)
+}
+
+/// What an import finds at a model's destination.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkState {
+    /// Nothing there.
+    Absent,
+    /// A link (hard or symbolic) to the blob the manifest names now.
+    Current,
+    /// A dangling link, or one to an older blob (the model was re-pulled), and why.
+    Stale(String),
+}
+
+/// The state of `dest` against the blob `blob` (which exists). A failure to read either,
+/// other than a dangling link, is an error.
+fn link_state(dest: &Path, blob: &Path) -> Result<LinkState> {
+    let read = |p: &Path| format!("read {}", p.display());
+    match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinkState::Absent),
+        Err(e) => return Err(e).with_context(|| read(dest)),
+        Ok(_) => {}
+    }
+    match fs::metadata(dest) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LinkState::Stale("a dangling link".into())),
+        Err(e) => return Err(e).with_context(|| read(dest)),
+    }
+    // A hard link (the import's first choice) or a symlink to the blob is current; a
+    // re-pulled model's new blob is another file.
+    if bf_home::same_file_or_hard_link(dest, blob).with_context(|| format!("compare {} with {}", dest.display(), blob.display()))? {
+        Ok(LinkState::Current)
+    } else {
+        Ok(LinkState::Stale("it linked an older blob".into()))
+    }
 }
 
 fn blob_path(blobs: &Path, digest: &str) -> PathBuf {
@@ -167,7 +211,9 @@ fn model_name_from_manifest(root: &Path, path: &Path) -> String {
 }
 
 /// Hard-link `from` to `to`; where that fails (another device, a filesystem without hard
-/// links), a symlink, which the store walk follows for a `.gguf`.
+/// links), a symlink, which the store walk follows for a `.gguf`. The symlink names `from`
+/// as an absolute path: a relative one (a relative Ollama dir) would resolve against the
+/// link's own folder, not the working directory, and dangle.
 fn link_file(from: &Path, to: &Path, hard_link: HardLink) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
@@ -178,101 +224,14 @@ fn link_file(from: &Path, to: &Path, hard_link: HardLink) -> Result<()> {
     let Err(hard) = hard_link(from, to) else {
         return Ok(());
     };
+    let from = std::path::absolute(from).with_context(|| format!("absolute path of {}", from.display()))?;
     let context = || format!("symlink {} -> {} (after the hard link failed: {hard})", from.display(), to.display());
     #[cfg(unix)]
-    std::os::unix::fs::symlink(from, to).with_context(context)?;
+    std::os::unix::fs::symlink(&from, to).with_context(context)?;
     #[cfg(windows)]
-    std::os::windows::fs::symlink_file(from, to).with_context(context)?;
+    std::os::windows::fs::symlink_file(&from, to).with_context(context)?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn import_empty_ollama_dir() {
-        let ollama = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let n = import_ollama(ollama.path(), store.path()).unwrap().linked;
-        assert_eq!(n, 0);
-    }
-
-    /// An Ollama dir holding one model (`llama3.2:latest`, blob `GGUF-FAKE`); returns its
-    /// manifests folder for the model.
-    fn fake_ollama(ollama: &Path) -> PathBuf {
-        let man_dir = ollama.join("manifests").join("registry.ollama.ai").join("library").join("llama3.2");
-        fs::create_dir_all(&man_dir).unwrap();
-        let blobs = ollama.join("blobs");
-        fs::create_dir_all(&blobs).unwrap();
-        fs::write(blobs.join("sha256-abc123def"), b"GGUF-FAKE").unwrap();
-        let manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "layers": [
-                { "mediaType": "application/vnd.ollama.image.params", "digest": "sha256:skip" },
-                { "mediaType": "application/vnd.ollama.image.model", "digest": "sha256:abc123def" }
-            ]
-        });
-        fs::write(man_dir.join("latest"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        man_dir
-    }
-
-    #[test]
-    fn import_links_model_layer() {
-        let ollama = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        fake_ollama(ollama.path());
-
-        let n = import_ollama(ollama.path(), store.path()).unwrap().linked;
-        assert_eq!(n, 1);
-        let dest = store.path().join("ollama").join("llama3.2-latest.gguf");
-        assert!(dest.exists());
-        assert_eq!(fs::read(&dest).unwrap(), b"GGUF-FAKE");
-
-        let n2 = import_ollama(ollama.path(), store.path()).unwrap().linked;
-        assert_eq!(n2, 1);
-    }
-
-    #[test]
-    fn regression_a_failed_manifest_is_reported_and_counted_never_dropped() {
-        // regression: `if let Ok(..)` dropped a manifest that failed to import, silently.
-        let ollama = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        let man_dir = fake_ollama(ollama.path());
-        fs::write(man_dir.join("broken"), b"{ not json").unwrap();
-        let imported = import_ollama(ollama.path(), store.path()).unwrap();
-        assert_eq!(imported, Imported { linked: 1, failed: 1 });
-        let line = imported.summary(ollama.path());
-        assert!(line.starts_with("imported 1 model(s) from ") && line.ends_with(", 1 failed (see above)"), "{line}");
-        assert!(!Imported { linked: 2, failed: 0 }.summary(ollama.path()).contains("failed"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn regression_an_import_that_fell_back_to_a_symlink_is_listed_and_resolves() {
-        // regression: the store walk skipped every symlink, so an import across devices (the
-        // hard link fails, the symlink fallback runs) vanished from `bfi ls` and serving.
-        let ollama = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        fake_ollama(ollama.path());
-        fn cross_device(_: &Path, _: &Path) -> std::io::Result<()> {
-            Err(std::io::Error::other("simulated EXDEV: the blob store is on another device"))
-        }
-        assert_eq!(import_with(ollama.path(), store.path(), cross_device).unwrap().linked, 1);
-        let dest = store.path().join("ollama").join("llama3.2-latest.gguf");
-        assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the fallback ran");
-
-        let scan = bfi_runtime::scan_store(store.path()).unwrap();
-        let listed: Vec<(&str, u64)> = scan.models.iter().map(|m| (m.name.as_str(), m.size)).collect();
-        assert_eq!(listed, vec![("llama3.2-latest", 9)], "{:?}", scan.refused);
-        assert_eq!(scan.resolve_in_store(store.path(), "llama3.2-latest").map(|r| r.path), Ok(dest.clone()), "by its listed name");
-        assert_eq!(scan.resolve_in_store(store.path(), "ollama/llama3.2-latest.gguf").map(|r| r.path), Ok(dest));
-    }
-
-    #[test]
-    fn blob_path_colon_to_dash() {
-        let root = PathBuf::from("blobs");
-        let p = blob_path(&root, "sha256:deadbeef");
-        assert_eq!(p, root.join("sha256-deadbeef"));
-    }
-}
+mod tests;

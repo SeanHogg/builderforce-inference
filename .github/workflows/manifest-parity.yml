@@ -7,16 +7,31 @@
 # is CI), never skips.
 name: Manifest parity
 
+# The path filter is bfi-runtime and EVERY crate it builds against (its path dependencies,
+# direct and transitive: bfi-gguf, bfi-core, bfi-models, bfi-prefix, bf-home), so a change
+# that breaks its build (as bfi-models' thiserror 2 error did) runs this job. A new path
+# dependency of bfi-runtime (crates/bfi-runtime/Cargo.toml, or of those crates) is added
+# to BOTH lists.
 on:
   push:
     paths:
       - 'crates/bfi-runtime/**'
+      - 'crates/bfi-gguf/**'
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-models/**'
+      - 'crates/bfi-prefix/**'
+      - 'crates/bf-home/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/manifest-parity.yml'
   pull_request:
     paths:
       - 'crates/bfi-runtime/**'
+      - 'crates/bfi-gguf/**'
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-models/**'
+      - 'crates/bfi-prefix/**'
+      - 'crates/bf-home/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/manifest-parity.yml'

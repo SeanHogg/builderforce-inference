@@ -158,7 +158,8 @@ fn regression_a_request_name_never_resolves_against_the_working_directory() {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, b"GGUF").unwrap();
     let (path, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).ok().expect("in the store");
-    assert_eq!(path, file);
+    // The canonical path that was checked (a temp dir may sit under a symlink, as on macOS).
+    assert_eq!(path, bf_home::canonicalize(&file).unwrap());
 }
 
 #[cfg(unix)]

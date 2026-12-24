@@ -77,6 +77,35 @@ fn case(c: &Value) -> (&str, Vec<u8>) {
     (folder, serde_json::to_vec(&c["manifest"]).unwrap())
 }
 
+/// A text case's folder and the sidecar's raw bytes: its `json` text as UTF-8 (exactly as
+/// written: a number token, an escape, a nesting depth reach the reader unchanged, never
+/// re-spelled by serde), or its `bytes`.
+fn text_case(c: &Value) -> (&str, Vec<u8>) {
+    let folder = c["folder"].as_str().expect("a folder");
+    if let Some(text) = c["json"].as_str() {
+        return (folder, text.as_bytes().to_vec());
+    }
+    let bytes = c["bytes"].as_array().expect("json or bytes");
+    (folder, bytes.iter().map(|b| u8::try_from(b.as_u64().expect("a byte")).expect("a byte value")).collect())
+}
+
+/// The fixture's `manifests.<key>` text cases. A fixture from before they existed (a release
+/// pinned to an older Builderforce.ai commit, `.github/golden-ref`) has none: that spec holds
+/// none, and the line says so. Present, the list is never empty.
+fn text_cases<'a>(g: &'a Value, key: &str) -> &'a [Value] {
+    match g["manifests"].get(key) {
+        None => {
+            eprintln!("the golden fixture at this ref has no manifests.{key} cases");
+            &[]
+        }
+        Some(cases) => {
+            let cases = cases.as_array().unwrap_or_else(|| panic!("manifests.{key} is a list"));
+            assert!(!cases.is_empty(), "manifests.{key} is empty");
+            cases
+        }
+    }
+}
+
 /// A digest vector's input: `{ "utf8": text }` or `{ "byte": b, "length": n }`.
 fn vector_input(input: &Value) -> Vec<u8> {
     if let Some(text) = input["utf8"].as_str() {
@@ -125,6 +154,23 @@ fn every_golden_manifest_is_judged_as_typescript_judges_it() {
         let (folder, bytes) = case(c);
         let why = c["reason"].as_str().unwrap_or("?");
         assert!(ArtifactManifest::from_json_in(folder, &bytes).is_err(), "invalid manifest ({why}) in {folder:?} accepted");
+    }
+}
+
+#[test]
+fn regression_every_golden_sidecar_text_is_judged_as_typescript_judges_it() {
+    // regression: the readers disagreed on text the parsed cases cannot carry (a lone
+    // surrogate escape, invalid UTF-8, a BOM, nesting past 127, 1e400, excess digits).
+    let Some(g) = golden() else { return };
+    for c in text_cases(&g, "validText") {
+        let (folder, bytes) = text_case(c);
+        let note = c["note"].as_str().unwrap_or("");
+        ArtifactManifest::from_json_in(folder, &bytes).unwrap_or_else(|e| panic!("valid sidecar text in {folder} ({note}) refused: {e}"));
+    }
+    for c in text_cases(&g, "invalidText") {
+        let (folder, bytes) = text_case(c);
+        let why = c["reason"].as_str().unwrap_or("?");
+        assert!(ArtifactManifest::from_json_in(folder, &bytes).is_err(), "invalid sidecar text ({why}) in {folder:?} accepted");
     }
 }
 

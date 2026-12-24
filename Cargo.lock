@@ -391,6 +391,7 @@ name = "bfi"
 version = "2026.12.23"
 dependencies = [
  "anyhow",
+ "bf-home",
  "bfi-core",
  "bfi-gguf",
  "bfi-runtime",

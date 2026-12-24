@@ -13,7 +13,10 @@ bfi-models = { path = "../bfi-models" }
 bfi-prefix = { path = "../bfi-prefix" }
 anyhow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `float_roundtrip`: a number token parses to the nearest f64, exactly as JS `JSON.parse`
+# does, so the manifest reader and BuilderForce's agree on a whole number spelled with
+# excess digits (`5.9999999999999999` is 6); the default fast path may land one ulp off.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 # `json` = the `tojson` filter HF chat templates use for tools.
 minijinja = { workspace = true, features = ["json"] }
 fancy-regex.workspace = true

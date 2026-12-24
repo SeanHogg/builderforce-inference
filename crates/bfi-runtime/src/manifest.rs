@@ -222,6 +222,20 @@ pub fn is_tenant_dir_name(segment: &str) -> bool {
     segment.trim_end_matches(|c: char| c == '.' || c == ' ').eq_ignore_ascii_case(TENANT_DIR)
 }
 
+/// Whether the canonical path `real` lies under the store's tenant folder: its first
+/// component below the canonical store root `root` passes [`is_tenant_dir_name`] (any case,
+/// trailing `.`/space ignored). The ONE "is this under tenant" rule for what a path resolves
+/// to, shared by the store walk (a `.gguf` link) and a server request name
+/// ([`crate::StoreScan::resolve_in_store`]), so the two never disagree on a filesystem that
+/// tells `Tenant` from `tenant`. A path not under `root` is not.
+pub fn under_store_tenant(real: &Path, root: &Path) -> bool {
+    real.strip_prefix(root)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|first| first.as_os_str().to_str())
+        .is_some_and(is_tenant_dir_name)
+}
+
 /// The artifact id of a tenant model name (`tenant/<artifactId>` → `<artifactId>`), the
 /// inverse of [`tenant_model_name`]; `None` for a name not under `tenant/`. The rest is
 /// returned as written (possibly empty, or not a safe id): the caller decides what it names.

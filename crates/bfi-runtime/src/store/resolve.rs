@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{model_path, models_dir, options_with_adapter, store_path, InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::{EngineOptions, LoraDir};
-use crate::manifest::{is_tenant_dir_name, tenant_artifact_id};
+use crate::manifest::{tenant_artifact_id, under_store_tenant};
 
 /// A model a name resolved to: its GGUF, the adapter it brings (a tenant `lora-adapter`
 /// artifact's), and the journey trace of the tenant artifact it is (its manifest's
@@ -61,17 +61,19 @@ impl StoreScan {
 
     /// [`Self::resolve`] for a name a client sent (`bfi serve`): never a local path. The
     /// name resolves in `store` only ([`store_path`], not the working directory), and only
-    /// when the file sits in `store` ([`stays_in_store`]). A tenant model resolves only by
-    /// its exact `tenant/<id>` name from the scan, never as a file under `tenant/`.
+    /// when the file sits in `store` ([`in_store`]). A tenant model resolves only by
+    /// its exact `tenant/<id>` name from the scan, never as a file under `tenant/`. A path
+    /// that resolves is the canonical path that was checked: what is opened is what was
+    /// checked (a `.gguf` link resolves to its target).
     pub fn resolve_in_store(&self, store: &Path, name: &str) -> Result<Resolved, Unresolved> {
         self.resolve_with(name, store, || {
             let path = store_path(name, store);
             if !path.exists() {
                 return Err(path);
             }
-            match stays_in_store(&path, store) {
-                Ok(true) => Ok(path),
-                Ok(false) => Err(path),
+            match in_store(&path, store) {
+                Ok(Some(real)) => Ok(real),
+                Ok(None) => Err(path),
                 Err(e) => {
                     eprintln!("bfi: {} is not resolved: {e}", path.display());
                     Err(path)
@@ -103,29 +105,23 @@ impl StoreScan {
     }
 }
 
-/// Whether the existing file `path` sits in the store `store`: the folder it is in
-/// resolves (canonically, through any symlinked folder) inside `store` and outside
-/// `<store>/tenant`, and the file itself does not resolve into `<store>/tenant`. The file
-/// MAY be a symlink out of the store: an import that fell back to a symlink (`bfi import
-/// ollama`) is a store model. A folder route out (a symlinked subfolder, `..`, an absolute
-/// name, an alias pointing elsewhere) is not.
-fn stays_in_store(path: &Path, store: &Path) -> std::io::Result<bool> {
+/// The canonical path of the existing file `path` when it sits in the store `store`, else
+/// `None`: the folder it is in resolves (canonically, through any symlinked folder) inside
+/// `store` and outside `<store>/tenant`, and the file itself does not resolve into
+/// `<store>/tenant` ([`under_store_tenant`], any letter case: a request name never reaches a
+/// tenant artifact's files, whatever the filesystem's case rule). The file MAY be a symlink
+/// out of the store: an import that fell back to a symlink (`bfi import ollama`) is a store
+/// model, and its canonical path is the target. A folder route out (a symlinked subfolder,
+/// `..`, an absolute name, an alias pointing elsewhere) is not.
+fn in_store(path: &Path, store: &Path) -> std::io::Result<Option<PathBuf>> {
     let root = bf_home::canonicalize(store)?;
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => bf_home::canonicalize(parent)?,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     let real = bf_home::canonicalize(path)?;
-    // Under `<store>/<tenant>` in any letter case ([`is_tenant_dir_name`]): a request name
-    // never reaches a tenant artifact's files, whatever the filesystem's case rule.
-    let in_tenant = |p: &Path| {
-        p.strip_prefix(&root)
-            .ok()
-            .and_then(|rest| rest.components().next())
-            .and_then(|first| first.as_os_str().to_str())
-            .is_some_and(is_tenant_dir_name)
-    };
-    Ok(folder.starts_with(&root) && !in_tenant(&folder) && !in_tenant(&real))
+    let inside = folder.starts_with(&root) && !under_store_tenant(&folder, &root) && !under_store_tenant(&real, &root);
+    Ok(inside.then_some(real))
 }
 
 #[cfg(test)]
@@ -202,7 +198,20 @@ mod tests {
         assert_eq!(scan.resolve_in_store(store.path(), "Cargo.toml"), Err(Unresolved::NotFound(store.path().join("Cargo.toml"))));
         // A file in the store resolves.
         write(&store.path().join("org--m").join("Q4.gguf"), b"GGUF");
-        assert_eq!(scan.resolve_in_store(store.path(), "org--m/Q4.gguf"), Ok(Resolved::plain(store.path().join("org--m").join("Q4.gguf"))));
+        let canonical = bf_home::canonicalize(&store.path().join("org--m").join("Q4.gguf")).unwrap();
+        assert_eq!(scan.resolve_in_store(store.path(), "org--m/Q4.gguf"), Ok(Resolved::plain(canonical)));
+    }
+
+    #[test]
+    fn regression_a_request_path_resolves_to_the_canonical_path_that_was_checked() {
+        // regression: the store check ran on the canonical path, then the joined (maybe
+        // non-canonical) path was returned and opened.
+        let store = tempfile::tempdir().unwrap();
+        write(&store.path().join("org--m").join("Q4.gguf"), b"GGUF");
+        let scan = StoreScan::default();
+        let got = scan.resolve_in_store(store.path(), "org--m/../org--m/Q4.gguf").expect("in the store").path;
+        assert_eq!(got, bf_home::canonicalize(&store.path().join("org--m").join("Q4.gguf")).unwrap());
+        assert!(!got.components().any(|c| matches!(c, std::path::Component::ParentDir)), "{got:?}");
     }
 
     #[test]
@@ -233,10 +242,32 @@ mod tests {
         // A GGUF that is itself a symlink (an import's fallback) is a store model.
         std::fs::create_dir_all(store.join("ollama")).unwrap();
         std::os::unix::fs::symlink(outside.join("m.gguf"), store.join("ollama").join("m.gguf")).unwrap();
-        assert_eq!(scan.resolve_in_store(&store, "ollama/m.gguf"), Ok(Resolved::plain(store.join("ollama").join("m.gguf"))));
+        // It resolves to its canonical target: what was checked is what is opened.
+        let target = bf_home::canonicalize(&outside.join("m.gguf")).unwrap();
+        assert_eq!(scan.resolve_in_store(&store, "ollama/m.gguf"), Ok(Resolved::plain(target)));
         // One linked into tenant/ is not.
         write(&store.join("tenant").join("art_x").join("w.gguf"), b"GGUF");
         std::os::unix::fs::symlink(store.join("tenant").join("art_x").join("w.gguf"), store.join("ollama").join("w.gguf")).unwrap();
         assert!(matches!(scan.resolve_in_store(&store, "ollama/w.gguf"), Err(Unresolved::NotFound(_))), "a link into tenant/");
+    }
+
+    /// Linux only: the filesystem there tells `Tenant` from `tenant`, which is where the
+    /// walk and a request name used to disagree.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_a_link_into_a_tenant_lookalike_is_refused_by_the_walk_and_by_resolve_alike() {
+        // regression: the walk refused a link only by `starts_with(<store>/tenant)`
+        // (case-sensitive), so a link into `Tenant/` was listed by `bfi ls` and `/v1/models`
+        // while a request for it was refused. Both now apply `under_store_tenant`.
+        let store = tempfile::tempdir().unwrap();
+        let s = store.path();
+        write(&s.join("Tenant").join("x.gguf"), b"GGUF");
+        std::os::unix::fs::symlink(s.join("Tenant").join("x.gguf"), s.join("sneak.gguf")).unwrap();
+        let scan = super::super::scan_store(s).unwrap();
+        assert!(scan.models.iter().all(|m| m.name != "sneak"), "the walk does not list it: {:?}", scan.models);
+        let refusal = scan.refused.iter().find(|r| r.path == s.join("sneak.gguf")).expect("the walk refuses it");
+        assert!(refusal.reason.contains("tenant/"), "{}", refusal.reason);
+        assert!(matches!(scan.resolve_in_store(s, "sneak.gguf"), Err(Unresolved::NotFound(_))), "resolve refuses it too");
+        assert!(matches!(scan.resolve_in_store(s, "sneak"), Err(Unresolved::NotFound(_))), "nor by a listed name");
     }
 }

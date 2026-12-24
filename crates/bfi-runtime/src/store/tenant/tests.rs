@@ -277,6 +277,27 @@ fn with_base(s: &Path) {
 }
 
 #[test]
+fn regression_nested_adapter_pair_uses_its_listed_directory() {
+    let store = tempfile::tempdir().unwrap();
+    let s = store.path();
+    with_base(s);
+    let mut manifest = adapter_manifest();
+    let dir = adapter_dir(s, &manifest);
+    let nested = dir.join("sub");
+    std::fs::create_dir(&nested).unwrap();
+    for file in manifest["files"].as_array_mut().unwrap() {
+        let name = file["path"].as_str().unwrap();
+        std::fs::rename(dir.join(name), nested.join(name)).unwrap();
+        file["path"] = json!(format!("sub/{name}"));
+    }
+    write(&dir.join(MANIFEST_FILE), manifest.to_string().as_bytes());
+    let scan = scan_store(s).unwrap();
+    let model = scan.models.iter().find(|m| m.name == "tenant/art_lora1").unwrap();
+    assert_eq!(model.adapter.as_ref().unwrap().dir, nested);
+    assert_eq!(model.provenance.as_ref().unwrap().dir, dir);
+}
+
+#[test]
 fn regression_an_adapter_file_the_manifest_does_not_list_at_its_root_is_never_loaded() {
     let store = tempfile::tempdir().unwrap();
     let s = store.path();

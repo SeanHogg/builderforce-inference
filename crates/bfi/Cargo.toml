@@ -25,6 +25,8 @@ bfi-server = { path = "../bfi-server" }
 bfi-runtime = { path = "../bfi-runtime" }
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }
+# `same_file_or_hard_link`: the Ollama import's staleness check (one same-file rule).
+bf-home = { path = "../bf-home" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

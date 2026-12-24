@@ -76,6 +76,18 @@ mod tests {
     }
 
     #[test]
+    fn regression_a_number_token_reads_as_the_nearest_double_as_json_parse_does() {
+        // regression: serde_json's default float parse may land one ulp off the nearest
+        // double; with `float_roundtrip` (bfi-runtime's Cargo.toml) it reads as JSON.parse
+        // does, so excess digits that round to a whole number are that whole number.
+        assert_eq!(u("5.9999999999999999"), Ok(6));
+        assert_eq!(i("-6.0000000000000001"), Ok(-6));
+        assert_eq!(serde_json::from_str::<f64>("0.1").unwrap().to_bits(), 0.1_f64.to_bits());
+        assert_eq!(serde_json::from_str::<f64>("1e-400").unwrap(), 0.0, "an underflow is 0, as in JS");
+        assert!(serde_json::from_str::<f64>("1e400").is_err(), "an overflow is refused (JS reads Infinity, which the TS reader refuses)");
+    }
+
+    #[test]
     fn a_fraction_a_string_or_a_negative_size_is_refused() {
         for bad in ["6.5", "\"6\"", "-1", "-1.0", "1e300", "null", "true"] {
             assert!(u(bad).is_err(), "{bad}");

@@ -99,6 +99,20 @@ fn regression_one_tenant_folder_rule_any_case_and_windows_trailing_dots_or_space
 }
 
 #[test]
+fn regression_under_store_tenant_is_the_one_rule_for_a_resolved_path() {
+    // regression: the walk asked `starts_with(<store>/tenant)` (case-sensitive) while a
+    // request name asked the any-case first-segment rule, so a link into `Tenant/` was
+    // listed by one and refused by the other.
+    let root = Path::new("store");
+    for yes in ["store/tenant/x.gguf", "store/Tenant/x.gguf", "store/TENANT./a/b.gguf", "store/tenant "] {
+        assert!(under_store_tenant(Path::new(yes), root), "{yes:?}");
+    }
+    for no in ["store/org--m/tenant/x.gguf", "store/tenants/x.gguf", "store", "elsewhere/tenant/x.gguf", "store2/tenant/x.gguf"] {
+        assert!(!under_store_tenant(Path::new(no), root), "{no:?}");
+    }
+}
+
+#[test]
 fn is_trace_id_is_32_lowercase_hex() {
     assert!(is_trace_id("0123456789abcdef0123456789abcdef"));
     assert!(!is_trace_id("0123456789ABCDEF0123456789abcdef"), "uppercase");

@@ -36,6 +36,43 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether `a` and `b` (followed through any symlink) are one file or directory: the same
+/// device and inode on Unix, whatever either path's spelling or letter case; elsewhere the
+/// same canonical path ([`canonicalize`]; Windows' canonical form carries each name's case
+/// as stored, so `Tenant` and `tenant` agree exactly when they are one folder). The ONE
+/// same-file rule (the model store walk's tenant-folder check).
+pub fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    same_file_by_identity(a, b)
+}
+
+#[cfg(unix)]
+fn same_file_by_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file_by_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(canonicalize(a)? == canonicalize(b)?)
+}
+
+/// [`same_file`], or, off Unix, also a HARD LINK of one to the other: there a hard link's
+/// canonical path is its own name, so a link and its target are taken as one file when they
+/// share size and modification time (one file record holds both). Only for a check that
+/// asks "is this link still the blob?" (`bfi import-ollama`'s staleness check): two distinct
+/// files of equal size and mtime read as one here. On Unix it is exactly [`same_file`].
+pub fn same_file_or_hard_link(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if same_file(a, b)? {
+        return Ok(true);
+    }
+    if cfg!(unix) {
+        return Ok(false);
+    }
+    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    Ok(a.len() == b.len() && a.modified()? == b.modified()?)
+}
+
 /// Write `bytes` to `path` (create or truncate) readable by this user only: mode `0600`
 /// on Unix. Elsewhere a plain write — the file lives under the user's profile, whose ACL
 /// already excludes other users.
@@ -93,6 +130,24 @@ mod tests {
         let canon = canonicalize(dir.path()).unwrap();
         assert!(!canon.to_string_lossy().starts_with(r"\\?\"), "{}", canon.display());
         assert_eq!(std::fs::canonicalize(&canon).unwrap(), std::fs::canonicalize(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn regression_one_same_file_rule_and_an_explicit_hard_link_variant() {
+        // regression: the store walk (`same_dir`) and the Ollama import (`same_file`) each
+        // carried their own copy, with different fallbacks off Unix.
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"two").unwrap();
+        assert!(same_file(&a, &dir.path().join(".").join("a")).unwrap(), "one file, two spellings");
+        assert!(!same_file(&a, &b).unwrap());
+        assert!(!same_file_or_hard_link(&a, &b).unwrap(), "different sizes are never one file");
+        let link = dir.path().join("hard");
+        std::fs::hard_link(&a, &link).unwrap();
+        assert!(same_file_or_hard_link(&link, &a).unwrap(), "a hard link is its target");
+        assert_eq!(same_file(&link, &a).unwrap(), cfg!(unix), "the plain rule sees a hard link only on Unix");
+        assert!(same_file(&dir.path().join("missing"), &a).is_err(), "a missing path is an error, never false");
     }
 
     #[test]

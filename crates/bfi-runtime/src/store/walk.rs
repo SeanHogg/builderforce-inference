@@ -2,15 +2,23 @@
 //! folder (tenant artifacts are read only through their manifest, by
 //! [`super::tenant_artifact_dirs`]).
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use super::{InstalledModel, StoreRefusal};
-use crate::manifest::{is_tenant_dir_name, TENANT_DIR};
+use crate::manifest::{is_tenant_dir_name, under_store_tenant, TENANT_DIR};
 
-/// What the walk found: the plain models, and every `.gguf` link it would not list (with
-/// the reason), so nothing is dropped silently.
+/// Why a symlinked folder in the store is reported, never walked.
+pub(super) const SYMLINKED_FOLDER: &str = "symlinked folder is not walked; link the .gguf files instead";
+/// Why a root folder named like `tenant/` in another letter case (or with trailing dots or
+/// spaces) that is not the store's own `tenant/` is reported, never walked.
+pub(super) const RESERVED_FOLDER: &str = "folder name is reserved for tenant artifacts; it is not walked (rename it)";
+
+/// What the walk found: the plain models, and every entry it would not list (a `.gguf`
+/// link, a symlinked folder, an entry it could not read), with the reason, so nothing is
+/// dropped silently.
 #[derive(Debug, Default)]
 pub(super) struct Walked {
     pub models: Vec<InstalledModel>,
@@ -19,67 +27,96 @@ pub(super) struct Walked {
 
 /// Plain `.gguf` models (the extension in any case) under `store`.
 ///
-/// - The store's own `tenant/` folder is never descended: a root folder whose name passes
-///   [`is_tenant_dir_name`] AND that IS `<store>/tenant` ([`same_dir`]). On Windows and
-///   macOS `Tenant` is that folder and is skipped; where the filesystem tells `Tenant` from
-///   `tenant` (Linux), a separate `Tenant/` folder is an ordinary model folder and walked.
-/// - A symlinked folder is never descended (no loop, no way round the `tenant/` skip).
+/// - `tenant` is reserved in any letter case: a root folder whose name passes
+///   [`is_tenant_dir_name`] is never descended. The store's own `<store>/tenant`
+///   ([`bf_home::same_file`]) is skipped silently (its artifacts are read through their
+///   manifests); any other (a separate `Tenant/` where the filesystem tells it from
+///   `tenant`, as on Linux) is refused, never listed, so the walk and a request name
+///   ([`under_store_tenant`]) agree on every filesystem.
+/// - A symlinked folder is never descended (no loop, no way round the `tenant/` skip): it is
+///   reported ([`SYMLINKED_FOLDER`]), so `bfi ls` names it.
 /// - A symlinked `.gguf` (an import that fell back to a symlink, e.g. `bfi import ollama`)
 ///   is followed: listed when it resolves to a file, refused when it is dangling, resolves
-///   to a folder, or resolves into `<store>/tenant`.
+///   to a folder, or resolves under the store's tenant folder ([`under_store_tenant`]).
+/// - An entry removed while the walk runs (`NotFound`) is skipped; any other failure to
+///   read one is reported, and the walk goes on ([`readable`]).
 pub(super) fn plain_models(store: &Path) -> Result<Walked> {
+    let root = bf_home::canonicalize(store).with_context(|| format!("read {}", store.display()))?;
     let tenant_dir = store.join(TENANT_DIR);
     let tenant = match bf_home::canonicalize(&tenant_dir) {
         Ok(real) => Some(real),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("read {}", tenant_dir.display())),
     };
-    let mut walk = Walk { tenant, found: Walked::default() };
-    walk.dir(store, true)?;
+    let mut walk = Walk { root, tenant, found: Walked::default() };
+    let entries = std::fs::read_dir(store).with_context(|| format!("read {}", store.display()))?;
+    walk.entries(store, entries, true)?;
     Ok(walk.found)
 }
 
 struct Walk {
+    /// The canonical store root.
+    root: PathBuf,
     /// The canonical `<store>/tenant`, when there is one.
     tenant: Option<PathBuf>,
     found: Walked,
 }
 
 impl Walk {
-    fn dir(&mut self, dir: &Path, at_root: bool) -> Result<()> {
-        for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+    fn entries(&mut self, dir: &Path, entries: std::fs::ReadDir, at_root: bool) -> Result<()> {
+        for entry in entries {
             let entry = entry.with_context(|| format!("read {}", dir.display()))?;
             let path = entry.path();
-            let kind = entry.file_type().with_context(|| format!("read {}", path.display()))?;
-            if kind.is_dir() {
-                if !(at_root && self.is_store_tenant(&path)?) {
-                    self.dir(&path, false)?;
-                }
-                continue;
-            }
-            if !is_gguf(&path) {
-                continue;
-            }
+            let Some(kind) = readable(entry.file_type(), &path, &mut self.found.refused) else { continue };
             if kind.is_symlink() {
-                match self.link(&path) {
-                    Ok(size) => self.push(path, size),
-                    Err(reason) => self.found.refused.push(StoreRefusal { model: Some(stem(&path)), path, reason }),
+                self.symlink(path);
+            } else if kind.is_dir() {
+                if at_root && is_tenant_named(&path) {
+                    self.tenant_area(path)?;
+                } else if let Some(sub) = readable(std::fs::read_dir(&path), &path, &mut self.found.refused) {
+                    self.entries(&path, sub, false)?;
                 }
-            } else if kind.is_file() {
-                let size = entry.metadata().with_context(|| format!("read {}", path.display()))?.len();
-                self.push(path, size);
+            } else if kind.is_file() && is_gguf(&path) {
+                if let Some(md) = readable(entry.metadata(), &path, &mut self.found.refused) {
+                    self.push(path, md.len());
+                }
             }
         }
         Ok(())
     }
 
-    /// Whether the root folder `path` is the store's `tenant/` folder.
-    fn is_store_tenant(&self, path: &Path) -> Result<bool> {
-        let named = path.file_name().and_then(|f| f.to_str()).is_some_and(is_tenant_dir_name);
-        match (&self.tenant, named) {
-            (Some(tenant), true) => same_dir(path, tenant).with_context(|| format!("read {}", path.display())),
-            _ => Ok(false),
+    /// A symlink in the store: a `.gguf` link is listed or refused ([`Self::link`]); a
+    /// symlinked folder is refused ([`SYMLINKED_FOLDER`]); a link to any other file, or a
+    /// dangling one that is not a `.gguf`, is not a model and is skipped.
+    fn symlink(&mut self, path: PathBuf) {
+        if is_gguf(&path) {
+            match self.link(&path) {
+                Ok(size) => self.push(path, size),
+                Err(reason) => self.refuse(path, reason),
+            }
+            return;
         }
+        match std::fs::metadata(&path) {
+            Ok(md) if md.is_dir() => self.refuse(path, SYMLINKED_FOLDER.into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => self.refuse(path, format!("symlink: {e}")),
+        }
+    }
+
+    /// A root folder whose name is reserved for tenant artifacts ([`is_tenant_dir_name`]) is
+    /// never walked. The store's own `tenant/` (the one tenant artifacts are read from) is
+    /// skipped silently; any other (`Tenant/`, `tenant./` where the filesystem tells them
+    /// apart) is refused ([`RESERVED_FOLDER`]), so `bfi ls` names it.
+    fn tenant_area(&mut self, path: PathBuf) -> Result<()> {
+        let the_tenant_dir = match &self.tenant {
+            Some(tenant) => bf_home::same_file(&path, tenant).with_context(|| format!("read {}", path.display()))?,
+            None => false,
+        };
+        if !the_tenant_dir {
+            self.refuse(path, RESERVED_FOLDER.into());
+        }
+        Ok(())
     }
 
     /// The size of the file a `.gguf` symlink resolves to, or why it is not listed.
@@ -89,7 +126,7 @@ impl Walk {
             return Err("symlink resolves to a folder, not a GGUF file".into());
         }
         let real = bf_home::canonicalize(path).map_err(|e| format!("symlink: {e}"))?;
-        if self.tenant.as_deref().is_some_and(|tenant| real.starts_with(tenant)) {
+        if under_store_tenant(&real, &self.root) {
             return Err(format!("symlink resolves into the store's {TENANT_DIR}/ folder (tenant artifacts are served only through their manifest)"));
         }
         Ok(md.len())
@@ -98,6 +135,30 @@ impl Walk {
     fn push(&mut self, path: PathBuf, size: u64) {
         self.found.models.push(InstalledModel { name: stem(&path), path, size, provenance: None, adapter: None });
     }
+
+    /// A walk refusal carries the entry's plain name (a file stem, never `tenant/…`), so it
+    /// is never taken for a tenant artifact's ([`super::StoreScan::refusal_of`]).
+    fn refuse(&mut self, path: PathBuf, reason: String) {
+        refuse_into(&mut self.found.refused, path, reason);
+    }
+}
+
+fn refuse_into(refused: &mut Vec<StoreRefusal>, path: PathBuf, reason: String) {
+    refused.push(StoreRefusal { model: Some(stem(&path)), path, reason });
+}
+
+/// The ONE classification of a failed read of a walked entry: `Some` value when it was
+/// read; `None` when the entry is gone (`NotFound`: removed while the walk ran, skipped) or
+/// could not be read for any other reason (reported in `refused`, never failing the scan).
+pub(super) fn readable<T>(read: std::io::Result<T>, path: &Path, refused: &mut Vec<StoreRefusal>) -> Option<T> {
+    match read {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            refuse_into(refused, path.to_path_buf(), format!("unreadable: {e}"));
+            None
+        }
+    }
 }
 
 /// A plain model's name: its file stem.
@@ -105,22 +166,12 @@ fn stem(path: &Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string()
 }
 
+/// Whether a folder's name is reserved for tenant artifacts ([`is_tenant_dir_name`]).
+fn is_tenant_named(path: &Path) -> bool {
+    path.file_name().and_then(|f| f.to_str()).is_some_and(is_tenant_dir_name)
+}
+
 fn is_gguf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
-/// Whether `a` and `b` are the same directory: the same device and inode on Unix (whatever
-/// the case or spelling of either path); the same canonical path elsewhere (Windows'
-/// canonical form carries each name's case as stored, so `Tenant` and `tenant` agree
-/// exactly when they are one folder).
-#[cfg(unix)]
-fn same_dir(a: &Path, b: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
-}
-
-#[cfg(not(unix))]
-fn same_dir(a: &Path, b: &Path) -> std::io::Result<bool> {
-    Ok(bf_home::canonicalize(a)? == bf_home::canonicalize(b)?)
-}

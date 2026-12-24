@@ -15,7 +15,13 @@ use crate::streaming::{ndjson, stream_headers, OllamaApi, Wire};
 use crate::AppState;
 
 pub async fn v1_models() -> Json<Value> {
-    let data: Vec<Value> = installed_off_runtime().await.iter().map(v1_model_entry).collect();
+    v1_models_of(installed).await
+}
+
+/// `/v1/models` over the store `scan` lists ([`scan_off_runtime`]); the route scans the
+/// server's store ([`installed`]), a test injects its own.
+async fn v1_models_of(scan: impl FnOnce() -> Vec<InstalledModel> + Send + 'static) -> Json<Value> {
+    let data: Vec<Value> = scan_off_runtime(scan).await.iter().map(v1_model_entry).collect();
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -51,7 +57,12 @@ fn v1_model_entry(m: &InstalledModel) -> Value {
 }
 
 pub async fn api_tags() -> Json<Value> {
-    let models: Vec<Value> = installed_off_runtime().await.iter().map(api_tag_entry).collect();
+    api_tags_of(installed).await
+}
+
+/// `/api/tags` over the store `scan` lists, as [`v1_models_of`].
+async fn api_tags_of(scan: impl FnOnce() -> Vec<InstalledModel> + Send + 'static) -> Json<Value> {
+    let models: Vec<Value> = scan_off_runtime(scan).await.iter().map(api_tag_entry).collect();
     Json(json!({ "models": models }))
 }
 
@@ -327,6 +338,26 @@ mod tests {
         assert_ne!(scan_thread, runtime_thread, "the scan ran on the blocking pool, off the runtime thread");
         let names: Vec<&str> = listed.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["Qwen3-0.6B-Q8_0", "tenant/art_lora1"], "what the scan found, unchanged");
+    }
+
+    #[tokio::test]
+    async fn regression_the_model_lists_answer_for_a_real_store() {
+        // regression: making the blocking-pool test hermetic dropped its check of the
+        // handlers themselves. Both lists, over one temp store (injected: the process-wide
+        // `BFI_MODELS_DIR` is never touched), list the same models.
+        let store = tempfile::tempdir().unwrap();
+        for file in ["a--b/Q4_bfi_lists_test.gguf", "c--d/Q8_bfi_lists_test.gguf"] {
+            let path = store.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"GGUF").unwrap();
+        }
+        let scan = |dir: std::path::PathBuf| move || super::super::engine::installed_in(&dir);
+        let Json(v1) = v1_models_of(scan(store.path().to_path_buf())).await;
+        let Json(tags) = api_tags_of(scan(store.path().to_path_buf())).await;
+        assert_eq!(v1["object"], "list", "{v1}");
+        let (data, models) = (v1["data"].as_array().expect("v1 data"), tags["models"].as_array().expect("tags models"));
+        assert_eq!(data.len(), models.len(), "{v1} vs {tags}");
+        assert_eq!(data.len(), 2, "the temp store's two models: {v1}");
     }
 
     #[tokio::test]

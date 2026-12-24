@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bfi_runtime::{
-    models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, Unresolved, BASE_MISSING_HINT,
+    models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, StoreRefusal, Unresolved,
+    BASE_MISSING_HINT,
 };
 use serde_json::{json, Value};
 
@@ -84,6 +85,14 @@ pub(crate) fn ls_line(m: &StoreEntry) -> String {
         Some(p) => format!("{row:<46} tenant · {}", p.summary()),
         None => row,
     }
+}
+
+/// One `bfi ls` line (stderr) for what the store does not serve, with the reason. An adapter
+/// whose base is missing keeps its coded reason (`adapter_base_missing: <base ref>`) and
+/// adds the one human hint ([`BASE_MISSING_HINT`]).
+pub(crate) fn ls_refusal_line(r: &StoreRefusal) -> String {
+    let hint = if r.adapter_refusal().is_some() { format!("; {BASE_MISSING_HINT}") } else { String::new() };
+    format!("bfi ls: not served: {} ({}{hint})", r.path.display(), r.reason)
 }
 
 /// A model to load: its GGUF, and the adapter a tenant `lora-adapter` artifact brings.
@@ -333,5 +342,36 @@ mod tests {
         fs::write(art.join("manifest.json"), manifest("t1", "gguf", files)).unwrap();
         let legacy = resolve_in_store(dir.path(), "tenant/t1").unwrap();
         assert_eq!(legacy.span_extra("tenant/t1"), vec![("model", json!("tenant/t1"))]);
+    }
+
+    #[test]
+    fn regression_bfi_ls_prints_the_one_base_missing_hint() {
+        // regression: `bfi ls` spelled its own copy of the hint instead of BASE_MISSING_HINT.
+        let refusal = |reason: String| StoreRefusal { path: "s/tenant/l1".into(), reason, model: Some("tenant/l1".into()) };
+        let missing = refusal(bfi_runtime::LoraError::BaseMissing("tenant/b1".into()).to_string());
+        let line = ls_refusal_line(&missing);
+        assert!(line.contains("(adapter_base_missing: tenant/b1; "), "the coded reason leads: {line}");
+        assert!(line.ends_with(&format!("; {BASE_MISSING_HINT})")), "{line}");
+        let other = ls_refusal_line(&refusal("format evermind is not served by bfi".into()));
+        assert!(other.ends_with("(format evermind is not served by bfi)") && !other.contains(BASE_MISSING_HINT), "{other}");
+    }
+
+    /// Linux only: there `Tenant/` is a folder of its own beside `tenant/`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_a_tenant_lookalike_folder_is_refused_by_the_walk_resolve_and_bfi_ls_alike() {
+        // regression: `<store>/Tenant/x.gguf` was listed by the walk as model `x` while a
+        // request for its path was refused. `tenant` is reserved in any case, everywhere.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Tenant").join("x.gguf");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"GGUF").unwrap();
+        let scan = scan_store(dir.path()).unwrap();
+        assert!(scan.models.is_empty(), "never listed: {:?}", scan.models);
+        assert!(scan.resolve_in_store(dir.path(), "Tenant/x.gguf").is_err(), "refused by path");
+        assert!(scan.resolve_in_store(dir.path(), "x").is_err(), "and by a name the walk never listed");
+        let lines: Vec<String> = scan.refused.iter().map(ls_refusal_line).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("bfi ls: not served: ") && lines[0].contains("Tenant") && lines[0].contains("reserved for tenant artifacts"), "{}", lines[0]);
     }
 }

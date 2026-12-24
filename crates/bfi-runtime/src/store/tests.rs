@@ -136,27 +136,33 @@ fn regression_the_tenant_folder_is_skipped_in_any_case() {
     write(&s.join("Tenant").join("art_partial").join("model.gguf"), b"GGUF");
     // Only at the store root: a repo folder named `tenant` deeper down is a plain folder.
     write(&s.join("org--m").join("tenant").join("Q4.gguf"), b"GGUF");
-    // regression (L-c): on a case-sensitive filesystem `Tenant/` is NOT the store's
-    // `tenant/` (which is all a tenant artifact can be read from), so it is a plain folder
-    // and walked; where `tenant` opens `Tenant`, it is the same folder and skipped.
+    // `tenant` is reserved in any case: where `tenant` opens `Tenant` it is the store's own
+    // folder and skipped silently; on a case-sensitive filesystem `Tenant/` is a separate
+    // folder, refused (never walked as plain models, which a request name could not reach).
     let one_folder = s.join(TENANT_DIR).is_dir();
     let scan = scan_store(s).unwrap();
     let names: Vec<&str> = scan.models.iter().map(|m| m.name.as_str()).collect();
-    let expected = if one_folder { vec!["Q4"] } else { vec!["Q4", "model"] };
-    assert_eq!(names, expected, "{:?}", scan.models);
-    assert!(scan.refused.is_empty(), "{:?}", scan.refused);
+    assert_eq!(names, vec!["Q4"], "{:?}", scan.models);
+    let refused: Vec<(&Path, &str)> = scan.refused.iter().map(|r| (r.path.as_path(), r.reason.as_str())).collect();
+    let expected = if one_folder { vec![] } else { vec![(s.join("Tenant"), walk::RESERVED_FOLDER)] };
+    assert_eq!(refused, expected.iter().map(|(p, r)| (p.as_path(), *r)).collect::<Vec<_>>());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn regression_a_tenant_lookalike_folder_is_walked_where_the_filesystem_tells_them_apart() {
+fn regression_a_tenant_lookalike_folder_is_reserved_and_refused_never_walked() {
+    // regression: a lookalike (`Tenant/`, `tenant./`) was walked as a plain model folder on
+    // Linux, so `bfi ls` listed models a request name was refused for.
     let store = tempfile::tempdir().unwrap();
     let s = store.path();
     write(&s.join(TENANT_DIR).join("art_partial").join("model.gguf"), b"GGUF");
     write(&s.join("Tenant").join("Q8.gguf"), b"GGUF");
     write(&s.join("tenant.").join("Q5.gguf"), b"GGUF");
-    let names: Vec<String> = scan_store(s).unwrap().models.into_iter().map(|m| m.name).collect();
-    assert_eq!(names, vec!["Q5", "Q8"], "only the store's own tenant/ is skipped");
+    let scan = scan_store(s).unwrap();
+    assert!(scan.models.is_empty(), "{:?}", scan.models);
+    let mut refused: Vec<(PathBuf, &str)> = scan.refused.iter().map(|r| (r.path.clone(), r.reason.as_str())).collect();
+    refused.sort();
+    assert_eq!(refused, vec![(s.join("Tenant"), walk::RESERVED_FOLDER), (s.join("tenant."), walk::RESERVED_FOLDER)], "the store's own tenant/ is silent");
 }
 
 #[cfg(unix)]
@@ -181,8 +187,14 @@ fn regression_the_walk_never_follows_a_symlink() {
     let scan = scan_store(s).unwrap();
     let listed: Vec<(&str, &Path, u64)> = scan.models.iter().map(|m| (m.name.as_str(), m.path.as_path(), m.size)).collect();
     assert_eq!(listed, vec![("linked", s.join("linked.gguf").as_path(), 4)]);
-    let mut refused: Vec<(&str, &str)> =
-        scan.refused.iter().map(|r| (r.path.file_name().unwrap().to_str().unwrap(), r.reason.as_str())).collect();
+    // The `.gguf` links' refusals (the symlinked folders' own are
+    // `regression_a_symlinked_folder_is_reported_and_its_contents_are_not_listed`'s).
+    let mut refused: Vec<(&str, &str)> = scan
+        .refused
+        .iter()
+        .filter(|r| r.reason != walk::SYMLINKED_FOLDER)
+        .map(|r| (r.path.file_name().unwrap().to_str().unwrap(), r.reason.as_str()))
+        .collect();
     refused.sort();
     assert_eq!(refused.len(), 3, "{refused:?}");
     assert!(refused[0].0 == "dangling.gguf" && refused[0].1.contains("does not resolve to a file"), "{refused:?}");
@@ -192,4 +204,61 @@ fn regression_the_walk_never_follows_a_symlink() {
     assert_eq!(scan.refusal_of("sneak"), None, "its plain name is not a tenant name");
     assert_eq!(scan.refusal_of("tenant/sneak"), None);
     assert_eq!(scan.refusal_of("tenant/sneak.gguf"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_a_symlinked_folder_is_reported_and_its_contents_are_not_listed() {
+    // regression: a symlinked folder not named `*.gguf` was skipped silently, so `bfi ls`
+    // never said why the models in it were missing.
+    let store = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let s = store.path();
+    write(&elsewhere.path().join("deep").join("Q4.gguf"), b"GGUF");
+    std::os::unix::fs::symlink(elsewhere.path().join("deep"), s.join("linked-repo")).unwrap();
+    // A link to a file that is not a GGUF, or a dangling one, is not a model: skipped.
+    write(&s.join("notes.txt"), b"x");
+    std::os::unix::fs::symlink(s.join("notes.txt"), s.join("notes-link.txt")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("gone"), s.join("gone-link")).unwrap();
+    let scan = scan_store(s).unwrap();
+    assert!(scan.models.is_empty(), "nothing in the linked folder is listed: {:?}", scan.models);
+    let folder = StoreRefusal { path: s.join("linked-repo"), reason: walk::SYMLINKED_FOLDER.into(), model: Some("linked-repo".into()) };
+    assert_eq!(scan.refused, vec![folder]);
+    assert_eq!(scan.refusal_of("tenant/linked-repo"), None, "never a tenant artifact's refusal");
+}
+
+#[test]
+fn regression_an_entry_gone_mid_walk_is_skipped_and_any_other_read_failure_is_reported() {
+    use std::io::{Error, ErrorKind};
+    // regression: a `NotFound` from `file_type()`/`metadata()` (an entry removed while the
+    // walk ran) failed the whole scan, and so did any other failure to read one entry.
+    let mut refused = Vec::new();
+    let path = Path::new("s").join("org--m").join("Q4.gguf");
+    assert_eq!(walk::readable(Ok(7_u64), &path, &mut refused), Some(7));
+    assert_eq!(walk::readable::<u64>(Err(Error::from(ErrorKind::NotFound)), &path, &mut refused), None);
+    assert!(refused.is_empty(), "a vanished entry is skipped, not refused: {refused:?}");
+    assert_eq!(walk::readable::<u64>(Err(Error::from(ErrorKind::PermissionDenied)), &path, &mut refused), None);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!((refused[0].path.as_path(), refused[0].model.as_deref()), (path.as_path(), Some("Q4")));
+    assert!(refused[0].reason.starts_with("unreadable: "), "{}", refused[0].reason);
+}
+
+#[test]
+fn regression_an_unreadable_aliases_file_is_reported_and_resolution_goes_on() {
+    // regression: an aliases.toml read error was swallowed (`if let Ok`), so a broken alias
+    // file silently resolved nothing by alias.
+    let store = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(store.path().join(ALIASES_FILE)).unwrap();
+    let mut reported = Vec::new();
+    assert!(aliases_for_resolve(store.path(), |line| reported.push(line)).is_empty());
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].contains(ALIASES_FILE) && reported[0].contains("without aliases"), "{}", reported[0]);
+    // Resolution still goes on: the Hugging Face layout fallback.
+    assert_eq!(store_path("org/m:Q4", store.path()), store.path().join("org--m").join("resolve").join("main").join("Q4.gguf"));
+    // A readable file is not reported.
+    let ok = tempfile::tempdir().unwrap();
+    std::fs::write(ok.path().join(ALIASES_FILE), "[aliases]\nq = \"org/m:Q4\"\n").unwrap();
+    let mut none = Vec::new();
+    assert_eq!(aliases_for_resolve(ok.path(), |line| none.push(line)).get("q").map(String::as_str), Some("org/m:Q4"));
+    assert!(none.is_empty(), "{none:?}");
 }
