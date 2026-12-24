@@ -22,8 +22,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # reports "not supported yet", so Linux builds of the app stay green.
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.25"
-rdev = "0.5"
 enigo = "0.6"
+
+# The shared input hook (`src/input.rs`) both full implementations use.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rdev = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accessibility = "0.2"

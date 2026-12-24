@@ -24,6 +24,8 @@ pub mod platform;
 pub mod procs;
 pub mod shot;
 
+// Only the Windows and macOS implementations observe input; elsewhere there is no hook to build.
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod input;
 
 pub use engine::{run_skill, start_recording, Recording};
