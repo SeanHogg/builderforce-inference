@@ -14,9 +14,12 @@ use bfi_gguf::{ModelHeader, StreamedTensor};
 
 use crate::kv_plan::KvShape;
 use crate::lora::{LoraAdapter, StreamMerge};
-use crate::qwen3::{assemble, streamed_dense_config, Qwen3Config};
+use crate::qwen3::{assemble, streamed_base, Qwen3Config};
 use crate::session::Session;
 use crate::weights::adapted_weight;
+
+/// The engine named when a streamed header is refused ([`streamed_base`]).
+const ENGINE: &str = "browser engine";
 
 pub struct Qwen3StreamLoader {
     backend: Arc<dyn Backend>,
@@ -36,8 +39,8 @@ impl Qwen3StreamLoader {
     /// adapter is checked against `header` (architecture, targets, shapes) here, before any
     /// weight byte arrives.
     pub fn new_adapted(backend: Arc<dyn Backend>, header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<Self> {
-        let cfg = streamed_dense_config(header, "browser engine")?;
-        Ok(Self { backend, cfg, tensors: HashMap::new(), params: 0, merge: StreamMerge::for_base(adapter, header)? })
+        let (cfg, merge) = streamed_base(header, ENGINE, adapter)?;
+        Ok(Self { backend, cfg, tensors: HashMap::new(), params: 0, merge })
     }
 
     /// The KV-relevant shape, for [`crate::kv_plan::cpu_served_context`].

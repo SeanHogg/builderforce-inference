@@ -13,7 +13,7 @@ use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{DenseWeights, LayerDims, QkNorm};
 use crate::state::{Logits, SeqState, StateLayout};
-use crate::lora::LoraAdapter;
+use crate::lora::{LoraAdapter, StreamMerge};
 use crate::tutil;
 use crate::weights::{check_in_out, WeightSource};
 
@@ -110,6 +110,21 @@ pub(crate) fn streamed_dense_config(header: &ModelHeader, engine: &str) -> anyho
         "architecture '{arch}' is not supported by the {engine} (qwen3 only)"
     );
     dense_config(header)
+}
+
+/// Everything a streaming qwen3 loader opens before any weight byte arrives — the ONE
+/// adapter-attach path both streaming loaders (`qwen3_stream`, `qwen3_resident`) run: the
+/// [`streamed_dense_config`] for `engine`, then `adapter` checked against `header`
+/// ([`StreamMerge::for_base`]: architecture, targets, shapes; a refusal stays a
+/// downcastable [`crate::lora::LoraError`]). Each loader keeps only how it places a tensor.
+pub(crate) fn streamed_base(
+    header: &ModelHeader,
+    engine: &str,
+    adapter: Option<Arc<LoraAdapter>>,
+) -> anyhow::Result<(Qwen3Config, Option<StreamMerge>)> {
+    let cfg = streamed_dense_config(header, engine)?;
+    let merge = StreamMerge::for_base(adapter, header)?;
+    Ok((cfg, merge))
 }
 
 impl Qwen3Config {
