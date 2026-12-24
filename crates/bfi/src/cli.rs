@@ -30,6 +30,10 @@ pub struct EngineFlags {
     /// Prefix-cache budget in MiB (cached K/V of earlier prompts). Default 1024.
     #[arg(long)]
     pub prefix_cache_mb: Option<usize>,
+    /// A PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
+    /// merged into the model at load (qwen3 / qwen35). Merged tensors are held as f32.
+    #[arg(long)]
+    pub adapter: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -47,6 +51,11 @@ pub enum Commands {
         prompt: Option<String>,
         #[command(flatten)]
         engine: EngineFlags,
+        /// Time the one-shot run and print one JSON object of `own_model.serve` metrics
+        /// (engine, host, loadMs, firstTokenMs, decodeTokensPerSec, residentBytes,
+        /// cacheHit) on stdout; the completion goes to stderr.
+        #[arg(long)]
+        metrics_json: bool,
     },
     /// Start the HTTP server (OpenAI / Anthropic / Ollama dialects).
     Serve {
@@ -92,6 +101,12 @@ pub enum Commands {
     },
     /// List models in the store.
     Ls,
+    /// Verify a stored tenant artifact against its manifest: every file's size and digest
+    /// (`sha256` or `sha256-parts-32MiB`, streamed). `ls`, `run` and `serve` never hash.
+    Verify {
+        /// Tenant model name (`tenant/<artifactId>`) or artifact id.
+        model: String,
+    },
     /// llama-bench metric names (`pp512`, `tg128`). With `--spec-lookup` (on a prompt that
     /// rewards copying) or `--draft-model` (on ordinary prompts), also times generation
     /// with and without speculative decoding and reports tok/s and the acceptance rate.
@@ -106,6 +121,10 @@ pub enum Commands {
         tg: usize,
         #[command(flatten)]
         engine: EngineFlags,
+        /// Print one JSON object of `own_model.serve` metrics (from the `tg` run) plus
+        /// `ppTokensPerSec` / `tgTokensPerSec`, instead of the table.
+        #[arg(long)]
+        metrics_json: bool,
     },
     /// Agent-loop workload: every turn resends one long shared prefix (system prompt,
     /// tools, repo context) plus a new short suffix. Reports time-to-first-token per turn
@@ -196,6 +215,10 @@ mod tests {
             Commands::Fit { json: true, ctx: 2048, .. }
         ));
         assert!(matches!(parse(&["bfi", "rm", "m"]).cmd, Commands::Rm { .. }));
+        match parse(&["bfi", "verify", "tenant/a1"]).cmd {
+            Commands::Verify { model } => assert_eq!(model, "tenant/a1"),
+            other => panic!("{other:?}"),
+        }
         assert!(matches!(
             parse(&["bfi", "bench", "m", "--pp", "256", "--tg", "64"]).cmd,
             Commands::Bench { pp: 256, tg: 64, .. }
@@ -287,6 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn adapter_and_metrics_json_flags_parse() {
+        match parse(&["bfi", "run", "m", "hi", "--adapter", "lora", "--metrics-json"]).cmd {
+            Commands::Run { engine, metrics_json, .. } => {
+                assert_eq!(engine.adapter, Some(PathBuf::from("lora")));
+                assert!(metrics_json);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["bfi", "serve", "--adapter", "lora"]).cmd {
+            Commands::Serve { engine, .. } => assert_eq!(engine.adapter, Some(PathBuf::from("lora"))),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["bfi", "bench", "m", "--metrics-json"]).cmd {
+            Commands::Bench { metrics_json, engine, .. } => {
+                assert!(metrics_json);
+                assert!(engine.adapter.is_none(), "no adapter unless asked");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(parse(&["bfi", "run", "m"]).cmd, Commands::Run { metrics_json: false, .. }));
+    }
+
+    #[test]
     fn bench_kernel_takes_k_quant_dtypes_tokens_and_prefill() {
         match parse(&[
             "bfi", "bench-kernel", "--dtype", "q4_k", "--tokens", "8", "--prefill", "64", "--gguf", "m.gguf",
@@ -320,6 +366,7 @@ mod tests {
             "bench-agent",
             "bench-kernel",
             "import-ollama",
+            "verify",
         ] {
             let text = help_text(&["bfi", cmd, "--help"]);
             assert!(

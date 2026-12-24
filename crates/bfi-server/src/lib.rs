@@ -39,6 +39,9 @@ use handlers::{
 pub(crate) struct Loaded {
     pub name: String,
     pub engine: Box<dyn ServeEngine>,
+    /// The load time no response has reported yet: the first generation after a load
+    /// reports it as `loadMs` and leaves 0 (the model is resident) for the next.
+    pub unreported_load_ms: f64,
 }
 
 pub(crate) struct Inner {

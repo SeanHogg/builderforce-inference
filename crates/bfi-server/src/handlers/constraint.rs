@@ -5,7 +5,11 @@ use bfi_runtime::SampleParams;
 use serde_json::Value;
 
 /// OpenAI `response_format` / llama.cpp `grammar` after parse.
-/// Honored as a request constraint; the sampler does not yet constrain tokens.
+/// The sampler constrains tokens to it (`bfi_runtime::sample::constraint::apply_constraint`,
+/// called from the engine's logit mask) for a subset: a token-id union grammar
+/// (`root ::= id(N) | …`), a single-literal grammar (`root ::= "…"`), and a JSON object
+/// (a brace/string prefix scan). `json_schema` is constrained as a JSON object — the schema
+/// itself is not validated — and any other grammar decodes unconstrained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutputConstraint {
     Free,

@@ -8,10 +8,14 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::{list_models, model_path, Engine, InstalledModel, SampleParams};
+use bfi_runtime::serve_metrics::{timed_load, GenerationClock};
+use bfi_runtime::{
+    list_models, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
+    TokenEvent, Unresolved,
+};
 
-use crate::engine_port::stop_if;
-use crate::streaming::{Prompt, Usage};
+use crate::engine_port::{stop_if, ServeEngine};
+use crate::streaming::{Prompt, Timings, Usage};
 use crate::{AppState, Inner, Loaded};
 
 /// nginx's "client closed request": nobody is left to read it.
@@ -23,6 +27,13 @@ pub(crate) enum ApiError {
     /// What the request names does not exist (404).
     NotFound(String),
     NoModel,
+    /// The model names a LoRA adapter that cannot be applied over its base (422):
+    /// `adapter_refused: <refusal>`, the message `bfi-engine` gives the same refusal.
+    AdapterRefused(String),
+    /// The model is an adapter whose base GGUF is not installed (503: a download away):
+    /// exactly `adapter_base_missing: <base ref>`, the leading code the TS hosts read
+    /// (`bfiErrors.ts`) to offer the base's download.
+    BaseMissing(String),
     Generate(String),
     /// The client left before the engine was free; nothing was generated.
     ClientGone,
@@ -33,7 +44,11 @@ impl ApiError {
     pub(crate) fn message(&self) -> String {
         match self {
             ApiError::NoModel => "no model loaded".into(),
-            ApiError::BadRequest(msg) | ApiError::NotFound(msg) | ApiError::Generate(msg) => msg.clone(),
+            ApiError::BadRequest(msg)
+            | ApiError::NotFound(msg)
+            | ApiError::AdapterRefused(msg)
+            | ApiError::BaseMissing(msg)
+            | ApiError::Generate(msg) => msg.clone(),
             ApiError::ClientGone => "client closed the request".into(),
         }
     }
@@ -42,7 +57,8 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::NoModel => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::NoModel | ApiError::BaseMissing(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::AdapterRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ClientGone => StatusCode::from_u16(CLIENT_CLOSED_REQUEST).expect("499 is in 100..=999"),
         }
@@ -147,10 +163,48 @@ pub(super) async fn generate(
 ) -> Result<Generated, ApiError> {
     run_loaded(state, model, move |loaded, gone| {
         let prompt = prompt.render(loaded.engine.chat_template());
-        let text = loaded.engine.generate_events(&prompt, params, &mut |_| gone.flow())?;
-        Ok(Generated { name: loaded.name.clone(), text, usage: loaded.engine.usage() })
+        let (text, usage) = loaded.timed(|engine, clock| {
+            engine.generate_events(&prompt, params, &mut |ev| {
+                if matches!(ev, TokenEvent::Token(_)) {
+                    clock.mark_token();
+                }
+                gone.flow()
+            })
+        })?;
+        Ok(Generated { name: loaded.name.clone(), text, usage })
     })
     .await
+}
+
+impl Loaded {
+    /// Run one generation on the engine, timed by the one generation clock
+    /// ([`GenerationClock`], the clock `bfi run --metrics-json` uses): `run` marks the
+    /// first token on it. The usage it answers carries the timings, with the load this
+    /// request waited for (0 once the model was resident).
+    pub(crate) fn timed<T>(
+        &mut self,
+        run: impl FnOnce(&mut dyn ServeEngine, &mut GenerationClock) -> anyhow::Result<T>,
+    ) -> Result<(T, Usage), ApiError> {
+        let load_ms = std::mem::take(&mut self.unreported_load_ms);
+        let mut clock = GenerationClock::start(self.engine.forwarded_tokens());
+        let out = match run(self.engine.as_mut(), &mut clock) {
+            Ok(out) => out,
+            Err(e) => {
+                // Nothing reported the load: the next generation that answers does.
+                self.unreported_load_ms = load_ms;
+                return Err(e.into());
+            }
+        };
+        let mut usage = self.engine.usage();
+        let timing = clock.stop(
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            self.engine.unforwarded_tokens(),
+            self.engine.forwarded_tokens(),
+        );
+        usage.timings = Some(Timings { load_ms, run: timing });
+        Ok((out, usage))
+    }
 }
 
 /// One vector per text, the model's name, and the tokens read. Stops between texts once
@@ -187,14 +241,14 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
         }
     }
 
-    let path = match configured {
-        Some(p) => p.to_path_buf(),
-        None if !model.is_empty() => resolve_model(model),
+    let (path, options) = match configured {
+        Some(p) => (p.to_path_buf(), inner.engine_options.clone()),
+        None if !model.is_empty() => resolve_model(model, &named_model_options(&inner.engine_options))?,
         None => return Err(ApiError::NoModel),
     };
 
-    match Engine::load_with(&path, inner.engine_options.clone()) {
-        Ok(engine) => {
+    match timed_load(&path, options) {
+        Ok((engine, load_ms)) => {
             let name = if model.is_empty() {
                 path.file_stem()
                     .and_then(|s| s.to_str())
@@ -203,25 +257,80 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
             } else {
                 model.to_string()
             };
-            inner.install(slot, Loaded { name, engine: Box::new(engine) });
+            inner.install(slot, Loaded { name, engine: Box::new(engine), unreported_load_ms: load_ms });
             Ok(())
         }
-        Err(_) => Err(ApiError::NoModel),
+        Err(e) => Err(load_error(&path, &e)),
     }
 }
 
-fn resolve_model(name: &str) -> PathBuf {
-    let path = model_path(name);
-    if path.exists() {
-        return path;
-    }
-    // /v1/models advertises file stems; bfi pull stores the files in repo subdirectories.
-    installed().into_iter().find(|model| model.name == name)
-        .map(|model| model.path).unwrap_or(path)
+/// The options a model a REQUEST names loads under: the serve options without the
+/// serve-level adapter, which is for the served default model only. The named model then
+/// takes its own (a tenant manifest's) by the one precedence rule,
+/// `InstalledModel::engine_options`.
+fn named_model_options(serve: &EngineOptions) -> EngineOptions {
+    EngineOptions { lora_adapter: None, ..serve.clone() }
 }
 
+/// What a request gets when its model fails to load: a refused LoRA adapter is a 422
+/// `adapter_refused:` (the one classification, [`LoraError::in_chain`]); anything else
+/// stays "no model loaded", with the cause written to the server log.
+fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
+    match LoraError::in_chain(e) {
+        Some(refusal) => ApiError::AdapterRefused(refusal.refused_message()),
+        None => {
+            eprintln!("bfi serve: load {}: {e:#}", path.display());
+            ApiError::NoModel
+        }
+    }
+}
+
+/// The GGUF `name` loads and the options it loads under, from the store's one scan. A scan
+/// that fails is written to the server log (as [`load_error`] does) and reads as empty.
+fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+    let scan = scan_store(&models_dir()).unwrap_or_else(|e| {
+        eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
+        StoreScan::default()
+    });
+    resolve_in(&scan, name, options)
+}
+
+/// [`resolve_model`] over `scan`, by the one resolution ([`StoreScan::resolve`]): a tenant
+/// model the store refused is answered with its refusal ([`refused_model`]); a name that
+/// resolves to nothing is still tried as its path, so the load's own error is logged.
+fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+    match scan.resolve(name) {
+        Ok(model) => Ok((model.path.clone(), model.engine_options(options))),
+        Err(Unresolved::Refused(refusal)) => Err(refused_model(&refusal)),
+        Err(Unresolved::NotFound(path)) => Ok((path, options.clone())),
+    }
+}
+
+/// What a request naming a refused tenant model gets: an adapter whose base is not
+/// installed is a 503 whose message is exactly `adapter_base_missing: <base ref>`
+/// (`bfiErrors.ts` reads the leading code: base missing → 503 and a download offer, while
+/// `adapter_refused` → 422; the hint goes to the server log); any other refusal stays "no
+/// model loaded", with the reason written to the server log.
+fn refused_model(refusal: &StoreRefusal) -> ApiError {
+    match refusal.adapter_refusal() {
+        Some(e) => {
+            // The hint stays in the log: the message is exactly the code and the base ref.
+            eprintln!("bfi serve: {}: its base is not installed (install the base artifact, or bfi pull a GGUF of it)", refusal.path.display());
+            ApiError::BaseMissing(e.to_string())
+        }
+        None => {
+            eprintln!("bfi serve: not served: {} ({})", refusal.path.display(), refusal.reason);
+            ApiError::NoModel
+        }
+    }
+}
+
+/// The store's models; a scan that fails is written to the server log and lists nothing.
 pub(super) fn installed() -> Vec<InstalledModel> {
-    list_models().unwrap_or_else(|_| Vec::new())
+    list_models().unwrap_or_else(|e| {
+        eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
+        Vec::new()
+    })
 }
 
 pub(crate) fn now_secs() -> u64 {

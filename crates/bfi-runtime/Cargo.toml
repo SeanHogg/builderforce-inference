@@ -22,3 +22,9 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bf-home = { path = "../bf-home" }
+# Artifact file digests (`digest.rs`): native only, beside the manifests they verify.
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

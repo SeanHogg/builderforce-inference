@@ -4,19 +4,22 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::{aliases, model_path, models_dir, Engine, EngineOptions, SampleParams, SpecDraft, SpecLookup};
+use bfi_runtime::serve_metrics::{timed_generate, timed_load, ServeMetrics};
+use bfi_runtime::{
+    aliases, models_dir, scan_store, Engine, EngineOptions, LoraDir, LoraError, SampleParams, SpecDraft, SpecLookup,
+};
 use bfi_server::ServerConfig;
 
 use crate::cli::{Commands, EngineFlags};
 use crate::fit::{self, cpu_budget_bytes, device_label};
 use crate::hf::{self, dest_path, download_resumable, parse_spec};
 use crate::ollama::{self, ollama_models_dir};
-use crate::store::{format_bytes, list_store, remove_from_store};
+use crate::store::{format_bytes, ls_line, remove_from_store, resolve_local_model};
 
 pub fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Pull { spec } => cmd_pull(&spec),
-        Commands::Run { model, prompt, engine } => cmd_run(&model, prompt.as_deref(), &engine),
+        Commands::Run { model, prompt, engine, metrics_json } => cmd_run(&model, prompt.as_deref(), &engine, metrics_json),
         Commands::Serve {
             port,
             auth,
@@ -27,7 +30,8 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Fit { model, ctx, json, draft_model } => cmd_fit(&model, ctx, json, draft_model.as_deref()),
         Commands::Rm { model } => cmd_rm(&model),
         Commands::Ls => cmd_ls(),
-        Commands::Bench { model, pp, tg, engine } => crate::bench::run(&model, pp, tg, &engine),
+        Commands::Verify { model } => crate::verify::run(&model),
+        Commands::Bench { model, pp, tg, engine, metrics_json } => crate::bench::run(&model, pp, tg, &engine, metrics_json),
         Commands::BenchAgent { model, prefix_tokens, turns, gen, only, dump_prompts, engine } => {
             crate::bench_agent::run(crate::bench_agent::AgentBench {
                 model,
@@ -80,6 +84,7 @@ fn cmd_pull(spec_raw: &str) -> Result<()> {
 /// Clap flags → engine options (unset flags keep the engine defaults).
 pub(crate) fn engine_options(flags: &EngineFlags) -> EngineOptions {
     let mut opts = EngineOptions::default();
+    opts.lora_adapter = flags.adapter.as_ref().map(LoraDir::new);
     if flags.spec_lookup {
         opts.spec_lookup = Some(SpecLookup { draft_len: flags.draft_len.max(1), ..SpecLookup::default() });
     }
@@ -93,11 +98,35 @@ pub(crate) fn engine_options(flags: &EngineFlags) -> EngineOptions {
     opts
 }
 
-fn cmd_run(model: &str, prompt: Option<&str>, flags: &EngineFlags) -> Result<()> {
-    let path = resolve_local_model(model)?;
-    eprintln!("loading {}", path.display());
-    let mut engine =
-        Engine::load_with(&path, engine_options(flags)).with_context(|| format!("load {}", path.display()))?;
+/// A failed load as `bfi run|bench|bench-agent` report it: a refused LoRA adapter is
+/// `adapter_refused: <refusal>`, the message `bfi serve` answers it with (the one
+/// classification, [`LoraError::in_chain`]); anything else keeps its cause, under
+/// `load <path>`.
+pub(crate) fn load_error(path: &Path, e: anyhow::Error) -> anyhow::Error {
+    match LoraError::in_chain(&e).map(LoraError::refused_message) {
+        Some(refused) => anyhow!(refused),
+        None => e.context(format!("load {}", path.display())),
+    }
+}
+
+fn cmd_run(model: &str, prompt: Option<&str>, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
+    let local = resolve_local_model(model)?;
+    let path = &local.path;
+    let opts = local.options(flags);
+    match &opts.lora_adapter {
+        Some(a) => eprintln!("loading {} with adapter {}", path.display(), a.dir.display()),
+        None => eprintln!("loading {}", path.display()),
+    }
+    if metrics_json {
+        let prompt = prompt.ok_or_else(|| anyhow!("--metrics-json times a one-shot run: give a prompt"))?;
+        let (mut engine, load_ms) = timed_load(path, opts).map_err(|e| load_error(path, e))?;
+        let run = timed_generate(&mut engine, prompt, SampleParams::default())?;
+        // The completion goes to stderr so stdout is the one JSON object.
+        eprintln!("{}", run.text);
+        println!("{}", ServeMetrics::of(load_ms, &engine, &run).to_json(&local.span_extra(model)));
+        return Ok(());
+    }
+    let mut engine = Engine::load_with(path, opts).map_err(|e| load_error(path, e))?;
     match prompt {
         Some(p) => {
             let out = engine.generate(p, SampleParams::default())?;
@@ -131,6 +160,7 @@ fn interactive(engine: &mut Engine) -> Result<()> {
 }
 
 fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineFlags) -> Result<()> {
+    let engine = serve_options(flags)?;
     if let Some(dir) = models_dir {
         std::env::set_var("BFI_MODELS_DIR", &dir);
     }
@@ -139,19 +169,27 @@ fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineF
     } else {
         None
     };
-    let cfg = ServerConfig {
-        host: "127.0.0.1".into(),
-        port,
-        api_key,
-        model_path: None,
-        engine: engine_options(flags),
-    };
+    let cfg = ServerConfig { host: "127.0.0.1".into(), port, api_key, model_path: None, engine };
     let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
     // Printed after bind: the requested port may be taken (Ollama on 11434) and walked past.
     rt.block_on(bfi_server::serve_with_ready(cfg, |addr, d| {
         eprintln!("{}", serve_banner(addr, d))
     }))?;
     Ok(())
+}
+
+/// `bfi serve`'s engine options. Its `--adapter` would be for the served default model
+/// only (the one adapter rule, `bfi_runtime::options_with_adapter`), and `bfi serve` has
+/// none — every request names its model — so the flag is refused, never silently dropped
+/// or merged into whatever model a request names.
+pub(crate) fn serve_options(flags: &EngineFlags) -> Result<EngineOptions> {
+    if let Some(dir) = &flags.adapter {
+        bail!(
+            "bfi serve --adapter {}: serve has no default model to apply it to; serve a tenant lora-adapter model (tenant/<artifactId>) or use bfi run --adapter",
+            dir.display()
+        );
+    }
+    Ok(engine_options(flags))
 }
 
 /// The `bfi serve` start line: the bound host and the port written to `bfi.json`.
@@ -269,13 +307,15 @@ fn cmd_fit(model: &str, ctx: usize, json: bool, draft: Option<&str>) -> Result<(
 }
 
 fn cmd_ls() -> Result<()> {
-    let dir = models_dir();
-    let models = list_store(&dir)?;
-    if models.is_empty() {
-        return Ok(());
+    let scan = scan_store(&models_dir())?;
+    for m in &scan.models {
+        println!("{}", ls_line(m));
     }
-    for m in models {
-        println!("{:<32} {}", m.name, format_bytes(m.size));
+    // A directory the store cannot serve is named with the reason, never silently skipped.
+    for r in &scan.refused {
+        // The coded reason is exactly `adapter_base_missing: <base ref>`; the hint is here.
+        let hint = if r.adapter_refusal().is_some() { "; install the base artifact, or bfi pull a GGUF of it" } else { "" };
+        eprintln!("bfi ls: not served: {} ({}{hint})", r.path.display(), r.reason);
     }
     Ok(())
 }
@@ -291,24 +331,6 @@ fn cmd_import_ollama(ollama_dir: Option<PathBuf>) -> Result<()> {
     let n = ollama::import_ollama(&src, &models_dir())?;
     println!("imported {n} model(s) from {}", src.display());
     Ok(())
-}
-
-pub(crate) fn resolve_local_model(model: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(model);
-    if p.exists() {
-        return Ok(p);
-    }
-    let via_runtime = model_path(model);
-    if via_runtime.exists() {
-        return Ok(via_runtime);
-    }
-    let entries = list_store(&models_dir())?;
-    if let Some(hit) = entries.iter().find(|e| e.name == model) {
-        return Ok(hit.path.clone());
-    }
-    Err(anyhow!(
-        "model not found: {model} (try `bfi pull` or `bfi ls`)"
-    ))
 }
 
 #[cfg(test)]
@@ -328,5 +350,25 @@ mod tests {
         let line = serve_banner(addr, &d);
         assert!(line.starts_with("bfi serve on 127.0.0.1:11435 "), "{line}");
         assert!(!line.contains("11434"), "{line}");
+    }
+
+    #[test]
+    fn regression_a_load_time_adapter_refusal_leads_with_adapter_refused_as_serve_does() {
+        let refusal = LoraError::ArchitectureMismatch { adapter: "qwen35".into(), base: "qwen3".into() };
+        let e = anyhow::Error::from(refusal.clone()).context("merge adapter");
+        let cli = load_error(Path::new("base.gguf"), e).to_string();
+        assert_eq!(cli, refusal.refused_message(), "the message bfi serve answers");
+        assert!(cli.starts_with("adapter_refused: adapter_architecture_mismatch: "), "{cli}");
+        // Any other failure keeps its cause under `load <path>`.
+        let other = load_error(Path::new("x.gguf"), anyhow!("no such file"));
+        assert_eq!(format!("{other:#}"), "load x.gguf: no such file");
+    }
+
+    #[test]
+    fn regression_serve_refuses_an_adapter_it_has_no_model_for() {
+        let flags = EngineFlags { adapter: Some(PathBuf::from("my-lora")), ..EngineFlags::default() };
+        let err = serve_options(&flags).unwrap_err().to_string();
+        assert!(err.contains("--adapter"), "{err}");
+        assert_eq!(serve_options(&EngineFlags::default()).unwrap(), engine_options(&EngineFlags::default()));
     }
 }

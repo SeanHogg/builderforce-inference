@@ -28,7 +28,22 @@ export interface BfiCreateOptions {
 export interface BfiModelInfo {
   arch: string; backend: BfiBackend; contextTokens: number; vocab: number; params: number; kvF16: boolean;
   /** Present when `load` was given a `draftModel`: whether speculative decoding can use it. */
-  draftModel?: BfiDraftModelInfo
+  draftModel?: BfiDraftModelInfo;
+  /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
+  loraAdapter?: BfiLoraAdapterInfo
+}
+export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }
+/** A PEFT LoRA adapter merged into the model at load (on WebGPU merged on the CPU and uploaded
+ *  as F16; a merged target over the device's buffer limit is refused with `adapter_refused:`).
+ *  A refused adapter fails the load: the base is never served in its place. */
+export interface BfiLoraAdapter {
+  /** `adapter_model.safetensors`, read BEFORE the primary GGUF. */
+  chunks: ReadableStream<Uint8Array>;
+  totalBytes: number;
+  /** The parsed `adapter_config.json` (`r`, `lora_alpha`, `target_modules`, …). */
+  config: Record<string, unknown>;
+  /** The base architecture the adapter was trained for (a manifest's `architecture`); checked against the GGUF. */
+  architecture?: string
 }
 /** A `draftModel`'s outcome: loaded, or refused (`refused` starts `draft_vocab_mismatch:` when its
  *  vocabulary is not the target's, `load_failed:` when its stream was bad). Never a failed load. */
@@ -63,7 +78,9 @@ export interface BfiLoadOptions {
   /** A smaller model sharing the target's tokenizer, loaded beside it for speculative decoding
    *  (`chat` requests then pass `speculative: { draftLen }`). `info.draftModel` reports it. A draft
    *  with a different vocabulary is refused (`draft_vocab_mismatch:`) and decoding stays plain. */
-  draftModel?: BfiDraftModel
+  draftModel?: BfiDraftModel;
+  /** A LoRA adapter merged into the primary model as it streams in. `info.loraAdapter` reports it. */
+  loraAdapter?: BfiLoraAdapter
 }
 
 /** `chat()` request fields beyond OpenAI's. */
@@ -229,15 +246,33 @@ impl BfiEngine {
         if draft_chunks.is_none() {
             opts.draft_model = None;
         }
+        // The adapter's safetensors are a stream too, read BEFORE the primary's (the merge
+        // runs as the base streams in). Unlike a draft, an adapter without bytes is refused:
+        // the base must never be served in its place.
+        let adapter_chunks: Option<Object> = options
+            .as_ref()
+            .map(|o| js::get(o, "loraAdapter"))
+            .filter(js::present)
+            .map(|a| js::get(&a, "chunks"))
+            .filter(js::present)
+            .map(Object::from);
+        let adapter_missing = opts.lora_adapter.is_some() && adapter_chunks.is_none();
         let state = self.state.clone();
         future_to_promise(async move {
+            if adapter_missing {
+                return Err(js_error(error(Kind::AdapterRefused, "loraAdapter.chunks (adapter_model.safetensors) is required")));
+            }
             let device = state.borrow_mut().begin_load().map_err(js_error)?;
             let mut progress = |loaded: f64, total: f64| {
                 if let Some(cb) = &on_progress {
                     let _ = cb.call2(&JsValue::NULL, &JsValue::from_f64(loaded), &JsValue::from_f64(total));
                 }
             };
-            let result = match StreamSource::new(&chunks).and_then(|mut s| {
+            let first = adapter_chunks.as_ref().unwrap_or(&chunks);
+            let result = match StreamSource::new(first).and_then(|mut s| {
+                if adapter_chunks.is_some() {
+                    s.then(&chunks)?;
+                }
                 if let Some(d) = &draft_chunks {
                     s.then(d)?;
                 }

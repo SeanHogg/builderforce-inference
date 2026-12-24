@@ -1,8 +1,9 @@
 //! Streaming load of qwen3 onto a host-tensor [`Backend`] — the browser engine's CPU
 //! backend. Each tensor arrives from [`bfi_gguf::TensorStream`], goes onto the backend
-//! through the SAME `weight_from_bytes` the file loader uses (matrices stay packed:
-//! `Q1_0` is 18 bytes per 128 weights in wasm memory), and the model is assembled by the
-//! SAME `qwen3::assemble` — this file only collects tensors by name.
+//! through the SAME `adapted_weight` the file loader uses (matrices stay packed:
+//! `Q1_0` is 18 bytes per 128 weights in wasm memory; a LoRA target is merged and kept
+//! f32), and the model is assembled by the SAME `qwen3::assemble` — this file only
+//! collects tensors by name.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,25 +13,31 @@ use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 
 use crate::kv_plan::KvShape;
+use crate::lora::{LoraAdapter, StreamMerge};
 use crate::qwen3::{assemble, streamed_dense_config, Qwen3Config};
-use crate::weights::weight_from_bytes;
 use crate::session::Session;
+use crate::weights::adapted_weight;
 
 pub struct Qwen3StreamLoader {
     backend: Arc<dyn Backend>,
     cfg: Qwen3Config,
     tensors: HashMap<String, Tensor>,
     params: u64,
+    /// The adapter merged as its targets arrive (every one must, before [`Self::finish`]).
+    merge: Option<StreamMerge>,
 }
 
 impl Qwen3StreamLoader {
     pub fn new(backend: Arc<dyn Backend>, header: &ModelHeader) -> Result<Self> {
-        Ok(Self {
-            backend,
-            cfg: streamed_dense_config(header, "browser engine")?,
-            tensors: HashMap::new(),
-            params: 0,
-        })
+        Self::new_adapted(backend, header, None)
+    }
+
+    /// [`Self::new`], merging `adapter` into the tensors it targets as they stream in. The
+    /// adapter is checked against `header` (architecture, targets, shapes) here, before any
+    /// weight byte arrives.
+    pub fn new_adapted(backend: Arc<dyn Backend>, header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<Self> {
+        let cfg = streamed_dense_config(header, "browser engine")?;
+        Ok(Self { backend, cfg, tensors: HashMap::new(), params: 0, merge: StreamMerge::for_base(adapter, header)? })
     }
 
     /// The KV-relevant shape, for [`crate::kv_plan::cpu_served_context`].
@@ -42,8 +49,12 @@ impl Qwen3StreamLoader {
     pub fn accept(&mut self, t: StreamedTensor) -> Result<()> {
         let info = t.info;
         self.params += info.n_elems();
-        let tensor = weight_from_bytes(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, &t.bytes)?;
+        let adapter = self.merge.as_ref().map(StreamMerge::adapter);
+        let tensor = adapted_weight(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, &t.bytes, adapter)?;
         drop(t.bytes);
+        if let Some(merge) = &mut self.merge {
+            merge.arrived(&info.name);
+        }
         self.tensors.insert(info.name, tensor);
         Ok(())
     }
@@ -51,7 +62,10 @@ impl Qwen3StreamLoader {
     /// Assemble the model and a sequence with a KV cache of `n_ctx` tokens (clamped to
     /// the trained context) stored as `kv_dtype` (`crate::kv_cache`).
     pub fn finish(self, n_ctx: usize, kv_dtype: DType) -> Result<Session> {
-        let Self { backend, cfg, mut tensors, params } = self;
+        let Self { backend, cfg, mut tensors, params, merge } = self;
+        if let Some(merge) = merge {
+            merge.finish()?;
+        }
         let mut model = assemble(cfg, backend, |_, name| Ok(tensors.remove(name)))?;
         model.cap_context(n_ctx);
         model.set_kv_dtype(kv_dtype);

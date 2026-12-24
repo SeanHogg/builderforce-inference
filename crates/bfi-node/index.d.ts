@@ -18,6 +18,27 @@ export interface BfiModelInfo {
   kvF16: boolean;
   /** Present when `load` was given a `draftModel`: whether speculative decoding can use it. */
   draftModel?: BfiDraftModelInfo;
+  /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
+  loraAdapter?: BfiLoraAdapterInfo;
+}
+
+export interface BfiLoraAdapterInfo {
+  targets: number;
+  rank: number;
+  scale: number;
+}
+
+/** A PEFT LoRA adapter merged into the model at load (on the GPU merged on the CPU and uploaded
+ *  as F16; a merged target over the device's buffer limit is refused with `adapter_refused:`).
+ *  A refused adapter fails the load: the base is never served in its place. */
+export interface BfiLoraAdapter {
+  /** `adapter_model.safetensors`, read BEFORE the primary GGUF. */
+  chunks: ReadableStream<Uint8Array>;
+  totalBytes: number;
+  /** The parsed `adapter_config.json` (`r`, `lora_alpha`, `target_modules`, …). */
+  config: Record<string, unknown>;
+  /** The base architecture the adapter was trained for (a manifest's `architecture`); checked against the GGUF. */
+  architecture?: string;
 }
 
 /** A `draftModel`'s outcome: loaded, or refused (`refused` starts `draft_vocab_mismatch:` when its
@@ -57,6 +78,8 @@ export interface BfiLoadOptions {
    *  (`chat` requests then pass `speculative: { draftLen }`). `info.draftModel` reports it. A draft
    *  with a different vocabulary is refused (`draft_vocab_mismatch:`) and decoding stays plain. */
   draftModel?: BfiDraftModel;
+  /** A LoRA adapter merged into the primary model as it streams in. `info.loraAdapter` reports it. */
+  loraAdapter?: BfiLoraAdapter;
 }
 
 /** `chat()` request fields beyond OpenAI's. */

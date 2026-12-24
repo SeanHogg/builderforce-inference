@@ -5,19 +5,46 @@ use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
+use crate::lora::LoraAdapter;
 use crate::tutil;
 
-/// Tensor `name` of `file` onto `backend` ([`weight_from_bytes`]).
+/// Where a file loader's weights come from: the GGUF, and the LoRA adapter merged into
+/// them as they are placed (none for a plain load).
+#[derive(Clone, Copy)]
+pub(crate) struct WeightSource<'a> {
+    pub(crate) file: &'a GgufFile,
+    pub(crate) adapter: Option<&'a LoraAdapter>,
+}
+
+impl<'a> WeightSource<'a> {
+    pub(crate) fn new(file: &'a GgufFile, adapter: Option<&'a LoraAdapter>) -> Self {
+        Self { file, adapter }
+    }
+
+    pub(crate) fn header(&self) -> &'a ModelHeader {
+        self.file.header()
+    }
+
+    /// Tensor `name` onto `backend` ([`adapted_weight`], with the adapter).
+    pub(crate) fn load(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
+        let info = self
+            .file
+            .tensor_info(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        adapted_weight(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter)
+    }
+}
+
+/// Tensor `name` of `file` onto `backend`, no adapter ([`WeightSource::load`]).
+#[cfg(test)]
 pub(crate) fn load_weight(file: &GgufFile, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-    let info = file
-        .tensor_info(name)
-        .with_context(|| format!("missing tensor {name}"))?;
-    weight_from_bytes(backend, name, info.ggml_type, &info.dims, file.tensor_bytes(name)?)
+    WeightSource::new(file, None).load(backend, name)
 }
 
 /// One GGUF tensor onto `backend`: F32 as is, a 1-D vector (a norm) widened to F32 (the
 /// kernels read norms as F32), any other matrix uploaded PACKED (`Q1_0` stays 18 bytes
-/// per 128 weights). Shared by the file loader and the streaming one.
+/// per 128 weights). Every loader goes through [`adapted_weight`]; this is it with no adapter.
+#[cfg(test)]
 pub(crate) fn weight_from_bytes(
     backend: &dyn Backend,
     name: &str,
@@ -25,21 +52,67 @@ pub(crate) fn weight_from_bytes(
     dims: &[u64],
     bytes: &[u8],
 ) -> anyhow::Result<Tensor> {
+    adapted_weight(backend, name, ggml_type, dims, bytes, None)
+}
+
+/// One GGUF tensor onto `backend` — the one seam the file loaders and the streaming one
+/// share. F32 as is, a 1-D vector widened to F32, any other matrix uploaded packed. A
+/// tensor `adapter` targets is dequantized, merged (`W += scale · B @ A`) and uploaded as
+/// F32 instead (see `crate::lora` for the memory cost); every other tensor, and a target
+/// whose delta is exactly zero, is placed exactly as without an adapter.
+pub(crate) fn adapted_weight(
+    backend: &dyn Backend,
+    name: &str,
+    ggml_type: u32,
+    dims: &[u64],
+    bytes: &[u8],
+    adapter: Option<&LoraAdapter>,
+) -> anyhow::Result<Tensor> {
     let shape = tutil::logical_shape(dims);
+    if let Some(data) = adapter.map(|a| merged_values(name, ggml_type, dims, bytes, a)).transpose()?.flatten() {
+        return backend.upload_f32(&shape, &data);
+    }
     if tutil::is_f32(ggml_type) {
         let data = tutil::f32_from_le_bytes(bytes)?;
         return backend.upload_f32(&shape, &data);
     }
     if dims.len() <= 1 {
-        let ty = bfi_gguf::require_type(ggml_type, name)?;
-        let n: usize = shape.iter().product();
-        let mut data = vec![0.0f32; n];
-        bfi_gguf::dequant_tensor(ty, bytes, &mut data).with_context(|| format!("dequant {name}"))?;
+        let data = dequantized(name, ggml_type, &shape, bytes)?;
         return backend.upload_f32(&shape, &data);
     }
     let dtype = DType::from_ggml(ggml_type)
         .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;
     backend.upload_quant(&shape, dtype, bytes)
+}
+
+/// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added
+/// (`W += scale · B @ A`), or `None` when the adapter does not change it (not a target,
+/// or a delta that is exactly zero). [`adapted_weight`] uploads the result; the GPU path
+/// (`crate::lora::StreamMerge::resident`) converts it for its upload.
+pub(crate) fn merged_values(
+    name: &str,
+    ggml_type: u32,
+    dims: &[u64],
+    bytes: &[u8],
+    adapter: &LoraAdapter,
+) -> anyhow::Result<Option<Vec<f32>>> {
+    let Some(pair) = adapter.delta_for(name) else {
+        return Ok(None);
+    };
+    let mut data = dequantized(name, ggml_type, &tutil::logical_shape(dims), bytes)?;
+    pair.merge_into(&mut data, adapter.scale());
+    Ok(Some(data))
+}
+
+/// The tensor's values as f32, whatever its GGUF type.
+fn dequantized(name: &str, ggml_type: u32, shape: &[usize], bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
+    if tutil::is_f32(ggml_type) {
+        return tutil::f32_from_le_bytes(bytes);
+    }
+    let ty = bfi_gguf::require_type(ggml_type, name)?;
+    let mut data = vec![0.0f32; shape.iter().product()];
+    bfi_gguf::dequant_tensor(ty, bytes, &mut data).with_context(|| format!("dequant {name}"))?;
+    Ok(data)
 }
 
 /// `w` is a `[n_out, n_in]` matrix (any leading dims folded into `n_out`).

@@ -14,20 +14,34 @@ mod sample;
 // The model store is the filesystem (`~/.builderforce/models`); browsers have none.
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
+// Tenant artifact manifests beside the store's models (own-model spec §2).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod manifest;
+// Artifact file digests (`digestAlg`) and verifying a stored artifact against its manifest.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod digest;
+// `own_model.serve` metrics: native timers around a load and a generation.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod serve_metrics;
 mod tokenize;
 mod tools;
 
 pub use chat::{apply_chat_template, chatml_prompt, render_prompt, render_template, ChatMessage};
 pub use draft_sync::{check_draft_vocab, resync_keep};
 pub use engine::{
-    mix_decode, run_queued, Engine, EngineOptions, GreedyTrace, SpecDraft, SpecLookup, SpecStats, TextEvent,
+    mix_decode, run_queued, Engine, EngineOptions, GreedyTrace, LoraDir, SpecDraft, SpecLookup, SpecStats, TextEvent,
     TokenEvent, Verdict, DEFAULT_PREFIX_CACHE_BYTES,
 };
 pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
+/// A refused LoRA adapter, typed, for hosts of the engine (`bfi serve`).
+pub use bfi_models::LoraError;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use sample::{apply_constraint, sample, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
-pub use store::{aliases, list_models, model_path, models_dir, AliasMap, InstalledModel};
+pub use store::{
+    aliases, list_models, list_models_in, model_path, models_dir, options_with_adapter, scan_store, AliasMap,
+    InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved,
+};
 pub use tokenize::Tokenizer;
 pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage};
 pub use tools::{

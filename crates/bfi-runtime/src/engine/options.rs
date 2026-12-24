@@ -32,6 +32,31 @@ pub struct SpecDraft {
     pub draft_len: usize,
 }
 
+/// A PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
+/// merged into the model at load (`bfi_models::lora`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoraDir {
+    pub dir: PathBuf,
+    /// The base architecture the adapter was trained for (a tenant manifest's
+    /// `architecture`), checked against the GGUF; `None` = only the supported-arch check.
+    pub architecture: Option<String>,
+}
+
+impl LoraDir {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into(), architecture: None }
+    }
+
+    /// Read the adapter. A refusal is a typed `bfi_models::LoraError`.
+    pub fn load(&self) -> Result<bfi_models::LoraAdapter, bfi_models::LoraError> {
+        let adapter = bfi_models::LoraAdapter::from_dir(&self.dir)?;
+        Ok(match &self.architecture {
+            Some(arch) => adapter.with_architecture(arch.clone()),
+            None => adapter,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineOptions {
     /// `None` (default) = plain one-token-per-forward decode.
@@ -40,10 +65,12 @@ pub struct EngineOptions {
     pub spec_draft: Option<SpecDraft>,
     /// Byte budget of the in-process prefix cache (0 disables it).
     pub prefix_cache_bytes: usize,
+    /// `None` (default) = the base model as it is. The draft model never takes it.
+    pub lora_adapter: Option<LoraDir>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { spec_lookup: None, spec_draft: None, prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES }
+        Self { spec_lookup: None, spec_draft: None, prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES, lora_adapter: None }
     }
 }

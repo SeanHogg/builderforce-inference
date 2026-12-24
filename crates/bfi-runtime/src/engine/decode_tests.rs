@@ -123,8 +123,10 @@ pub(super) fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },
         spec_stats: SpecStats::default(),
         last_generated: 0,
+        last_unforwarded: 0,
         last_prompt: 0,
         draft: None,
+        weight_bytes: 0,
     }
 }
 
@@ -141,6 +143,22 @@ pub(super) fn greedy(max_tokens: u32) -> SampleParams {
 }
 
 pub(super) const PROMPT: [u32; 9] = [1, 2, 3, 4, 1, 2, 3, 4, 1];
+
+#[test]
+fn regression_a_token_appended_without_its_forward_is_counted_unforwarded() {
+    let mut e = engine(false, None);
+    let params = greedy(6);
+    let mut slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
+    assert_eq!(slot.state.n, PROMPT.len(), "the prompt is forwarded whole");
+    assert_eq!(Engine::unforwarded(&slot), 0);
+    while !slot.done {
+        e.step(&mut slot, &params).unwrap();
+    }
+    assert_eq!(Engine::unforwarded(&slot), 0, "a max-tokens run forwards every token it made");
+    // A completed tool call ends the sequence after appending its last token, unforwarded.
+    slot.all_ids.push(1);
+    assert_eq!(Engine::unforwarded(&slot), 1);
+}
 
 #[test]
 fn embed_ids_runs_the_model_pass_on_a_state_sized_to_the_input() {

@@ -5,6 +5,7 @@
 //! - [`state`]: the engine's exclusive load / chat / unload state machine.
 //! - [`device`]: the backend an engine owns (the GPU-resident engine, or the CPU).
 //! - [`stream`] → [`loader`]: a host's GGUF byte chunks → packed tensors on the backend.
+//! - [`adapter`]: `loraAdapter`, a PEFT LoRA adapter merged into the model at load.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
 //! - [`embed`]: OpenAI `embeddings` → the model's last-token hidden state (CPU backend).
@@ -16,6 +17,7 @@
 //! bytes come from), a [`HostProfile`] (the CPU backend's memory rules) and how its
 //! device is opened. The glue crates own exactly those.
 
+mod adapter;
 mod chat;
 mod device;
 mod draft;
@@ -31,7 +33,10 @@ mod runner;
 mod state;
 mod stream;
 mod support;
+#[cfg(test)]
+mod test_support;
 
+pub use adapter::{LoraSpec, LoraSummary};
 pub use device::{BackendChoice, Device};
 pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};

@@ -1,40 +1,56 @@
 //! `bfi bench`: llama-bench style pp/tg, plus plain-vs-speculative decode comparisons
 //! (prompt lookup on a copy-heavy prompt, a draft model on ordinary prompts).
+//!
+//! Every run is timed by the one generation clock (`bfi_runtime::serve_metrics`): pp is
+//! its prefill rate, tg and the comparisons its decode rate, so `bfi bench`, `bfi run
+//! --metrics-json` and `bfi serve` share one tokens-per-second definition.
 
-use std::time::Instant;
-
-use anyhow::{Context, Result};
+use anyhow::Result;
+use bfi_runtime::serve_metrics::{
+    decode_forwards, timed_generate, timed_load, tokens_per_sec, GenerationTiming, ServeMetrics,
+};
 use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams, SpecStats};
+use serde_json::json;
 
 use crate::cli::EngineFlags;
-use crate::commands::{engine_options, resolve_local_model};
 use crate::fit::device_label;
-use crate::store::format_bytes;
+use crate::store::{format_bytes, resolve_local_model};
 
-pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()> {
-    let path = resolve_local_model(model)?;
-    let opts = engine_options(flags);
+pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
+    let local = resolve_local_model(model)?;
+    let path = local.path.clone();
+    let opts = local.options(flags);
     let lookup = opts.spec_lookup;
     // pp/tg are measured with plain decode; the speculative modes are compared below.
-    let mut engine = Engine::load_with(&path, EngineOptions { spec_lookup: None, ..opts })
-        .with_context(|| format!("load {}", path.display()))?;
+    let (mut engine, load_ms) =
+        timed_load(&path, EngineOptions { spec_lookup: None, ..opts }).map_err(|e| crate::commands::load_error(&path, e))?;
     let draft_len = flags.draft_len;
     engine.set_draft_len(0)?;
     let prompt: String = "The ".repeat(pp.max(1));
 
-    let pp_params = greedy(1);
-    let t0 = Instant::now();
-    let _ = engine.generate(&prompt, pp_params)?;
-    let pp_ts = pp as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+    let pp_run = timed_generate(&mut engine, &prompt, greedy(1))?;
+    // The tg run starts from an empty prefix cache, so it is a cold serve-style call: with
+    // `--metrics-json` it IS the `own_model.serve` sample (its cacheHit and firstTokenMs
+    // describe a first request, and decodeTokensPerSec is the tg rate, not a second run's).
+    engine.clear_prefix_cache();
+    let tg_run = timed_generate(&mut engine, "Hi", greedy(tg))?;
+    let r = rates(&pp_run.timing, &tg_run.timing, tg);
 
-    let t1 = Instant::now();
-    let _ = engine.generate("Hi", greedy(tg))?;
-    let tg_ts = tg as f64 / t1.elapsed().as_secs_f64().max(1e-9);
+    if metrics_json {
+        let mut extra = local.span_extra(model);
+        extra.extend([("ppTokensPerSec", json!(r.pp_ts)), ("tgTokensPerSec", json!(r.tg_ts))]);
+        println!("{}", ServeMetrics::of(load_ms, &engine, &tg_run).to_json(&extra));
+        return Ok(());
+    }
 
     let row = Row { model: path.display().to_string(), size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)) };
     println!("| model | size | backend | test | t/s |");
-    row.print(&format!("pp{pp}"), pp_ts);
-    row.print(&format!("tg{tg}"), tg_ts);
+    row.print(&format!("pp{pp}"), r.pp_ts);
+    row.print(&format!("tg{tg}"), r.tg_ts);
+    println!("{RATE_DEFINITION}");
+    if let Some(line) = r.shortfall {
+        println!("{line}");
+    }
 
     if let Some(spec) = lookup {
         let prompts = [copy_heavy_prompt()];
@@ -66,6 +82,39 @@ impl Row {
     }
 }
 
+/// Names a short `tg` run, so its rate is not read as one over `requested` tokens. The
+/// line has no `|`, so it is never taken for a table row.
+fn shortfall_line(requested: usize, generated: usize) -> Option<String> {
+    (generated < requested).then(|| {
+        let forwards = decode_forwards(generated);
+        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {forwards} forwarded")
+    })
+}
+
+/// Printed under the table: what the two rows divide (no `|`, so never a table row).
+const RATE_DEFINITION: &str = "rates: pp = prompt tokens the engine read / seconds from the call to the first token chosen; \
+     tg = generated tokens / seconds from the first token chosen to the last token's forward (each token forwarded once; \
+     no prefill, cache insert or detokenize). Unlike llama-bench tg, the window also holds N-1 greedy picks over the vocab \
+     (tokens 2..N; token 1 is picked before it starts) and decoding starts a few prompt tokens deep in the KV cache; \
+     llama-bench decodes from an empty cache without sampling";
+
+struct Rates {
+    pp_ts: f64,
+    tg_ts: f64,
+    shortfall: Option<String>,
+}
+
+/// pp and tg from the one clock's timings: pp over the prompt tokens actually read (BOS
+/// included, truncation honoured), tg over the forwards actually inside the decode window,
+/// never over the counts asked for (`requested` only names a short run).
+fn rates(pp: &GenerationTiming, tg: &GenerationTiming, requested: usize) -> Rates {
+    Rates {
+        pp_ts: pp.prefill_tokens_per_sec(),
+        tg_ts: tg.decode_tokens_per_sec(),
+        shortfall: shortfall_line(requested, tg.generated),
+    }
+}
+
 fn greedy(n: usize) -> SampleParams {
     SampleParams { max_tokens: n as u32, temperature: 0.0, ..SampleParams::default() }
 }
@@ -94,15 +143,6 @@ fn ordinary_prompts(template: Option<&str>) -> Vec<String> {
     .collect()
 }
 
-/// Decode time of one generation: from the first token (prompt already cached) to the end.
-fn timed_decode(engine: &mut Engine, prompt: &str, tg: usize) -> Result<(String, usize, f64)> {
-    let mut first = None;
-    let out = engine.generate_with_first(prompt, greedy(tg), |_| first = Some(Instant::now()))?;
-    let n = engine.last_generated_tokens();
-    let secs = first.map_or(0.0, |t| t.elapsed().as_secs_f64());
-    Ok((out, n, secs))
-}
-
 /// `tg` greedy tokens per prompt with speculation off, then on (`toggle`), decode time
 /// only: each prompt is primed first (target prefix cache, and the draft's sequence), so
 /// neither run pays the prefill.
@@ -121,22 +161,22 @@ fn compare(
         toggle(engine, true);
         let _ = engine.generate(prompt, greedy(2))?;
         toggle(engine, false);
-        let (plain, n, s) = timed_decode(engine, prompt, tg)?;
-        plain_n += n.saturating_sub(1);
-        plain_s += s;
+        let plain = timed_generate(engine, prompt, greedy(tg))?;
+        plain_n += plain.timing.window_forwards();
+        plain_s += plain.timing.decode_secs;
         toggle(engine, true);
         let before = engine.spec_stats();
-        let (fast, n, s) = timed_decode(engine, prompt, tg)?;
-        fast_n += n.saturating_sub(1);
-        fast_s += s;
-        identical &= plain == fast;
+        let fast = timed_generate(engine, prompt, greedy(tg))?;
+        fast_n += fast.timing.window_forwards();
+        fast_s += fast.timing.decode_secs;
+        identical &= plain.text == fast.text;
         let after = engine.spec_stats();
         let head: String = prompt.chars().take(40).collect();
         eprintln!("{label}: prompt {head:?}… accepted {}/{}", after.accepted - before.accepted, after.drafted - before.drafted);
     }
     toggle(engine, false);
-    let plain_ts = plain_n as f64 / plain_s.max(1e-9);
-    let fast_ts = fast_n as f64 / fast_s.max(1e-9);
+    let plain_ts = tokens_per_sec(plain_n, plain_s);
+    let fast_ts = tokens_per_sec(fast_n, fast_s);
     row.print(&format!("tg{tg} decode x{} (plain)", prompts.len()), plain_ts);
     row.print(&format!("tg{tg} decode x{} ({label})", prompts.len()), fast_ts);
     let st = engine.spec_stats();
@@ -210,6 +250,48 @@ mod tests {
         let line = phase_line(&st, 0.010);
         assert!(line.starts_with("per verify pass 20.00 ms = forward_each 20.00"), "{line}");
         assert!(line.ends_with("; per proposal 2.00 ms (4 proposals, 2 verify passes)"), "{line}");
+    }
+
+    /// A timing as the one clock reports it: first token after `prefill_secs`, a decode
+    /// window of `decode_secs`.
+    fn timing(prompt_tokens: usize, generated: usize, prefill_secs: f64, decode_secs: f64) -> GenerationTiming {
+        GenerationTiming {
+            prompt_tokens,
+            generated,
+            first_token_ms: (generated > 0).then_some(prefill_secs * 1e3),
+            decode_secs,
+            total_secs: prefill_secs + decode_secs,
+            cache_hit: false,
+            unforwarded: 0,
+        }
+    }
+
+    #[test]
+    fn regression_the_tg_rate_divides_by_the_tokens_actually_decoded_not_the_count_requested() {
+        let line = shortfall_line(128, 32).expect("a short run is reported");
+        assert!(line.contains("generated 32 of 128 requested tokens"), "{line}");
+        assert!(!line.contains('|'), "never parsed as a table row: {line}");
+        assert_eq!(shortfall_line(128, 128), None, "a full run prints no extra line");
+    }
+
+    #[test]
+    fn regression_bench_rates_are_the_one_clocks_rates_over_the_counts_the_engine_reports() {
+        // pp512 read 513 prompt tokens (BOS) in 1 s; tg128 stopped after 33 tokens, all 33
+        // forwarded inside the 0.5 s decode window.
+        let tg = timing(4, 33, 0.01, 0.5);
+        let r = rates(&timing(513, 1, 1.0, 0.0), &tg, 128);
+        assert!((r.pp_ts - 513.0).abs() < 1e-9, "pp over the prompt tokens read, not the 512 asked for: {}", r.pp_ts);
+        assert_eq!(r.tg_ts, 66.0, "tg over the 33 forwarded, not 128 / 0.5 = 256");
+        assert_eq!(r.tg_ts, tg.decode_tokens_per_sec(), "the same number --metrics-json prints as decodeTokensPerSec");
+        assert!(r.shortfall.expect("a short run is named").contains("generated 33 of 128 requested tokens"));
+
+        let full = rates(&timing(512, 1, 2.0, 0.0), &timing(4, 128, 0.01, 1.28), 128);
+        assert!((full.tg_ts - 100.0).abs() < 1e-9, "{}", full.tg_ts);
+        assert!(full.shortfall.is_none());
+        let one = rates(&timing(4, 1, 1.0, 0.0), &timing(4, 1, 0.01, 0.0), 128);
+        assert_eq!(one.tg_ts, 0.0, "an empty window is no rate, not 1 / 1e-9");
+        assert!(!RATE_DEFINITION.contains('|'), "the definition line is never parsed as a table row");
+        assert!(RATE_DEFINITION.contains("generated tokens / seconds from the first token chosen to the last token's forward"));
     }
 
     #[test]

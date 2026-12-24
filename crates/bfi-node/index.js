@@ -72,12 +72,25 @@ function engineClass(native) {
 
     /** Load a GGUF the host streams; resolves with `BfiModelInfo`. `options.draftModel`
      *  (`{ chunks, totalBytes }`) streams a second GGUF right after the first, for speculative
-     *  decoding; only its `totalBytes` crosses to the engine (the bytes follow on `pushChunk`). */
+     *  decoding; only its `totalBytes` crosses to the engine (the bytes follow on `pushChunk`).
+     *  `options.loraAdapter` (`{ chunks, totalBytes, config, architecture? }`) streams the
+     *  adapter's safetensors BEFORE the GGUF and merges it at load; without `chunks` it is
+     *  refused (`adapter_refused:`), never dropped. */
     async load(chunks, totalBytes, onProgress, options) {
       const engine = this.#engine;
-      const { draftModel, ...rest } = options ?? {};
+      const { draftModel, loraAdapter, ...rest } = options ?? {};
       const draft = draftModel?.chunks ? draftModel : undefined;
-      const wire = draft ? { ...rest, draftModel: { totalBytes: draft.totalBytes } } : rest;
+      if (loraAdapter && !loraAdapter.chunks) {
+        throw new Error('adapter_refused: loraAdapter.chunks (adapter_model.safetensors) is required');
+      }
+      const wire = {
+        ...rest,
+        ...(draft ? { draftModel: { totalBytes: draft.totalBytes } } : {}),
+        ...(loraAdapter
+          ? { loraAdapter: { totalBytes: loraAdapter.totalBytes, config: loraAdapter.config, architecture: loraAdapter.architecture } }
+          : {}),
+      };
+      const streams = [...(loraAdapter ? [loraAdapter.chunks] : []), chunks, ...(draft ? [draft.chunks] : [])];
       let settle;
       const done = new Promise((resolve, reject) => {
         settle = { resolve, reject };
@@ -99,10 +112,11 @@ function engineClass(native) {
       // One chunk in flight: each push settles when the engine takes it. A stream that
       // cannot be read (already locked) fails the claimed load rather than leaving it
       // waiting for a chunk that never comes.
-      // The draft's stream follows the primary's on the same channel: each ends with `endChunks`.
+      // The adapter's stream precedes the primary's and the draft's follows it, on the same
+      // channel: each ends with `endChunks`.
       const readers = [];
       const pump = (async () => {
-        for (const stream of draft ? [chunks, draft.chunks] : [chunks]) {
+        for (const stream of streams) {
           let reader;
           try {
             reader = stream.getReader();

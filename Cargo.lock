@@ -457,7 +457,9 @@ dependencies = [
  "bfi-gguf",
  "inventory",
  "rayon",
+ "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -493,10 +495,13 @@ dependencies = [
  "bfi-models",
  "bfi-prefix",
  "fancy-regex",
+ "hex",
  "minijinja",
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

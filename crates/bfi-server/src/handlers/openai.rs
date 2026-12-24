@@ -71,16 +71,16 @@ fn openai_embeddings(model: &str, vectors: &[Vec<f32>], tokens: usize) -> Value 
             })
             .collect::<Vec<_>>(),
         "model": model,
-        "usage": Usage { prompt_tokens: tokens, completion_tokens: 0 }.openai_prompt_only(),
+        "usage": Usage::counts(tokens, 0).openai_prompt_only(),
     })
 }
 
 fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
     let (id, created) = chat_id_created();
-    match tool_calls(text, tools_on) {
+    usage.with_timings(match tool_calls(text, tools_on) {
         Some(calls) => completion_value(id, created, model, None, Some(&calls), "tool_calls", usage.openai()),
         None => completion_value(id, created, model, Some(text), None, "stop", usage.openai()),
-    }
+    })
 }
 
 /// A streamed chat answer known only once finished (tools enabled): one tool-calls
@@ -89,7 +89,7 @@ fn sse_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
     let body = match tool_calls(text, tools_on) {
         Some(calls) => {
             let delta = json!({ "role": "assistant", "content": null, "tool_calls": tool_calls_value(&calls) });
-            format!("{}{}", sse(&chat_chunk(model, delta, Some("tool_calls"))), sse_done())
+            format!("{}{}", sse(&usage.with_timings(chat_chunk(model, delta, Some("tool_calls")))), sse_done())
         }
         None => Wire::OpenAiChat.whole(model, text, usage),
     };
@@ -141,7 +141,7 @@ mod tests {
 
     #[tokio::test]
     async fn regression_a_tools_on_chat_stream_without_a_tool_call_is_shaped_like_a_plain_stream() {
-        let usage = Usage { prompt_tokens: 6, completion_tokens: 2 };
+        let usage = Usage::counts(6, 2);
         let res = sse_chat("m", "hello", true, usage);
         same_frames_as_a_live_stream(Wire::OpenAiChat, res, "hello", usage).await;
     }

@@ -6,9 +6,9 @@ The Builderforce native inference engine (`bfi`) and local code-context service 
 
 ## Synapse desktop app
 
-The Synapse replacement uses a Code-OSS build recipe in [`app/`](app/). It packages the Builderforce and Spawn VS Code extensions. The [build and release instructions](app/README.md) cover the desktop package.
+Synapse, the desktop app, is built from the Code-OSS build recipe in [`app/`](app/). It ships the Builderforce extension unchanged, plus the `bfi` binary. The [build and release instructions](app/README.md) cover the desktop package.
 
-- Local models run with `bfi serve`, which the Builderforce extension discovers through `~/.builderforce/bfi.json`. The extension can also run models in-process through `@seanhogg/bfi-node`.
+- Local models run with `bfi serve`, which the Builderforce extension starts and discovers through `~/.builderforce/bfi.json`. The extension can also run models in-process through `@seanhogg/bfi-node`.
 - The extension discovers the loopback code-context service through `~/.builderforce/desktop.json`, written by `bf-context serve`.
 
 ## Install
@@ -59,6 +59,68 @@ Ollama). The port it actually bound is printed and written to `~/.builderforce/b
 (`{port, pid, version, token}`); tools should read it from there rather than assume 11434.
 `bfi ls` lists installed models; `GET /v1/models` names them as the API expects.
 
+### CLI
+
+```sh
+bfi pull <repo[:quant]|alias>            # resumable Hugging Face download, sha256-verified
+bfi run <model> [prompt] [--metrics-json] # terminal chat; one-shot with a prompt
+bfi serve [--port N] [--auth] [--models-dir DIR]
+bfi ps [--port N]                        # loaded models, device, memory, last tok/s
+bfi fit <model> [--ctx N] [--json] [--draft-model M]
+bfi ls                                   # installed models, tenant models with provenance
+bfi rm <model>
+bfi bench <model> [--pp N] [--tg N] [--metrics-json]
+bfi bench-agent <model> [--prefix-tokens N] [--turns N] [--gen N] [--only reuse|cold] [--dump-prompts FILE]
+bfi bench-kernel [--gguf FILE | --dtype pq2|ptq1|q1_0|q8_0|q4_k|q5_k|q6_k --n-out N --n-in N] [--iters N] [--tokens N] [--prefill N]
+bfi import-ollama [--ollama-dir DIR]     # link Ollama's GGUF blobs into the store, no re-download
+```
+
+`run`, `serve`, `bench` and `bench-agent` also take the [engine options](#bfi-engine-options).
+
+`--metrics-json` (`bfi run` with a prompt, `bfi bench`) prints one JSON object of the
+`own_model.serve` stage metrics on stdout: `engine` and `host` (both `"bfi"`), `loadMs`,
+`firstTokenMs`, `decodeTokensPerSec`, `residentBytes` (weights plus the prefix cache),
+`cacheHit` (a prefix-cache hit), `promptTokens` and `completionTokens`. `bfi run` sends the
+completion to stderr; `bfi bench` reports its cold tg run (prefix cache emptied first) and adds
+`ppTokensPerSec` and `tgTokensPerSec` (equal to `decodeTokensPerSec`: one clock, one rate —
+the forwards in the window from the first token chosen to the last token's forward).
+
+### Tenant models and LoRA adapters
+
+BuilderForce owns the model registry; `bfi` reads the manifests it writes. A tenant artifact
+lives in the store (`~/.builderforce/models`, or `BFI_MODELS_DIR`) under
+`tenant/<artifactId>/` with a `manifest.json` (the `ArtifactManifest` contract: id, tenantId,
+format, architecture, base, adapterOf, files, license, provenance, metrics).
+
+- A `gguf` artifact is served as `tenant/<artifactId>`.
+- A `lora-adapter` artifact (`adapter_config.json` + `adapter_model.safetensors`) is served as
+  `tenant/<artifactId>` when its base is in the store: the `adapterOf` / `base.artifactId`
+  tenant GGUF, or a pulled GGUF of its `base.hfRepo` (or that repo's `-GGUF` twin). Loading it
+  loads the base and merges the adapter.
+- Any other format, a bad manifest, or an adapter without its base is not served; `bfi ls`
+  reports each one and why on stderr.
+
+`bfi ls` prints each tenant model's format, base, license and eval scores. `GET /v1/models`
+lists tenant models with `"owned_by": "tenant"` and a `provenance` object (artifactId,
+tenantId, format, architecture, base, adapterOf, license, provenance, metrics); other models
+are `"owned_by": "bfi"`. `/api/tags` puts the same block in `details`.
+
+`--adapter <dir>` merges any PEFT LoRA adapter at load, on `qwen3` and `qwen35`:
+`W += (alpha/r)·B·A` (`alpha/sqrt(r)` with rsLoRA) on the attention and MLP projections.
+Each merged tensor is dequantized and kept as f32, so it costs 4 bytes per weight instead of
+its quantized size (a Q8_0 tensor grows about 3.8×, a Q4_K one about 7×); untouched tensors
+stay quantized, and an all-zero adapter leaves the weights bit-identical. DoRA, `fan_in_fan_out`,
+bias training, rank or alpha patterns, `modules_to_save` and `lm_head` / embedding targets are
+refused with a typed error, as are an architecture mismatch, a missing target tensor and a
+rank or shape mismatch. An architecture refusal reads `adapter_architecture_mismatch: …`
+(including a qwen35 query+gate `q_proj`, which bfi does not merge) and a store adapter whose
+base is not installed `adapter_base_missing: <base>` — the codes the BuilderForce hosts use;
+`bfi serve` answers a refused adapter with 422 `adapter_refused: …`. `@seanhogg/bfi-node` and `@seanhogg/bfi-web` take the same adapter as
+the `loraAdapter` load option (beside `draftModel`). On WebGPU each target is merged on
+the CPU and uploaded as an F16 matrix (2 bytes per weight); a merged target bigger than the
+device's largest buffer is refused with `adapter_refused:`. The WebGPU adapter path is not
+yet validated on a GPU device (its tests check the merged bytes handed to the upload).
+
 ### Point your tools at it
 
 | Client style | Base URL |
@@ -66,6 +128,18 @@ Ollama). The port it actually bound is printed and written to `~/.builderforce/b
 | OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) | `http://127.0.0.1:<port>/v1` |
 | Anthropic (`/v1/messages`) | `http://127.0.0.1:<port>/v1` |
 | Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...) | `http://127.0.0.1:<port>` |
+
+Every generating response reports its serve timings, from the same clock as
+`bfi run --metrics-json`:
+
+- `/v1/chat/completions`, `/v1/completions` and `/v1/messages` add a `timings` object beside
+  `usage`: `loadMs` (the load this request waited for; 0 when the model was already resident),
+  `firstTokenMs`, `decodeTokensPerSec`, `promptTokens`, `completionTokens` and `cacheHit` (part
+  of the prompt came from the prefix cache). A stream carries it on its final frame: the last
+  OpenAI chunk (the one with `finish_reason`), or the Anthropic `message_delta`.
+- `/api/chat` and `/api/generate` fill Ollama's own fields, in nanoseconds: `load_duration`,
+  `prompt_eval_duration` (to the first token), `eval_duration` (first token to the end) and
+  `total_duration`, beside `prompt_eval_count` / `eval_count`.
 
 `bfi serve` listens on loopback only. With `--auth`, every route but `/health` needs a key, sent as
 `Authorization: Bearer <key>` or `x-api-key: <key>`: set `BFI_API_KEY` to choose it, or `bfi serve --auth`
@@ -77,11 +151,11 @@ prints a generated one (it is also the `token` in `bfi.json`).
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor + Backend trait; CPU reference kernels |
-| `crates/bfi-models` | Architecture registry (`qwen3` first, then `qwen35`) |
-| `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode, embeddings, model store, `bfi fit` |
+| `crates/bfi-models` | Architecture registry (`qwen3` first, then `qwen35`); PEFT LoRA adapters merged at load |
+| `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-server` | OpenAI / Anthropic / Ollama HTTP API |
-| `crates/bfi` | CLI: `pull`, `run`, `serve`, `fit`, `ls`, `rm`, `ps`, `bench` |
-| `crates/bf-context` | Loopback context service used by Synapse and the Builderforce VS Code extension |
+| `crates/bfi` | CLI: `pull`, `run`, `serve`, `ps`, `fit`, `ls`, `rm`, `bench`, `bench-agent`, `bench-kernel`, `import-ollama` |
+| `crates/bf-context` | Loopback context service used by Synapse and the Builderforce extension |
 | `crates/bf-teach` | `bf-teach-helper`: records a program's UI actions and replays them, over JSON lines on stdin/stdout (Windows and macOS) |
 | `crates/bf-home` | The per-user `~/.builderforce` directory (paths with env overrides, user-only discovery-file writes) shared by bf-context, bfi-server and the model store |
 | `crates/bf-index` | Code index (tree-sitter, BM25, local embeddings, reference-ranked repo map) |
@@ -101,13 +175,15 @@ cargo build -p bf-context --features compress
 
 ### `bfi` engine options
 
-`bfi run`, `bfi serve` and `bfi bench` take the same engine flags. `bfi serve` also reads them from the environment, so a supervisor or service manager can set them:
+`bfi run`, `bfi serve`, `bfi bench` and `bfi bench-agent` take the same engine flags. `bfi serve` also reads them from the environment, so a supervisor or service manager can set them:
 
 | Flag | Env (`bfi serve`) | What |
 |---|---|---|
 | `--spec-lookup` | `BFI_SPEC_LOOKUP=1\|true\|on` (`0\|false\|off` turns it off) | Prompt-lookup speculative decoding: draft tokens from n-gram matches in the context and verify them in one forward pass. Off by default. `bfi bench --spec-lookup` also times it against plain decode and reports the acceptance rate. |
 | `--draft-len N` | | Tokens drafted per verify pass with `--spec-lookup` (default 4). |
 | `--prefix-cache-mb N` | `BFI_PREFIX_CACHE_MB=N` | Prefix-cache budget in MiB: the cached K/V of earlier prompts, reused when a request shares their prefix (default 1024). |
+| `--draft-model <gguf>` | | Draft-model speculative decoding with a smaller GGUF that shares the target's vocabulary; exclusive with `--spec-lookup`. |
+| `--adapter <dir>` | | A PEFT LoRA adapter merged into the model at load ([tenant models and LoRA adapters](#tenant-models-and-lora-adapters)). A tenant `lora-adapter` model brings its own adapter; an explicit `--adapter` wins over it. `bfi serve` refuses the flag: it has no default model, and a model a request names loads with its own adapter only. |
 
 ### `bf-context` commands
 

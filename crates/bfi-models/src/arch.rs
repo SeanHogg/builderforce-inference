@@ -5,15 +5,28 @@ use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
 use crate::decoder::{self, Decoder};
+use crate::lora::LoraAdapter;
 use crate::state::{Logits, SeqState, StateLayout};
 
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Load with no adapter.
     fn load_gguf(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
+    ) -> anyhow::Result<Box<dyn Model>> {
+        self.load_gguf_adapted(file, backend, None)
+    }
+    /// Load, merging `adapter` into the weights it targets as they are placed
+    /// (`crate::weights::WeightSource`). [`load_model_with`] checks the adapter against the
+    /// header first.
+    fn load_gguf_adapted(
+        &self,
+        file: &GgufFile,
+        backend: Arc<dyn Backend>,
+        adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>>;
 }
 
@@ -103,6 +116,20 @@ pub fn load_model(
     file: &GgufFile,
     backend: Arc<dyn Backend>,
 ) -> anyhow::Result<Box<dyn Model>> {
+    load_model_with(file, backend, None)
+}
+
+/// [`load_model`] with a LoRA adapter merged at load. The adapter is checked against the
+/// header (architecture, every target present with its shape) before any weight is read;
+/// a refusal is a [`crate::LoraError`] in the error chain.
+pub fn load_model_with(
+    file: &GgufFile,
+    backend: Arc<dyn Backend>,
+    adapter: Option<&LoraAdapter>,
+) -> anyhow::Result<Box<dyn Model>> {
+    if let Some(adapter) = adapter {
+        adapter.check_base(file.header())?;
+    }
     let name = file
         .header()
         .architecture()
@@ -111,6 +138,6 @@ pub fn load_model(
         let known: Vec<&str> = inventory::iter::<ArchReg>().map(|r| r.0.name()).collect();
         anyhow!("unsupported architecture '{name}'; registered: {known:?}")
     })?;
-    arch.load_gguf(file, backend)
+    arch.load_gguf_adapted(file, backend, adapter)
         .with_context(|| format!("loading architecture '{name}' from {}", file.path.display()))
 }

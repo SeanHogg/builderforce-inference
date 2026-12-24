@@ -1,4 +1,4 @@
-> Historical: describes the Synapse Tauri app, whose source left this repo on 2026-11-27.
+> The Synapse Tauri app this PRD first targeted left this repo on 2026-11-27. §4, §6 and §7 describe the current shape: Synapse, the desktop app, is the Code-OSS build in `app/`.
 
 # PRD: native inference engine (`bfi`) — Synapse replaces Ollama
 
@@ -72,11 +72,21 @@ Decoding uses the fork's `dequantize_row_ptq1_0`, with stages `{32, 16, 8}` and 
 
 ## 4. Non-goals (this PRD)
 
-- Training or fine-tuning. Quantizing models ourselves (`bfi` reads GGUF and never writes it).
-- Our own model registry or hosting. Models come straight from Hugging Face.
+- Training or fine-tuning. BuilderForce trains (LoRA, continued pre-training, from scratch) and `bfi` never computes a gradient. Quantizing models ourselves is also out (`bfi` reads GGUF and never writes it).
+- A model registry in `bfi`. The registry lives in BuilderForce. `bfi` reads the `manifest.json` sidecar BuilderForce writes beside each tenant artifact (`tenant/<artifactId>/` in the store) and serves what the manifest describes. Public models still come straight from Hugging Face.
 - Vision input (`mmproj`). This is a later PRD; the loader must *skip* the file cleanly, not fail.
 - Multi-GPU / tensor parallelism. Speculative decoding with the MTP layers comes later; the loader keeps those tensors and doesn't run them.
-- Embedding Synapse's engine in-process. Synapse supervises a child process (§6).
+
+**In scope:** loading what BuilderForce produces.
+- **PEFT LoRA adapters** (`adapter_config.json` + `adapter_model.safetensors`) on `qwen3` and `qwen35`, merged at load: `W += (alpha/r)·B·A` (`alpha/sqrt(r)` with rsLoRA) into the dequantized target weight. The PEFT → GGUF tensor-name mapping is a data table (`bfi-models/src/lora/names.rs`).
+  - A merged tensor stays f32, at 4 bytes per weight instead of its quantized size; every other tensor stays quantized. An all-zero adapter leaves the weights bit-identical.
+  - Refusals are typed (`LoraError`): an architecture mismatch, a missing target tensor, a rank or shape mismatch, and an unsupported target or option (DoRA, `fan_in_fan_out`, bias, rank/alpha patterns, `modules_to_save`, `lm_head` / embeddings).
+  - The surfaces are `bfi run|bench|bench-agent --adapter <dir>` (an explicit flag wins over a tenant manifest's adapter; `bfi serve` refuses the flag and serves each tenant `lora-adapter` model with its own), `EngineOptions::lora_adapter`, and the `loraAdapter` load option in `@seanhogg/bfi-node` / `@seanhogg/bfi-web` (on WebGPU each target is merged on the CPU and uploaded as F16; a merged target over the device's buffer limit is refused with `adapter_refused:`; the GPU path is not yet validated on a device).
+- **Tenant artifacts in the store:**
+  - A `gguf` artifact is listed as `tenant/<artifactId>`.
+  - A `lora-adapter` artifact whose base is installed is listed as `tenant/<artifactId>` and loads base + adapter.
+  - Other formats are reported as not served, never silently dropped.
+- **Stage metrics:** `bfi run|bench --metrics-json` prints the `own_model.serve` keys (`engine`, `host`, `loadMs`, `firstTokenMs`, `decodeTokensPerSec`, `residentBytes`, `cacheHit`) from the same timers the table output uses.
 
 ## 5. Architecture
 
@@ -95,7 +105,7 @@ Decoding uses the fork's `dequantize_row_ptq1_0`, with stages `{32, 16, 8}` and 
             │   │          CUDA, ROCm/HIP, Metal; CPU SIMD reference)                 │
             │ bfi-gguf    (GGUF v3 reader, mmap, type registry incl. PQ2_0/PTQ1_0)    │
             └─────────────────────────────────────────────────────────────────────────┘
- Synapse app ── bf-local::runtime supervises `bfi serve` (child process) ──► loopback
+ Synapse, the desktop app ── the Builderforce extension starts `bfi serve` ──► loopback
 ```
 
 Each crate depends only on the crates below it in the diagram. **No crate may grow into a god module.** The rules that enforce this are below.
@@ -137,21 +147,21 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
   - A paged KV cache for full-attention layers.
   - A fixed-size recurrent state per sequence for delta-net layers. This is why 262K context is affordable on `qwen35`: only 25% of layers grow with the context.
   - `StateLayout` (from the model) tells the runtime what to allocate.
-- **Sampler:** greedy, temperature, top-k, top-p, min-p, repetition/presence penalty and seed. JSON-schema/grammar-constrained decoding is M4 (needed for reliable tool calls).
+- **Sampler:** greedy, temperature, top-k, top-p, min-p, repetition/presence penalty and seed. Constrained decoding masks logits for a subset (`sample/constraint.rs`): token-id union grammars (`root ::= id(N) | …`), single-literal grammars, a JSON-object prefix scan, and forced tool calls. `json_schema` is constrained as a JSON object without validating the schema, and any other GBNF decodes unconstrained; full GBNF and schema validation remain.
 - **Scheduler:** M3 is a single sequence. Sequential `generate_batch` (reuse one loaded Engine; no concurrent token mixing) and prompt-prefix caching landed 2026-10-12 (`e4c07ee`). Concurrent decode mixing / paged attention remains.
 - **Model store:** `~/.builderforce/models/` (shared with Synapse). The layout follows the HF cache (`<repo>/<revision>/<file>`), plus `aliases.toml`, which ships in the repo and can be overridden by the user. Example: `bonsai2:27b = "prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0"`.
 
 ### 5.5 `bfi-server`
 - Uses `axum` with `tokio`. It needs SSE and concurrent streams, which tiny_http can't do well. This is the only async crate.
 - **OpenAI:**
-  - `GET /v1/models`
+  - `GET /v1/models` (tenant artifacts carry `owned_by: "tenant"` and `provenance`, §7)
   - `POST /v1/chat/completions` (stream and non-stream, `tools`, `tool_choice`, `response_format`)
   - `POST /v1/completions`
   - `POST /v1/embeddings` (M4; it returns 501 until then)
 - **Anthropic:** `POST /v1/messages`, streaming event types included, with `tools` and `tool_use`/`tool_result` blocks.
 - **Ollama:**
   - `GET /api/version`, `GET /api/tags`, `GET /api/ps`
-  - `POST /api/show`, `POST /api/pull` (NDJSON progress `{status,total,completed}`, the exact shape `bf-local` parses today), `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`
+  - `POST /api/show`, `POST /api/pull` (NDJSON progress `{status,total,completed}`, the shape Ollama clients parse), `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`
 - `GET /health` is unauthenticated.
 - **Bind and auth:**
   - Binds to `127.0.0.1` only. The default port is 11434; if that port is taken (Ollama running), it uses the next free port. `--port` and `BFI_HOST` override this.
@@ -167,8 +177,12 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 | `bfi ps` | Loaded models, device, VRAM/RAM use, tok/s of the last request. |
 | `bfi fit <model> [--ctx N] [--json]` | Exact memory need vs this machine (§5.7). Works **before** download by reading only the GGUF header with an HTTP range request. |
 | `bfi rm`, `bfi ls` | Store management. |
-| `bfi bench <model> [--pp 512 --tg 128]` | Same metric names as `llama-bench`, so the numbers compare directly. |
-| `bfi import-ollama` | Links models already in Ollama's blob store (manifests → GGUF blobs) into our store, so switching re-downloads nothing. |
+| `bfi bench <model> [--pp 512 --tg 128] [--metrics-json]` | Same metric names as `llama-bench`, so the numbers compare directly. `--metrics-json` prints the `own_model.serve` object plus `ppTokensPerSec` / `tgTokensPerSec`. |
+| `bfi bench-agent <model> [--prefix-tokens --turns --gen --only --dump-prompts]` | Agent-loop workload: a long shared prefix plus a short suffix per turn; time-to-first-token with prefix reuse and with the cache cleared. |
+| `bfi bench-kernel [--gguf \| --dtype --n-out --n-in] [--iters --tokens --prefill]` | GEMV / small-GEMM timings per weight type through the backend, projected to tok/s. |
+| `bfi import-ollama [--ollama-dir]` | Links models already in Ollama's blob store (manifests → GGUF blobs) into our store, so switching re-downloads nothing. |
+
+`run`, `serve`, `bench` and `bench-agent` share the engine flags `--spec-lookup`, `--draft-model`, `--draft-len`, `--prefix-cache-mb` and `--adapter <dir>`. `bfi run <model> <prompt> --metrics-json` prints the `own_model.serve` object on stdout and the completion on stderr.
 
 ### 5.7 `bfi fit` (replaces `hub.rs` sizing)
 `need = Σ tensor bytes (exact, from the header) + KV(ctx) + recurrent_state + activations(batch) + runtime overhead (measured per backend, kept as data)`, where:
@@ -177,37 +191,35 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 
 The available budget is VRAM when a GPU backend is chosen (from CubeCL device info), or system RAM × 0.75 when on CPU. The `--json` output is `{ fits, needBytes, budgetBytes, device, maxCtxThatFits, breakdown{weights,kv,state,activations,overhead} }`. `maxCtxThatFits` lets the Models view offer the largest context that fits instead of refusing the model.
 
-## 6. Synapse integration (`app/`, `crates/bf-local`)
+## 6. Synapse integration (`app/`)
 
-1. **Ship `bfi` with Synapse** as a Tauri sidecar (`bundle.externalBin`). `release.yml` builds `bfi` for each target before `tauri-action`. The GPU features per target:
-   - Windows: `vulkan,cuda`
-   - macOS: `metal`
-   - Linux: `vulkan,cuda,rocm`
-2. **Replace `bf-local/src/ollama.rs` with `bf-local/src/runtime.rs`,** the supervisor:
-   - It spawns `bfi serve --auth --models-dir ~/.builderforce/models`, reads `bfi.json` and health-checks the server.
-   - It restarts with backoff on crash, at most 5 times in 10 minutes before showing an error. It stops the child when Synapse quits.
-   - It exposes the same `installed / pull / delete / version` functions over bfi's `/api/*`. Callers in `app/src-tauri` change only the module name.
-   - Delete `ollama.rs` and `DOWNLOAD_URL`, plus every "Install Ollama" string in `app/ui` (all 5 locales).
-3. **Fold `hub.rs` sizing into `bfi fit`.** `hub.rs` keeps only the curated catalog as data (purpose, repo, quant tags, alias). `Quant::bits()` and the bits-per-weight estimator are deleted. A recommendation becomes "the highest-quality variant whose `fit.fits` is true".
-4. **`api.rs` (port 11435)** keeps its contract (OpenAI + Anthropic, Synapse's key from `bf-vault`) and proxies to bfi instead of Ollama. `chat.rs` is unchanged apart from its error text ("is Ollama running?" becomes the supervisor's state).
+The Tauri sidecar, `bf-local` and its port-11435 supervisor and proxy are gone. Synapse, the desktop app, is the Code-OSS build in [`app/`](../app/):
+
+1. **What ships:** each installer carries the Builderforce extension, unchanged from the one published for other editors, plus the `bfi` binary at `<appRoot>/bfi/bfi[.exe]`. There is no Synapse-only model code; the extension behaves the same with or without the bundled binary.
+2. **Who runs the engine:** the extension. It finds `bfi` (the bundled binary, else one on `PATH`), starts `bfi serve --auth --models-dir ~/.builderforce/models`, reads the port and token from `~/.builderforce/bfi.json` and health-checks `/health`. A `bfi serve` already running (started by the user or a service manager) is used as is. The extension can also run models in-process through `@seanhogg/bfi-node`, with the same load options (`draftModel`, `loraAdapter`).
+3. **One port:** the extension talks to `bfi serve` directly (OpenAI, Anthropic and Ollama dialects on one loopback port, default 11434 or the next free one). There is no second endpoint and no `desktop.json` `models` field; `desktop.json` remains the `bf-context` discovery file only.
+4. **Sizing:** `bfi fit` is the only sizing logic (§5.7). A recommendation is "the highest-quality variant whose `fit.fits` is true".
 5. **Starter model:** the curated default for machines that fit it is `bonsai2:27b` (PTQ1_0). Below that budget, the default is the largest `qwen3` that `bfi fit` approves.
-6. **Discovery for other tools:** extend `bf-context`'s `Discovery` (`~/.builderforce/desktop.json`) with an optional field:
-   `models: { port: u16, token: String, version: String }`, which is the 11435 endpoint and its key.
-   - The file is already user-only, so it has the same trust level as the context token.
-   - Written only when the endpoint is enabled. Old readers ignore the field.
+6. **Tenant models:** BuilderForce writes trained artifacts into the same store (`tenant/<artifactId>/` + `manifest.json`), so a model a tenant trained in BuilderForce is served by the `bfi serve` the extension started, with no extra install step.
+7. **GPU features per release target:** Windows `vulkan,cuda`; macOS `metal`; Linux `vulkan,cuda,rocm`.
 
-## 7. VS Code extension (Builderforce.ai `clients/vscode`, `packages/brain-ui`)
+## 7. The Builderforce extension (Builderforce.ai `clients/vscode`, `packages/brain-ui`)
 
-1. **Discovery:**
-   - `desktopContext.ts` → `liveDesktop()` already reads `desktop.json`. Add `desktopModelsEndpoint(): Promise<{ baseUrl, token } | null>`, which reads the new `models` field and probes `/health`.
-   - Add `"synapse"` to `LocalProviderId` / `LOCAL_PROVIDER_IDS` in `localModels.ts`. Its endpoint comes from discovery, not settings, so there is nothing for the user to configure.
-   - `localTransport` sends the token as a Bearer header. This is the only change to the transport.
-2. **Model tab** (brain-ui `PromptOptionsMenu` → Model tab):
-   - When Synapse is live, list its installed models (`/v1/models`) under a "This machine (Synapse)" group.
-   - List the curated catalog from Synapse (new `GET /v1/synapse/catalog` on 11435, returning catalog plus `fit` per entry) with an **Install** action. Install calls `POST /api/pull` through 11435 and shows the NDJSON progress inline. When the pull finishes, the model is selectable.
+1. **Discovery:** the extension reads `~/.builderforce/bfi.json` (`{port, pid, version, token}`) and sends the token as a Bearer header. The endpoint comes from discovery, not settings, so there is nothing for the user to configure.
+2. **Model list:** `GET /v1/models` on `bfi serve` is the one list. Each entry is `{ id, object: "model", created, owned_by }`:
+   - `owned_by: "bfi"` for public models in the store (pulled from Hugging Face or imported from Ollama).
+   - `owned_by: "tenant"` for tenant artifacts, named `tenant/<artifactId>`, with a `provenance` object read from the artifact's `manifest.json`: `artifactId`, `tenantId`, `format` (`gguf` or `lora-adapter`), `architecture`, `base` (`artifactId` or `hfRepo`, `revision`, `fingerprint`), `adapterOf`, `license`, `provenance` (`jobId`, `datasetId`, `datasetDigest`), and `metrics` (the eval summary: `suite`, `rows`, `metrics{exact, rougeL, perplexity, judge}`, `scored`, `engine`, `artifactDigest`), each present only when the manifest has it.
+   - `/api/tags` carries the same provenance block in each model's `details`.
+3. **Model tab** (brain-ui `PromptOptionsMenu` → Model tab):
+   - It lists the models `bfi serve` reports under a "This machine" group, and tenant models with their provenance (base, license, eval scores).
+   - A curated catalog with `bfi fit` per entry is data in the extension; **Install** calls `POST /api/pull` and shows the NDJSON progress inline. When the pull finishes, the model is selectable.
    - The fixed-list rule applies: these are data rows, not a model call.
    - All new strings go through brain-ui's existing i18n catalogs in all five locales. Styling uses theme tokens only (both themes, narrow widths).
-3. When Synapse isn't running, the group doesn't render (the component decides its own visibility). The existing Ollama provider keeps working against any Ollama-compatible server, including a standalone `bfi serve`.
+4. **Serve timings** (own-model spec §4a, the `own_model.serve` stage): every generating response carries them, from the one generation clock (`bfi_runtime::serve_metrics::GenerationClock`, the clock `bfi run --metrics-json` uses), so the extension records the stage without timing it itself.
+   - OpenAI `/v1/chat/completions` and `/v1/completions`, Anthropic `/v1/messages`: a `timings` object beside `usage` — `{ loadMs, firstTokenMs, decodeTokensPerSec, promptTokens, completionTokens, cacheHit }`. `loadMs` is the load this request waited for (0 when the model was resident); `firstTokenMs` is absent when nothing was generated. Streamed: on the final OpenAI chunk (the one with `finish_reason`) and on the Anthropic `message_delta`.
+   - Ollama `/api/chat` and `/api/generate`: the native nanosecond fields `load_duration`, `prompt_eval_duration` (to the first token), `eval_duration` (first token to the end) and `total_duration`, beside `prompt_eval_count` / `eval_count`, on the whole response and the streamed `done` line.
+   - `engine`, `host` and `residentBytes` are the extension's to add (the engine is `bfi`; `bfi run --metrics-json` reports `residentBytes`).
+5. When no `bfi serve` is reachable, the group doesn't render (the component decides its own visibility). The existing Ollama provider keeps working against any Ollama-compatible server, including a standalone `bfi serve`.
 
 ## 8. Milestones and exit criteria
 

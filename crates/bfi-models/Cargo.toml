@@ -17,6 +17,9 @@ bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }
 anyhow.workspace = true
 inventory.workspace = true
+# LoRA adapters: adapter_config.json and the safetensors header are JSON.
+serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

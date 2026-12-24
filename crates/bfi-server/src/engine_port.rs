@@ -13,17 +13,25 @@ pub(crate) trait ServeEngine: Send {
     fn n_ctx(&self) -> usize;
     /// [`Engine::generate_events`].
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String>;
-    /// [`Engine::generate_text_events`].
+    /// [`Engine::generate_text_events_marked`]: `on_token` at every token, `on` with the text.
     fn generate_text_events(
         &mut self,
         prompt: &str,
         params: SampleParams,
+        on_token: &mut dyn FnMut(),
         on: &mut dyn FnMut(TextEvent<'_>) -> ControlFlow<()>,
     ) -> Result<String>;
     /// [`Engine::embed_counted`].
     fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)>;
-    /// The token counts of the last generation.
+    /// The token counts of the last generation (no timings: [`crate::Loaded::timed`] adds them).
     fn usage(&self) -> Usage;
+    /// [`Engine::forwarded_tokens`]: prompt tokens run through the model so far, so a
+    /// generation that forwards fewer than its prompt has was a prefix-cache hit.
+    fn forwarded_tokens(&self) -> u64;
+    /// [`Engine::last_unforwarded_tokens`]: generated tokens of the last generation that
+    /// were never forwarded (a tool call's last token), so the decode rate counts the
+    /// forwards actually run.
+    fn unforwarded_tokens(&self) -> usize;
 }
 
 /// What a generation callback answers: `Break` once `stop` holds.
@@ -52,9 +60,10 @@ impl ServeEngine for Engine {
         &mut self,
         prompt: &str,
         params: SampleParams,
+        on_token: &mut dyn FnMut(),
         on: &mut dyn FnMut(TextEvent<'_>) -> ControlFlow<()>,
     ) -> Result<String> {
-        Engine::generate_text_events(self, prompt, params, on)
+        Engine::generate_text_events_marked(self, prompt, params, on_token, on)
     }
 
     fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
@@ -62,7 +71,15 @@ impl ServeEngine for Engine {
     }
 
     fn usage(&self) -> Usage {
-        Usage { prompt_tokens: self.last_prompt_tokens(), completion_tokens: self.last_generated_tokens() }
+        Usage::counts(self.last_prompt_tokens(), self.last_generated_tokens())
+    }
+
+    fn forwarded_tokens(&self) -> u64 {
+        Engine::forwarded_tokens(self)
+    }
+
+    fn unforwarded_tokens(&self) -> usize {
+        Engine::last_unforwarded_tokens(self)
     }
 }
 
@@ -91,6 +108,10 @@ pub(crate) mod scripted {
         pub pause: Option<Pause>,
         /// The last generation's counts, as [`ServeEngine::usage`] reports them.
         pub last: Usage,
+        /// Prompt tokens each generation takes from the prefix cache (not forwarded).
+        pub cached_prompt_tokens: usize,
+        /// Prompt tokens forwarded so far ([`ServeEngine::forwarded_tokens`]).
+        pub forwarded: u64,
     }
 
     /// Holds a generation, or an embedding request, at one point until the test lets it
@@ -134,6 +155,7 @@ pub(crate) mod scripted {
             self.pause_at(0);
             let mut out = String::new();
             let mut n = 0;
+            self.forwarded += self.prompt_tokens.saturating_sub(self.cached_prompt_tokens) as u64;
             if on_prompt(self.prompt_tokens).is_continue() {
                 for (i, piece) in self.pieces.iter().enumerate() {
                     self.made.fetch_add(1, Ordering::SeqCst);
@@ -145,7 +167,7 @@ pub(crate) mod scripted {
                     self.pause_at(n);
                 }
             }
-            self.last = Usage { prompt_tokens: self.prompt_tokens, completion_tokens: n };
+            self.last = Usage::counts(self.prompt_tokens, n);
             out
         }
     }
@@ -168,10 +190,17 @@ pub(crate) mod scripted {
             &mut self,
             _: &str,
             _: SampleParams,
+            on_token: &mut dyn FnMut(),
             on: &mut dyn FnMut(TextEvent<'_>) -> ControlFlow<()>,
         ) -> Result<String> {
             let on = std::cell::RefCell::new(on);
-            Ok(self.run(|_, piece| (on.borrow_mut())(TextEvent::Text(piece)), |n| (on.borrow_mut())(TextEvent::Prompt(n))))
+            Ok(self.run(
+                |_, piece| {
+                    on_token();
+                    (on.borrow_mut())(TextEvent::Text(piece))
+                },
+                |n| (on.borrow_mut())(TextEvent::Prompt(n)),
+            ))
         }
 
         /// One token per word.
@@ -183,6 +212,15 @@ pub(crate) mod scripted {
 
         fn usage(&self) -> Usage {
             self.last
+        }
+
+        fn forwarded_tokens(&self) -> u64 {
+            self.forwarded
+        }
+
+        /// Every scripted piece is "forwarded".
+        fn unforwarded_tokens(&self) -> usize {
+            0
         }
     }
 }

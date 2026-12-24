@@ -32,6 +32,11 @@ pub enum Kind {
     /// A `draftModel` whose vocabulary is not the target's: refused, the engine keeps
     /// running non-speculatively (reported in `load`'s `draftModel`, never a failed load).
     DraftMismatch,
+    /// A `loraAdapter` that cannot be applied over this base (malformed, an unsupported
+    /// option or target, another architecture, a rank / shape mismatch, or a merged target
+    /// over the WebGPU device's buffer limit): the load fails rather than serve the base
+    /// without it.
+    AdapterRefused,
     /// Anything else (GPU readback, tokenizer).
     Engine,
 }
@@ -49,6 +54,7 @@ impl Kind {
             Kind::LoadFailed => "load_failed",
             Kind::CpuMemoryExceeded => "cpu_memory_exceeded",
             Kind::DraftMismatch => "draft_vocab_mismatch",
+            Kind::AdapterRefused => bfi_models::lora::ADAPTER_REFUSED,
             Kind::Engine => "engine_error",
         }
     }
@@ -92,6 +98,10 @@ fn strip_prefix(kind: Kind, msg: &str) -> &str {
 
 /// Classify an engine error, falling back to `default`.
 pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
+    // The one refusal lookup `bfi serve` runs too.
+    if let Some(refusal) = bfi_models::LoraError::in_chain(e) {
+        return error(Kind::AdapterRefused, refusal);
+    }
     for cause in e.chain() {
         #[cfg(feature = "webgpu")]
         if let Some(r) = cause.downcast_ref::<ResidentError>() {
@@ -143,5 +153,25 @@ mod tests {
             error(Kind::ContextExceeded, "context_exceeded: 10 > 8").to_string(),
             "context_exceeded: 10 > 8"
         );
+    }
+
+    #[test]
+    fn regression_a_lora_refusal_anywhere_in_the_chain_is_adapter_refused() {
+        let refusal = bfi_models::LoraError::MissingTensor { tensor: "blk.9.attn_q.weight".into(), key: "k".into() };
+        let e = anyhow::Error::from(refusal).context("loading architecture 'qwen3'");
+        let classified = classify(Kind::LoadFailed, &e);
+        assert_eq!(classified.kind, Kind::AdapterRefused);
+        assert_eq!(classified.to_string(), "adapter_refused: lora: base has no tensor blk.9.attn_q.weight for adapter weight k");
+    }
+
+    #[test]
+    fn regression_an_architecture_refusal_carries_the_hosts_code_under_adapter_refused() {
+        let refusal = bfi_models::LoraError::ArchitectureMismatch { adapter: "qwen35".into(), base: "qwen3".into() };
+        let classified = classify(Kind::LoadFailed, &anyhow::Error::from(refusal.clone()).context("load"));
+        assert_eq!(
+            classified.to_string(),
+            "adapter_refused: adapter_architecture_mismatch: adapter is for architecture 'qwen35', the base is 'qwen3'"
+        );
+        assert_eq!(classified.to_string(), refusal.refused_message(), "the engine and bfi serve answer alike");
     }
 }

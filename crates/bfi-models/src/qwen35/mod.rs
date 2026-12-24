@@ -17,7 +17,8 @@ use crate::tutil;
 mod load;
 
 pub(crate) use load::default_is_recurrent;
-use crate::weights::load_weight;
+use crate::lora::LoraAdapter;
+use crate::weights::WeightSource;
 use load::{load_layer, load_mtp, parse_config, rope_sections};
 
 pub const ARCH_NAME: &str = "qwen35";
@@ -82,15 +83,17 @@ impl Architecture for Qwen35Arch {
         ARCH_NAME
     }
 
-    fn load_gguf(
+    fn load_gguf_adapted(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
+        adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>> {
+        let src = WeightSource::new(file, adapter);
         let header = file.header();
         let mut cfg = parse_config(header)?;
 
-        let tok_embd = load_weight(file, backend.as_ref(), "token_embd.weight")?;
+        let tok_embd = src.load(backend.as_ref(), "token_embd.weight")?;
         ensure!(
             tok_embd.shape.len() >= 2,
             "token_embd.weight expected [n_vocab, n_embd], got {:?}",
@@ -106,16 +109,16 @@ impl Architecture for Qwen35Arch {
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
-            layers.push(load_layer(file, backend.as_ref(), i, &cfg)?);
+            layers.push(load_layer(src, backend.as_ref(), i, &cfg)?);
         }
 
-        let output_norm = load_weight(file, backend.as_ref(), "output_norm.weight")?;
+        let output_norm = src.load(backend.as_ref(), "output_norm.weight")?;
         let output = match file.header().tensor("output.weight") {
-            Ok(_) => load_weight(file, backend.as_ref(), "output.weight")?,
+            Ok(_) => src.load(backend.as_ref(), "output.weight")?,
             Err(_) => tok_embd.clone(),
         };
 
-        let mtp = load_mtp(file, backend.as_ref(), cfg.n_layer)?;
+        let mtp = load_mtp(src, backend.as_ref(), cfg.n_layer)?;
 
         let sections = rope_sections(header, cfg.n_rot);
         let rope = RopeParams {

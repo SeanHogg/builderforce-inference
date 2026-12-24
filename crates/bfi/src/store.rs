@@ -1,66 +1,59 @@
-//! Local store under `~/.builderforce/models/` (or `BFI_MODELS_DIR`).
+//! Local store under `~/.builderforce/models/` (or `BFI_MODELS_DIR`): listing, removal,
+//! and resolving the model a command names (its GGUF and the adapter it brings).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use bfi_runtime::{models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, Unresolved};
+use serde_json::{json, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreEntry {
-    pub name: String,
-    pub path: PathBuf,
-    pub size: u64,
-}
+use crate::cli::EngineFlags;
+use crate::commands::engine_options;
 
-/// List `.gguf` files under `dir`. Missing dir → empty list (not an error).
+/// One installed model: the runtime's store entry (one store walk for `bfi ls`, `bfi rm`,
+/// model resolution and `GET /v1/models`).
+pub type StoreEntry = bfi_runtime::InstalledModel;
+
+/// Every model under `dir` (pulled GGUFs and tenant artifacts). Missing dir → empty list.
 pub fn list_store(dir: &Path) -> Result<Vec<StoreEntry>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    walk_gguf(dir, &mut out)?;
-    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-    Ok(out)
+    bfi_runtime::list_models_in(dir)
 }
 
-fn walk_gguf(dir: &Path, out: &mut Vec<StoreEntry>) -> Result<()> {
-    let entries = fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
-    for ent in entries {
-        let ent = ent?;
-        let path = ent.path();
-        if path.is_dir() {
-            walk_gguf(&path, out)?;
-            continue;
-        }
-        if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
-            continue;
-        }
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
-        out.push(StoreEntry { name, path, size });
-    }
-    Ok(())
-}
-
-/// Delete a model by file stem, file name, or path fragment.
+/// Delete a model by name, file stem, file name, or path fragment. A tenant artifact is
+/// removed as its whole directory — the one its provenance records (never the folder its
+/// GGUF happens to sit in); for an adapter that is the adapter, never its base.
 pub fn remove_from_store(dir: &Path, name: &str) -> Result<PathBuf> {
-    let entries = list_store(dir)?;
+    let scan = scan_store(dir)?;
+    let entries = &scan.models;
+    // A tenant model (an adapter's `path` is even its base's file) is selected only by its
+    // `tenant/<id>` name, never by a file stem, name or path.
     let hit = entries.iter().find(|e| {
-        e.name == name
-            || e.path.file_name().and_then(|s| s.to_str()) == Some(name)
-            || e.path.to_string_lossy() == name
-            || e.path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        let by_path = || {
+            e.path.file_name().and_then(|s| s.to_str()) == Some(name)
+                || e.path.to_string_lossy() == name
+                || e.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        };
+        e.name == name || (e.provenance.is_none() && e.adapter.is_none() && by_path())
     });
     let Some(hit) = hit else {
+        // A tenant artifact the store refused (its base missing, its manifest unreadable)
+        // is still removable, as its whole directory.
+        if let Some(refusal) = scan.refusal_of(name) {
+            let artifact = &refusal.path;
+            fs::remove_dir_all(artifact).with_context(|| format!("remove {}", artifact.display()))?;
+            return Ok(artifact.clone());
+        }
         bail!("model not found in store: {name}");
     };
+    if let Some(provenance) = &hit.provenance {
+        let artifact = &provenance.dir;
+        fs::remove_dir_all(artifact).with_context(|| format!("remove {}", artifact.display()))?;
+        return Ok(artifact.clone());
+    }
     let path = hit.path.clone();
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     Ok(path)
@@ -79,6 +72,64 @@ pub fn format_bytes(n: u64) -> String {
         format!("{:.2} KiB", x / KIB)
     } else {
         format!("{n} B")
+    }
+}
+
+/// One `bfi ls` row: name and size, plus a tenant artifact's provenance.
+pub(crate) fn ls_line(m: &StoreEntry) -> String {
+    let row = format!("{:<32} {}", m.name, format_bytes(m.size));
+    match &m.provenance {
+        Some(p) => format!("{row:<46} tenant · {}", p.summary()),
+        None => row,
+    }
+}
+
+/// A model to load: its GGUF, and the adapter a tenant `lora-adapter` artifact brings.
+pub(crate) struct LocalModel {
+    pub path: PathBuf,
+    pub adapter: Option<LoraDir>,
+    /// A tenant artifact's journey trace (its manifest's `traceId`), carried by its serve span.
+    pub trace_id: Option<String>,
+}
+
+impl LocalModel {
+    /// The keys every `--metrics-json` serve object of this model carries besides its timing:
+    /// `model`, and the artifact's `traceId` when its manifest has one, so the span joins the
+    /// artifact's journey (own-model spec §4a).
+    pub(crate) fn span_extra(&self, model: &str) -> Vec<(&'static str, Value)> {
+        let mut extra = vec![("model", json!(model))];
+        if let Some(trace) = &self.trace_id {
+            extra.push(("traceId", json!(trace)));
+        }
+        extra
+    }
+
+    /// The engine options for `flags`, by the one adapter rule
+    /// ([`bfi_runtime::options_with_adapter`]): an explicit `--adapter` wins over the store's.
+    pub(crate) fn options(&self, flags: &EngineFlags) -> EngineOptions {
+        options_with_adapter(&engine_options(flags), self.adapter.as_ref())
+    }
+}
+
+pub(crate) fn resolve_local_model(model: &str) -> Result<LocalModel> {
+    resolve_in_store(&models_dir(), model)
+}
+
+/// [`resolve_local_model`] in the store at `dir`, by the one resolution
+/// ([`bfi_runtime::StoreScan::resolve`]). A refused tenant model is its refusal: an adapter
+/// whose base is missing leads with its code (`adapter_base_missing: <base ref>`, as
+/// `bfi serve` answers it), with the hint on stderr.
+fn resolve_in_store(dir: &Path, model: &str) -> Result<LocalModel> {
+    match scan_store(dir)?.resolve(model) {
+        Ok(Resolved { path, adapter, trace_id }) => Ok(LocalModel { path, adapter, trace_id }),
+        Err(Unresolved::Refused(refusal)) => Err(match refusal.adapter_refusal() {
+            Some(e) => {
+                eprintln!("bfi: {model}: its base is not installed (install the base artifact, or bfi pull a GGUF of it)");
+                anyhow!(e)
+            }
+            None => anyhow!("{model} is not served: {}", refusal.reason),
+        }),
+        Err(Unresolved::NotFound(_)) => Err(anyhow!("model not found: {model} (try `bfi pull` or `bfi ls`)")),
     }
 }
 
@@ -121,10 +172,164 @@ mod tests {
         assert!(list_store(dir.path()).unwrap().is_empty());
     }
 
+    /// A tenant artifact's `manifest.json`.
+    fn manifest(id: &str, format: &str, extra: &str) -> String {
+        format!(r#"{{"id":"{id}","tenantId":1,"format":"{format}","architecture":"qwen3","license":"mit"{extra}}}"#)
+    }
+
+    /// regression: a stored manifest must list its files, each with a 64-hex sha256 (as the
+    /// shared golden fixture requires), so the tenant fixtures below list theirs.
+    const GGUF_FILES: &str =
+        r#","files":[{"path":"model.gguf","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":4}]"#;
+    const ADAPTER_OVER_B1: &str = r#","adapterOf":"b1","files":[{"path":"adapter_config.json","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":7},{"path":"adapter_model.safetensors","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":1}]"#;
+    /// [`GGUF_FILES`] with the GGUF at `sub/model.gguf`.
+    const NESTED_GGUF_FILES: &str =
+        r#","files":[{"path":"sub/model.gguf","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":4}]"#;
+
+    #[test]
+    fn regression_rm_of_a_tenant_adapter_removes_the_adapter_not_its_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("tenant").join("b1");
+        let lora_dir = dir.path().join("tenant").join("l1");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&lora_dir).unwrap();
+        fs::write(base_dir.join("manifest.json"), manifest("b1", "gguf", GGUF_FILES)).unwrap();
+        fs::write(base_dir.join("model.gguf"), b"GGUF").unwrap();
+        fs::write(lora_dir.join("manifest.json"), manifest("l1", "lora-adapter", ADAPTER_OVER_B1)).unwrap();
+        fs::write(lora_dir.join("adapter_config.json"), br#"{"r":8}"#).unwrap();
+        fs::write(lora_dir.join("adapter_model.safetensors"), b"x").unwrap();
+        let names: Vec<String> = list_store(dir.path()).unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["tenant/b1", "tenant/l1"]);
+
+        assert_eq!(remove_from_store(dir.path(), "tenant/l1").unwrap(), lora_dir);
+        assert!(!lora_dir.exists());
+        assert!(base_dir.join("model.gguf").exists(), "the base stays");
+        assert_eq!(remove_from_store(dir.path(), "tenant/b1").unwrap(), base_dir);
+        assert!(list_store(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn regression_rm_of_a_nested_tenant_gguf_removes_its_artifact_dir_not_the_files_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("tenant");
+        let art = tenant.join("n1");
+        fs::create_dir_all(art.join("sub")).unwrap();
+        fs::write(art.join("manifest.json"), manifest("n1", "gguf", NESTED_GGUF_FILES)).unwrap();
+        fs::write(art.join("sub").join("model.gguf"), b"GGUF").unwrap();
+        assert_eq!(remove_from_store(dir.path(), "tenant/n1").unwrap(), art);
+        assert!(!art.exists(), "the whole artifact, manifest included");
+        assert!(tenant.exists(), "never above the artifact");
+    }
+
+    #[test]
+    fn regression_run_of_a_tenant_adapter_whose_base_is_missing_answers_the_base_missing_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let lora_dir = dir.path().join("tenant").join("l1");
+        fs::create_dir_all(&lora_dir).unwrap();
+        fs::write(lora_dir.join("manifest.json"), manifest("l1", "lora-adapter", ADAPTER_OVER_B1)).unwrap();
+        fs::write(lora_dir.join("adapter_config.json"), br#"{"r":8}"#).unwrap();
+        fs::write(lora_dir.join("adapter_model.safetensors"), b"x").unwrap();
+        let err = resolve_in_store(dir.path(), "tenant/l1").err().expect("refused, never its directory loaded").to_string();
+        // regression: exactly the code and the base ref (a UI takes the rest as the ref).
+        assert_eq!(err, "adapter_base_missing: tenant/b1");
+    }
+
+    #[test]
+    fn regression_rm_removes_a_refused_tenant_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let lora_dir = dir.path().join("tenant").join("l1");
+        fs::create_dir_all(&lora_dir).unwrap();
+        fs::write(lora_dir.join("manifest.json"), manifest("l1", "lora-adapter", ADAPTER_OVER_B1)).unwrap();
+        fs::write(lora_dir.join("adapter_config.json"), br#"{"r":8}"#).unwrap();
+        fs::write(lora_dir.join("adapter_model.safetensors"), b"x").unwrap();
+        let broken = dir.path().join("tenant").join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("manifest.json"), b"{not json").unwrap();
+        assert!(list_store(dir.path()).unwrap().is_empty(), "neither is served");
+
+        assert_eq!(remove_from_store(dir.path(), "tenant/l1").unwrap(), lora_dir, "base missing");
+        assert!(!lora_dir.exists());
+        assert_eq!(remove_from_store(dir.path(), "tenant/broken").unwrap(), broken, "manifest unreadable, by its directory");
+        assert!(!broken.exists());
+        assert!(dir.path().join("tenant").exists(), "never above the artifact");
+    }
+
+    #[test]
+    fn regression_rm_selects_a_tenant_model_only_by_its_tenant_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("tenant").join("b1");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("manifest.json"), manifest("b1", "gguf", GGUF_FILES)).unwrap();
+        fs::write(base_dir.join("model.gguf"), b"GGUF").unwrap();
+        // Its file's stem, name or path removed the whole artifact before.
+        let full = base_dir.join("model.gguf").to_string_lossy().into_owned();
+        for by_file in ["model", "model.gguf", full.as_str()] {
+            assert!(remove_from_store(dir.path(), by_file).is_err(), "{by_file}");
+            assert!(base_dir.join("model.gguf").exists(), "{by_file}");
+        }
+        assert_eq!(remove_from_store(dir.path(), "tenant/b1").unwrap(), base_dir);
+    }
+
+    #[test]
+    fn regression_a_manifest_outside_tenant_is_never_removed_as_an_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("org--m").join("resolve").join("main");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("manifest.json"), manifest("main", "gguf", GGUF_FILES)).unwrap();
+        fs::write(folder.join("model.gguf"), b"GGUF").unwrap();
+        fs::write(folder.join("other.gguf"), b"GGUF").unwrap();
+        assert!(remove_from_store(dir.path(), "tenant/main").is_err(), "not an artifact");
+        // A plain model: its one file goes, never the folder or the stray manifest.
+        assert_eq!(remove_from_store(dir.path(), "model").unwrap(), folder.join("model.gguf"));
+        assert!(folder.join("manifest.json").exists() && folder.join("other.gguf").exists());
+    }
+
     #[test]
     fn rm_missing_errors() {
         let dir = tempfile::tempdir().unwrap();
         let err = remove_from_store(dir.path(), "ghost").unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn the_adapter_flag_loads_an_adapter_and_replaces_a_tenant_one() {
+        let flags = EngineFlags { adapter: Some(PathBuf::from("my-lora")), ..EngineFlags::default() };
+        assert_eq!(engine_options(&flags).lora_adapter, Some(LoraDir::new("my-lora")));
+        assert_eq!(engine_options(&EngineFlags::default()).lora_adapter, None, "no adapter unless asked");
+        let tenant = LocalModel { path: PathBuf::from("base.gguf"), adapter: Some(LoraDir::new("tenant/l1")), trace_id: None };
+        assert_eq!(tenant.options(&EngineFlags::default()).lora_adapter, Some(LoraDir::new("tenant/l1")));
+        assert_eq!(tenant.options(&flags).lora_adapter, Some(LoraDir::new("my-lora")), "the flag wins");
+    }
+
+    #[test]
+    fn ls_shows_a_tenant_models_provenance() {
+        let manifest = bfi_runtime::manifest::ArtifactManifest::from_json(
+            br#"{"id":"a1","tenantId":1,"format":"gguf","architecture":"qwen3","license":"mit"}"#,
+        )
+        .unwrap();
+        let mut m = StoreEntry { name: "tenant/a1".into(), path: PathBuf::from("m.gguf"), size: 2048, provenance: None, adapter: None };
+        assert_eq!(ls_line(&m), format!("{:<32} 2.00 KiB", "tenant/a1"));
+        m.provenance = Some(bfi_runtime::manifest::Provenance { manifest, dir: PathBuf::from("tenant/a1") });
+        assert!(ls_line(&m).ends_with("tenant · gguf · qwen3 · mit"), "{}", ls_line(&m));
+    }
+
+    #[test]
+    fn regression_a_tenant_models_serve_metrics_carry_its_manifest_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("tenant").join("t1");
+        fs::create_dir_all(&art).unwrap();
+        let files = GGUF_FILES;
+        let trace = r#","traceId":"0123456789abcdef0123456789abcdef""#;
+        fs::write(art.join("manifest.json"), manifest("t1", "gguf", &format!("{files}{trace}"))).unwrap();
+        fs::write(art.join("model.gguf"), b"GGUF").unwrap();
+        let local = resolve_in_store(dir.path(), "tenant/t1").unwrap();
+        assert_eq!(local.trace_id.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        let extra = local.span_extra("tenant/t1");
+        assert_eq!(extra, vec![("model", json!("tenant/t1")), ("traceId", json!("0123456789abcdef0123456789abcdef"))]);
+
+        // A legacy manifest (no traceId) and a plain GGUF carry only the model.
+        fs::write(art.join("manifest.json"), manifest("t1", "gguf", files)).unwrap();
+        let legacy = resolve_in_store(dir.path(), "tenant/t1").unwrap();
+        assert_eq!(legacy.span_extra("tenant/t1"), vec![("model", json!("tenant/t1"))]);
     }
 }

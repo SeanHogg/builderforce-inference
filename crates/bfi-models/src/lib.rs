@@ -10,6 +10,8 @@
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
 //! Always: `Qwen3StreamLoader` → [`Session`], the same qwen3 streamed onto a host-tensor
 //! `Backend` (the browser engine's CPU backend, when there is no WebGPU).
+//! [`lora`]: a PEFT LoRA adapter merged into its qwen3 / qwen35 base at load
+//! ([`load_model_with`], `Qwen3StreamLoader::new_adapted`).
 
 mod arch;
 mod decoder;
@@ -18,6 +20,7 @@ mod embed;
 pub mod kv_cache;
 pub mod kv_plan;
 pub mod layer_kinds;
+pub mod lora;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;
@@ -30,7 +33,8 @@ mod test_fixtures;
 mod tutil;
 mod weights;
 
-pub use arch::{architecture_for, load_model, ArchReg, Architecture, Model};
+pub use arch::{architecture_for, load_model, load_model_with, ArchReg, Architecture, Model};
+pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use decoder::Decoder;
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
 pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};

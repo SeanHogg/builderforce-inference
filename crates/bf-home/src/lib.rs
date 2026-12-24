@@ -9,13 +9,16 @@ pub fn builderforce_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".builderforce")
 }
 
-/// The path in the environment variable `var` when it is set, else
-/// `~/.builderforce/<leaf>`.
+/// The path in the environment variable `var` when it is set and not blank (trimmed), else
+/// `~/.builderforce/<leaf>` — the rule `@seanhogg/builderforce-local-inference`'s
+/// `defaultModelStoreDir` applies to `BFI_MODELS_DIR`, so every host finds one store.
 pub fn env_or_home(var: &str, leaf: &str) -> PathBuf {
-    if let Ok(p) = std::env::var(var) {
-        return PathBuf::from(p);
-    }
-    builderforce_dir().join(leaf)
+    override_path(std::env::var(var).ok().as_deref()).unwrap_or_else(|| builderforce_dir().join(leaf))
+}
+
+/// An environment override as a path: the value trimmed, `None` when unset or blank.
+fn override_path(value: Option<&str>) -> Option<PathBuf> {
+    value.map(str::trim).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Write `bytes` to `path` (create or truncate) readable by this user only: mode `0600`
@@ -50,6 +53,18 @@ mod tests {
         assert!(fallback.parent().unwrap().ends_with(".builderforce"));
         std::env::set_var(var, "/elsewhere/x");
         assert_eq!(env_or_home(var, "leaf.json"), PathBuf::from("/elsewhere/x"));
+        std::env::remove_var(var);
+    }
+
+    #[test]
+    fn regression_a_blank_override_is_ignored_and_a_padded_one_trimmed() {
+        assert_eq!(override_path(None), None);
+        assert_eq!(override_path(Some("")), None);
+        assert_eq!(override_path(Some("  \t ")), None, "blank, as the TS store rule");
+        assert_eq!(override_path(Some("  /store/models \n")), Some(PathBuf::from("/store/models")));
+        let var = "BF_HOME_TEST_BLANK_OVERRIDE";
+        std::env::set_var(var, "   ");
+        assert_eq!(env_or_home(var, "models"), builderforce_dir().join("models"));
         std::env::remove_var(var);
     }
 

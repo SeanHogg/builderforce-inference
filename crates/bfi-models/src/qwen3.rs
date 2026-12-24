@@ -13,8 +13,9 @@ use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{DenseWeights, LayerDims, QkNorm};
 use crate::state::{Logits, SeqState, StateLayout};
+use crate::lora::LoraAdapter;
 use crate::tutil;
-use crate::weights::{check_in_out, load_weight};
+use crate::weights::{check_in_out, WeightSource};
 
 mod config;
 pub(crate) use config::parse_attention_config;
@@ -67,14 +68,16 @@ impl Architecture for Qwen3Arch {
         ARCH_NAME
     }
 
-    fn load_gguf(
+    fn load_gguf_adapted(
         &self,
         file: &GgufFile,
         backend: Arc<dyn Backend>,
+        adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>> {
         let cfg = dense_config(file.header())?;
+        let src = WeightSource::new(file, adapter);
         let model = assemble(cfg, backend, |b, name| match file.header().tensor(name) {
-            Ok(_) => load_weight(file, b, name).map(Some),
+            Ok(_) => src.load(b, name).map(Some),
             Err(_) => Ok(None),
         })?;
         Ok(Box::new(model))

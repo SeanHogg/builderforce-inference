@@ -1,9 +1,12 @@
 //! The frames of each streaming API: OpenAI chat / completion SSE, Anthropic Messages
 //! events, Ollama NDJSON; and the pieces the whole (non-streamed) bodies share with them.
 
+mod timings;
+
 use bfi_runtime::openai::{chunk_value, usage_value};
 use serde_json::{json, Value};
 
+pub(crate) use self::timings::Timings;
 use crate::handlers::now_secs;
 
 /// The frame format of one streaming API.
@@ -22,14 +25,34 @@ pub(crate) enum OllamaApi {
     Generate,
 }
 
-/// Token counts of a finished generation, for the closing frames and the usage fields.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Token counts of a finished generation, for the closing frames and the usage fields,
+/// and its serve timings when the engine timed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub timings: Option<Timings>,
 }
 
 impl Usage {
+    /// Token counts with no timings (an untimed generation, or a frame sent before the end).
+    pub(crate) fn counts(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self { prompt_tokens, completion_tokens, timings: None }
+    }
+
+    /// Put the `timings` object on `body`, beside its `usage`, when there are timings.
+    pub(crate) fn attach_timings(self, body: &mut Value) {
+        if let Some(t) = self.timings {
+            body["timings"] = t.json();
+        }
+    }
+
+    /// `body` with its `timings` (see [`Usage::attach_timings`]).
+    pub(crate) fn with_timings(self, mut body: Value) -> Value {
+        self.attach_timings(&mut body);
+        body
+    }
+
     /// OpenAI's `usage` object.
     pub(crate) fn openai(self) -> Value {
         usage_value(self.prompt_tokens, self.completion_tokens)
@@ -82,11 +105,17 @@ impl Wire {
     }
 
     /// Frames after the last text, with the generation's token counts where the API
-    /// reports them (Anthropic `message_delta.usage`, Ollama's `done` line).
+    /// reports them (Anthropic `message_delta.usage`, Ollama's `done` line) and its
+    /// timings (`timings` on the final OpenAI chunk and the Anthropic `message_delta`,
+    /// Ollama's duration fields on its `done` line).
     pub(crate) fn end(self, model: &str, usage: Usage) -> String {
         match self {
-            Wire::OpenAiChat => format!("{}{}", sse(&chat_chunk(model, json!({}), Some("stop"))), sse_done()),
-            Wire::OpenAiCompletion => format!("{}{}", sse(&completion_envelope(model, "", Some("stop"), None)), sse_done()),
+            Wire::OpenAiChat => {
+                format!("{}{}", sse(&usage.with_timings(chat_chunk(model, json!({}), Some("stop")))), sse_done())
+            }
+            Wire::OpenAiCompletion => {
+                format!("{}{}", sse(&usage.with_timings(completion_envelope(model, "", Some("stop"), None))), sse_done())
+            }
             Wire::Anthropic => format!("{}{}", content_block_stop(0), anthropic_message_end("end_turn", usage)),
             Wire::Ollama(api) => ndjson(&ollama_body(api, model, "", Some(usage))),
         }
@@ -135,6 +164,7 @@ pub(crate) fn completion_envelope(model: &str, text: &str, finish: Option<&str>,
     });
     if let Some(u) = usage {
         v["usage"] = u.openai();
+        u.attach_timings(&mut v);
     }
     v
 }
@@ -151,22 +181,26 @@ pub(crate) fn ollama_body(api: OllamaApi, model: &str, text: &str, usage: Option
     if let Some(u) = usage {
         v["prompt_eval_count"] = json!(u.prompt_tokens);
         v["eval_count"] = json!(u.completion_tokens);
+        if let Some(t) = u.timings {
+            t.ollama_into(&mut v);
+        }
     }
     v
 }
 
-/// An Anthropic `message` object: the whole non-streamed answer, or (no content, no stop
-/// reason yet) the one `message_start` carries.
+/// An Anthropic `message` object: the whole non-streamed answer (with its `timings`
+/// beside `usage`), or (no content, no stop reason yet) the one `message_start` carries.
 pub(crate) fn anthropic_envelope(model: &str, content: Value, stop_reason: Option<&str>, usage: Usage) -> Value {
-    json!({
+    usage.with_timings(json!({
         "id": "msg_bfi", "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop_reason, "usage": usage.anthropic()
-    })
+    }))
 }
 
-/// The Anthropic `message_start` event, shared by text and tool-use streams.
+/// The Anthropic `message_start` event, shared by text and tool-use streams. It carries
+/// no timings: they are known at the end (`message_delta`).
 pub(crate) fn anthropic_message_start(model: &str, input_tokens: usize) -> String {
-    let usage = Usage { prompt_tokens: input_tokens, completion_tokens: 0 };
+    let usage = Usage::counts(input_tokens, 0);
     event("message_start", &json!({ "type": "message_start", "message": anthropic_envelope(model, json!([]), None, usage) }))
 }
 
@@ -183,7 +217,7 @@ pub(crate) fn content_block_stop(index: usize) -> String {
 /// The Anthropic `message_delta` (stop reason, token counts) and `message_stop` events
 /// that end every stream, text or tool use.
 pub(crate) fn anthropic_message_end(stop_reason: &str, usage: Usage) -> String {
-    let delta = json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": usage.anthropic() });
+    let delta = usage.with_timings(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": usage.anthropic() }));
     format!("{}{}", event("message_delta", &delta), event("message_stop", &json!({ "type": "message_stop" })))
 }
 
@@ -208,7 +242,7 @@ pub(crate) fn ndjson(v: &Value) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    const OLLAMA: [OllamaApi; 2] = [OllamaApi::Chat, OllamaApi::Generate];
+    pub(crate) const OLLAMA: [OllamaApi; 2] = [OllamaApi::Chat, OllamaApi::Generate];
     pub(crate) const WIRES: [Wire; 5] =
         [Wire::OpenAiChat, Wire::OpenAiCompletion, Wire::Anthropic, Wire::Ollama(OLLAMA[0]), Wire::Ollama(OLLAMA[1])];
 
@@ -241,7 +275,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_wire_frames_pieces_a_client_reassembles() {
-        let usage = Usage { prompt_tokens: 11, completion_tokens: 7 };
+        let usage = Usage::counts(11, 7);
         for wire in WIRES {
             // `start` takes the prompt length since 837e161 (Anthropic `message_start.usage`).
             let body = format!("{}{}{}{}", wire.start("m", 11), wire.text("m", "Hel"), wire.text("m", "lo \"x\""), wire.end("m", usage));
@@ -267,7 +301,7 @@ pub(crate) mod tests {
 
     #[test]
     fn closing_frames_carry_the_token_counts() {
-        let usage = Usage { prompt_tokens: 11, completion_tokens: 7 };
+        let usage = Usage::counts(11, 7);
         let delta = frames(Wire::Anthropic, &Wire::Anthropic.end("m", usage))
             .into_iter()
             .find(|f| f["type"] == "message_delta")
@@ -283,12 +317,12 @@ pub(crate) mod tests {
     fn regression_message_start_carries_the_prompt_tokens() {
         let start = frames(Wire::Anthropic, &Wire::Anthropic.start("m", 11)).remove(0);
         assert_eq!(start["message"]["usage"], json!({ "input_tokens": 11, "output_tokens": 0 }));
-        assert_eq!(start["message"], anthropic_envelope("m", json!([]), None, Usage { prompt_tokens: 11, completion_tokens: 0 }));
+        assert_eq!(start["message"], anthropic_envelope("m", json!([]), None, Usage::counts(11, 0)));
     }
 
     #[test]
     fn regression_an_ollama_whole_response_is_the_final_stream_object_with_all_the_text() {
-        let usage = Usage { prompt_tokens: 4, completion_tokens: 2 };
+        let usage = Usage::counts(4, 2);
         for api in OLLAMA {
             let wire = Wire::Ollama(api);
             let whole = ollama_body(api, "m", "hi there", Some(usage));
@@ -319,7 +353,7 @@ pub(crate) mod tests {
 
     #[test]
     fn regression_a_completion_chunk_and_the_whole_completion_are_one_envelope() {
-        let usage = Usage { prompt_tokens: 3, completion_tokens: 1 };
+        let usage = Usage::counts(3, 1);
         let chunk = completion_envelope("m", "hi", None, None);
         let whole = completion_envelope("m", "hi", Some("stop"), Some(usage));
         for v in [&chunk, &whole] {
@@ -329,6 +363,13 @@ pub(crate) mod tests {
         }
         assert!(chunk.get("usage").is_none() && chunk["choices"][0]["finish_reason"].is_null());
         assert_eq!((&whole["usage"], &whole["choices"][0]["finish_reason"]), (&usage.openai(), &json!("stop")));
-        assert_eq!(Usage { prompt_tokens: 4, completion_tokens: 0 }.openai_prompt_only(), json!({ "prompt_tokens": 4, "total_tokens": 4 }));
+        assert_eq!(Usage::counts(4, 0).openai_prompt_only(), json!({ "prompt_tokens": 4, "total_tokens": 4 }));
+    }
+
+    #[test]
+    fn counts_are_token_counts_with_no_timings() {
+        let u = Usage::counts(5, 3);
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.timings), (5, 3, None));
+        assert_eq!(Usage::counts(0, 0), Usage::default());
     }
 }

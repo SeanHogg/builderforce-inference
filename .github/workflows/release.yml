@@ -46,10 +46,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # The shared golden manifest fixture (the manifest parity spec both readers hold to):
+      # bfi-runtime's tests/manifest_golden.rs reads it from BF_MANIFEST_GOLDEN and fails
+      # when it is missing there.
+      - uses: actions/checkout@v4
+        with:
+          repository: SeanHogg/Builderforce.ai
+          path: .parity/Builderforce.ai
+          sparse-checkout: packages/model-artifact/test-fixtures
+          ref: main
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p bf-index -p bf-context --no-default-features
       - run: cargo test -p bfi-server -p bfi-runtime -p bfi
+        env:
+          BF_MANIFEST_GOLDEN: ${{ github.workspace }}/.parity/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json
       - run: cargo test -p bf-home -p bfi-models
       # The GPU host code (cuda/rocm/vulkan/metal) and the resident kernel tests (webgpu) only
       # compile under those features; type-check them here (no device is needed to compile).
@@ -64,6 +75,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Test the engines-bench script (bench-engines.yml runs it)
+        run: node --test bench/engines-bench.test.mjs
       - name: Verify the native experience binding against the memory engine
         run: |
           npm install --prefix "${RUNNER_TEMP}/teach-contract" --no-save --ignore-scripts --no-audit --no-fund --no-package-lock @seanhogg/builderforce-memory-engine@2026.10.65 typescript@5.9.3

@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use self::wire::{
     anthropic_envelope, anthropic_message_end, anthropic_message_start, chat_chunk, chat_id_created, completion_envelope,
-    content_block_start, content_block_stop, ndjson, ollama_body, sse, sse_done, OllamaApi, Usage, Wire,
+    content_block_start, content_block_stop, ndjson, ollama_body, sse, sse_done, OllamaApi, Timings, Usage, Wire,
 };
 use crate::engine_port::stop_if;
 use crate::handlers::{with_loaded, ApiError};
@@ -73,8 +73,12 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
         with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
             emit.model(&loaded.name);
             let text = prompt.render(loaded.engine.chat_template());
-            loaded.engine.generate_text_events(&text, params, &mut |ev| emit.event(ev))?;
-            Ok(loaded.engine.usage())
+            // The clock is marked at every TOKEN, as on the non-streamed route: one decode
+            // window, even while text is held back for an incomplete UTF-8 sequence.
+            let (_, usage) = loaded.timed(|engine, clock| {
+                engine.generate_text_events(&text, params, &mut || clock.mark_token(), &mut |ev| emit.event(ev))
+            })?;
+            Ok(usage)
         })
     })
     .await

@@ -117,6 +117,20 @@ impl Engine {
         &mut self,
         prompt: &str,
         params: SampleParams,
+        on: impl FnMut(TextEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<String> {
+        self.generate_text_events_marked(prompt, params, || {}, on)
+    }
+
+    /// [`Self::generate_text_events`], also calling `on_token` at every token appended to the
+    /// output, before any text it completes: a clock marked there times the TOKENS (the one
+    /// decode window `serve_metrics::GenerationClock` defines), even while text is held back
+    /// for an incomplete UTF-8 sequence.
+    pub fn generate_text_events_marked(
+        &mut self,
+        prompt: &str,
+        params: SampleParams,
+        mut on_token: impl FnMut(),
         mut on: impl FnMut(TextEvent<'_>) -> ControlFlow<()>,
     ) -> Result<String> {
         let mut text = StreamText::default();
@@ -129,6 +143,7 @@ impl Engine {
                 }
                 Progress::Token(tokenizer, t) => (tokenizer, t),
             };
+            on_token();
             text.push(tokenizer, t);
             let stable = text.stable_len();
             if stable > sent {
@@ -184,8 +199,10 @@ impl Engine {
         if let Some(out) = last_logits {
             *out = slot.logits.values.clone();
         }
+        let unforwarded = Self::unforwarded(&slot);
         let generated = self.finish_after(slot, decoded)?;
         self.last_generated = generated.len();
+        self.last_unforwarded = unforwarded;
         Ok(generated)
     }
 

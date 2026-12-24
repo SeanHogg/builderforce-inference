@@ -2,11 +2,11 @@
 
 use anyhow::ensure;
 use bfi_core::{Backend, Tensor};
-use bfi_gguf::{GgufFile, MetaValue, ModelHeader};
+use bfi_gguf::{MetaValue, ModelHeader};
 
 use super::{AttnKind, Qwen35Config, Qwen35Layer, ARCH_NAME};
 use crate::dense::{DenseWeights, LayerDims};
-use crate::weights::{check_in_out, load_weight};
+use crate::weights::{check_in_out, WeightSource};
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
@@ -54,7 +54,7 @@ pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
 }
 
 pub(super) fn load_layer(
-    file: &GgufFile,
+    src: WeightSource<'_>,
     backend: &dyn Backend,
     i: usize,
     cfg: &Qwen35Config,
@@ -63,7 +63,7 @@ pub(super) fn load_layer(
     let attn = if cfg.layer_recurrent[i] {
         AttnKind::Delta {
             conv: load_optional(
-                file,
+                src,
                 backend,
                 &[
                     &format!("{p}.ssm_conv1d.weight"),
@@ -71,7 +71,7 @@ pub(super) fn load_layer(
                 ],
             )?,
             a_gate: load_optional(
-                file,
+                src,
                 backend,
                 &[
                     &format!("{p}.attn_gate.weight"),
@@ -79,7 +79,7 @@ pub(super) fn load_layer(
                 ],
             )?,
             beta: load_optional(
-                file,
+                src,
                 backend,
                 &[
                     &format!("{p}.ssm_dt.weight"),
@@ -89,13 +89,13 @@ pub(super) fn load_layer(
         }
     } else {
         AttnKind::Full {
-            q_norm: load_weight(file, backend, &format!("{p}.attn_q_norm.weight"))?,
-            k_norm: load_weight(file, backend, &format!("{p}.attn_k_norm.weight"))?,
+            q_norm: src.load(backend, &format!("{p}.attn_q_norm.weight"))?,
+            k_norm: src.load(backend, &format!("{p}.attn_k_norm.weight"))?,
         }
     };
     Qwen35Layer {
         attn,
-        dense: DenseWeights::load(i, |name| load_weight(file, backend, name))?,
+        dense: DenseWeights::load(i, |name| src.load(backend, name))?,
     }
     .checked(cfg, i)
 }
@@ -139,13 +139,13 @@ impl Qwen35Layer {
 }
 
 fn load_optional(
-    file: &GgufFile,
+    src: WeightSource<'_>,
     backend: &dyn Backend,
     names: &[&str],
 ) -> anyhow::Result<Option<Tensor>> {
     for n in names {
-        if file.header().tensor(n).is_ok() {
-            return Ok(Some(load_weight(file, backend, n)?));
+        if src.header().tensor(n).is_ok() {
+            return Ok(Some(src.load(backend, n)?));
         }
     }
     Ok(None)
@@ -166,14 +166,14 @@ fn is_mtp_name(name: &str, n_layer: usize) -> bool {
 }
 
 pub(super) fn load_mtp(
-    file: &GgufFile,
+    src: WeightSource<'_>,
     backend: &dyn Backend,
     n_layer: usize,
 ) -> anyhow::Result<Vec<(String, Tensor)>> {
     let mut out = Vec::new();
-    for t in &file.header().tensors {
+    for t in &src.header().tensors {
         if is_mtp_name(&t.name, n_layer) {
-            let w = load_weight(file, backend, &t.name)?;
+            let w = src.load(backend, &t.name)?;
             out.push((t.name.clone(), w));
         }
     }

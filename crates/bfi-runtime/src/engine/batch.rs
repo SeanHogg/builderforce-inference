@@ -42,13 +42,15 @@ impl Engine {
         }
         self.last_batch_decode_steps = steps;
         let mut out = Vec::with_capacity(slots.len());
-        let mut generated_total = 0;
+        let (mut generated_total, mut unforwarded) = (0, 0);
         for s in slots {
+            unforwarded += Self::unforwarded(&s);
             let generated = self.finish(s);
             generated_total += generated.len();
             out.push(self.tokenizer.decode(&generated)?);
         }
         self.last_generated = generated_total;
+        self.last_unforwarded = unforwarded;
         Ok(out)
     }
 

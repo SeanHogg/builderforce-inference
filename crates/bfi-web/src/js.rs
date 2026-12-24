@@ -81,8 +81,9 @@ impl Host for WebHost {
 }
 
 /// The host's `ReadableStream<Uint8Array>`s, read chunk by chunk (each copied into wasm
-/// memory, then dropped). A load reads one stream per model: the source ends once after
-/// each (the primary's, then a `draftModel`'s — see [`StreamSource::then`]).
+/// memory, then dropped). A load reads one stream per file: the source ends once after
+/// each (a `loraAdapter`'s safetensors, then the primary's, then a `draftModel`'s — see
+/// [`StreamSource::then`]).
 /// [`StreamSource::release`] gives the streams back.
 pub struct StreamSource {
     /// The stream being read first; later ones follow.

@@ -122,14 +122,14 @@ mod tests {
 
     #[tokio::test]
     async fn regression_a_tools_on_messages_stream_without_a_tool_call_is_shaped_like_a_plain_stream() {
-        let usage = Usage { prompt_tokens: 6, completion_tokens: 2 };
+        let usage = Usage::counts(6, 2);
         let res = sse_anthropic("m", "hello", true, usage);
         same_frames_as_a_live_stream(Wire::Anthropic, res, "hello", usage).await;
     }
 
     #[test]
     fn a_tool_use_stream_carries_the_token_counts() {
-        let usage = Usage { prompt_tokens: 6, completion_tokens: 3 };
+        let usage = Usage::counts(6, 3);
         let body = anthropic_sse_body("m", r#"{"name":"lookup","arguments":{}}"#, true, usage);
         assert!(body.contains(r#""input_tokens":6"#), "{body}");
         assert!(body.contains(r#""output_tokens":3"#), "{body}");

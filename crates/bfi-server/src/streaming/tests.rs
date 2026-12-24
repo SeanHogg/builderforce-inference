@@ -38,7 +38,7 @@ async fn the_first_frame_is_readable_while_the_generation_runs() {
             let _ = emit.text("first");
             g.wait(); // the generation is still running until the test has read the frame
             let _ = emit.text(" second");
-            Ok(Usage { prompt_tokens: 3, completion_tokens: 2 })
+            Ok(Usage::counts(3, 2))
         })
         .await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -184,7 +184,7 @@ async fn a_failure_after_text_ends_the_stream_with_an_error_frame() {
 async fn an_empty_generation_still_streams_its_start_and_end() {
     let res = respond_with(Wire::Anthropic, |emit| {
         emit.model("m");
-        Ok(Usage { prompt_tokens: 4, completion_tokens: 0 })
+        Ok(Usage::counts(4, 0))
     })
     .await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -199,7 +199,7 @@ async fn regression_the_prompt_length_reaches_the_first_frame() {
         emit.model("m");
         let _ = emit.event(TextEvent::Prompt(9));
         let _ = emit.event(TextEvent::Text("hi"));
-        Ok(Usage { prompt_tokens: 9, completion_tokens: 1 })
+        Ok(Usage::counts(9, 1))
     })
     .await;
     let start = frames(Wire::Anthropic, &body_text(res).await).remove(0);
@@ -232,7 +232,7 @@ pub(crate) async fn same_frames_as_a_live_stream(wire: Wire, res: Response, text
 #[tokio::test]
 async fn a_whole_stream_is_the_same_shape_as_a_live_one() {
     for wire in WIRES {
-        let usage = Usage { prompt_tokens: 6, completion_tokens: 2 };
+        let usage = Usage::counts(6, 2);
         let whole = (stream_headers(wire.content_type()), wire.whole("m", "hello", usage)).into_response();
         same_frames_as_a_live_stream(wire, whole, "hello", usage).await;
     }

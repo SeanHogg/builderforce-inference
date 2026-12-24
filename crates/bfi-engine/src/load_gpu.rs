@@ -1,16 +1,20 @@
 //! The GPU backend's load: every tensor uploaded packed into its own GPU buffer as the
 //! stream completes it (inside the device's error scopes where the host has them, so an
 //! out-of-memory upload fails the load), then a KV cache sized by `kv_plan` and
-//! allocated with halving retries.
+//! allocated with halving retries. A LoRA adapter's targets are merged on the CPU and
+//! uploaded merged (F16); see `bfi_models::lora::StreamMerge::resident`.
+
+use std::sync::Arc;
 
 use bfi_core::resident::{Gpu, ResidentError};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 use bfi_models::kv_plan::{
     kv_buffer_bytes, kv_buffer_limit, retry_contexts, served_context, DEFAULT_KV_BUDGET_BYTES,
 };
-use bfi_models::Qwen3ResidentLoader;
+use bfi_models::{LoraAdapter, Qwen3ResidentLoader};
 use bfi_runtime::Tokenizer;
 
+use crate::adapter::check_gpu_merge;
 use crate::errors::{classify, error, gpu_error, EngineError, Kind};
 use crate::loader::{tokenizer_for, LoadOptions, Loaded};
 use crate::runner::Runner;
@@ -27,6 +31,10 @@ pub fn max_buffer_bytes(adapter: &AdapterInfo) -> u64 {
 
 struct GpuSink<'a> {
     gpu: &'a Gpu,
+    /// The largest buffer the device allows: every merged adapter target must fit one.
+    max_buffer_bytes: u64,
+    /// Merged on the CPU into its targets before they are uploaded.
+    adapter: Option<Arc<LoraAdapter>>,
     pending: Option<(Qwen3ResidentLoader, (Tokenizer, Option<String>))>,
 }
 
@@ -35,23 +43,29 @@ impl TensorSink for GpuSink<'_> {
         if done.is_empty() && self.pending.is_some() {
             return Ok(());
         }
-        let gpu = self.gpu;
+        let (gpu, max_buffer_bytes, adapter) = (self.gpu, self.max_buffer_bytes, &self.adapter);
         let pending = &mut self.pending;
-        gpu.checked("weight upload", || place(gpu, header, pending, done))
+        gpu.checked("weight upload", || place(gpu, header, (adapter, max_buffer_bytes), pending, done))
             .await
             .map_err(|e| gpu_error(Kind::LoadFailed, &e))?
     }
 }
 
-/// Create the loader + tokenizer once, then upload the tensors this chunk completed.
+/// Create the loader + tokenizer once (checking an adapter's merged targets fit the
+/// device first), then upload the tensors this chunk completed.
 fn place(
     gpu: &Gpu,
     header: &ModelHeader,
+    (adapter, max_buffer_bytes): (&Option<Arc<LoraAdapter>>, u64),
     pending: &mut Option<(Qwen3ResidentLoader, (Tokenizer, Option<String>))>,
     done: Vec<StreamedTensor>,
 ) -> Result<(), EngineError> {
     if pending.is_none() {
-        let loader = Qwen3ResidentLoader::new(gpu.clone(), header).map_err(|e| classify(Kind::LoadFailed, &e))?;
+        if let Some(adapter) = adapter {
+            check_gpu_merge(adapter, header, Qwen3ResidentLoader::merged_type(), max_buffer_bytes)?;
+        }
+        let loader = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, adapter.clone())
+            .map_err(|e| classify(Kind::LoadFailed, &e))?;
         *pending = Some((loader, tokenizer_for(header)?));
     }
     let (loader, _) = pending.as_mut().expect("set above");
@@ -68,8 +82,9 @@ pub async fn load(
     total_bytes: f64,
     on_progress: &mut dyn FnMut(f64, f64),
     opts: LoadOptions,
+    lora: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
-    let mut sink = GpuSink { gpu, pending: None };
+    let mut sink = GpuSink { gpu, max_buffer_bytes: max_buffer_bytes(adapter), adapter: lora, pending: None };
     pump(source, total_bytes, on_progress, &mut sink).await?;
     let (loader, tokenizer) = sink.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
     let kv_budget = opts.kv_budget_bytes.unwrap_or(DEFAULT_KV_BUDGET_BYTES);

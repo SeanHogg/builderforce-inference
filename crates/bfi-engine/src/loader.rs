@@ -13,6 +13,9 @@ use bfi_prefix::PrefixCache;
 use bfi_runtime::Tokenizer;
 use serde_json::{json, Value};
 
+use bfi_models::LoraAdapter;
+
+use crate::adapter::{LoraSpec, LoraSummary};
 use crate::device::Device;
 use crate::draft::{check_vocab, Draft, DraftSpec, DraftStatus};
 use crate::errors::{classify, EngineError, Kind};
@@ -42,8 +45,9 @@ pub enum KvDtype {
     Q8_0,
 }
 
-/// `load` options (`{ kvBudgetBytes?, prefixCacheBudgetBytes?, kvDtype?, kvPageTokens?, draftModel? }`).
-#[derive(Debug, Clone, Copy, Default)]
+/// `load` options (`{ kvBudgetBytes?, prefixCacheBudgetBytes?, kvDtype?, kvPageTokens?,
+/// draftModel?, loraAdapter? }`).
+#[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
     /// `kvDtype`: the KV cache type. On the GPU it overrides the adapter's choice (`f16`
     /// on an adapter without `shader-f16` falls back to f32; `q8_0` keeps the adapter's
@@ -65,6 +69,9 @@ pub struct LoadOptions {
     /// `draftModel`: a second, smaller model (same tokenizer) for speculative decoding. Its
     /// GGUF bytes follow the primary's on the same [`ByteSource`]; see [`crate::draft`].
     pub draft_model: Option<DraftSpec>,
+    /// `loraAdapter`: a PEFT LoRA adapter merged into the primary model at load. Its
+    /// safetensors bytes come FIRST on the [`ByteSource`]; see [`crate::adapter`].
+    pub lora_adapter: Option<LoraSpec>,
 }
 
 impl LoadOptions {
@@ -93,17 +100,20 @@ impl LoadOptions {
             prefix_cache_bytes: bytes("prefixCacheBudgetBytes", true),
             kv_page_tokens: bytes("kvPageTokens", true).map_or(0, |v| v.min(u32::MAX as u64) as u32),
             draft_model: DraftSpec::from_options(opts),
+            lora_adapter: LoraSpec::from_options(opts),
         }
     }
 
     /// The options the draft model loads under: the same KV budget and dtype, no prefix
-    /// cache (a draft is re-synced from the target's tokens each round), no nested draft.
-    fn for_draft(&self) -> Self {
+    /// cache (a draft is re-synced from the target's tokens each round), no nested draft,
+    /// and no adapter (the adapter is the target's).
+    pub(crate) fn for_draft(&self) -> Self {
         Self {
             prefix_cache_bytes: Some(0),
             kv_page_tokens: 0,
             draft_model: None,
-            ..*self
+            lora_adapter: None,
+            ..self.clone()
         }
     }
 
@@ -154,6 +164,8 @@ pub struct ModelInfo {
     pub params: u64,
     /// The requested draft model's outcome (`None` when `load` was not given one).
     pub draft: Option<DraftStatus>,
+    /// The merged LoRA adapter (`None` when `load` was not given one).
+    pub lora: Option<LoraSummary>,
 }
 
 impl ModelInfo {
@@ -168,6 +180,9 @@ impl ModelInfo {
         });
         if let Some(draft) = &self.draft {
             info["draftModel"] = draft.to_json();
+        }
+        if let Some(lora) = &self.lora {
+            info["loraAdapter"] = lora.to_json();
         }
         info
     }
@@ -186,6 +201,8 @@ pub struct Loaded {
     pub draft: Option<Draft>,
     /// What became of a requested draft (`None` = none was requested).
     pub draft_status: Option<DraftStatus>,
+    /// The LoRA adapter merged into `model` (`None` = none was requested).
+    pub lora: Option<LoraSummary>,
     pieces: Option<Arc<Vec<String>>>,
 }
 
@@ -202,6 +219,7 @@ impl Loaded {
             prefix,
             draft: None,
             draft_status: None,
+            lora: None,
             pieces: None,
         }
     }
@@ -246,6 +264,7 @@ impl Loaded {
             vocab: m.n_vocab(),
             params: m.params(),
             draft: self.draft_status.clone(),
+            lora: self.lora.clone(),
         }
     }
 }
@@ -260,19 +279,28 @@ pub fn tokenizer_for(header: &ModelHeader) -> Result<(Tokenizer, Option<String>)
 /// Load the model from `source`, then — when `opts.draft_model` is set — the draft model
 /// from the bytes that follow on the same source. A draft that fails to load or does not
 /// share the vocabulary is refused (see [`Loaded::draft_status`]), never a failed load.
-/// `on_progress` restarts at 0 for the draft.
+/// With `opts.lora_adapter`, the adapter's bytes come first on the source and it is merged
+/// into the primary model (on the GPU: merged on the CPU, then uploaded); a refused adapter
+/// fails the load (`adapter_refused:`).
+/// `on_progress` restarts at 0 for each stream.
 pub async fn load(
     device: &Device,
     profile: &HostProfile,
     source: &mut impl ByteSource,
     total_bytes: f64,
     on_progress: &mut dyn FnMut(f64, f64),
-    opts: LoadOptions,
+    mut opts: LoadOptions,
 ) -> Result<Loaded, EngineError> {
-    let mut loaded = load_one(device, profile, source, total_bytes, on_progress, opts).await?;
-    if let Some(spec) = opts.draft_model {
-        let draft_opts = opts.for_draft();
-        match load_one(device, profile, source, spec.total_bytes, on_progress, draft_opts).await {
+    let adapter = match opts.lora_adapter.take() {
+        Some(spec) => Some(crate::adapter::read(&spec, source, on_progress).await?),
+        None => None,
+    };
+    let draft = opts.draft_model;
+    let draft_opts = opts.for_draft();
+    let mut loaded = load_one(device, profile, source, total_bytes, on_progress, opts, adapter.clone()).await?;
+    loaded.lora = adapter.as_deref().map(LoraSummary::of);
+    if let Some(spec) = draft {
+        match load_one(device, profile, source, spec.total_bytes, on_progress, draft_opts, None).await {
             Ok(draft) => loaded.attach_draft(draft),
             Err(e) => loaded.draft_status = Some(DraftStatus::Refused(e)),
         }
@@ -287,13 +315,14 @@ async fn load_one(
     total_bytes: f64,
     on_progress: &mut dyn FnMut(f64, f64),
     opts: LoadOptions,
+    adapter: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
     match device {
         #[cfg(feature = "webgpu")]
-        Device::Gpu { gpu, adapter } => {
-            crate::load_gpu::load(gpu, adapter, source, total_bytes, on_progress, opts).await
+        Device::Gpu { gpu, adapter: info } => {
+            crate::load_gpu::load(gpu, info, source, total_bytes, on_progress, opts, adapter).await
         }
-        Device::Cpu => crate::load_host::load(profile, source, total_bytes, on_progress, opts).await,
+        Device::Cpu => crate::load_host::load(profile, source, total_bytes, on_progress, opts, adapter).await,
     }
 }
 

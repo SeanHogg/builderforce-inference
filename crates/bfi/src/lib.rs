@@ -1,7 +1,7 @@
 //! Builderforce native inference CLI (`bfi`).
 //!
 //! Subcommands: `pull`, `run`, `serve`, `ps`, `fit`, `rm`, `ls`, `bench`, `bench-agent`,
-//! `bench-kernel`, `import-ollama`. See PRD §5.6–5.7.
+//! `bench-kernel`, `import-ollama`, `verify`. See PRD §5.6–5.7.
 
 pub mod bench;
 pub mod bench_agent;
@@ -12,6 +12,7 @@ pub mod fit;
 pub mod hf;
 pub mod ollama;
 pub mod store;
+pub mod verify;
 
 pub use cli::{Cli, Commands};
 

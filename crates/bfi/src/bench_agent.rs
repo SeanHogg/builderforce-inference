@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams};
 
 use crate::cli::EngineFlags;
-use crate::commands::{engine_options, resolve_local_model};
+use crate::store::resolve_local_model;
 
 pub struct AgentBench {
     pub model: String,
@@ -59,8 +59,9 @@ pub struct Turn {
 
 pub fn run(b: AgentBench) -> Result<()> {
     let modes: Vec<Mode> = b.only.map_or_else(|| vec![Mode::Reuse, Mode::Cold], |m| vec![m]);
-    let path = resolve_local_model(&b.model)?;
-    let opts = engine_options(&b.engine);
+    let local = resolve_local_model(&b.model)?;
+    let path = local.path.clone();
+    let opts = local.options(&b.engine);
     // Each engine loads its own draft model (`--draft-model`): a draft keeps the sequence
     // it last followed, so one shared between them would hand the cold engine the reuse
     // engine's draft state and the cold turns would no longer be cold.
@@ -70,7 +71,7 @@ pub fn run(b: AgentBench) -> Result<()> {
             Mode::Reuse => opts.clone(),
             Mode::Cold => EngineOptions { prefix_cache_bytes: 0, ..opts.clone() },
         };
-        let e = Engine::load_with(&path, o).with_context(|| format!("load {}", path.display()))?;
+        let e = Engine::load_with(&path, o).map_err(|e| crate::commands::load_error(&path, e))?;
         engines.push((mode, e));
     }
     let first = &engines[0].1;

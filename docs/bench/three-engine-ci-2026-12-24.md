@@ -1,38 +1,149 @@
 # bfi vs llama.cpp vs ik_llama.cpp, CPU, CI runners, 2026-12-24
 
-Controlled run on idle GitHub-hosted runners, produced by `.github/workflows/bench-engines.yml` and `bench/engines-bench.mjs`. Run: https://github.com/SeanHogg/builderforce-inference/actions/runs/51521590553 (both jobs green). Artifacts `engines-bench-x64` and `engines-bench-arm64` hold `results.json` and `results.md`; the tables below are copied from them.
+Controlled runs on idle GitHub-hosted runners, produced by `.github/workflows/bench-engines.yml` and `bench/engines-bench.mjs`. Two runs on the same day:
 
-Unlike `three-engine-loaded-2026-12-24.md`, this one is a valid comparison: machine busy was at most 1 % (x64) and 5.5 % (arm64) before any single run (cell means 0.1-1.4 %), all 75 runs per job were first attempts, none flagged as loaded, none failed, 5 samples per cell, cv 0.1-3.8 %.
+- **Run 2 (current definitions)**: https://github.com/SeanHogg/builderforce-inference/actions/runs/51541157510 (both jobs green). bfi A = `cd67a87`, bfi B = `16bfd22`, both carrying the final `bfi bench` pp/tg definitions below. The results, verdicts and reading in this document come from it.
+- **Run 1 (old tg definition)**: https://github.com/SeanHogg/builderforce-inference/actions/runs/51521590553. bfi A = `d238ad6`, bfi B = `27bf79d`. Kept as a dated section at the end; its bfi numbers use the old definition and are not comparable with run 2's.
 
-## Runners and what was measured
+Artifacts `engines-bench-x64` and `engines-bench-arm64` of each run hold `results.json` and `results.md`; the tables below are copied from them.
+
+## What `bfi bench` measures (since `cd67a87`)
+
+- **pp512**: prompt tokens the engine actually read (BOS included) / seconds from the call to the first token chosen.
+- **tg128**: generated tokens / seconds from the first token chosen to the last token's forward. Every generated token is forwarded once inside that window; prefill, the prefix-cache insert and the detokenize are outside it. Remaining differences from llama-bench `tg`: the window also holds N-1 greedy picks over the vocab (tokens 2..N), and decoding starts a few prompt tokens deep in the KV cache; llama-bench decodes from an empty cache without sampling.
+- A run that stops before 128 tokens prints `tg128: generated N of 128 requested tokens`; the harness then keeps its pp and leaves its tg out. No run in run 2 stopped short.
+
+llama-bench (prebuilt, source, ik) is unchanged: `llama-bench -m <gguf> -p 512 -n 128 -t <n> -r 1`.
+
+## Run 2: runners and harness
 
 | | x64 job | arm64 job |
 |---|---|---|
 | Runner | `ubuntu-24.04`, image ubuntu24 20261129.29.1 | `ubuntu-24.04-arm`, image ubuntu24-arm64 20261213.212.1 |
-| CPU | AMD EPYC 9V74, 4 vCPU = 2 physical cores x 2 threads, AVX2 + AVX-512 (incl. VNNI, bf16) | Neoverse-N2, 4 cores, SVE2, i8mm, bf16, dotprod |
+| CPU | **AMD EPYC 7763** (Zen 3, no AVX-512), 4 vCPU = 2 physical cores x 2 threads | Neoverse-N2, 4 cores, SVE2, i8mm, bf16, dotprod |
 | Threads used | **2** (physical cores, from `lscpu -p=CORE,SOCKET`) | **4** |
-| gcc | 13.3.0 | 13.3.0 |
-| loadavg start / end | 3.27 / 1.82 (during the build the box is busy, bench starts after) | 3.86 / 3.92 |
-| machine busy % start / end | 0.5 / 0.1 | 0.9 / 0.4 |
+| gcc / rustc | 13.3.0 / 1.100.1 | 13.3.0 / 1.100.1 |
+| loadavg start / end | 3.62 / 1.75 | 4.09 / 3.72 |
+| machine busy % start / end | 0.8 / 0.5 | 0.5 / 0.3 |
 
-Note on the x64 numbers: the runner is a 2-core slice of a larger AMD EPYC host and has AVX-512, which the Ryzen used earlier does not. Thread count 2 is not comparable with the 8 threads used on the developer machine. Do not compare absolute tok/s across runners or against the earlier docs.
-
-## Commits, builds, commands
-
-- **bfi A**: `d238ad6b9202636ffca54956dfe879686037f309` (the released build).
-- **bfi B**: `27bf79d48711bbe6268ae2ba075bd812ff54b299` (main at dispatch time; code-wise this is `250bcd6`, the kernel/helper consolidation, plus the later commits and the bench files).
-- Both: `git worktree add` from the repo, `cargo build --release -p bfi --manifest-path <worktree>/Cargo.toml --target-dir <own dir>`, stable Rust, **no RUSTFLAGS** (matches how release.yml ships; SIMD paths are chosen at run time).
-- **llama.cpp prebuilt**: tag b13628, `llama-b13628-bin-ubuntu-x64.tar.gz` / `ubuntu-arm64.tar.gz` from the official release (CPU build).
-- **llama.cpp source**: tag b13628 built in the job.
-- **ik_llama.cpp**: `4b410dc16a0a1a2857d2744f7e29f3e4a2145273` built in the job.
-- llama.cpp source and ik_llama.cpp use the same compiler, OpenMP and flags, so the toolchain confound of the Windows run is gone: `cmake -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON`, target `llama-bench`, gcc 13.3.0. `-DGGML_NATIVE=ON` means the x64 builds use the runner's AVX-512 where the code has such paths.
-- Models (public Hugging Face URLs, SHA256 recorded by the job): `Qwen3-0.6B-Q4_K_M.gguf` `ac2d9771...d524a`, `Qwen3-0.6B-Q8_0.gguf` `e150ed54...1784c` (both `unsloth/Qwen3-0.6B-GGUF`), `Bonsai-1.7B-Q1_0.gguf` `3d7c6c90...f7e3` (`prism-ml/Bonsai-1.7B-gguf`). Hashes match the ones from the local runs.
-- bfi: `BFI_THREADS=<n> bfi bench <gguf> --pp 512 --tg 128`. llama-bench (all three non-bfi builds): `llama-bench -m <gguf> -p 512 -n 128 -t <n> -r 1`.
-- 5 rounds; per round and model the engine order alternates (odd rounds: bfi_a, llamacpp_prebuilt, bfi_b, llamacpp_source, ik_llama; even rounds reversed). A run is redone (max 3 attempts) if the machine was above 25 % busy before or after it; none were.
+- The x64 job got a different CPU from run 1 (EPYC 9V74, Zen 4, AVX-512). x64 numbers and x64 verdicts are therefore not comparable across the two runs. The arm64 job got the same CPU and image in both runs.
+- The llama.cpp source and ik_llama.cpp builds were built fresh in this run: the cache keys now carry the CPU model and flags, the image, the gcc version and the cmake flags.
+- Other load (machine busy time minus the benchmarked process's own) was sampled before, during (every second) and after each run. The highest reading during any run was 11.2 % (x64) and 6.2 % (arm64), below the 25 % redo limit. All 75 runs per job were first attempts. None was flagged as loaded, none failed, none stopped short. 5 clean samples per cell (a verdict needs at least 3).
+- Models pinned by Hugging Face revision (`unsloth/Qwen3-0.6B-GGUF` @ `50968a44`, `prism-ml/Bonsai-1.7B-gguf` @ `210a9e99`). SHA256 checked: `Qwen3-0.6B-Q4_K_M.gguf` `ac2d9771...d524a`, `Qwen3-0.6B-Q8_0.gguf` `e150ed54...1784c`, `Bonsai-1.7B-Q1_0.gguf` `3d7c6c90...f7e3`.
+- Builds: llama.cpp tag b13628, prebuilt `llama-b13628-bin-ubuntu-x64.tar.gz` / `ubuntu-arm64.tar.gz`. Source build and ik_llama.cpp `4b410dc16a0a1a2857d2744f7e29f3e4a2145273` use `cmake -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON`, target `llama-bench`. bfi: `cargo build --release -p bfi`, no RUSTFLAGS.
+- 5 rounds. Per round and model, the engine order alternates (odd rounds: bfi_a, llamacpp_prebuilt, bfi_b, llamacpp_source, ik_llama; even rounds reversed).
 - Verdict bar: X is "faster" than Y only if min(X) > max(Y), "slower" only if max(X) < min(Y), otherwise "within spread".
-- Caveat that still applies: `bfi bench` computes tg as `128 / elapsed`, so if generation stopped early at end-of-text the bfi tg figure is overstated; the generated token count is not printed.
 
-## Results: x64 (ubuntu-24.04, 2 threads), tok/s, median (min-max)
+## Run 2 results: x64 (EPYC 7763, 2 threads), tok/s, median (min-max)
+
+| Model | Engine | pp512 | pp cv % | tg128 | tg cv % |
+|---|---|---|---|---|---|
+| Q4_K_M | bfi A | 177.81 (175.21-179.32) | 1.06 | 46.15 (44.89-46.33) | 1.31 |
+| Q4_K_M | bfi B | 178.75 (176.73-179.41) | 0.62 | 45.97 (44.41-46.26) | 1.68 |
+| Q4_K_M | llama.cpp prebuilt | 177.21 (175.78-178.41) | 0.66 | 58.57 (57.84-59.25) | 0.90 |
+| Q4_K_M | llama.cpp source | 176.66 (174.41-177.63) | 0.72 | 57.70 (57.17-58.56) | 0.93 |
+| Q4_K_M | ik_llama.cpp | 209.20 (207.69-209.67) | 0.37 | 56.43 (55.12-56.93) | 1.20 |
+| Q8_0 | bfi A | 135.95 (135.85-136.42) | 0.17 | 25.20 (25.05-25.26) | 0.32 |
+| Q8_0 | bfi B | 136.08 (135.20-136.30) | 0.36 | 25.17 (24.31-25.34) | 1.67 |
+| Q8_0 | llama.cpp prebuilt | 139.09 (139.04-139.50) | 0.14 | 42.08 (41.55-42.41) | 0.86 |
+| Q8_0 | llama.cpp source | 133.67 (133.31-134.11) | 0.22 | 42.32 (42.04-42.51) | 0.45 |
+| Q8_0 | ik_llama.cpp | 184.15 (183.79-184.56) | 0.17 | 45.15 (44.64-45.31) | 0.59 |
+| Bonsai Q1_0 | bfi A | 60.31 (60.22-60.53) | 0.21 | 14.91 (14.89-14.93) | 0.11 |
+| Bonsai Q1_0 | bfi B | 60.32 (59.94-60.47) | 0.34 | 14.92 (14.88-14.93) | 0.15 |
+| Bonsai Q1_0 | llama.cpp prebuilt | 35.30 (35.29-35.32) | 0.04 | 26.05 (25.99-26.09) | 0.16 |
+| Bonsai Q1_0 | llama.cpp source | 34.89 (34.83-34.91) | 0.10 | 26.03 (25.97-26.07) | 0.15 |
+| Bonsai Q1_0 | ik_llama.cpp | 60.59 (60.04-60.71) | 0.48 | 32.11 (32.01-32.15) | 0.19 |
+
+## Run 2 results: arm64 (Neoverse-N2, 4 threads), tok/s, median (min-max)
+
+| Model | Engine | pp512 | pp cv % | tg128 | tg cv % |
+|---|---|---|---|---|---|
+| Q4_K_M | bfi A | 169.37 (164.78-172.80) | 1.73 | 63.72 (63.20-65.43) | 1.45 |
+| Q4_K_M | bfi B | 170.12 (164.57-172.32) | 1.70 | 63.96 (63.06-64.92) | 1.11 |
+| Q4_K_M | llama.cpp prebuilt | 142.51 (140.73-144.34) | 0.94 | 76.57 (74.76-81.83) | 3.63 |
+| Q4_K_M | llama.cpp source | 138.86 (136.53-139.58) | 0.84 | 77.83 (76.47-80.58) | 2.38 |
+| Q4_K_M | ik_llama.cpp | 293.98 (293.22-296.68) | 0.46 | 61.30 (60.42-62.59) | 1.32 |
+| Q8_0 | bfi A | 224.29 (223.63-227.80) | 0.90 | 57.01 (55.88-58.01) | 1.64 |
+| Q8_0 | bfi B | 223.75 (220.92-226.04) | 0.91 | 56.47 (55.40-57.90) | 1.60 |
+| Q8_0 | llama.cpp prebuilt | 168.06 (167.51-169.67) | 0.63 | 80.61 (79.68-83.65) | 1.97 |
+| Q8_0 | llama.cpp source | 158.92 (157.27-160.16) | 0.74 | 78.96 (77.88-83.16) | 2.59 |
+| Q8_0 | ik_llama.cpp | 319.43 (312.09-320.51) | 1.07 | 77.12 (70.47-79.41) | 4.42 |
+| Bonsai Q1_0 | bfi A | 97.78 (97.30-98.36) | 0.44 | 18.86 (18.79-18.88) | 0.18 |
+| Bonsai Q1_0 | bfi B | 97.78 (97.42-98.18) | 0.35 | 18.86 (18.80-18.92) | 0.26 |
+| Bonsai Q1_0 | llama.cpp prebuilt | 100.89 (100.59-101.34) | 0.27 | 35.33 (34.99-35.43) | 0.50 |
+| Bonsai Q1_0 | llama.cpp source | 91.54 (90.99-91.73) | 0.33 | 34.28 (33.77-34.70) | 1.13 |
+| Bonsai Q1_0 | ik_llama.cpp | 78.59 (78.20-78.64) | 0.23 | 31.66 (30.81-31.91) | 1.33 |
+
+## Run 2: A/A noise check (bfi B vs bfi A)
+
+bfi A (`cd67a87`) and bfi B (`16bfd22`) run the same `bfi bench` and engine code; B only adds workflow and harness changes. So B vs A measures noise, not a code change. **All 12 comparisons (3 models x 2 metrics x 2 runners) are "within spread".** B ÷ A medians are 0.998-1.005 for pp512 and 0.991-1.004 for tg128. The cv of a single bfi build is 0.11-1.73 %.
+
+## Run 2 verdicts: bfi A vs the others (bfi B gives the same verdict on every row)
+
+| Runner | Model | vs llama.cpp prebuilt | vs llama.cpp source | vs ik_llama.cpp |
+|---|---|---|---|---|
+| x64 | Q4_K_M | pp within spread, tg slower | pp within spread, tg slower | pp slower, tg slower |
+| x64 | Q8_0 | pp slower, tg slower | pp **faster**, tg slower | pp slower, tg slower |
+| x64 | Bonsai Q1_0 | pp **faster**, tg slower | pp **faster**, tg slower | pp within spread, tg slower |
+| arm64 | Q4_K_M | pp **faster**, tg slower | pp **faster**, tg slower | pp slower, tg **faster** |
+| arm64 | Q8_0 | pp **faster**, tg slower | pp **faster**, tg slower | pp slower, tg slower |
+| arm64 | Bonsai Q1_0 | pp slower, tg slower | pp **faster**, tg slower | pp **faster**, tg slower |
+
+Magnitudes (bfi A median ÷ comparator median, in the order prebuilt, source, ik):
+
+- x64 Q4_K_M: pp 1.00, 1.01, 0.85. tg 0.79, 0.80, 0.82.
+- x64 Q8_0: pp 0.98, 1.02, 0.74. tg 0.60, 0.60, 0.56.
+- x64 Bonsai: pp 1.71, 1.73, 1.00. tg 0.57, 0.57, 0.46.
+- arm64 Q4_K_M: pp 1.19, 1.22, 0.58. tg 0.83, 0.82, 1.04.
+- arm64 Q8_0: pp 1.33, 1.41, 0.70. tg 0.71, 0.72, 0.74.
+- arm64 Bonsai: pp 0.97, 1.07, 1.24. tg 0.53, 0.55, 0.60.
+
+## Verdicts: run 1 (old tg definition) vs run 2
+
+bfi A vs each comparator. **Bold** marks a verdict that changed.
+
+| Runner | Model | Metric | vs prebuilt: run 1 → run 2 | vs source: run 1 → run 2 | vs ik: run 1 → run 2 |
+|---|---|---|---|---|---|
+| x64 | Q4_K_M | pp512 | slower → **within spread** | slower → **within spread** | slower → slower |
+| x64 | Q4_K_M | tg128 | slower → slower | slower → slower | slower → slower |
+| x64 | Q8_0 | pp512 | slower → slower | slower → **faster** | slower → slower |
+| x64 | Q8_0 | tg128 | slower → slower | slower → slower | slower → slower |
+| x64 | Bonsai | pp512 | faster → faster | faster → faster | slower → **within spread** |
+| x64 | Bonsai | tg128 | slower → slower | slower → slower | slower → slower |
+| arm64 | Q4_K_M | pp512 | faster → faster | faster → faster | slower → slower |
+| arm64 | Q4_K_M | tg128 | slower → slower | slower → slower | faster → faster |
+| arm64 | Q8_0 | pp512 | faster → faster | faster → faster | slower → slower |
+| arm64 | Q8_0 | tg128 | slower → slower | slower → slower | slower → slower |
+| arm64 | Bonsai | pp512 | slower → slower | faster → faster | faster → faster |
+| arm64 | Bonsai | tg128 | slower → slower | slower → slower | slower → slower |
+
+- **4 verdicts changed, all on x64 and all for pp512.** They do not separate the definition change from the CPU change: run 1's x64 job ran on an EPYC 9V74 with AVX-512, run 2's on an EPYC 7763 without it. On the new CPU, every engine's x64 pp is lower. For example, llama.cpp prebuilt Q4_K_M pp dropped from 280.05 to 177.21 and ik_llama Q8_0 pp from 458.17 to 184.15. bfi A Q4_K_M pp dropped from 214.66 to 177.81.
+- **No tg128 verdict changed** on either runner, and **no arm64 verdict changed.**
+- On arm64 (same CPU and image in both runs), bfi A moved from `d238ad6` (old definition) to `cd67a87` (new definition): pp512 +2.6 % (Q4_K_M), +2.7 % (Q8_0), +2.9 % (Bonsai); tg128 +0.7 %, +2.8 %, +1.8 %. These moves mix three things: the definition change, the code between the two commits, and run-to-run noise. The comparators also moved between runs without any change (llama.cpp prebuilt Q8_0 tg 76.03 → 80.61, +6.0 %), so the definition's own share cannot be isolated from these two runs.
+
+## Run 2 sanity checks on the harness
+
+- llama.cpp prebuilt vs llama.cpp source: prebuilt is "faster" on pp in 5 of 6 cells (x64 Q4_K_M within spread). On tg it is "within spread" in 5 of 6 cells, "faster" in arm64 Bonsai.
+- ik_llama.cpp vs llama.cpp source (same toolchain): ik is "faster" on pp in 5 of 6 cells, "slower" on arm64 Bonsai. On tg it is "faster" on x64 Q8_0 and Bonsai, "slower" on x64 Q4_K_M, arm64 Q4_K_M and arm64 Bonsai, and "within spread" on arm64 Q8_0.
+
+## Reading (run 2)
+
+- **Decode (tg128):** bfi is "slower" than both llama.cpp builds in all 6 cells. The gap is 0.79-0.83x on Q4_K_M, 0.60x (x64) and 0.71-0.72x (arm64) on Q8_0, and 0.53-0.57x on Bonsai. Against ik_llama.cpp, bfi is "slower" in 5 of 6 cells; the exception is arm64 Q4_K_M, where it is "faster" (1.04x, ranges 63.20-65.43 vs 60.42-62.59).
+- **Prefill (pp512):**
+  - x64 (EPYC 7763): bfi is level with both llama.cpp builds on Q4_K_M, "slower" than prebuilt and "faster" than source on Q8_0 (0.98x / 1.02x), and "faster" on Bonsai (about 1.7x). Against ik_llama.cpp it is "slower" on both Qwen3 quants (0.85x, 0.74x) and level on Bonsai.
+  - arm64: bfi is "faster" than both llama.cpp builds on Q4_K_M and Q8_0 (1.19-1.41x). On Bonsai it is "slower" than prebuilt (0.97x) and "faster" than source (1.07x). Against ik_llama.cpp it is "slower" on both Qwen3 quants (0.58x, 0.70x) and "faster" on Bonsai (1.24x).
+- **Not measured:** more than 2 physical cores on x64, the Ryzen developer machine, an AVX-512 x64 CPU under the new definitions, or any model other than these three.
+
+## Run 1 (2026-12-24, old tg definition): bfi A `d238ad6` vs bfi B `27bf79d`
+
+Run https://github.com/SeanHogg/builderforce-inference/actions/runs/51521590553.
+
+- **Old definitions.** These builds report tg128 as `128 / (prefill of "Hi" + decode + detokenize)`, whatever the number of tokens generated, and pp512 as `512 / (whole call)`. The bfi numbers below are therefore not comparable with run 2's.
+- **Runners.** x64: `ubuntu-24.04`, image 20261129.29.1, **AMD EPYC 9V74** (AVX-512), 2 threads. arm64: `ubuntu-24.04-arm`, image 20261213.212.1, Neoverse-N2, 4 threads. gcc 13.3.0, stable Rust (unpinned at the time).
+- **Load.** Machine busy was at most 1 % (x64) and 5.5 % (arm64) before any run; load was checked only before and after each run. All 75 runs per job were first attempts, none failed, 5 samples per cell.
+- **Consolidation A/B.** B is the kernel/helper consolidation (`250bcd6`) plus the bench files. **bfi B vs bfi A was "within spread" on all 3 models, both metrics, both runners (12 of 12).** B ÷ A medians were 0.99-1.01 for pp512 and 0.99-1.04 for tg128 (largest tg move: arm64 Q8_0, 57.55 vs 55.45, +3.8 %, ranges overlap). With a cv of 0.1-2.6 % for an unchanged build, a regression much above about 3 % would have shown up; a smaller one would not.
+
+### Run 1 x64 (EPYC 9V74, 2 threads), tok/s, median (min-max)
 
 | Model | Engine | pp512 | pp cv % | tg128 | tg cv % |
 |---|---|---|---|---|---|
@@ -52,7 +163,7 @@ Note on the x64 numbers: the runner is a 2-core slice of a larger AMD EPYC host 
 | Bonsai Q1_0 | llama.cpp source | 44.55 (44.51-44.62) | 0.11 | 31.37 (30.97-31.40) | 0.65 |
 | Bonsai Q1_0 | ik_llama.cpp | 76.62 (75.62-76.73) | 0.61 | 44.27 (44.08-44.32) | 0.24 |
 
-## Results: arm64 (ubuntu-24.04-arm, 4 threads), tok/s, median (min-max)
+### Run 1 arm64 (Neoverse-N2, 4 threads), tok/s, median (min-max)
 
 | Model | Engine | pp512 | pp cv % | tg128 | tg cv % |
 |---|---|---|---|---|---|
@@ -72,37 +183,11 @@ Note on the x64 numbers: the runner is a 2-core slice of a larger AMD EPYC host 
 | Bonsai Q1_0 | llama.cpp source | 90.75 (90.68-91.07) | 0.18 | 34.13 (33.75-34.30) | 0.60 |
 | Bonsai Q1_0 | ik_llama.cpp | 77.79 (75.99-78.06) | 1.10 | 31.11 (29.84-31.47) | 2.03 |
 
-## Verdicts (from the artifacts, using the non-overlap bar)
+Run 1 magnitudes (bfi A median ÷ comparator median, in the order prebuilt, source, ik):
 
-### Did the consolidation (B vs A) move anything?
-
-No. **bfi B vs bfi A is "within spread" on all 3 models, both metrics, both runners (12 of 12).** B ÷ A medians are 0.99-1.01 for pp512 and 0.99-1.04 for tg128 (largest tg move: arm64 Q8_0, 57.55 vs 55.45, +3.8 %, ranges overlap). The cv of an unchanged build is 0.1-2.6 %, so a regression much above about 3 % would have shown up; a smaller one would not.
-
-### bfi A vs the others (B gives the same verdicts on every row)
-
-| Runner | Model | vs llama.cpp prebuilt | vs llama.cpp source | vs ik_llama.cpp |
-|---|---|---|---|---|
-| x64 | Q4_K_M | pp slower, tg slower | pp slower, tg slower | pp slower, tg slower |
-| x64 | Q8_0 | pp slower, tg slower | pp slower, tg slower | pp slower, tg slower |
-| x64 | Bonsai Q1_0 | pp **faster**, tg slower | pp **faster**, tg slower | pp slower, tg slower |
-| arm64 | Q4_K_M | pp **faster**, tg slower | pp **faster**, tg slower | pp slower, tg **faster** |
-| arm64 | Q8_0 | pp **faster**, tg slower | pp **faster**, tg slower | pp slower, tg slower |
-| arm64 | Bonsai Q1_0 | pp slower, tg slower | pp **faster**, tg slower | pp **faster**, tg slower |
-
-Magnitudes (bfi A median ÷ comparator median):
-
-- x64 Q4_K_M pp: 0.77 vs prebuilt, 0.80 vs source, 0.51 vs ik. tg: 0.83, 0.82, 0.84.
-- x64 Q8_0 pp: 0.74, 0.76, 0.34. tg: 0.73, 0.73, 0.67.
-- x64 Bonsai pp: 1.57, 1.59, 0.93. tg: 0.56, 0.57, 0.40.
-- arm64 Q4_K_M pp: 1.16, 1.20, 0.57. tg: 0.82, 0.83, 1.05.
-- arm64 Q8_0 pp: 1.31, 1.39, 0.69. tg: 0.73, 0.74, 0.76.
-- arm64 Bonsai pp: 0.95, 1.05, 1.22. tg: 0.53, 0.54, 0.60.
-
-### Sanity checks on the harness
-
-- llama.cpp prebuilt vs llama.cpp source: prebuilt is "faster" on pp in all six cells (by 2-10 %) and "within spread" or "faster" on tg. Building from source with gcc 13 / `GGML_NATIVE` did not beat the official binary.
-- ik_llama.cpp vs llama.cpp source (same toolchain): ik is faster on pp in 5 of 6 cells (x64 pp 1.6-2.2x; arm64 Q4_K_M and Q8_0 pp about 2x) and slower on pp for arm64 Bonsai. It is the fastest pp engine in every cell except arm64 Bonsai.
-
-## Reading
-
-On idle runners, bfi's prefill and decode are both measured, and the two bfi builds are indistinguishable (consolidation: no measured effect beyond about 3 %). Against llama.cpp, bfi decode (tg128) is slower in all 6 cells, by 17-27 % on Q4_K_M/Q8_0 and 43-47 % on Bonsai; the largest gap is Bonsai tg (0.53-0.57x). Prefill is mixed and depends on ISA and model: on x64 bfi is slower than llama.cpp on both Qwen3 quants (0.74-0.80x), faster on Bonsai (about 1.6x); on arm64 bfi is faster than both llama.cpp builds on Q4_K_M and Q8_0 (1.16-1.39x) and about level on Bonsai (0.95x prebuilt, 1.05x source). Against ik_llama.cpp, bfi is slower on prefill in 5 of 6 cells (down to 0.34x on x64 Q8_0) and slower on decode in 5 of 6; the exceptions are arm64 Q4_K_M tg (bfi faster, 1.05x) and arm64 Bonsai pp (bfi faster, 1.22x). Not measured: more than 2 physical cores on x64, the Ryzen target without AVX-512, or any model other than these three. The x64 runner has AVX-512, which the developer machine lacks, so x64 ratios here may not transfer to it.
+- x64 Q4_K_M: pp 0.77, 0.80, 0.51. tg 0.83, 0.82, 0.84.
+- x64 Q8_0: pp 0.74, 0.76, 0.34. tg 0.73, 0.73, 0.67.
+- x64 Bonsai: pp 1.57, 1.59, 0.93. tg 0.56, 0.57, 0.40.
+- arm64 Q4_K_M: pp 1.16, 1.20, 0.57. tg 0.82, 0.83, 1.05.
+- arm64 Q8_0: pp 1.31, 1.39, 0.69. tg 0.73, 0.74, 0.76.
+- arm64 Bonsai: pp 0.95, 1.05, 1.22. tg 0.53, 0.54, 0.60.

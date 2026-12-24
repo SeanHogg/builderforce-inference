@@ -135,6 +135,31 @@ the conversation so far only prefills the new suffix.
 | `prefixCacheBudgetBytes` | 1 GiB native / 256 MiB wasm (clamped to 1 GiB there) | host memory of the prefix cache (K/V rows + logits of earlier prompts). `0` disables reuse |
 | `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
 | `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |
+| `loraAdapter` | none | `{ chunks, totalBytes, config, architecture? }`: a PEFT LoRA adapter merged into the model at load (below) |
+
+### LoRA adapters: `loraAdapter`
+
+```ts
+const info = await engine.load(baseRes.body!, baseBytes, onProgress, {
+  loraAdapter: {
+    chunks: adapterRes.body!,          // adapter_model.safetensors
+    totalBytes: adapterBytes,
+    config: adapterConfigJson,         // the parsed adapter_config.json
+    architecture: "qwen3",             // optional: refuse a base of another architecture
+  },
+});
+// info.loraAdapter = { targets, rank, scale }
+```
+
+- The adapter's bytes are read **first**, before the base GGUF; progress restarts at 0 for the base.
+- Each target (`q/k/v/o_proj`, `gate/up/down_proj` on `qwen3` / `qwen35`) gets `W += scale·B·A`
+  with `scale = alpha/r` (`alpha/sqrt(r)` with rsLoRA). A merged tensor is held as f32
+  (4 bytes per weight), counted toward the CPU memory limit.
+- WebGPU: each target is merged on the CPU (the same merge) and uploaded as an F16
+  matrix (2 bytes per weight); every other tensor stays packed. A merged target bigger
+  than the device's largest buffer (`maxBufferSize`) is refused with `adapter_refused:`
+  before any weight is uploaded. **This path is not yet validated on a GPU device**: its
+  tests compare the merged bytes handed to the upload with the CPU loader's, without a device.
 
 ### Embeddings: `embed`
 
@@ -206,6 +231,7 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
 | `unsupported_type:` | a tensor type the WebGPU engine cannot run (names the tensor); WebGPU runs `Q1_0`, `Q8_0`, `F16`, `F32` matrices |
 | `context_exceeded:` | the prompt does not fit the loaded context |
 | `draft_vocab_mismatch:` | reported in `info.draftModel.refused` (not thrown): the `draftModel`'s vocabulary is not the target's |
+| `adapter_refused:` | the `loraAdapter` does not fit the base (architecture, missing target, rank or shape mismatch), uses an unsupported PEFT option, has no `chunks`, or (WebGPU) has a merged target over the device's buffer limit |
 | `aborted` | `signal` fired, or `unload()` during `chat` |
 | `invalid_request:` / `not_loaded:` / `busy:` / `load_failed:` / `engine_error:` | malformed request, chat before load, concurrent call, bad/truncated GGUF or architecture other than `qwen3`, other engine failures |
 

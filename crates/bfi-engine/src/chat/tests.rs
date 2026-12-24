@@ -1,14 +1,13 @@
 //! The prefix-reuse path on a toy `Model` (no GGUF, no tokenizer): the cache must resume
 //! what it has seen, never change the logits, and keep several conversations.
 
-use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 
 use bfi_models::{Logits, Model, SeqState, Session, StateLayout};
 
 use super::*;
+use crate::test_support::block_on;
 
 const V: usize = 64;
 const CTX: usize = 128;
@@ -88,16 +87,6 @@ impl Host for TestHost {
         0
     }
     async fn yield_now(&self) {}
-}
-
-fn block_on<F: Future>(f: F) -> F::Output {
-    let mut f = Box::pin(f);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
-    }
 }
 
 fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {

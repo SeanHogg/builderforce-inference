@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use bfi_runtime::InstalledModel;
 use serde_json::{json, Value};
 
 use super::engine::installed;
@@ -14,34 +15,50 @@ use crate::streaming::{ndjson, stream_headers, OllamaApi, Wire};
 use crate::AppState;
 
 pub async fn v1_models() -> Json<Value> {
-    let data: Vec<Value> = installed()
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id": m.name,
-                "object": "model",
-                "created": 0,
-                "owned_by": "bfi"
-            })
-        })
-        .collect();
+    let data: Vec<Value> = installed_off_runtime().await.iter().map(v1_model_entry).collect();
     Json(json!({ "object": "list", "data": data }))
 }
 
+/// [`installed`] on the blocking pool: the store walk is file I/O, and never stalls the
+/// async workers that serve every other request. A scan task that dies is logged and
+/// lists nothing, as a failed scan does.
+async fn installed_off_runtime() -> Vec<InstalledModel> {
+    tokio::task::spawn_blocking(installed).await.unwrap_or_else(|e| {
+        eprintln!("bfi serve: store scan task failed: {e}");
+        Vec::new()
+    })
+}
+
+/// One `/v1/models` row. A tenant artifact (`tenant/<artifactId>`) is `owned_by: "tenant"`
+/// and carries its manifest's provenance (artifact id, format, base, adapterOf, license,
+/// eval summary); every other model is `owned_by: "bfi"`.
+fn v1_model_entry(m: &InstalledModel) -> Value {
+    let mut entry = json!({
+        "id": m.name,
+        "object": "model",
+        "created": 0,
+        "owned_by": if m.provenance.is_some() { "tenant" } else { "bfi" }
+    });
+    if let Some(p) = &m.provenance {
+        entry["provenance"] = p.to_json();
+    }
+    entry
+}
+
 pub async fn api_tags() -> Json<Value> {
-    let models: Vec<Value> = installed()
-        .into_iter()
-        .map(|m| {
-            json!({
-                "name": m.name,
-                "model": m.name,
-                "size": m.size,
-                "digest": "",
-                "details": {}
-            })
-        })
-        .collect();
+    let models: Vec<Value> = installed_off_runtime().await.iter().map(api_tag_entry).collect();
     Json(json!({ "models": models }))
+}
+
+/// One `/api/tags` row; a tenant artifact's `details` is its provenance block.
+fn api_tag_entry(m: &InstalledModel) -> Value {
+    json!({
+        "name": m.name,
+        "model": m.name,
+        "size": m.size,
+        "digest": "",
+        "details": m.provenance.as_ref().map(|p| p.to_json()).unwrap_or_else(|| json!({}))
+    })
 }
 
 pub async fn api_ps(State(state): State<AppState>) -> Json<Value> {
@@ -72,7 +89,8 @@ fn required_name(req: &ModelNameRequest) -> Result<String, ApiError> {
 
 pub async fn api_show(Json(req): Json<ModelNameRequest>) -> Answer {
     let name = required_name(&req)?;
-    let m = installed()
+    let m = installed_off_runtime()
+        .await
         .into_iter()
         .find(|m| m.name == name)
         .ok_or_else(|| ApiError::NotFound(format!("model '{name}' not found")))?;
@@ -143,6 +161,69 @@ fn pull_ndjson_body() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain_model() -> InstalledModel {
+        InstalledModel {
+            name: "Qwen3-0.6B-Q8_0".into(),
+            path: "Qwen3-0.6B-Q8_0.gguf".into(),
+            size: 10,
+            provenance: None,
+            adapter: None,
+        }
+    }
+
+    fn tenant_adapter() -> InstalledModel {
+        let manifest = bfi_runtime::manifest::ArtifactManifest::from_json(
+            json!({
+                "id": "art_lora1",
+                "tenantId": 42,
+                "format": "lora-adapter",
+                "architecture": "qwen3",
+                "adapterOf": "art_base1",
+                "license": "apache-2.0",
+                "provenance": { "jobId": "job_1" },
+                "metrics": {
+                    "suite": "golden", "rows": 20, "metrics": { "exact": 0.5 },
+                    "scored": true, "engine": "bfi", "artifactDigest": "sha256:cd"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        InstalledModel {
+            name: manifest.model_name(),
+            provenance: Some(bfi_runtime::manifest::Provenance { manifest, dir: "tenant/art_lora2".into() }),
+            ..plain_model()
+        }
+    }
+
+    #[test]
+    fn v1_model_entry_plain_model_is_owned_by_bfi_without_provenance() {
+        let v = v1_model_entry(&plain_model());
+        assert_eq!(v["id"], "Qwen3-0.6B-Q8_0");
+        assert_eq!(v["owned_by"], "bfi");
+        assert!(v.get("provenance").is_none(), "{v}");
+    }
+
+    #[test]
+    fn v1_model_entry_tenant_artifact_carries_provenance() {
+        let v = v1_model_entry(&tenant_adapter());
+        assert_eq!(v["id"], "tenant/art_lora1");
+        assert_eq!(v["owned_by"], "tenant");
+        let p = &v["provenance"];
+        assert_eq!(p["artifactId"], "art_lora1");
+        assert_eq!(p["format"], "lora-adapter");
+        assert_eq!(p["adapterOf"], "art_base1");
+        assert_eq!(p["license"], "apache-2.0");
+        assert_eq!(p["metrics"]["metrics"]["exact"], 0.5);
+    }
+
+    #[test]
+    fn api_tag_entry_details_is_provenance_for_tenant_only() {
+        assert_eq!(api_tag_entry(&plain_model())["details"], json!({}));
+        assert_eq!(api_tag_entry(&tenant_adapter())["details"]["artifactId"], "art_lora1");
+    }
 
     #[test]
     fn ps_model_entry_reports_context_length() {
@@ -222,6 +303,17 @@ mod tests {
         let v = answered.expect("/api/ps waited on the engine");
         assert_eq!(v["models"][0]["name"], "m", "{v}");
         assert_eq!(v["models"][0]["context_length"], 4096, "{v}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn regression_the_model_lists_scan_on_the_blocking_pool() {
+        // On a one-worker runtime a scan on the async thread would hold it; through the
+        // blocking pool both lists answer, in the shapes their clients read.
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(30), async { (v1_models().await, api_tags().await) }).await;
+        let (Json(v1), Json(tags)) = listed.expect("the lists answered");
+        assert_eq!(v1["object"], "list");
+        assert!(v1["data"].is_array() && tags["models"].is_array(), "{v1} {tags}");
+        assert_eq!(v1["data"].as_array().unwrap().len(), tags["models"].as_array().unwrap().len(), "one scan, two shapes");
     }
 
     #[tokio::test]

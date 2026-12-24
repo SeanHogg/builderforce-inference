@@ -2,13 +2,15 @@
 //! [`bfi_gguf::TensorStream`] completes it, then assembles a [`Qwen3Resident`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use bfi_core::resident::{DeviceTensor, Gpu, Weight};
+use bfi_core::resident::{DeviceTensor, Gpu, Weight, RESIDENT_WEIGHT_TYPES};
 use bfi_gguf::{dequant_tensor, require_type, ModelHeader, StreamedTensor};
 
 use super::{Layer, Qwen3Resident};
 use crate::kv_plan::KvShape;
+use crate::lora::{LoraAdapter, MergedType, StreamMerge};
 use crate::qwen3::{streamed_dense_config, Qwen3Config};
 
 enum Slot {
@@ -23,23 +25,37 @@ pub struct Qwen3ResidentLoader {
     tensors: HashMap<String, Slot>,
     device_bytes: u64,
     params: u64,
+    /// The LoRA adapter merged on the CPU into its targets before they are uploaded.
+    merge: Option<StreamMerge>,
 }
 
 impl Qwen3ResidentLoader {
     pub fn new(gpu: Gpu, header: &ModelHeader) -> Result<Self> {
-        let cfg = streamed_dense_config(header, "WebGPU engine")?;
-        Ok(Self {
-            gpu,
-            cfg,
-            tensors: HashMap::new(),
-            device_bytes: 0,
-            params: 0,
-        })
+        Self::new_adapted(gpu, header, None)
     }
 
-    /// Upload one tensor. Matrices stay packed; an unsupported weight type fails
-    /// with [`bfi_core::resident::ResidentError::UnsupportedType`] (downcastable).
+    /// [`Self::new`], merging `adapter` into the tensors it targets: each target is merged
+    /// on the CPU (the same merge the CPU loaders use) and uploaded as
+    /// [`Self::merged_type`]. The adapter is checked against `header` here.
+    pub fn new_adapted(gpu: Gpu, header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<Self> {
+        let cfg = streamed_dense_config(header, "WebGPU engine")?;
+        Ok(Self { gpu, cfg, tensors: HashMap::new(), device_bytes: 0, params: 0, merge: StreamMerge::for_base(adapter, header)? })
+    }
+
+    /// The type a merged adapter target is uploaded as: F16 when the resident path runs
+    /// F16 matrices ([`RESIDENT_WEIGHT_TYPES`]), else F32.
+    pub fn merged_type() -> MergedType {
+        MergedType::for_resident(RESIDENT_WEIGHT_TYPES)
+    }
+
+    /// Upload one tensor. Matrices stay packed (an adapter target is uploaded merged, as
+    /// [`Self::merged_type`]); an unsupported weight type fails with
+    /// [`bfi_core::resident::ResidentError::UnsupportedType`] (downcastable).
     pub fn accept(&mut self, t: StreamedTensor) -> Result<()> {
+        let t = match &mut self.merge {
+            Some(merge) => merge.resident(t, Self::merged_type())?,
+            None => t,
+        };
         let info = t.info;
         self.params += info.n_elems();
         let slot = if info.dims.len() <= 1 {
@@ -89,6 +105,9 @@ impl Qwen3ResidentLoader {
     /// [`Qwen3Resident::allocate_kv`]s, and may retry smaller contexts when the
     /// allocation fails without re-uploading any weight.
     pub fn assemble(mut self, kv_f16: bool, max_binding_bytes: u64) -> Result<Qwen3Resident> {
+        if let Some(merge) = self.merge.take() {
+            merge.finish()?;
+        }
         let tok_embd = self.matrix("token_embd.weight")?;
         let mut cfg = self.cfg;
         cfg.n_vocab = tok_embd.n_out as usize;

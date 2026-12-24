@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { median, stats, verdict, parseBenchOutput, parseArgs, buildReport } from './engines-bench.mjs';
+import { classifyRun, shouldRetry, roundOrder, otherBusyPct, DEFAULT_MIN_SAMPLES } from './engines-bench.mjs';
 
 test('median handles odd and even counts', () => {
   assert.equal(median([3, 1, 2]), 2);
@@ -53,4 +54,87 @@ test('buildReport counts failed runs and yields a verdict per pair/metric', () =
   const byMetric = Object.fromEntries(r.verdicts.map((v) => [v.metric, v.verdict]));
   assert.equal(byMetric.pp512, 'faster');
   assert.equal(byMetric.tg128, 'within spread');
+});
+
+// regression tests for the review findings on 27bf79d
+
+test('regression: a bfi tg run that stopped short is parsed and flagged short, not failed', () => {
+  const out = '| m | 1 MiB | cpu | pp512 | 100.00 |\n| m | 1 MiB | cpu | tg128 | 50.00 |\nrates: ...\ntg128: generated 33 of 128 requested tokens (stopped early); its t/s is over the 33 forwarded';
+  const parsed = parseBenchOutput(out);
+  assert.equal(parsed.tg_generated, 33);
+  assert.equal(parsed.tg, 50, 'the shortfall line (current bfi wording) does not disturb the table row');
+  assert.deepEqual(classifyRun(0, parsed, [0, 0, 0]), { failed: false, loaded: false, short: true });
+  assert.deepEqual(classifyRun(0, parseBenchOutput('| pp512 | 1 |\n| tg128 | 2 |'), [0, 0, 0]), { failed: false, loaded: false, short: false });
+  assert.equal(classifyRun(1, parsed, [0, 0, 0]).failed, true, 'a non-zero exit still fails');
+});
+
+test('regression: load sampled during the run counts, and other load excludes the run itself', () => {
+  // 400 jiffies elapsed, 100 idle, 200 spent by the run: 100 by others = 25 %.
+  assert.equal(otherBusyPct({ total: 0, idle: 0, child: 0 }, { total: 400, idle: 100, child: 200 }), 25);
+  assert.equal(otherBusyPct({ total: 0, idle: 0, child: 50 }, { total: 400, idle: 100, child: 0 }), null, 'child gone: no reading');
+  const ok = { pp: 1, tg: 2 };
+  assert.equal(classifyRun(0, ok, [1, 90, 1]).loaded, true, 'a spike during the run flags it');
+  assert.equal(classifyRun(0, ok, [null, null, null]).loaded, false);
+});
+
+test('regression: a run still loaded after its retries is excluded from the stats and the verdict', () => {
+  const s = (engine, tg, extra = {}) => ({ model: 'm', engine, pp: tg, tg, failed: false, flagged_loaded: false, pre_load_pct: 0, ...extra });
+  const samples = [s('x', 10), s('x', 11), s('x', 12), s('x', 99, { flagged_loaded: true }), s('y', 20), s('y', 21), s('y', 22)];
+  const r = buildReport({}, ['x', 'y'], ['m'], samples, [['x', 'y']], { minSamples: DEFAULT_MIN_SAMPLES });
+  assert.equal(r.cells.m.x.tg128.n, 3);
+  assert.equal(r.cells.m.x.tg128.max, 12);
+  assert.equal(r.cells.m.x.flagged_loaded_runs, 1);
+  assert.equal(r.verdicts.find((v) => v.metric === 'tg128').verdict, 'slower');
+});
+
+test('regression: fewer than DEFAULT_MIN_SAMPLES clean samples gives "insufficient samples"', () => {
+  assert.equal(DEFAULT_MIN_SAMPLES, 3);
+  assert.equal(verdict(stats([30, 31]), stats([10, 11, 12]), DEFAULT_MIN_SAMPLES), 'insufficient samples');
+  assert.equal(verdict(stats([30, 31, 32]), stats([10, 11, 12]), DEFAULT_MIN_SAMPLES), 'faster');
+  assert.equal(verdict(stats([]), stats([10, 11, 12]), DEFAULT_MIN_SAMPLES), 'not run');
+});
+
+test('regression: round order alternates and retries stop at the attempt limits', () => {
+  assert.deepEqual(roundOrder(['a', 'b', 'c'], 1), ['a', 'b', 'c']);
+  assert.deepEqual(roundOrder(['a', 'b', 'c'], 2), ['c', 'b', 'a']);
+  const names = ['a', 'b'];
+  roundOrder(names, 2);
+  assert.deepEqual(names, ['a', 'b'], 'the input is not reversed in place');
+  assert.equal(shouldRetry({ failed: false, loaded: false }, 1), false);
+  assert.equal(shouldRetry({ failed: false, loaded: true }, 1), true);
+  assert.equal(shouldRetry({ failed: false, loaded: true }, 2), true);
+  assert.equal(shouldRetry({ failed: false, loaded: true }, 3), false, 'MAX_ATTEMPTS');
+  assert.equal(shouldRetry({ failed: true, loaded: false }, 1), true);
+  assert.equal(shouldRetry({ failed: true, loaded: false }, 2), false, 'failed twice');
+});
+
+test('regression: a short tg run is not retried for being short and keeps its pp sample', () => {
+  assert.equal(shouldRetry({ failed: false, loaded: false, short: true }, 1), false);
+  const s = (tg, extra = {}) => ({ model: 'm', engine: 'x', pp: 100 + tg, tg, failed: false, flagged_loaded: false, ...extra });
+  const r = buildReport({}, ['x'], ['m'], [s(10), s(11), s(5, { short_tg: true })], []);
+  assert.equal(r.cells.m.x.pp512.n, 3, 'pp from the short run is kept');
+  assert.equal(r.cells.m.x.tg128.n, 2, 'its tg is not');
+  assert.equal(r.cells.m.x.short_tg_runs, 1);
+});
+
+test('regression: the load columns cover every attempt, the excluded loaded ones included', () => {
+  const ok = { model: 'm', engine: 'x', pp: 1, tg: 1, failed: false, flagged_loaded: false, tries: [{ pre: 50, during: 80, post: 1 }, { pre: 1, during: 2, post: 1 }] };
+  const loaded = { model: 'm', engine: 'x', pp: 1, tg: 1, failed: false, flagged_loaded: true, tries: [{ pre: 3, during: 95, post: 1 }] };
+  const c = buildReport({}, ['x'], ['m'], [ok, loaded], []).cells.m.x;
+  assert.equal(c.max_during_load_pct, 95, 'the load that caused the exclusion is reported');
+  assert.equal(c.mean_pre_load_pct, 18, '(50 + 1 + 3) / 3');
+  assert.equal(c.pp512.n, 1);
+});
+
+test('regression: idle-machine busy % is the same math with no child ticks', () => {
+  assert.equal(otherBusyPct({ total: 0, idle: 0, child: 0 }, { total: 400, idle: 300, child: 0 }), 25);
+});
+
+test('regression: a short run that was also loaded is retried for the load, and its tg stays excluded', () => {
+  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 1), true);
+  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 3), false, 'MAX_ATTEMPTS');
+  const shortRun = { model: 'm', engine: 'x', pp: 100, tg: 9, failed: false, flagged_loaded: false, short_tg: true };
+  const c = buildReport({}, ['x'], ['m'], [shortRun], []).cells.m.x;
+  assert.equal(c.pp512.n, 1);
+  assert.equal(c.tg128.n, 0);
 });

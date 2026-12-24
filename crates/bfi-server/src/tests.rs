@@ -6,6 +6,7 @@ use tower::ServiceExt;
 use bfi_runtime::SpecLookup;
 
 mod chat;
+mod timings;
 
 use crate::test_support::{body_json, request as send};
 
