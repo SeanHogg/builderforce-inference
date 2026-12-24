@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { median, stats, verdict, parseBenchOutput, parseArgs, buildReport } from './engines-bench.mjs';
-import { classifyRun, shouldRetry, roundOrder, otherBusyPct, DEFAULT_MIN_SAMPLES } from './engines-bench.mjs';
+import { classifyRun, shouldRetry, roundOrder, otherBusyPct, DEFAULT_MIN_SAMPLES, toMarkdown } from './engines-bench.mjs';
 
 test('median handles odd and even counts', () => {
   assert.equal(median([3, 1, 2]), 2);
@@ -145,4 +145,49 @@ test('regression: kv and the load limit are exported for bench/decode-profile.mj
   assert.equal(m.LOAD_LIMIT_PCT, 25, 'the limit decode-profile.mjs redoes a run above');
   assert.equal(typeof m.machineBusyPct, 'function');
   assert.equal(typeof m.loadavg, 'function');
+});
+
+// the llama-bench-method tg row (tg128_lb)
+
+const BFI_BOTH_ROWS =
+  '| model | size | backend | test | t/s |\n| m | 1 MiB | cpu | pp512 | 136.08 |\n| m | 1 MiB | cpu | tg128 | 25.17 |\n' +
+  '| m | 1 MiB | cpu | tg128 (llama-bench method) | 27.40 |\nrates: ...\n';
+
+test('parseBenchOutput reads both bfi tg rows into separate metrics', () => {
+  assert.deepEqual(parseBenchOutput(BFI_BOTH_ROWS), { pp: 136.08, tg: 25.17, tg_lb: 27.4 });
+});
+
+test('regression: the old tg128 row is parsed unchanged, with or without the new row', () => {
+  const old = '| m | 1 MiB | cpu | pp512 | 17.78 |\n| m | 1 MiB | cpu | tg128 | 9.54 |';
+  assert.deepEqual(parseBenchOutput(old), { pp: 17.78, tg: 9.54 });
+  assert.equal(parseBenchOutput(BFI_BOTH_ROWS).tg, 25.17, 'the labelled row is never taken for tg128');
+  // A lone labelled row is no tg128 sample.
+  assert.equal(parseBenchOutput('| m | 1 MiB | cpu | pp512 | 1 |\n| m | 1 MiB | cpu | tg128 (llama-bench method) | 3 |').tg, null);
+});
+
+test('the like-for-like verdict compares bfi tg128_lb with llama.cpp tg128, beside the unchanged tg128 verdicts', async () => {
+  const { METRIC_LABELS } = await import('./engines-bench.mjs');
+  const s = (engine, tg, extra = {}) => ({ model: 'm', engine, pp: 100, tg, failed: false, flagged_loaded: false, pre_load_pct: 0, ...extra });
+  const samples = [
+    // bfi: engine path 25 (below llama.cpp), llama-bench method 30 (above it)
+    s('bfi', 25, { tg_lb: 30 }), s('bfi', 25.5, { tg_lb: 30.5 }), s('bfi', 26, { tg_lb: 31 }),
+    s('llama', 28), s('llama', 28.5), s('llama', 29),
+  ];
+  const r = buildReport({}, ['bfi', 'llama'], ['m'], samples, [['bfi', 'llama']], { minSamples: DEFAULT_MIN_SAMPLES });
+  const by = Object.fromEntries(r.verdicts.map((v) => [v.metric, v.verdict]));
+  assert.equal(by.tg128, 'slower', 'bfi engine path incl. sampling vs llama tg128, kept');
+  assert.equal(by.tg128_lb, 'faster', 'bfi tg128_lb vs llama tg128');
+  assert.equal(r.cells.m.bfi.tg128_lb.median, 30.5);
+  assert.equal(r.cells.m.llama.tg128_lb.n, 0);
+  const reversed = buildReport({}, ['bfi', 'llama'], ['m'], samples, [['llama', 'bfi']], { minSamples: DEFAULT_MIN_SAMPLES });
+  assert.equal(reversed.verdicts.find((v) => v.metric === 'tg128_lb').verdict, 'slower', 'the lb side is used whichever side bfi is on');
+  const md = toMarkdown({ ...r, meta: {} });
+  assert.ok(md.includes(METRIC_LABELS.tg128_lb) && md.includes(METRIC_LABELS.tg128), 'both appear in results.md');
+  assert.ok(METRIC_LABELS.tg128_lb.includes('like-for-like') && METRIC_LABELS.tg128.includes('incl. sampling'));
+});
+
+test('regression: without a tg128_lb sample the verdict list is the old pp512 + tg128 pair', () => {
+  const s = (engine, tg) => ({ model: 'm', engine, pp: 1, tg, failed: false, flagged_loaded: false });
+  const r = buildReport({}, ['x', 'y'], ['m'], [s('x', 1), s('y', 2)], [['x', 'y']]);
+  assert.deepEqual(r.verdicts.map((v) => v.metric), ['pp512', 'tg128']);
 });

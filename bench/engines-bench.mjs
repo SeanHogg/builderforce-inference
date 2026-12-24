@@ -89,7 +89,14 @@ export function parseBenchOutput(text) {
   const pp = text.match(new RegExp(`\\|\\s*pp${PP}\\s*\\|\\s*([\\d.]+)`));
   const tg = text.match(new RegExp(`\\|\\s*tg${TG}\\s*\\|\\s*([\\d.]+)`));
   const short = text.match(new RegExp(`tg${TG}: generated (\\d+) of ${TG} requested`));
-  return { pp: pp ? Number(pp[1]) : null, tg: tg ? Number(tg[1]) : null, ...(short ? { tg_generated: Number(short[1]) } : {}) };
+  // bfi's second tg row, timed the way llama-bench times tg (see docs/bench/tg-llama-bench-method.md).
+  const lb = text.match(new RegExp(`\\|\\s*tg${TG} \\(llama-bench method\\)\\s*\\|\\s*([\\d.]+)`));
+  return {
+    pp: pp ? Number(pp[1]) : null,
+    tg: tg ? Number(tg[1]) : null,
+    ...(short ? { tg_generated: Number(short[1]) } : {}),
+    ...(lb ? { tg_lb: Number(lb[1]) } : {}),
+  };
 }
 
 /// One run's outcome: failed (exit or a missing row), short (a bfi tg run that stopped before
@@ -238,6 +245,8 @@ export function buildReport(meta, engines, models, samples, pairs, { minSamples 
       cells[m][e] = {
         pp512: stats(rows.map((r) => r.pp).filter((v) => v !== null)),
         tg128: stats(rows.filter((r) => !r.short_tg).map((r) => r.tg).filter((v) => v !== null)),
+        // bfi's llama-bench-method tg: a fixed N-forward loop, so a short engine-path tg run still has it.
+        tg128_lb: stats(rows.map((r) => r.tg_lb).filter((v) => v !== null && v !== undefined)),
         short_tg_runs: all.filter((s) => s.short_tg).length,
         failed_runs: all.filter((s) => s.failed).length,
         flagged_loaded_runs: all.filter((s) => !s.failed && s.flagged_loaded).length,
@@ -252,10 +261,24 @@ export function buildReport(meta, engines, models, samples, pairs, { minSamples 
       for (const metric of ['pp512', 'tg128']) {
         verdicts.push({ model: m, x, y, metric, verdict: verdict(cells[m][x]?.[metric], cells[m][y]?.[metric], minSamples) });
       }
+      // Like-for-like tg: a side that has the llama-bench-method reading uses it, the other side's
+      // tg128 already is that method (llama-bench). Only when one side has it; both tg128 verdicts stay.
+      const cx = cells[m][x];
+      const cy = cells[m][y];
+      if (cx && cy && (cx.tg128_lb.n || cy.tg128_lb.n)) {
+        const pick = (c) => (c.tg128_lb.n ? c.tg128_lb : c.tg128);
+        verdicts.push({ model: m, x, y, metric: 'tg128_lb', verdict: verdict(pick(cx), pick(cy), minSamples) });
+      }
     }
   }
   return { meta, engines, models, cells, verdicts, samples };
 }
+
+/// Verdict-table labels. tg128 stays bfi's engine path (sampling included); tg128_lb is the like-for-like one.
+export const METRIC_LABELS = {
+  tg128: 'tg128 (bfi engine path incl. sampling)',
+  tg128_lb: 'tg128_lb (like-for-like: llama-bench method)',
+};
 
 const f2 = (v) => (Number.isFinite(v) ? v.toFixed(2) : 'n/a');
 
@@ -273,8 +296,16 @@ export function toMarkdown(r) {
         `| ${e} | ${c.pp512.n}/${c.tg128.n} | ${f2(c.pp512.median)} (${f2(c.pp512.min)}-${f2(c.pp512.max)}) | ${f2(c.pp512.cv_pct)} | ${f2(c.tg128.median)} (${f2(c.tg128.min)}-${f2(c.tg128.max)}) | ${f2(c.tg128.cv_pct)} | ${c.mean_pre_load_pct ?? 'n/a'} | ${c.max_during_load_pct ?? 'n/a'} | ${c.failed_runs}${c.short_tg_runs ? ` (+${c.short_tg_runs} short tg)` : ''} | ${c.flagged_loaded_runs} |`,
       );
     }
+    if (r.engines.some((e) => r.cells[m][e].tg128_lb?.n)) {
+      L.push('', '| Engine | n | tg128_lb median (min-max) | tg128_lb cv % |', '|---|---|---|---|');
+      for (const e of r.engines) {
+        const c = r.cells[m][e].tg128_lb;
+        if (c?.n) L.push(`| ${e} | ${c.n} | ${f2(c.median)} (${f2(c.min)}-${f2(c.max)}) | ${f2(c.cv_pct)} |`);
+      }
+      L.push('', 'tg128_lb = bfi tg timed the llama-bench way: N one-token forwards from an empty cache, no sampling (row `tg128 (llama-bench method)`).');
+    }
     L.push('', '| X vs Y | metric | verdict (X relative to Y) |', '|---|---|---|');
-    for (const v of r.verdicts.filter((q) => q.model === m)) L.push(`| ${v.x} vs ${v.y} | ${v.metric} | ${v.verdict} |`);
+    for (const v of r.verdicts.filter((q) => q.model === m)) L.push(`| ${v.x} vs ${v.y} | ${METRIC_LABELS[v.metric] ?? v.metric} | ${v.verdict} |`);
     L.push('');
   }
   L.push(
@@ -333,7 +364,7 @@ async function main() {
           tries.push({ pre, during, post });
           rec = { round, model, engine, attempt, ...parsed, seconds: run.seconds, pre_load_pct: pre, during_load_pct: during, post_load_pct: post, failed: outcome.failed, short_tg: outcome.short, flagged_loaded: outcome.loaded, exit: run.code, tries };
           if (outcome.failed) rec.stderr_tail = run.err.slice(-400);
-          console.log(`${engine} ${model} r${round} a${attempt}: pp=${parsed.pp} tg=${parsed.tg} pre=${pre} during=${during} post=${post}${outcome.failed ? ' FAILED' : ''}${outcome.short ? ` SHORT(${parsed.tg_generated})` : ''}${outcome.loaded ? ' LOADED' : ''}`);
+          console.log(`${engine} ${model} r${round} a${attempt}: pp=${parsed.pp} tg=${parsed.tg}${parsed.tg_lb !== undefined ? ` tg_lb=${parsed.tg_lb}` : ''} pre=${pre} during=${during} post=${post}${outcome.failed ? ' FAILED' : ''}${outcome.short ? ` SHORT(${parsed.tg_generated})` : ''}${outcome.loaded ? ' LOADED' : ''}`);
           if (!shouldRetry(outcome, attempt)) break;
         }
         samples.push(rec);

@@ -2,6 +2,7 @@
 
 mod batch;
 mod draft;
+mod forward_only;
 mod generate;
 mod options;
 mod prefill;
@@ -22,6 +23,7 @@ use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 use self::draft::{DraftModel, DraftTarget};
+pub use self::forward_only::ForwardOnlyRun;
 pub use self::generate::{TextEvent, TokenEvent};
 pub use self::options::{EngineOptions, LoraDir, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
 use self::spec::Proposer;

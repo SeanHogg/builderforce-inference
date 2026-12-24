@@ -47,7 +47,13 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     println!("| model | size | backend | test | t/s |");
     row.print(&format!("pp{pp}"), r.pp_ts);
     row.print(&format!("tg{tg}"), r.tg_ts);
+    // llama-bench's tg method, as its own row beside the engine-path one (never replacing it).
+    match engine.time_forward_only(tg) {
+        Ok(run) => row.print(&lb_test_name(tg), tokens_per_sec(run.forwards, run.secs)),
+        Err(e) => eprintln!("{}: not measured: {e}", lb_test_name(tg)),
+    }
     println!("{RATE_DEFINITION}");
+    println!("{LB_RATE_DEFINITION}");
     if let Some(line) = r.shortfall {
         println!("{line}");
     }
@@ -77,10 +83,26 @@ struct Row {
 }
 
 impl Row {
+    fn line(&self, test: &str, ts: f64) -> String {
+        format!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, device_label())
+    }
+
     fn print(&self, test: &str, ts: f64) {
-        println!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, device_label());
+        println!("{}", self.line(test, ts));
     }
 }
+
+/// The test column of the llama-bench-method tg row: `tg128 (llama-bench method)`.
+fn lb_test_name(tg: usize) -> String {
+    format!("tg{tg} (llama-bench method)")
+}
+
+/// Printed under the table: how the `(llama-bench method)` row is timed (no `|`).
+/// llama-bench's tg test clears the memory (KV cache), then decodes n_gen one-token batches,
+/// feeding the same token every step (BOS when the model adds one, else a random id), with
+/// no sampling, and times the whole loop.
+const LB_RATE_DEFINITION: &str = "llama-bench method: tg (llama-bench method) = N one-token forwards from an empty KV cache, \
+     the same token (BOS) at each next position, no prefill, no sampling, no detokenize; N / seconds of the whole loop";
 
 /// Names a short `tg` run, so its rate is not read as one over `requested` tokens. The
 /// line has no `|`, so it is never taken for a table row.
@@ -292,6 +314,19 @@ mod tests {
         assert_eq!(one.tg_ts, 0.0, "an empty window is no rate, not 1 / 1e-9");
         assert!(!RATE_DEFINITION.contains('|'), "the definition line is never parsed as a table row");
         assert!(RATE_DEFINITION.contains("generated tokens / seconds from the first token chosen to the last token's forward"));
+    }
+
+    #[test]
+    fn the_llama_bench_method_row_is_its_own_table_row_named_for_the_method() {
+        assert_eq!(lb_test_name(128), "tg128 (llama-bench method)");
+        let row = Row { model: "m.gguf".into(), size: "1 MiB".into() };
+        let line = row.line(&lb_test_name(128), 71.456);
+        assert!(line.starts_with("| m.gguf | 1 MiB | "), "{line}");
+        assert!(line.ends_with("| tg128 (llama-bench method) | 71.46 |"), "{line}");
+        // The engine-path row keeps its plain name, so engines-bench.mjs's tg128 match is unchanged.
+        assert!(row.line("tg128", 25.17).ends_with("| tg128 | 25.17 |"));
+        assert!(!LB_RATE_DEFINITION.contains('|'), "the definition line is never parsed as a table row");
+        assert_eq!(tokens_per_sec(128, 2.0), 64.0);
     }
 
     #[test]
