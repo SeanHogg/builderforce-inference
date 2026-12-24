@@ -13,9 +13,10 @@ extensions, and runs upstream's own packaging. Design: `Builderforce.ai/docs/spe
 | `product.json` | Merged over upstream's `product.json`: names, ids, `synapse:` URL scheme, Open VSX gallery (`serviceUrl`, `itemUrl`, `resourceUrlTemplate`; `controlUrl`/`latestUrlTemplate` are deliberately omitted, as their Open VSX values are unconfirmed), enabled API proposals. Upstream's `builtInExtensions` (the JS debugger) are kept. No Microsoft telemetry keys. The `{{GUID}` win32 ids are Inno Setup escaped braces: keep that form. |
 | `patches/` | Minimal `*.patch` files applied with `git apply`, in order. See `patches/README.md`. |
 | `icons/` | Synapse icons (`icon.ico`, `icon.icns`, `icon.png`, sized PNGs), copied over upstream's `resources/*/code.*`. |
-| `scripts/lib.mjs` | Pure helpers: `mergeProduct`, `installerName`, `gulpTask`. |
-| `scripts/lib.test.mjs` | `node:test` tests for the helpers (`node --test app/scripts`). |
+| `scripts/lib.mjs` | Pure helpers: `mergeProduct`, `installerName`, `gulpTask`, `appRootPath`, the bundled-`bfi` paths. |
+| `scripts/lib.test.mjs`, `scripts/bundle.test.mjs` | `node:test` tests for the helpers (`node --test app/scripts`). |
 | `scripts/build.mjs` | The build CLI. |
+| `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE` and `THIRD_PARTY_NOTICES` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg`. |
 | `scripts/sign-macos.mjs` | Inside-out macOS signing of the packaged `.app` (tested in `sign-macos.test.mjs`). |
 | `../.github/workflows/synapse.yml` | CI matrix: win32-x64, darwin-arm64, darwin-x64, linux-x64. |
 
@@ -30,8 +31,10 @@ You also need the two extension packages as `.vsix` files (the Builderforce exte
 Set `SYNAPSE_BUILD_DIR` to use a different scratch directory. Windows CI uses a short path for Inno Setup.
 
 ```
-node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.11.27 \
-  --builderforce-vsix path/to/builderforce-ai.vsix --spawn-vsix path/to/spawn.vsix
+cargo build --release -p bfi
+node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.12.23 \
+  --builderforce-vsix path/to/builderforce-ai.vsix --spawn-vsix path/to/spawn.vsix \
+  --bfi target/release/bfi.exe
 ```
 
 The build runs in stages (`--stage fetch|package|installer|all`, default `all`) so CI can sign in between:
@@ -39,7 +42,9 @@ The build runs in stages (`--stage fetch|package|installer|all`, default `all`) 
 1. `fetch`: clone upstream at `vscodeTag` (or reuse a checkout already at it), so CI can read its `.nvmrc`.
 2. `package`: write the merged `product.json` (a `null` value deletes an upstream key, an array replaces), apply the patches, copy the
    icons, run `npm ci` and the upstream `-min` gulp task, then unpack both VSIX files into the PACKAGED app's built-in extensions folder
-   (`VSCode-<plat>-<arch>/resources/app/extensions/<publisher>.<name>`; on macOS `Synapse.app/Contents/Resources/app/extensions/`).
+   (`VSCode-<plat>-<arch>/resources/app/extensions/<publisher>.<name>`; on macOS `Synapse.app/Contents/Resources/app/extensions/`),
+   and copy the `--bfi` binary to `<appRoot>/bfi/bfi[.exe]` (`appRoot` = `resources/app`, `vscode.env.appRoot` at run time) with the
+   repository's `LICENSE` and `THIRD_PARTY_NOTICES` beside it. The Builderforce extension looks for `bfi` at exactly that path.
 3. CI signs the packaged app here: macOS `scripts/sign-macos.mjs` (every Mach-O file found by magic bytes, inside-out, then helper bundles, then the main bundle, then `codesign --verify --deep --strict`) with `build/darwin/entitlements.plist` (includes microphone access for dictation; one entitlements file signs the main app and every helper, whereas upstream's `build/darwin/sign.js` uses separate Renderer/GPU/Plugin sets, which are not reproduced offline); Windows
    `scripts/sign-windows.ps1` over every `.exe`/`.dll` (looks up `signtool.exe` in the Windows SDK for the `.pfx` path).
 4. `installer`: upstream's installer tasks in order (Windows `user-setup`, after `inno-updater` ran in the package stage so it is signed; Linux `prepare-deb` then `build-deb`), or on
@@ -61,14 +66,17 @@ For CI verification, dispatch **Synapse desktop** with `verify_only` and the Bui
 or a draft release in this repository carrying an asset named `builderforce.vsix`. Supply the Spawn
 VSIX URL or let CI package the pinned Spawn source. This run uploads installers to Actions artifacts.
 
-1. Make sure the Builderforce `.vsix` release asset exists.
-2. Either push a tag `synapse-v<version>` (for example `synapse-v2026.11.27`), or run the **Synapse desktop** workflow by hand with
-   `version` and the Builderforce VSIX URL. Tag-triggered runs read `BUILDERFORCE_VSIX_URL`. Set `spawn_vsix_url` or `SPAWN_VSIX_URL`
-   to bundle a different Spawn build. Otherwise CI packages the pinned Spawn source.
+1. Make sure the Builderforce extension version you want is on the Visual Studio Marketplace (or pass its `.vsix` URL).
+2. Either push a tag `synapse-v<version>` (for example `synapse-v2026.12.23`), or run the **Synapse desktop** workflow by hand with
+   `version`. The Builderforce VSIX is the `builderforce_vsix_url` input, else the `BUILDERFORCE_VSIX_URL` repository variable, else the
+   newest `builderforce.builderforce-ai` on the Visual Studio Marketplace. Set `spawn_vsix_url` or `SPAWN_VSIX_URL`
+   to bundle a different Spawn build. Otherwise CI packages the pinned Spawn source. Every leg builds `bfi` from the checkout and
+   bundles it at `<appRoot>/bfi/`; `check-bundle.mjs` fails the leg if it is missing.
 3. The workflow builds all four targets, signs them with the composite actions in `.github/actions/`, and attaches the installers to
    the release `v<version>`, which it creates as a DRAFT (at the workflow's commit). The `publish` job checks that every expected
    installer is attached (`expectedInstallers` in `lib.mjs`) and only then runs `gh release edit v<version> --draft=false --latest`; if any
-   leg failed it fails and the release stays a draft. The headless `release.yml` (`bfi`, `bf-context`) publishes with `--latest=false`.
+   leg failed it fails and the release stays a draft. The headless `release.yml` (`bfi`, `bf-context`) is tagged `bfi-v<version>` (never `v*`, which the site's resolver reads as a
+   Synapse release) and publishes with `--latest=false`.
    darwin-x64 builds on `macos-15-intel`; if that label goes away, cross-build x64 on `macos-latest` with `npm_config_arch=x64`.
 
 ## Known gaps

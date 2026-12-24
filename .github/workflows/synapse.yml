@@ -6,8 +6,13 @@
 #
 # Run it by hand (workflow_dispatch) or push a tag: synapse-v2026.11.27.
 #
-# The Builderforce VSIX is supplied as a release URL. Spawn is built from pinned source unless
-# an explicit URL is supplied. Tag-triggered runs use BUILDERFORCE_VSIX_URL and SPAWN_VSIX_URL.
+# The Builderforce VSIX is the builderforce_vsix_url input, else the BUILDERFORCE_VSIX_URL repository
+# variable, else the newest version on the Visual Studio Marketplace. Spawn is built from pinned
+# source unless an explicit URL is supplied (SPAWN_VSIX_URL on tag-triggered runs). The bfi CLI is
+# built from this checkout and bundled at <appRoot>/bfi/.
+#
+# Tags: synapse-v<version> starts this workflow; the release it publishes is v<version> (the
+# site's download resolver reads `v*` releases with installers). The CLI release uses bfi-v<version>.
 name: Synapse desktop
 
 on:
@@ -124,6 +129,20 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev fakeroot dpkg rpm
+      # The bfi CLI ships inside every installer at <appRoot>/bfi/bfi[.exe] (build.mjs --bfi); the
+      # Builderforce extension looks for it there. CPU build, as in release.yml.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: synapse-bfi-${{ matrix.platform }}-${{ matrix.arch }}
+      - name: Build the bundled bfi CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p bfi
+          ext=''; [[ "${{ matrix.platform }}" == win32 ]] && ext=.exe
+          # GITHUB_WORKSPACE is a native path on every OS (D:\a\... on Windows), so node reads it as-is.
+          echo "BFI_BIN=${GITHUB_WORKSPACE}/target/release/bfi${ext}" >> "$GITHUB_ENV"
       - name: Fetch the extension packages
         shell: bash
         env:
@@ -135,18 +154,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ "$VERIFY_ONLY" != true && -z "$BF_URL" ]]; then
-            echo "::error::set builderforce_vsix_url or the BUILDERFORCE_VSIX_URL repository variable"
-            exit 1
-          fi
           mkdir -p "$RUNNER_TEMP/vsix"
           if [[ "$VERIFY_ONLY" == true && -n "$BF_CI_TAG" ]]; then
             gh release download "$BF_CI_TAG" --pattern builderforce.vsix --dir "$RUNNER_TEMP/vsix"
           elif [[ -n "$BF_URL" ]]; then
             curl -fsSL "$BF_URL" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           else
-            echo "::error::provide builderforce_vsix_url or builderforce_vsix_ci_tag"
-            exit 1
+            # No URL given: the newest builderforce.builderforce-ai on the Visual Studio Marketplace,
+            # which Builderforce.ai's release workflow publishes after its own VSIX gates pass.
+            query='{"filters":[{"criteria":[{"filterType":7,"value":"builderforce.builderforce-ai"}]}],"flags":131}'
+            src=$(curl -fsS --retry 3 -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
+              -H 'Content-Type: application/json' -H 'Accept: application/json;api-version=7.2-preview.1' -d "$query" |
+              jq -er '.results[0].extensions[0].versions[0] as $v | ($v.version + " " + ($v.files[] | select(.assetType == "Microsoft.VisualStudio.Services.VSIXPackage") | .source))')
+            echo "::notice::Bundling builderforce-ai ${src%% *} from the Visual Studio Marketplace"
+            curl -fsSL --compressed --retry 3 "${src#* }" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           fi
           if [[ -n "$SPAWN_URL" ]]; then
             curl -fsSL "$SPAWN_URL" -o "$RUNNER_TEMP/vsix/spawn.vsix"
@@ -210,6 +231,7 @@ jobs:
           --version ${{ needs.version.outputs.version }}
           --builderforce-vsix "$RUNNER_TEMP/vsix/builderforce.vsix"
           --spawn-vsix "$RUNNER_TEMP/vsix/spawn.vsix"
+          --bfi "$BFI_BIN"
 
       # Sign the packaged app BEFORE the installer is made from it.
       - name: Sign the macOS app
@@ -254,6 +276,15 @@ jobs:
         if: matrix.platform == 'win32'
         shell: pwsh
         run: ./app/scripts/sign-windows.ps1 -Config "$env:RUNNER_TEMP/sign.json" -Path "$env:SYNAPSE_BUILD_DIR/out" -Include '*.exe'
+
+      # Fails the leg (so nothing is uploaded or published) unless bfi, LICENSE and THIRD_PARTY_NOTICES
+      # are at <appRoot>/bfi/ in the packaged app and inside the .deb / .dmg.
+      - name: Verify the bundled bfi
+        shell: bash
+        run: >
+          node app/scripts/check-bundle.mjs
+          --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+          --version ${{ needs.version.outputs.version }}
 
       - name: Upload to the release
         if: ${{ !inputs.verify_only }}

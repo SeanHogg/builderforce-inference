@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // Builds Synapse for one platform from the pinned Code-OSS tag. See app/README.md.
 //   node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.11.27 \
-//        --builderforce-vsix <path> --spawn-vsix <path> [--stage fetch|package|installer|all]
+//        --builderforce-vsix <path> --spawn-vsix <path> --bfi <path to the built bfi binary>
+//        [--stage fetch|package|installer|all]
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { builtinExtensionsPath, gulpTask, installerName, mergeProduct } from './lib.mjs';
+import {
+  appRootPath, BFI_DIR, BFI_NOTICES, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
+} from './lib.mjs';
 import { makeDmg } from './make-dmg.mjs';
 
 // Stages: `fetch` (clone upstream, so CI can read its .nvmrc), `package` (up to the packaged app with the
@@ -35,12 +38,13 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 2) opts[argv[i].replace(/^--/, '')] = argv[i + 1];
   opts.stage ??= 'all';
   if (!STAGES.includes(opts.stage)) fail(`--stage must be one of ${STAGES.join(', ')}`);
-  const needsVsix = opts.stage === 'package' || opts.stage === 'all';
-  for (const k of ['platform', 'arch', 'version', ...(needsVsix ? ['builderforce-vsix', 'spawn-vsix'] : [])]) {
+  const needsInputs = opts.stage === 'package' || opts.stage === 'all';
+  const inputs = ['builderforce-vsix', 'spawn-vsix', 'bfi'];
+  for (const k of ['platform', 'arch', 'version', ...(needsInputs ? inputs : [])]) {
     if (!opts[k]) fail(`missing --${k}`);
   }
-  if (needsVsix) {
-    for (const k of ['builderforce-vsix', 'spawn-vsix']) {
+  if (needsInputs) {
+    for (const k of inputs) {
       if (!existsSync(opts[k])) fail(`--${k} not found: ${opts[k]}`);
     }
   }
@@ -123,6 +127,22 @@ function installVsix(vsix, extensionId, { platform, arch }) {
   }
 }
 
+/**
+ * Step 5b: the `bfi` CLI at `<appRoot>/bfi/bfi[.exe]` (the path the Builderforce extension reads), with the
+ * repository's LICENSE and THIRD_PARTY_NOTICES beside it. Copied into the packaged app, so the installers
+ * (and, on macOS, the signing pass over every Mach-O file) pick it up.
+ */
+function installBfi(bfi, { platform, arch }) {
+  const dest = join(BUILD, ...appRootPath(platform, arch), BFI_DIR);
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(dest, { recursive: true });
+  const binary = join(dest, bfiBinaryName(platform));
+  cpSync(resolve(bfi), binary);
+  if (platform !== 'win32') chmodSync(binary, 0o755);
+  for (const notice of BFI_NOTICES) cpSync(join(APP, '..', notice), join(dest, notice));
+  console.log(`installed bfi into ${dest}`);
+}
+
 const GULP_ENV = { NODE_OPTIONS: '--max-old-space-size=8192' };
 
 /**
@@ -181,6 +201,7 @@ function main() {
     buildApp(ctx);
     installVsix(opts['builderforce-vsix'], 'builderforce.builderforce-ai', ctx);
     installVsix(opts['spawn-vsix'], 'builderforce.spawn', ctx);
+    installBfi(opts.bfi, ctx);
   }
   if (stage === 'installer' || stage === 'all') {
     buildInstaller(ctx);

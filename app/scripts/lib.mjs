@@ -63,10 +63,39 @@ export function gulpTask(platform, arch) {
   return { app, installer };
 }
 
-/** Path segments, relative to the directory holding the checkout, of the packaged app's built-in extensions folder. */
-export function builtinExtensionsPath(platform, arch) {
+/**
+ * Path segments, relative to the directory holding the checkout, of the packaged app's root
+ * (`resources/app`, which is `vscode.env.appRoot` at run time).
+ */
+export function appRootPath(platform, arch) {
   const root = `VSCode-${platform}-${arch}`;
   return platform === 'darwin'
-    ? [root, 'Synapse.app', 'Contents', 'Resources', 'app', 'extensions']
-    : [root, 'resources', 'app', 'extensions'];
+    ? [root, 'Synapse.app', 'Contents', 'Resources', 'app']
+    : [root, 'resources', 'app'];
+}
+
+/** Path segments, relative to the directory holding the checkout, of the packaged app's built-in extensions folder. */
+export function builtinExtensionsPath(platform, arch) {
+  return [...appRootPath(platform, arch), 'extensions'];
+}
+
+/**
+ * The bundled `bfi` CLI: `<appRoot>/bfi/bfi[.exe]`, with LICENSE and THIRD_PARTY_NOTICES beside it.
+ * The Builderforce extension looks for the binary at exactly this path; do not move it.
+ */
+export const BFI_DIR = 'bfi';
+export const BFI_NOTICES = ['LICENSE', 'THIRD_PARTY_NOTICES'];
+export function bfiBinaryName(platform) {
+  return platform === 'win32' ? 'bfi.exe' : 'bfi';
+}
+
+/** Every file the bundled `bfi` folder must hold, relative to the app root. */
+export function bfiBundleFiles(platform) {
+  return [bfiBinaryName(platform), ...BFI_NOTICES].map((f) => `${BFI_DIR}/${f}`);
+}
+
+/** The bundle files missing from `present` (app-root-relative paths, `/`-separated). */
+export function missingBfiFiles(platform, present) {
+  const have = new Set([...present].map((p) => p.replace(/\\/g, '/').replace(/^\.?\//, '')));
+  return bfiBundleFiles(platform).filter((f) => !have.has(f));
 }

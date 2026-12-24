@@ -1,28 +1,42 @@
 # Releases the `bfi` inference engine and the `bf-context` local code-context service,
 # for Windows, macOS (arm64 and Intel) and Linux. Synapse uses its own workflow.
 #
-# Release-only on purpose: it runs on a `v*` tag or by hand, never on every push (a
+# Release-only on purpose: it runs on a `bfi-v*` tag or by hand, never on every push (a
 # three-OS native build on every commit would cost more than it proves).
 #
+# Tags: the CLI release is `bfi-v<workspace version>`. Plain `v<version>` belongs to the
+# Synapse desktop release (synapse.yml): Builderforce.ai's download resolver
+# (packages/desktop-installers) reads only `v*` releases that carry installers, so a
+# `bfi-v*` release can never be taken for Synapse. It is also published with
+# --latest=false, so releases/latest stays on Synapse.
+#
 # Assets are named `bfi-<target><ext>` and `bf-context-<target><ext>`, plus
-# `bf-teach-helper-<target><ext>` for Windows and macOS.
+# `bf-teach-helper-<target><ext>` for Windows and macOS, LICENSE, THIRD_PARTY_NOTICES and
+# SHA256SUMS (sha256sum format over every other asset).
+#
+# Dry run: dispatch with dry_run=true. It runs the tests and the four builds and uploads the
+# binaries (and SHA256SUMS) as Actions artifacts only; no release or tag is created.
 name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['bfi-v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to create (vYYYY.M.D) — defaults to v<workspace version>'
+        description: 'Release tag to create (bfi-vYYYY.M.D) — defaults to bfi-v<workspace version>'
         required: false
         type: string
+      dry_run:
+        description: 'Build and upload Actions artifacts only; create no release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.dry_run || false }}
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p bf-index -p bf-context --no-default-features
-      - run: cargo test -p bfi-server -p bfi-runtime
+      - run: cargo test -p bfi-server -p bfi-runtime -p bfi
       - name: Install Teach test dependencies
         run: |
           sudo apt-get update
@@ -74,45 +88,40 @@ jobs:
         run: |
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)"/\1/')
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
           elif [[ -n "$REQUESTED_TAG" ]]; then
             tag="$REQUESTED_TAG"
           else
-            tag="v${version}"
+            tag="bfi-v${version}"
           fi
           # The tag and the built version must agree.
-          if [[ "$tag" != "v${version}" ]]; then
-            echo "::error::tag ${tag} does not match Cargo.toml version ${version}"
+          if [[ "$tag" != "bfi-v${version}" ]]; then
+            echo "::error::tag ${tag} does not match bfi-v<Cargo.toml version ${version}>"
             exit 1
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
       - name: Create the draft release
+        if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${{ steps.t.outputs.tag }}"
-          title="Builderforce inference ${{ steps.t.outputs.version }}"
+          title="bfi CLI ${{ steps.t.outputs.version }}"
           if existing=$(gh release view "$tag" --json isDraft,name 2>/dev/null); then
             if ! jq -e --arg title "$title" '.isDraft and .name == $title' <<< "$existing" >/dev/null; then
               echo "::error::$tag already belongs to a different or published release"
               exit 1
             fi
           else
-            # --latest=false: releases/latest links on builderforce.ai must keep resolving to the last release that has Synapse installers.
+            # --latest=false: releases/latest links on builderforce.ai must keep resolving to the Synapse release.
             gh release create "$tag" --draft --target "$GITHUB_SHA" --latest=false --title "$title" \
-              --notes "The bfi inference engine, bf-context local code-context service, and Teach-once helpers for Windows and macOS."
+              --notes "The standalone bfi inference CLI (CPU build, unsigned), the bf-context local code-context service, and Teach-once helpers for Windows and macOS. Verify a download against SHA256SUMS. The desktop app is Synapse: see the latest v<version> release."
           fi
-      # The license and the third-party (ggml / llama.cpp / ik_llama.cpp) MIT notices
-      # ship with every release, next to the binaries that contain the ported kernels.
-      - name: Attach LICENSE and THIRD_PARTY_NOTICES
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ steps.t.outputs.tag }}" LICENSE THIRD_PARTY_NOTICES --clobber
 
   cli:
     needs: tag
@@ -142,11 +151,11 @@ jobs:
         with:
           key: cli-${{ matrix.target }}
       - name: Build bfi and bf-context
-        run: cargo build --release -p bfi -p bf-context --target ${{ matrix.target }}
+        run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
       # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
       - name: Build bf-teach-helper
         if: runner.os != 'Linux'
-        run: cargo build --release -p bf-teach --bin bf-teach-helper --target ${{ matrix.target }}
+        run: cargo build --release --locked -p bf-teach --bin bf-teach-helper --target ${{ matrix.target }}
       - name: Import macOS signing certificate
         if: runner.os == 'macOS'
         uses: ./.github/actions/macos-signing
@@ -155,36 +164,79 @@ jobs:
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           import-for-codesign: 'true'
+      # Signed when the Developer ID certificate is configured; until then the helper ships unsigned.
       - name: Sign and verify the macOS Teach helper
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_SIGNING_IDENTITY != ''
         shell: bash
         run: |
           set -euo pipefail
-          : "${APPLE_SIGNING_IDENTITY:?Configure the Apple Developer ID signing certificate and identity}"
           helper="target/${{ matrix.target }}/release/bf-teach-helper"
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp "$helper"
           codesign --verify --strict "$helper"
-      - name: Upload to the release
+      - name: Note an unsigned macOS Teach helper
+        if: runner.os == 'macOS' && (env.APPLE_CERTIFICATE == '' || env.APPLE_SIGNING_IDENTITY == '')
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "::warning::No Apple signing certificate; bf-teach-helper-${{ matrix.target }} ships unsigned."
+      - name: Stage the assets
+        shell: bash
         run: |
           set -euo pipefail
+          mkdir -p dist
           bins="bfi bf-context"
           if [[ "${{ runner.os }}" != "Linux" ]]; then bins="$bins bf-teach-helper"; fi
           for bin in $bins; do
-            src="target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}"
-            dest="${bin}-${{ matrix.target }}${{ matrix.ext }}"
-            cp "$src" "$dest"
-            gh release upload "${{ needs.tag.outputs.tag }}" "$dest" --clobber
+            cp "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "dist/${bin}-${{ matrix.target }}${{ matrix.ext }}"
           done
+          "dist/bfi-${{ matrix.target }}${{ matrix.ext }}" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
 
+  # Collects every leg's binaries, writes SHA256SUMS, and (unless dry_run) attaches everything
+  # and publishes the release as a normal, non-draft, NOT-latest release.
   publish:
     needs: [tag, cli]
     runs-on: ubuntu-22.04
     steps:
-      - name: Publish the completed headless release
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp LICENSE THIRD_PARTY_NOTICES dist/
+          cd dist
+          # Never an installer-looking name: the site's resolver must not mistake this for Synapse.
+          if ls | grep -E '(_x64-setup\.exe|_x64_en-US\.msi|_aarch64\.dmg|_x64\.dmg|_amd64\.deb)$'; then
+            echo "::error::a CLI asset has a Synapse installer suffix"
+            exit 1
+          fi
+          for t in x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            ls bfi-"$t"* >/dev/null || { echo "::error::no bfi binary for $t"; exit 1; }
+          done
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.dry_run }}
+        with:
+          name: release-dry-run
+          path: dist/*
+          if-no-files-found: error
+      - name: Attach the assets and publish (not latest)
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "${{ needs.tag.outputs.tag }}" --draft=false --latest=false
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.tag.outputs.tag }}"
+          gh release upload "$tag" dist/* --clobber
+          gh release edit "$tag" --draft=false --latest=false
+          gh release view "$tag" --json isDraft,assets --jq '"draft=\(.isDraft) assets=\(.assets | length)"'

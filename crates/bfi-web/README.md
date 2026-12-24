@@ -6,8 +6,9 @@ using the same crates as the native `bfi` binary (`bfi-gguf`, `bfi-core`,
 `bfi-models`, `bfi-runtime`), exposed as the `BfiEngine` class from Builderforce
 spec 34 §3.1. The same `.wasm` runs in a Node `worker_threads` worker (CPU only).
 
-Published to npm as **`@seanhogg/bfi-web`** (see `package.json`; it ships the
-`pkg/` that `wasm-pack` writes).
+Not published to npm yet: `package.json` names the package **`@seanhogg/bfi-web`**
+(it would ship the `pkg/` that `wasm-pack` writes), but no version is on the
+registry. Build it from source as below.
 
 ## Build
 
