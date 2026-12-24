@@ -14,10 +14,16 @@ pub fn pattern(n: usize, seed: usize) -> Vec<f32> {
 /// A trained rank-2 adapter on [`bonsai_toy`]'s layer-0 `q_proj` (128 rows) reading
 /// `n_in` columns: 128 fits the toy, anything else is a shape mismatch.
 pub fn toy_q_adapter(n_in: usize) -> crate::lora::LoraAdapter {
+    toy_q_adapter_with_b(n_in, pattern(256, 4))
+}
+
+/// [`toy_q_adapter`] with `lora_B` (`[128, 2]`) given — all zeros for an untrained
+/// adapter. The ONE toy-adapter builder the model tests use.
+pub fn toy_q_adapter_with_b(n_in: usize, b: Vec<f32>) -> crate::lora::LoraAdapter {
     use crate::lora::{write_f32_tensors, LoraAdapter, LoraConfig};
     let bytes = write_f32_tensors(&[
         ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![2, n_in], pattern(2 * n_in, 3)),
-        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 2], pattern(256, 4)),
+        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 2], b),
     ]);
     let config = LoraConfig { r: 2, alpha: 16.0, rslora: false, target_modules: None, base_model: None };
     LoraAdapter::from_parts(config, &bytes).unwrap()

@@ -7,19 +7,13 @@ use bfi_core::CpuBackend;
 use bfi_gguf::{f32_to_f16, GgufFile, StreamedTensor, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 
 use super::*;
-use crate::lora::{write_f32_tensors, LoraConfig};
-use crate::test_fixtures::{bonsai_toy, pattern};
+use crate::test_fixtures::{bonsai_toy, toy_q_adapter, toy_q_adapter_with_b};
 use crate::weights::adapted_weight;
 
 /// The toy base's layer-0 `q_proj` (128x128) with a trained rank-2 adapter.
 fn toy_and_adapter() -> (GgufFile, Arc<LoraAdapter>) {
     let file = GgufFile::from_bytes("toy.gguf", bonsai_toy(false)).unwrap();
-    let bytes = write_f32_tensors(&[
-        ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![2, 128], pattern(256, 3)),
-        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 2], pattern(256, 4)),
-    ]);
-    let config = LoraConfig { r: 2, alpha: 16.0, rslora: false, target_modules: None, base_model: None };
-    (file, Arc::new(LoraAdapter::from_parts(config, &bytes).unwrap()))
+    (file, Arc::new(toy_q_adapter(128)))
 }
 
 fn streamed(file: &GgufFile, name: &str) -> StreamedTensor {
@@ -81,12 +75,7 @@ fn tensors_the_adapter_does_not_change_pass_through_packed() {
 #[test]
 fn regression_a_zero_adapter_uploads_the_target_packed() {
     let file = GgufFile::from_bytes("toy.gguf", bonsai_toy(false)).unwrap();
-    let bytes = write_f32_tensors(&[
-        ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![2, 128], pattern(256, 3)),
-        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 2], vec![0.0; 256]),
-    ]);
-    let config = LoraConfig { r: 2, alpha: 16.0, rslora: false, target_modules: None, base_model: None };
-    let adapter = Arc::new(LoraAdapter::from_parts(config, &bytes).unwrap());
+    let adapter = Arc::new(toy_q_adapter_with_b(128, vec![0.0; 256]));
     let mut merge = StreamMerge::new(Arc::clone(&adapter), file.header()).unwrap();
     let t = streamed(&file, "blk.0.attn_q.weight");
     let out = merge.resident(streamed(&file, "blk.0.attn_q.weight"), MergedType::F16).unwrap();

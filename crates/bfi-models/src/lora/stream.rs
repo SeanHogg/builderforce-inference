@@ -75,9 +75,8 @@ impl StreamMerge {
     }
 
     /// The merge a streaming loader of `header` runs: [`Self::new`] when there is an
-    /// adapter, `None` when there is not. The ONE constructor both streaming loaders
-    /// (CPU `Qwen3StreamLoader`, WebGPU `Qwen3ResidentLoader`) reach, through
-    /// `qwen3::streamed_base`.
+    /// adapter, `None` when there is not. The ONE constructor every streaming loader
+    /// opens its merge with.
     pub fn for_base(adapter: Option<Arc<LoraAdapter>>, header: &ModelHeader) -> Result<Option<Self>, LoraError> {
         adapter.map(|a| Self::new(a, header)).transpose()
     }
