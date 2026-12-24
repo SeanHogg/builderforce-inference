@@ -11,7 +11,10 @@ use bfi_gguf::{dequant_tensor, require_type, ModelHeader, StreamedTensor};
 use super::{Layer, Qwen3Resident};
 use crate::kv_plan::KvShape;
 use crate::lora::{LoraAdapter, MergedType, StreamMerge};
-use crate::qwen3::{streamed_dense_config, Qwen3Config};
+use crate::qwen3::{streamed_base, Qwen3Config};
+
+/// The engine named when a streamed header is refused ([`streamed_base`]).
+const ENGINE: &str = "WebGPU engine";
 
 enum Slot {
     Matrix(Weight),
@@ -38,8 +41,8 @@ impl Qwen3ResidentLoader {
     /// on the CPU (the same merge the CPU loaders use) and uploaded as
     /// [`Self::merged_type`]. The adapter is checked against `header` here.
     pub fn new_adapted(gpu: Gpu, header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<Self> {
-        let cfg = streamed_dense_config(header, "WebGPU engine")?;
-        Ok(Self { gpu, cfg, tensors: HashMap::new(), device_bytes: 0, params: 0, merge: StreamMerge::for_base(adapter, header)? })
+        let (cfg, merge) = streamed_base(header, ENGINE, adapter)?;
+        Ok(Self { gpu, cfg, tensors: HashMap::new(), device_bytes: 0, params: 0, merge })
     }
 
     /// The type a merged adapter target is uploaded as: F16 when the resident path runs

@@ -11,6 +11,28 @@ pub fn pattern(n: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
+/// A trained rank-2 adapter on [`bonsai_toy`]'s layer-0 `q_proj` (128 rows) reading
+/// `n_in` columns: 128 fits the toy, anything else is a shape mismatch.
+pub fn toy_q_adapter(n_in: usize) -> crate::lora::LoraAdapter {
+    use crate::lora::{write_f32_tensors, LoraAdapter, LoraConfig};
+    let bytes = write_f32_tensors(&[
+        ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![2, n_in], pattern(2 * n_in, 3)),
+        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 2], pattern(256, 4)),
+    ]);
+    let config = LoraConfig { r: 2, alpha: 16.0, rslora: false, target_modules: None, base_model: None };
+    LoraAdapter::from_parts(config, &bytes).unwrap()
+}
+
+/// The adapters a streaming loader of [`bonsai_toy`] is opened with, by what they test:
+/// one that fits, one of the wrong shape, one trained for another architecture.
+pub fn toy_streamed_adapters() -> [(&'static str, crate::lora::LoraAdapter); 3] {
+    [
+        ("fits", toy_q_adapter(128)),
+        ("wrong shape", toy_q_adapter(64)),
+        ("another architecture", toy_q_adapter(128).with_architecture("qwen35")),
+    ]
+}
+
 pub fn q1(name: &str, n_in: u64, n_out: u64, seed: usize) -> TensorWrite {
     let w = pattern((n_in * n_out) as usize, seed);
     let mut data = vec![0u8; w.len() / 128 * 18];

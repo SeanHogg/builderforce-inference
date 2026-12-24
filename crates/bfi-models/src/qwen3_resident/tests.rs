@@ -8,7 +8,7 @@ use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32};
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, toy_q_adapter, toy_streamed_adapters};
 use crate::SeqState;
 
 #[test]
@@ -21,6 +21,28 @@ fn regression_import_kv_takes_only_export_kv_shaped_layers() {
     assert!(!is_export_shape(&[5, 32], 5, 64), "another row width (f16 vs f32 words)");
     assert!(!is_export_shape(&[5, 1, 64], 5, 64), "a CPU cache [cap, hkv, d]");
     assert!(!is_export_shape(&[320], 5, 64), "flat words");
+}
+
+#[test]
+fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
+    // regression: Qwen3ResidentLoader::new_adapted and Qwen3StreamLoader::new_adapted each
+    // opened their config and adapter merge inline; both now call qwen3::streamed_base.
+    // Every adapter is still accepted by both or refused by both with the same typed error
+    // (a wrong-shape adapter is a ShapeMismatch from either).
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let file = GgufFile::from_bytes("toy.gguf", bonsai_toy(false)).unwrap();
+    let header = file.header();
+    let refusal = |e: anyhow::Error| e.downcast_ref::<crate::lora::LoraError>().cloned().expect("a typed adapter refusal");
+    for (case, adapter) in toy_streamed_adapters() {
+        let adapter = Arc::new(adapter);
+        let resident = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, Some(Arc::clone(&adapter))).err().map(refusal);
+        let stream = crate::Qwen3StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::clone(&adapter))).err().map(refusal);
+        assert_eq!(resident, stream, "{case}");
+        assert_eq!(resident, adapter.check_base(header).err(), "{case}");
+    }
+    let wrong = Some(Arc::new(toy_q_adapter(64)));
+    let err = Qwen3ResidentLoader::new_adapted(gpu, header, wrong).err().map(refusal);
+    assert!(matches!(err, Some(crate::lora::LoraError::ShapeMismatch { .. })));
 }
 
 #[test]
