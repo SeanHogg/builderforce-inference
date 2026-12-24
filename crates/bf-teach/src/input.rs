@@ -95,6 +95,56 @@ pub fn map_key(key: Key) -> KeyName {
     }
 }
 
+/// A modifier in a recorded shortcut. `Win` is the label [`crate::engine::key_label`] gives
+/// the Windows logo key and the macOS Command key alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Win,
+}
+
+/// `Ctrl+Shift+S` → ([Ctrl, Shift], Char('s')): the one parser for the shortcuts recording
+/// writes ([`crate::engine::key_label`]), so every platform replays the same label set and
+/// maps only the result to its own key codes. `None` for a label it does not know.
+pub fn parse_combo(combo: &str) -> Option<(Vec<Modifier>, KeyName)> {
+    let mut parts: Vec<&str> = combo.split('+').collect();
+    let last = parts.pop()?;
+    let mods = parts
+        .into_iter()
+        .map(|m| match m {
+            "Ctrl" => Some(Modifier::Ctrl),
+            "Alt" => Some(Modifier::Alt),
+            "Shift" => Some(Modifier::Shift),
+            "Win" => Some(Modifier::Win),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let key = match last {
+        "Enter" => KeyName::Return,
+        "Tab" => KeyName::Tab,
+        "Escape" => KeyName::Escape,
+        "Delete" => KeyName::Delete,
+        "Up" => KeyName::Up,
+        "Down" => KeyName::Down,
+        "Left" => KeyName::Left,
+        "Right" => KeyName::Right,
+        "PageUp" => KeyName::PageUp,
+        "PageDown" => KeyName::PageDown,
+        "Home" => KeyName::Home,
+        "End" => KeyName::End,
+        "Space" => KeyName::Space,
+        f if f.starts_with('F') && f.len() > 1 => match f[1..].parse::<u8>().ok()? {
+            n @ 1..=12 => KeyName::Function(n),
+            _ => return None,
+        },
+        c if c.chars().count() == 1 => KeyName::Char(c.chars().next()?.to_ascii_lowercase()),
+        _ => return None,
+    };
+    Some((mods, key))
+}
+
 fn publish(input: Input) {
     QUEUE.lock().unwrap().push_back(input);
     WAKE.notify_one();
@@ -149,5 +199,38 @@ mod tests {
         assert_eq!(map_key(Key::F5), KeyName::Function(5));
         assert_eq!(map_key(Key::F12), KeyName::Function(12));
         assert_eq!(map_key(Key::CapsLock), KeyName::Other);
+    }
+
+    #[test]
+    fn regression_parse_combo_reads_every_label_key_label_writes() {
+        use crate::engine::key_label;
+        assert_eq!(parse_combo("Enter"), Some((vec![], KeyName::Return)));
+        assert_eq!(parse_combo("Ctrl+S"), Some((vec![Modifier::Ctrl], KeyName::Char('s'))));
+        assert_eq!(parse_combo("Alt+F4"), Some((vec![Modifier::Alt], KeyName::Function(4))));
+        assert_eq!(
+            parse_combo("Ctrl+Shift+Win+PageDown"),
+            Some((vec![Modifier::Ctrl, Modifier::Shift, Modifier::Win], KeyName::PageDown))
+        );
+        // Round trip: what recording labels, replay parses back to the same key.
+        for (key, ctrl, alt, shift, meta) in [
+            (KeyName::Char('q'), false, false, false, true),
+            (KeyName::Function(12), true, false, true, false),
+            (KeyName::Delete, false, false, false, false),
+            (KeyName::Char('7'), true, false, false, false),
+        ] {
+            let label = key_label(key, ctrl, alt, shift, meta).unwrap();
+            let (mods, parsed) = parse_combo(&label).unwrap();
+            assert_eq!(parsed, key, "{label}");
+            assert_eq!(mods.contains(&Modifier::Win), meta, "{label}");
+        }
+    }
+
+    #[test]
+    fn regression_parse_combo_rejects_unknown_labels() {
+        assert_eq!(parse_combo("Meta+A"), None);
+        assert_eq!(parse_combo("F13"), None);
+        assert_eq!(parse_combo("F0"), None);
+        assert_eq!(parse_combo("Backspace"), None);
+        assert_eq!(parse_combo(""), None);
     }
 }

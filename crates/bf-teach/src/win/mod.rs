@@ -163,38 +163,38 @@ impl Platform for WinPlatform {
     }
 }
 
-/// `Ctrl+Shift+S` → ([Control, Shift], Unicode('s')).
+/// `Ctrl+Shift+S` → ([Control, Shift], Unicode('s')): the shared [`input::parse_combo`],
+/// mapped to enigo keys.
 fn parse_combo(combo: &str) -> Option<(Vec<enigo::Key>, enigo::Key)> {
+    use crate::platform::KeyName;
     use enigo::Key;
-    let mut parts: Vec<&str> = combo.split('+').collect();
-    let last = parts.pop()?;
-    let mods = parts
+    let (mods, key) = input::parse_combo(combo)?;
+    let mods = mods
         .into_iter()
         .map(|m| match m {
-            "Ctrl" => Some(Key::Control),
-            "Alt" => Some(Key::Alt),
-            "Shift" => Some(Key::Shift),
-            "Win" => Some(Key::Meta),
-            _ => None,
+            input::Modifier::Ctrl => Key::Control,
+            input::Modifier::Alt => Key::Alt,
+            input::Modifier::Shift => Key::Shift,
+            input::Modifier::Win => Key::Meta,
         })
-        .collect::<Option<Vec<_>>>()?;
-    let key = match last {
-        "Enter" => Key::Return,
-        "Tab" => Key::Tab,
-        "Escape" => Key::Escape,
-        "Delete" => Key::Delete,
-        "Up" => Key::UpArrow,
-        "Down" => Key::DownArrow,
-        "Left" => Key::LeftArrow,
-        "Right" => Key::RightArrow,
-        "PageUp" => Key::PageUp,
-        "PageDown" => Key::PageDown,
-        "Home" => Key::Home,
-        "End" => Key::End,
-        "Space" => Key::Space,
-        f if f.starts_with('F') && f.len() > 1 => function_key(f[1..].parse().ok()?)?,
-        c if c.chars().count() == 1 => Key::Unicode(c.chars().next()?.to_ascii_lowercase()),
-        _ => return None,
+        .collect();
+    let key = match key {
+        KeyName::Return => Key::Return,
+        KeyName::Tab => Key::Tab,
+        KeyName::Escape => Key::Escape,
+        KeyName::Delete => Key::Delete,
+        KeyName::Up => Key::UpArrow,
+        KeyName::Down => Key::DownArrow,
+        KeyName::Left => Key::LeftArrow,
+        KeyName::Right => Key::RightArrow,
+        KeyName::PageUp => Key::PageUp,
+        KeyName::PageDown => Key::PageDown,
+        KeyName::Home => Key::Home,
+        KeyName::End => Key::End,
+        KeyName::Space => Key::Space,
+        KeyName::Function(n) => function_key(n)?,
+        KeyName::Char(c) => Key::Unicode(c),
+        KeyName::Backspace | KeyName::Other => return None,
     };
     Some((mods, key))
 }
