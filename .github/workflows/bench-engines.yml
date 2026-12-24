@@ -1,0 +1,213 @@
+# Side-by-side CPU benchmark of bfi (two commits) against llama.cpp (official prebuilt AND built
+# from source here) and ik_llama.cpp, on a hosted runner nobody else shares a machine with.
+#
+# Why this exists: a developer machine is never quiet (other sessions, antivirus scans), and a
+# comparison measured under 60-85% load cannot separate a 15% difference from noise. The
+# runner is idle apart from this job; bench/engines-bench.mjs records the machine load before
+# and after every run and redoes a run whose pre-run load is above 25%.
+#
+# Compiler confound: llama.cpp from source and ik_llama.cpp are built with the SAME gcc, the
+# same OpenMP and the same cmake flags, so any gap between them is not a toolchain gap. The
+# official prebuilt llama.cpp binary is reported next to the source build.
+#
+# bfi is built as it ships: `cargo build --release -p bfi`, no RUSTFLAGS (the SIMD paths are
+# selected at run time, there is no target-cpu=native in release.yml either).
+name: Bench engines (bfi vs llama.cpp vs ik_llama.cpp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bfi_a:
+        description: 'bfi commit A (baseline), any rev git can resolve in this repo'
+        required: true
+        default: 'd238ad6'
+      bfi_b:
+        description: 'bfi commit B (candidate), any rev git can resolve in this repo'
+        required: true
+        default: 'main'
+      rounds:
+        description: 'Samples per cell (rounds)'
+        required: true
+        default: '5'
+      llama_tag:
+        description: 'llama.cpp release tag (prebuilt asset and source build)'
+        required: true
+        default: 'b13628'
+      ik_sha:
+        description: 'ik_llama.cpp commit'
+        required: true
+        default: '4b410dc16a0a1a2857d2744f7e29f3e4a2145273'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-engines
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: bench (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            prebuilt_asset: ubuntu-x64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            prebuilt_asset: ubuntu-arm64
+    env:
+      LLAMA_TAG: ${{ inputs.llama_tag }}
+      IK_SHA: ${{ inputs.ik_sha }}
+      CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: repo
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve the two bfi commits
+        run: |
+          set -euo pipefail
+          cd repo
+          A=$(git rev-parse --verify "${{ inputs.bfi_a }}^{commit}")
+          B=$(git rev-parse --verify "${{ inputs.bfi_b }}^{commit}")
+          echo "BFI_A_SHA=$A" >> "$GITHUB_ENV"
+          echo "BFI_B_SHA=$B" >> "$GITHUB_ENV"
+          git worktree add ../src-a "$A"
+          git worktree add ../src-b "$B"
+          echo "A=$A B=$B"
+
+      - name: Machine before the build
+        run: |
+          nproc
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core|Socket|Flags' || true
+          gcc --version | head -1
+          cmake --version | head -1
+          uptime
+
+      - name: Build bfi A and bfi B (release, as shipped)
+        run: |
+          set -euo pipefail
+          cargo build --release -p bfi --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
+          cargo build --release -p bfi --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-b"
+          ./target-a/release/bfi --version
+          ./target-b/release/bfi --version
+
+      - name: Official prebuilt llama.cpp (CPU)
+        run: |
+          set -euo pipefail
+          mkdir -p llama-prebuilt-dl llama-prebuilt
+          curl -fL --retry 5 -o llama-prebuilt-dl/llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-${{ matrix.prebuilt_asset }}.tar.gz"
+          tar -xzf llama-prebuilt-dl/llama.tar.gz -C llama-prebuilt
+          find llama-prebuilt -name llama-bench -type f
+          PB=$(find "$PWD/llama-prebuilt" -name llama-bench -type f | head -1)
+          echo "LLAMA_PREBUILT=$PB" >> "$GITHUB_ENV"
+          "$PB" --version 2>&1 | tail -3 || true
+
+      - name: Cache llama.cpp source build
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: llama-src/build/bin
+          key: llama-src-${{ inputs.llama_tag }}-${{ matrix.arch }}-gcc13-v1
+
+      - name: Build llama.cpp from source (same gcc / OpenMP / flags as ik_llama.cpp)
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp llama-src
+          cmake -S llama-src -B llama-src/build $CMAKE_FLAGS
+          cmake --build llama-src/build --target llama-bench -j"$(nproc)"
+
+      - name: Cache ik_llama.cpp build
+        id: cache-ik
+        uses: actions/cache@v4
+        with:
+          path: ik-src/build/bin
+          key: ik-src-${{ inputs.ik_sha }}-${{ matrix.arch }}-gcc13-v1
+
+      - name: Build ik_llama.cpp (same gcc / OpenMP / flags as llama.cpp source)
+        if: steps.cache-ik.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir ik-src && cd ik-src
+          git init -q
+          git remote add origin https://github.com/ikawrakow/ik_llama.cpp
+          git fetch --depth 1 origin "$IK_SHA"
+          git checkout -q FETCH_HEAD
+          cd ..
+          cmake -S ik-src -B ik-src/build $CMAKE_FLAGS
+          cmake --build ik-src/build --target llama-bench -j"$(nproc)"
+
+      - name: Cache models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: bench-models-v1
+
+      - name: Download models (same public files the local runs used)
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          get() { [ -s "models/$1" ] || curl -fL --retry 5 -C - -o "models/$1" "$2"; }
+          get Qwen3-0.6B-Q4_K_M.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
+          get Qwen3-0.6B-Q8_0.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+          get Bonsai-1.7B-Q1_0.gguf https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/main/Bonsai-1.7B-Q1_0.gguf
+          sha256sum models/*.gguf | tee models.sha256
+          ls -l models
+
+      - name: Run the benchmark (interleaved rounds, A/B order alternated)
+        run: |
+          set -euo pipefail
+          # physical cores, not hardware threads
+          THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+          echo "physical cores: $THREADS (nproc $(nproc))"
+          node repo/bench/engines-bench.mjs \
+            --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
+            --engine "bfi_a=$PWD/target-a/release/bfi" \
+            --engine "llamacpp_prebuilt=$LLAMA_PREBUILT" \
+            --engine "bfi_b=$PWD/target-b/release/bfi" \
+            --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
+            --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
+            --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
+            --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
+            --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf" \
+            --pair bfi_b:bfi_a \
+            --pair bfi_a:llamacpp_prebuilt --pair bfi_a:llamacpp_source --pair bfi_a:ik_llama \
+            --pair bfi_b:llamacpp_prebuilt --pair bfi_b:llamacpp_source --pair bfi_b:ik_llama \
+            --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source \
+            --meta "runner=${{ matrix.runner }} (${{ matrix.arch }})" \
+            --meta "image=${ImageOS:-unknown} ${ImageVersion:-unknown}" \
+            --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" \
+            --meta "llama_tag=$LLAMA_TAG" --meta "ik_sha=$IK_SHA" \
+            --meta "gcc=$(gcc --version | head -1)" \
+            --meta "cmake_flags=$CMAKE_FLAGS" \
+            --meta "bfi_build=cargo build --release -p bfi (no RUSTFLAGS)" \
+            --meta "models_sha256=$(tr '\n' ';' < models.sha256 | sed 's#models/##g')"
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f bench-out/results.md ]; then cat bench-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: engines-bench-${{ matrix.arch }}
+          path: |
+            bench-out/results.json
+            bench-out/results.md
+            models.sha256

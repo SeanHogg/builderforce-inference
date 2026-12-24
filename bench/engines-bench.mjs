@@ -1,0 +1,255 @@
+#!/usr/bin/env node
+// Side-by-side CPU benchmark of bfi against llama.cpp / ik_llama.cpp builds (pp512 + tg128).
+//
+// One script for every engine: an engine is `name=path`. Names starting with `bfi` are driven
+// through `bfi bench <gguf> --pp N --tg N` (BFI_THREADS set); every other name is a
+// `llama-bench` binary (`-m <gguf> -p N -n N -t T -r 1`). Per round, for each model, the engine
+// order alternates (forward on odd rounds, reversed on even rounds) so no engine always runs
+// first or last. Each cell gets `--rounds` samples; the output is JSON + markdown with the
+// median, min, max and cv per cell plus a verdict per (engine pair, model, metric).
+//
+// Verdict bar: X is "faster" than Y only when min(X) > max(Y); "slower" only when
+// max(X) < min(Y); anything else is "within spread".
+//
+// Usage:
+//   node bench/engines-bench.mjs --out out --threads 4 --rounds 5 \
+//     --engine bfi_a=/p/bfi --engine bfi_b=/p/bfi2 --engine llamacpp_prebuilt=/p/llama-bench \
+//     --model Qwen3-0.6B-Q4_K_M=/m/a.gguf --model Qwen3-0.6B-Q8_0=/m/b.gguf \
+//     --pair bfi_b:bfi_a --pair bfi_a:llamacpp_prebuilt --meta runner=ubuntu-24.04
+//
+// No third-party dependencies. Linux only for the load sampling (/proc); elsewhere the load
+// fields are null.
+import { spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const PP = 512;
+const TG = 128;
+const RUN_TIMEOUT_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+const LOAD_LIMIT_PCT = 25; // a run whose pre-run machine load is above this is redone (up to MAX_ATTEMPTS)
+
+export function parseArgs(argv) {
+  const o = { engine: [], model: [], pair: [], meta: [], rounds: 5, threads: 0, out: 'bench-out' };
+  for (let i = 0; i < argv.length; i++) {
+    const k = argv[i];
+    if (!k.startsWith('--')) throw new Error(`unexpected argument ${k}`);
+    const key = k.slice(2);
+    const v = argv[++i];
+    if (v === undefined) throw new Error(`missing value for ${k}`);
+    if (['engine', 'model', 'pair', 'meta'].includes(key)) o[key].push(v);
+    else if (key === 'rounds' || key === 'threads') o[key] = Number(v);
+    else if (key === 'out') o.out = v;
+    else throw new Error(`unknown option ${k}`);
+  }
+  return o;
+}
+
+const kv = (s) => {
+  const i = s.indexOf('=');
+  if (i < 1) throw new Error(`expected name=value, got ${s}`);
+  return [s.slice(0, i), s.slice(i + 1)];
+};
+
+export function median(a) {
+  const x = [...a].sort((p, q) => p - q);
+  const n = x.length;
+  if (n === 0) return NaN;
+  return n % 2 ? x[(n - 1) / 2] : (x[n / 2 - 1] + x[n / 2]) / 2;
+}
+
+export function stats(a) {
+  const n = a.length;
+  if (n === 0) return { n: 0, median: NaN, min: NaN, max: NaN, cv_pct: NaN };
+  const mean = a.reduce((s, v) => s + v, 0) / n;
+  const sd = n > 1 ? Math.sqrt(a.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - 1)) : 0;
+  return { n, median: median(a), min: Math.min(...a), max: Math.max(...a), cv_pct: mean ? (100 * sd) / mean : NaN };
+}
+
+export function verdict(x, y) {
+  if (!x || !y || !x.n || !y.n) return 'not run';
+  if (x.min > y.max) return 'faster';
+  if (x.max < y.min) return 'slower';
+  return 'within spread';
+}
+
+export function parseBenchOutput(text) {
+  const pp = text.match(new RegExp(`\\|\\s*pp${PP}\\s*\\|\\s*([\\d.]+)`));
+  const tg = text.match(new RegExp(`\\|\\s*tg${TG}\\s*\\|\\s*([\\d.]+)`));
+  return { pp: pp ? Number(pp[1]) : null, tg: tg ? Number(tg[1]) : null };
+}
+
+function readStat() {
+  try {
+    const f = readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1).map(Number);
+    const idle = f[3] + (f[4] || 0);
+    return { total: f.reduce((s, v) => s + v, 0), idle };
+  } catch {
+    return null;
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function machineBusyPct(ms = 2000) {
+  const a = readStat();
+  if (!a) return null;
+  await sleep(ms);
+  const b = readStat();
+  const dt = b.total - a.total;
+  return dt > 0 ? Math.round((1000 * (1 - (b.idle - a.idle) / dt))) / 10 : null;
+}
+
+function loadavg() {
+  try {
+    return Number(readFileSync('/proc/loadavg', 'utf8').split(' ')[0]);
+  } catch {
+    return null;
+  }
+}
+
+function runOnce(name, exe, gguf, threads) {
+  const isBfi = name.startsWith('bfi');
+  const args = isBfi
+    ? ['bench', gguf, '--pp', String(PP), '--tg', String(TG)]
+    : ['-m', gguf, '-p', String(PP), '-n', String(TG), '-t', String(threads), '-r', '1'];
+  const env = { ...process.env };
+  if (isBfi) env.BFI_THREADS = String(threads);
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const p = spawn(exe, args, { env });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (err += d));
+    const timer = setTimeout(() => p.kill('SIGKILL'), RUN_TIMEOUT_MS);
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, out, err, seconds: (Date.now() - t0) / 1000, args });
+    });
+    p.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ code: -1, out, err: String(e), seconds: 0, args });
+    });
+  });
+}
+
+export function buildReport(meta, engines, models, samples, pairs) {
+  const cells = {};
+  for (const m of models) {
+    cells[m] = {};
+    for (const e of engines) {
+      const rows = samples.filter((s) => s.model === m && s.engine === e && !s.failed);
+      cells[m][e] = {
+        pp512: stats(rows.map((r) => r.pp).filter((v) => v !== null)),
+        tg128: stats(rows.map((r) => r.tg).filter((v) => v !== null)),
+        failed_runs: samples.filter((s) => s.model === m && s.engine === e && s.failed).length,
+        flagged_loaded_runs: rows.filter((r) => r.flagged_loaded).length,
+        mean_pre_load_pct: (() => {
+          const v = rows.map((r) => r.pre_load_pct).filter((x) => x !== null);
+          return v.length ? Math.round((10 * v.reduce((s, x) => s + x, 0)) / v.length) / 10 : null;
+        })(),
+      };
+    }
+  }
+  const verdicts = [];
+  for (const m of models) {
+    for (const [x, y] of pairs) {
+      for (const metric of ['pp512', 'tg128']) {
+        verdicts.push({ model: m, x, y, metric, verdict: verdict(cells[m][x]?.[metric], cells[m][y]?.[metric]) });
+      }
+    }
+  }
+  return { meta, engines, models, cells, verdicts, samples };
+}
+
+const f2 = (v) => (Number.isFinite(v) ? v.toFixed(2) : 'n/a');
+
+export function toMarkdown(r) {
+  const L = [];
+  L.push('# Engine benchmark (generated)', '');
+  L.push('## Run metadata', '');
+  for (const [k, v] of Object.entries(r.meta)) L.push(`- **${k}**: ${String(v).replace(/\n/g, ' / ')}`);
+  L.push('', 'Units: tokens/s. Cell = median (min-max), cv = sample standard deviation / mean.', '');
+  for (const m of r.models) {
+    L.push(`## ${m}`, '', '| Engine | n | pp512 median (min-max) | pp cv % | tg128 median (min-max) | tg cv % | pre-run load % | failed |', '|---|---|---|---|---|---|---|---|');
+    for (const e of r.engines) {
+      const c = r.cells[m][e];
+      L.push(
+        `| ${e} | ${c.pp512.n}/${c.tg128.n} | ${f2(c.pp512.median)} (${f2(c.pp512.min)}-${f2(c.pp512.max)}) | ${f2(c.pp512.cv_pct)} | ${f2(c.tg128.median)} (${f2(c.tg128.min)}-${f2(c.tg128.max)}) | ${f2(c.tg128.cv_pct)} | ${c.mean_pre_load_pct ?? 'n/a'} | ${c.failed_runs} |`,
+      );
+    }
+    L.push('', '| X vs Y | metric | verdict (X relative to Y) |', '|---|---|---|');
+    for (const v of r.verdicts.filter((q) => q.model === m)) L.push(`| ${v.x} vs ${v.y} | ${v.metric} | ${v.verdict} |`);
+    L.push('');
+  }
+  L.push('Verdict bar: "faster" only if min(X) > max(Y); "slower" only if max(X) < min(Y); otherwise "within spread".', '');
+  return L.join('\n');
+}
+
+async function main() {
+  const o = parseArgs(process.argv.slice(2));
+  const engines = Object.fromEntries(o.engine.map(kv));
+  const models = Object.fromEntries(o.model.map(kv));
+  const names = Object.keys(engines);
+  const modelNames = Object.keys(models);
+  const pairs = o.pair.map((p) => p.split(':'));
+  if (!names.length || !modelNames.length || !o.threads) throw new Error('need --engine, --model and --threads');
+  mkdirSync(o.out, { recursive: true });
+  const meta = {};
+  for (const m of o.meta) {
+    const [k, v] = kv(m);
+    meta[k] = v;
+  }
+  meta.threads = o.threads;
+  meta.rounds = o.rounds;
+  meta.pp = PP;
+  meta.tg = TG;
+  meta.loadavg_start = loadavg();
+  meta.busy_pct_start = await machineBusyPct();
+  meta.started = new Date().toISOString();
+  try {
+    meta.lscpu = execFileSync('lscpu', { encoding: 'utf8' }).split('\n').filter((l) => /Model name|^CPU\(s\)|Thread|Core|Socket|Flags|Architecture/.test(l)).map((l) => l.trim()).join(' | ');
+  } catch {
+    meta.lscpu = 'n/a';
+  }
+
+  const samples = [];
+  for (let round = 1; round <= o.rounds; round++) {
+    const order = round % 2 === 1 ? names : [...names].reverse();
+    for (const model of modelNames) {
+      for (const engine of order) {
+        let rec = null;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+          const pre = await machineBusyPct();
+          const run = await runOnce(engine, engines[engine], models[model], o.threads);
+          const post = await machineBusyPct(1000);
+          const parsed = parseBenchOutput(run.out);
+          const failed = run.code !== 0 || parsed.pp === null || parsed.tg === null;
+          const loaded = (pre ?? 0) > LOAD_LIMIT_PCT || (post ?? 0) > LOAD_LIMIT_PCT;
+          rec = { round, model, engine, attempt, ...parsed, seconds: run.seconds, pre_load_pct: pre, post_load_pct: post, failed, flagged_loaded: loaded, exit: run.code };
+          if (failed) rec.stderr_tail = run.err.slice(-400);
+          console.log(`${engine} ${model} r${round} a${attempt}: pp=${parsed.pp} tg=${parsed.tg} pre=${pre} post=${post}${failed ? ' FAILED' : ''}${loaded ? ' LOADED' : ''}`);
+          if (!failed && !loaded) break;
+          if (failed && attempt >= 2) break; // a run that fails twice is not going to pass
+        }
+        samples.push(rec);
+      }
+    }
+  }
+  meta.loadavg_end = loadavg();
+  meta.busy_pct_end = await machineBusyPct();
+  meta.finished = new Date().toISOString();
+  const report = buildReport(meta, names, modelNames, samples, pairs);
+  writeFileSync(join(o.out, 'results.json'), JSON.stringify(report, null, 2));
+  writeFileSync(join(o.out, 'results.md'), toMarkdown(report));
+  console.log(toMarkdown(report));
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('engines-bench.mjs')) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
