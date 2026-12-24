@@ -35,11 +35,7 @@ pub const BLOCK_Q1_0_BYTES: usize = 2 + QK1_0 / 8;
 pub fn dequantize_row_q1_0(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), BLOCK_Q1_0_BYTES);
     debug_assert_eq!(out.len(), QK1_0);
-    let mut codes = [0i8; QK1_0];
-    let d = super::codes::q1_0_codes(block, &mut codes);
-    for (o, &c) in out.iter_mut().zip(&codes) {
-        *o = c as f32 * d;
-    }
+    super::dot::dequant_codes::<QK1_0>(block, out, super::codes::q1_0_codes)
 }
 
 /// Dot of one block with 128 activations, without materialising the block:

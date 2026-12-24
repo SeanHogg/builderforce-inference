@@ -1,7 +1,18 @@
 //! The scalar activations and the broadcasting binary op of the CPU backend.
 
-use super::shape_err;
+use super::{shape_err, tokens};
+use crate::par;
 use crate::tensor::Tensor;
+
+/// `f` applied to every element of `x` on the token pool — the one body behind the
+/// backend's elementwise activations (silu, sigmoid, softplus). Generic over `f`, so each
+/// activation monomorphizes to the same loop it had inline.
+#[inline(always)]
+pub(super) fn unary(x: &Tensor, f: impl Fn(f32) -> f32 + Sync + Send) -> anyhow::Result<Tensor> {
+    let x_f = x.as_f32()?;
+    let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| f(v));
+    Ok(Tensor::f32(x.shape.clone(), out))
+}
 
 pub(super) fn sigmoid_f(x: f32) -> f32 {
     if x >= 0.0 {
@@ -90,7 +101,21 @@ pub(super) fn binary(
 
 #[cfg(test)]
 mod tests {
-    use super::softmax_row;
+    use super::{sigmoid_f, silu_f, softmax_row, softplus_f, unary};
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn regression_unary_matches_the_inline_elementwise_map() {
+        let vals = [-25.0f32, -3.5, -0.0, 0.0, 0.25, 1.0, 7.0, 30.0];
+        let x = Tensor::f32(vec![2, 4], vals.to_vec());
+        for f in [silu_f as fn(f32) -> f32, sigmoid_f, softplus_f] {
+            let got = unary(&x, f).unwrap();
+            assert_eq!(got.shape, vec![2, 4]);
+            let want: Vec<u32> = vals.iter().map(|&v| f(v).to_bits()).collect();
+            let got: Vec<u32> = got.as_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn softmax_row_weights_only_finite_scores() {

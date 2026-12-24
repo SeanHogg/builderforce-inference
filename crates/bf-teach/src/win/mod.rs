@@ -4,7 +4,7 @@
 mod uia;
 
 use crate::input;
-use crate::platform::{Element, KeyName, Observed, Platform, Window};
+use crate::platform::{Element, Observed, Platform, Window};
 use crate::{procs, shot};
 use anyhow::{anyhow, Result};
 use std::any::Any;
@@ -40,7 +40,7 @@ impl Platform for WinPlatform {
         match input::next(timeout) {
             Ok(ev) => Some(match ev {
                 input::Input::Click { x, y } => Observed::Click { x, y },
-                input::Input::Key { key, text, ctrl, alt, shift, meta } => Observed::Key { key: map_key(key), text, ctrl, alt, shift, meta },
+                input::Input::Key { key, text, ctrl, alt, shift, meta } => Observed::Key { key: input::map_key(key), text, ctrl, alt, shift, meta },
             }),
             Err(_) => None,
         }
@@ -160,38 +160,6 @@ impl Platform for WinPlatform {
 
     fn capture(&mut self, x: i32, y: i32, dir: &Path, name: &str) -> Result<String> {
         shot::capture(x, y, dir, name)
-    }
-}
-
-fn map_key(key: rdev::Key) -> KeyName {
-    use rdev::Key;
-    match key {
-        Key::Return | Key::KpReturn => KeyName::Return,
-        Key::Tab => KeyName::Tab,
-        Key::Escape => KeyName::Escape,
-        Key::Delete => KeyName::Delete,
-        Key::Backspace => KeyName::Backspace,
-        Key::UpArrow => KeyName::Up,
-        Key::DownArrow => KeyName::Down,
-        Key::LeftArrow => KeyName::Left,
-        Key::RightArrow => KeyName::Right,
-        Key::PageUp => KeyName::PageUp,
-        Key::PageDown => KeyName::PageDown,
-        Key::Home => KeyName::Home,
-        Key::End => KeyName::End,
-        Key::Space => KeyName::Space,
-        other => {
-            let dbg = format!("{other:?}");
-            if let Some(letter) = dbg.strip_prefix("Key").filter(|l| l.len() == 1) {
-                KeyName::Char(letter.chars().next().unwrap().to_ascii_lowercase())
-            } else if let Some(digit) = dbg.strip_prefix("Num").filter(|d| d.len() == 1) {
-                KeyName::Char(digit.chars().next().unwrap())
-            } else if dbg.starts_with('F') && dbg[1..].parse::<u8>().is_ok() {
-                KeyName::Function(dbg[1..].parse().unwrap())
-            } else {
-                KeyName::Other
-            }
-        }
     }
 }
 

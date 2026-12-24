@@ -31,17 +31,11 @@ pub const BLOCK_PQ2_0_BYTES: usize = 2 + QK_PQ2_0 / 4;
 /// Codes `{0,1,2,3}` map to `{-1, 0, +1, +2}` times `d`.
 pub fn dequantize_row_pq2_0(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(out.len(), QK_PQ2_0);
-    let mut codes = [0i8; QK_PQ2_0];
-    let d = super::codes::pq2_0_codes(block, &mut codes);
-    for (o, &c) in out.iter_mut().zip(&codes) {
-        *o = c as f32 * d;
-    }
+    super::dot::dequant_codes::<QK_PQ2_0>(block, out, super::codes::pq2_0_codes)
 }
 
 pub fn vec_dot_pq2_0(block: &[u8], y: &[f32]) -> f32 {
-    let mut tmp = [0.0f32; 128];
-    dequantize_row_pq2_0(block, &mut tmp);
-    tmp.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
+    super::dot::vec_dot_dequant::<QK_PQ2_0>(block, y, dequantize_row_pq2_0)
 }
 
 /// Encode 128 f32 weights into one PQ2_0 block (nearest of {-1,0,+1,+2} * d).

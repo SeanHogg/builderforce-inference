@@ -236,20 +236,22 @@ mod sys {
         (unsafe { getpagesize() }).max(1) as usize
     }
 
-    pub(super) fn lock(start: usize, span: usize) -> io::Result<()> {
-        // SAFETY: `mlock` only pins pages; the span is whole pages of a live allocation.
-        if unsafe { mlock(start as *const c_void, span) } != 0 {
+    /// A libc page-lock call's return code: `0` is success, anything else the OS error.
+    pub(super) fn rc_result(rc: c_int) -> io::Result<()> {
+        if rc != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
+    pub(super) fn lock(start: usize, span: usize) -> io::Result<()> {
+        // SAFETY: `mlock` only pins pages; the span is whole pages of a live allocation.
+        rc_result(unsafe { mlock(start as *const c_void, span) })
+    }
+
     pub(super) fn unlock(start: usize, span: usize) -> io::Result<()> {
         // SAFETY: the span this guard locked.
-        if unsafe { munlock(start as *const c_void, span) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        rc_result(unsafe { munlock(start as *const c_void, span) })
     }
 }
 
@@ -362,5 +364,12 @@ mod tests {
         let after = mlock_report();
         assert!(g.is_some() || after.failed_bytes >= before.failed_bytes + buf.len() as u64);
         set_mlock(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_unix_lock_and_unlock_share_one_return_code_check() {
+        assert!(sys::rc_result(0).is_ok());
+        assert!(sys::rc_result(-1).is_err());
     }
 }

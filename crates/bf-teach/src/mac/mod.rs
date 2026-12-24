@@ -8,7 +8,7 @@
 //! grants it.
 
 use crate::input;
-use crate::platform::{Element, KeyName, Observed, Platform, Window};
+use crate::platform::{Element, Observed, Platform, Window};
 use crate::{procs, shot};
 use accessibility::{AXAttribute, AXUIElement, AXUIElementActions, AXUIElementAttributes};
 use accessibility_sys::{kAXTrustedCheckOptionPrompt, AXIsProcessTrustedWithOptions};
@@ -155,7 +155,7 @@ impl Platform for MacPlatform {
         match input::next(timeout) {
             Ok(input::Input::Click { x, y }) => Some(Observed::Click { x, y }),
             Ok(input::Input::Key { key, text, ctrl, alt, shift, meta }) => Some(Observed::Key {
-                key: map_key(key),
+                key: input::map_key(key),
                 text,
                 ctrl,
                 alt,
@@ -269,40 +269,6 @@ impl Platform for MacPlatform {
 
     fn capture(&mut self, x: i32, y: i32, dir: &Path, name: &str) -> Result<String> {
         shot::capture(x, y, dir, name)
-    }
-}
-
-/// The rdev key mapping is shared with Windows ([`crate::win`]); macOS names differ from
-/// Windows only in the keys the person has, so it lives next to the only consumer.
-fn map_key(key: rdev::Key) -> KeyName {
-    use rdev::Key;
-    match key {
-        Key::Return | Key::KpReturn => KeyName::Return,
-        Key::Tab => KeyName::Tab,
-        Key::Escape => KeyName::Escape,
-        Key::Delete => KeyName::Delete,
-        Key::Backspace => KeyName::Backspace,
-        Key::UpArrow => KeyName::Up,
-        Key::DownArrow => KeyName::Down,
-        Key::LeftArrow => KeyName::Left,
-        Key::RightArrow => KeyName::Right,
-        Key::PageUp => KeyName::PageUp,
-        Key::PageDown => KeyName::PageDown,
-        Key::Home => KeyName::Home,
-        Key::End => KeyName::End,
-        Key::Space => KeyName::Space,
-        other => {
-            let dbg = format!("{other:?}");
-            if let Some(letter) = dbg.strip_prefix("Key").filter(|l| l.len() == 1) {
-                KeyName::Char(letter.chars().next().unwrap().to_ascii_lowercase())
-            } else if let Some(digit) = dbg.strip_prefix("Num").filter(|d| d.len() == 1) {
-                KeyName::Char(digit.chars().next().unwrap())
-            } else if dbg.starts_with('F') && dbg[1..].parse::<u8>().is_ok() {
-                KeyName::Function(dbg[1..].parse().unwrap())
-            } else {
-                KeyName::Other
-            }
-        }
     }
 }
 

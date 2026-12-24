@@ -5,7 +5,7 @@ use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::{compose, par};
-use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f};
+use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, unary};
 
 mod attention;
 mod elementwise;
@@ -166,9 +166,7 @@ impl Backend for CpuBackend {
     }
 
     fn silu(&self, x: &Tensor) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| silu_f(v));
-        Ok(Tensor::f32(x.shape.clone(), out))
+        unary(x, silu_f)
     }
 
     fn swiglu(&self, gate: &Tensor, up: &Tensor) -> anyhow::Result<Tensor> {
@@ -185,15 +183,11 @@ impl Backend for CpuBackend {
     }
 
     fn sigmoid(&self, x: &Tensor) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| sigmoid_f(v));
-        Ok(Tensor::f32(x.shape.clone(), out))
+        unary(x, sigmoid_f)
     }
 
     fn softplus(&self, x: &Tensor) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let out: Vec<f32> = par::map(par::Pool::for_tokens(tokens(x)), x_f, |&v| softplus_f(v));
-        Ok(Tensor::f32(x.shape.clone(), out))
+        unary(x, softplus_f)
     }
 
     fn l2_norm(&self, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {

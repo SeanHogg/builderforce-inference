@@ -2,9 +2,9 @@
 // usage: node stats-agent.mjs <results dir>
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { med } from './stats.mjs';
 
 const dir = process.argv[2];
-const med = a => { const s = [...a].sort((x, y) => x - y); const n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN; };
 const rows = []; // {engine, mode, round, turn, ttft_ms, total_ms, prefilled}
 
 for (const f of readdirSync(dir)) {

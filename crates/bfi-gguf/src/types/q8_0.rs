@@ -1,18 +1,13 @@
 use super::codes::q8_0_codes;
+use super::dot::{dequant_codes, vec_dot_dequant};
 
 /// Q8_0: `ggml_half d` + 32 int8 qs. value = qs[i] * d.
 pub fn dequant_q8_0(block: &[u8], out: &mut [f32]) {
-    let mut codes = [0i8; 32];
-    let d = q8_0_codes(block, &mut codes);
-    for (o, &c) in out[..32].iter_mut().zip(&codes) {
-        *o = c as f32 * d;
-    }
+    dequant_codes::<32>(block, &mut out[..32], q8_0_codes)
 }
 
 pub fn vec_dot_q8_0(block: &[u8], y: &[f32]) -> f32 {
-    let mut tmp = [0.0f32; 32];
-    dequant_q8_0(block, &mut tmp);
-    tmp.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
+    vec_dot_dequant::<32>(block, y, dequant_q8_0)
 }
 
 #[cfg(test)]

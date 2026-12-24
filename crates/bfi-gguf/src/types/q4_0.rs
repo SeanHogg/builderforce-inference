@@ -12,9 +12,7 @@ pub fn dequant_q4_0(block: &[u8], out: &mut [f32]) {
 }
 
 pub fn vec_dot_q4_0(block: &[u8], y: &[f32]) -> f32 {
-    let mut tmp = [0.0f32; 32];
-    dequant_q4_0(block, &mut tmp);
-    tmp.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
+    super::dot::vec_dot_dequant::<32>(block, y, dequant_q4_0)
 }
 
 #[cfg(test)]

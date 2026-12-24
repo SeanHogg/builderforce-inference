@@ -7,6 +7,7 @@
 
 mod bf16;
 mod codes;
+mod dot;
 mod f16;
 mod f32;
 mod k_scale;

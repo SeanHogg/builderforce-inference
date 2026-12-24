@@ -7,6 +7,7 @@
 //! their position and key presses with the modifier state. Mouse movement is kept here,
 //! as the position of the next click, and never forwarded.
 
+use crate::platform::KeyName;
 use rdev::{Button, EventType, Key};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,39 @@ pub fn injecting<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The platform-neutral name of an `rdev` key — the one mapping every platform's
+/// recorder uses (rdev's key set is the same on Windows and macOS).
+pub fn map_key(key: Key) -> KeyName {
+    match key {
+        Key::Return | Key::KpReturn => KeyName::Return,
+        Key::Tab => KeyName::Tab,
+        Key::Escape => KeyName::Escape,
+        Key::Delete => KeyName::Delete,
+        Key::Backspace => KeyName::Backspace,
+        Key::UpArrow => KeyName::Up,
+        Key::DownArrow => KeyName::Down,
+        Key::LeftArrow => KeyName::Left,
+        Key::RightArrow => KeyName::Right,
+        Key::PageUp => KeyName::PageUp,
+        Key::PageDown => KeyName::PageDown,
+        Key::Home => KeyName::Home,
+        Key::End => KeyName::End,
+        Key::Space => KeyName::Space,
+        other => {
+            let dbg = format!("{other:?}");
+            if let Some(letter) = dbg.strip_prefix("Key").filter(|l| l.len() == 1) {
+                KeyName::Char(letter.chars().next().unwrap().to_ascii_lowercase())
+            } else if let Some(digit) = dbg.strip_prefix("Num").filter(|d| d.len() == 1) {
+                KeyName::Char(digit.chars().next().unwrap())
+            } else if dbg.starts_with('F') && dbg[1..].parse::<u8>().is_ok() {
+                KeyName::Function(dbg[1..].parse().unwrap())
+            } else {
+                KeyName::Other
+            }
+        }
+    }
+}
+
 fn publish(input: Input) {
     QUEUE.lock().unwrap().push_back(input);
     WAKE.notify_one();
@@ -96,5 +130,24 @@ fn listen() {
     });
     if let Err(e) = result {
         eprintln!("bf-teach: input hook failed: {e:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_map_key_is_the_one_mapping_windows_and_macos_record_with() {
+        assert_eq!(map_key(Key::Return), KeyName::Return);
+        assert_eq!(map_key(Key::KpReturn), KeyName::Return);
+        assert_eq!(map_key(Key::Escape), KeyName::Escape);
+        assert_eq!(map_key(Key::PageDown), KeyName::PageDown);
+        assert_eq!(map_key(Key::Space), KeyName::Space);
+        assert_eq!(map_key(Key::KeyA), KeyName::Char('a'));
+        assert_eq!(map_key(Key::Num7), KeyName::Char('7'));
+        assert_eq!(map_key(Key::F5), KeyName::Function(5));
+        assert_eq!(map_key(Key::F12), KeyName::Function(12));
+        assert_eq!(map_key(Key::CapsLock), KeyName::Other);
     }
 }
