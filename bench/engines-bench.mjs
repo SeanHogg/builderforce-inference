@@ -102,10 +102,11 @@ export function classifyRun(code, parsed, loadPcts) {
   return { failed, loaded, short };
 }
 
-/// Redo a failed or loaded run, up to MAX_ATTEMPTS; a run that failed twice is not going to pass,
-/// and a short one never is (greedy decode stops at the same token every time).
-export function shouldRetry({ failed, loaded, short }, attempt) {
-  if (short || attempt >= MAX_ATTEMPTS || (!failed && !loaded)) return false;
+/// Redo a failed or loaded run, up to MAX_ATTEMPTS; a run that failed twice is not going to pass.
+/// Being short is no reason to redo one (greedy decode stops at the same token every time), but a
+/// short run that was also loaded is redone for the load: its pp is still a sample.
+export function shouldRetry({ failed, loaded }, attempt) {
+  if (attempt >= MAX_ATTEMPTS || (!failed && !loaded)) return false;
   return !(failed && attempt >= 2);
 }
 

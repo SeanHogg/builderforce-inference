@@ -90,8 +90,9 @@ fn shortfall_line(requested: usize, generated: usize) -> Option<String> {
 /// Printed under the table: what the two rows divide (no `|`, so never a table row).
 const RATE_DEFINITION: &str = "rates: pp = prompt tokens the engine read / seconds from the call to the first token chosen; \
      tg = generated tokens / seconds from the first token chosen to the last token's forward (each token forwarded once; \
-     no prefill, cache insert or detokenize). Unlike llama-bench tg, bfi's tg includes greedy sampling over the vocab per \
-     token and starts a few prompt tokens deep in the KV cache; llama-bench decodes from an empty cache without sampling";
+     no prefill, cache insert or detokenize). Unlike llama-bench tg, the window also holds N-1 greedy picks over the vocab \
+     (tokens 2..N; token 1 is picked before it starts) and decoding starts a few prompt tokens deep in the KV cache; \
+     llama-bench decodes from an empty cache without sampling";
 
 /// What the pp and tg runs reported: the engine's own token counts and the two windows.
 struct Measured {

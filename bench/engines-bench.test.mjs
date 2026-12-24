@@ -59,9 +59,10 @@ test('buildReport counts failed runs and yields a verdict per pair/metric', () =
 // regression tests for the review findings on 27bf79d
 
 test('regression: a bfi tg run that stopped short is parsed and flagged short, not failed', () => {
-  const out = '| m | 1 MiB | cpu | pp512 | 100.00 |\n| m | 1 MiB | cpu | tg128 | 50.00 |\nrates: ...\ntg128: generated 33 of 128 requested tokens (stopped early); its t/s is over the 32 decoded after the first';
+  const out = '| m | 1 MiB | cpu | pp512 | 100.00 |\n| m | 1 MiB | cpu | tg128 | 50.00 |\nrates: ...\ntg128: generated 33 of 128 requested tokens (stopped early); its t/s is over the 33 forwarded';
   const parsed = parseBenchOutput(out);
   assert.equal(parsed.tg_generated, 33);
+  assert.equal(parsed.tg, 50, 'the shortfall line (current bfi wording) does not disturb the table row');
   assert.deepEqual(classifyRun(0, parsed, [0, 0, 0]), { failed: false, loaded: false, short: true });
   assert.deepEqual(classifyRun(0, parseBenchOutput('| pp512 | 1 |\n| tg128 | 2 |'), [0, 0, 0]), { failed: false, loaded: false, short: false });
   assert.equal(classifyRun(1, parsed, [0, 0, 0]).failed, true, 'a non-zero exit still fails');
@@ -109,7 +110,7 @@ test('regression: round order alternates and retries stop at the attempt limits'
 
 test('regression: a short tg run is never retried and keeps its pp sample', () => {
   assert.equal(shouldRetry({ failed: false, loaded: false, short: true }, 1), false);
-  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 1), false, 'greedy decode stops at the same token again');
+  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 1), true, 'redone for the load; its tg stays excluded as short');
   const s = (tg, extra = {}) => ({ model: 'm', engine: 'x', pp: 100 + tg, tg, failed: false, flagged_loaded: false, ...extra });
   const r = buildReport({}, ['x'], ['m'], [s(10), s(11), s(5, { short_tg: true })], []);
   assert.equal(r.cells.m.x.pp512.n, 3, 'pp from the short run is kept');
@@ -128,4 +129,13 @@ test('regression: the load columns cover every attempt, the excluded loaded ones
 
 test('regression: idle-machine busy % is the same math with no child ticks', () => {
   assert.equal(otherBusyPct({ total: 0, idle: 0, child: 0 }, { total: 400, idle: 300, child: 0 }), 25);
+});
+
+test('regression: a short run that was also loaded is retried for the load, and its tg stays excluded', () => {
+  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 1), true);
+  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 3), false, 'MAX_ATTEMPTS');
+  const shortRun = { model: 'm', engine: 'x', pp: 100, tg: 9, failed: false, flagged_loaded: false, short_tg: true };
+  const c = buildReport({}, ['x'], ['m'], [shortRun], []).cells.m.x;
+  assert.equal(c.pp512.n, 1);
+  assert.equal(c.tg128.n, 0);
 });
