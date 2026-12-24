@@ -3,15 +3,16 @@
 //!
 //! bfi never downloads tenant artifacts (the editor host writes them into the store), so
 //! this is where a CLI or Synapse user validates one end to end. It is the only place bfi
-//! hashes a tenant artifact: `bfi ls`, `bfi run` and `bfi serve` keep the store scan's
-//! existence and size checks and never re-hash gigabytes.
+//! hashes a tenant artifact: `bfi ls`, `bfi run` and `bfi serve` rely on the store scan,
+//! which serves only files the manifest lists, inside the artifact directory, at the size the
+//! manifest says (`ArtifactFile::size_on_disk`), and never re-hashes gigabytes.
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bfi_runtime::digest::verify_artifact;
-use bfi_runtime::manifest::{ArtifactManifest, MANIFEST_FILE, TENANT_DIR};
+use bfi_runtime::manifest::{tenant_model_name, ArtifactManifest, MANIFEST_FILE};
 use bfi_runtime::{models_dir, scan_store};
 
 /// One manifest file's result: its manifest path, and why it failed (`Err`).
@@ -41,7 +42,7 @@ pub fn run(model: &str) -> Result<()> {
 /// a silent pass.
 pub fn verify_in_store(store: &Path, model: &str) -> Result<Vec<FileCheck>> {
     let scan = scan_store(store)?;
-    let qualified = format!("{TENANT_DIR}/{model}");
+    let qualified = tenant_model_name(model);
     let name = if scan.artifact_dir(model).is_some() { model } else { qualified.as_str() };
     if let Some(refusal) = scan.refusal_of(name).filter(|r| r.model.is_none()) {
         bail!("{model}: {} ({})", refusal.reason, refusal.path.display());

@@ -30,10 +30,5 @@ pub fn model_cache(data_dir: &Path) -> PathBuf {
 /// Canonical form of a workspace root, so `C:\repo`, `c:/repo/` and a symlink all key the
 /// same index. Windows' `\\?\` verbatim prefix is stripped because clients never send it.
 pub fn canonical_root(root: &Path) -> std::io::Result<PathBuf> {
-    let canon = std::fs::canonicalize(root)?;
-    let s = canon.to_string_lossy();
-    Ok(match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
-        _ => canon,
-    })
+    bf_home::canonicalize(root)
 }

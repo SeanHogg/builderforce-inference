@@ -328,8 +328,8 @@ fn cmd_rm(name: &str) -> Result<()> {
 
 fn cmd_import_ollama(ollama_dir: Option<PathBuf>) -> Result<()> {
     let src = ollama_dir.unwrap_or_else(ollama_models_dir);
-    let n = ollama::import_ollama(&src, &models_dir())?;
-    println!("imported {n} model(s) from {}", src.display());
+    let imported = ollama::import_ollama(&src, &models_dir())?;
+    println!("{}", imported.summary(&src));
     Ok(())
 }
 

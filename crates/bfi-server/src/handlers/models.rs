@@ -19,11 +19,16 @@ pub async fn v1_models() -> Json<Value> {
     Json(json!({ "object": "list", "data": data }))
 }
 
-/// [`installed`] on the blocking pool: the store walk is file I/O, and never stalls the
-/// async workers that serve every other request. A scan task that dies is logged and
-/// lists nothing, as a failed scan does.
+/// [`installed`] on the blocking pool ([`scan_off_runtime`]).
 async fn installed_off_runtime() -> Vec<InstalledModel> {
-    tokio::task::spawn_blocking(installed).await.unwrap_or_else(|e| {
+    scan_off_runtime(installed).await
+}
+
+/// `scan` on the blocking pool: the store walk is file I/O, and never stalls the async
+/// workers that serve every other request. A scan task that dies is logged and lists
+/// nothing, as a failed scan does.
+async fn scan_off_runtime(scan: impl FnOnce() -> Vec<InstalledModel> + Send + 'static) -> Vec<InstalledModel> {
+    tokio::task::spawn_blocking(scan).await.unwrap_or_else(|e| {
         eprintln!("bfi serve: store scan task failed: {e}");
         Vec::new()
     })
@@ -307,13 +312,21 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn regression_the_model_lists_scan_on_the_blocking_pool() {
-        // On a one-worker runtime a scan on the async thread would hold it; through the
-        // blocking pool both lists answer, in the shapes their clients read.
-        let listed = tokio::time::timeout(std::time::Duration::from_secs(30), async { (v1_models().await, api_tags().await) }).await;
-        let (Json(v1), Json(tags)) = listed.expect("the lists answered");
-        assert_eq!(v1["object"], "list");
-        assert!(v1["data"].is_array() && tags["models"].is_array(), "{v1} {tags}");
-        assert_eq!(v1["data"].as_array().unwrap().len(), tags["models"].as_array().unwrap().len(), "one scan, two shapes");
+        // regression: this read the real store and proved only that the lists answered.
+        // Hermetic now: the scan is injected, and it must run on another thread than the
+        // one-worker runtime's (the test's own thread under `current_thread`).
+        let runtime_thread = std::thread::current().id();
+        let scanned_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let record = std::sync::Arc::clone(&scanned_on);
+        let listed = scan_off_runtime(move || {
+            *record.lock().unwrap() = Some(std::thread::current().id());
+            vec![plain_model(), tenant_adapter()]
+        })
+        .await;
+        let scan_thread = scanned_on.lock().unwrap().expect("the scan ran");
+        assert_ne!(scan_thread, runtime_thread, "the scan ran on the blocking pool, off the runtime thread");
+        let names: Vec<&str> = listed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Qwen3-0.6B-Q8_0", "tenant/art_lora1"], "what the scan found, unchanged");
     }
 
     #[tokio::test]

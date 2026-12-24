@@ -122,6 +122,75 @@ fn regression_a_tenant_model_whose_base_is_missing_is_a_503_leading_with_adapter
 }
 
 #[test]
+fn regression_an_unknown_tenant_name_is_a_404_never_a_file_load() {
+    let scan = StoreScan::default();
+    let resolve = |name: &str| resolve_in(&scan, name, &EngineOptions::default());
+    // regression: `NotFound(path)` was loaded, so a file inside an artifact (a partial
+    // download, or one the store refused) loaded by its path.
+    for name in ["tenant/art_x/model.gguf", "tenant/art_x", "tenant", "Tenant/art_x/model.gguf", "TENANT/art_x"] {
+        let Err(api) = resolve(name) else { panic!("{name} resolved") };
+        assert!(matches!(&api, ApiError::NotFound(_)), "{name}: {}", api.message());
+        assert_eq!(api.into_response().status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    #[cfg(windows)]
+    assert!(matches!(resolve("tenant\\art_x\\model.gguf"), Err(ApiError::NotFound(_))));
+    // regression (MED-2): Windows drops a trailing dot or space from a name, so `tenant.` and
+    // `tenant ` open `tenant/`; they got past the first-segment check as plain store names.
+    for name in ["tenant./x", "tenant /x", "Tenant../art_x/model.gguf", "TENANT. /art_x"] {
+        let Err(api) = resolve(name) else { panic!("{name} resolved") };
+        assert!(matches!(&api, ApiError::NotFound(_)), "{name}: {}", api.message());
+        assert_eq!(api.into_response().status(), StatusCode::NOT_FOUND, "{name}");
+    }
+    #[cfg(windows)]
+    assert!(matches!(resolve("tenant.\\art_x\\model.gguf"), Err(ApiError::NotFound(_))));
+}
+
+#[test]
+fn regression_a_request_name_never_resolves_against_the_working_directory() {
+    // regression (MED-1): `Cargo.toml` exists in the test's working directory, and the
+    // server's resolution checked the working directory first, so it loaded it.
+    let store = tempfile::tempdir().unwrap();
+    let scan = StoreScan::default();
+    let Err(api) = resolve_in_at(&scan, store.path(), "Cargo.toml", &EngineOptions::default()) else { panic!("Cargo.toml resolved") };
+    assert!(matches!(api, ApiError::NoModel), "{}", api.message());
+    // A file in the store still resolves, by its store name.
+    let file = store.path().join("org--m").join("Q4.gguf");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"GGUF").unwrap();
+    let (path, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).ok().expect("in the store");
+    assert_eq!(path, file);
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_a_symlinked_subfolder_out_of_the_store_never_resolves() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, outside) = (root.path().join("store"), root.path().join("outside"));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("m.gguf"), b"GGUF").unwrap();
+    std::os::unix::fs::symlink(&outside, store.join("sub")).unwrap();
+    let scan = StoreScan::default();
+    let Err(api) = resolve_in_at(&scan, &store, "sub/m.gguf", &EngineOptions::default()) else { panic!("sub/m.gguf resolved") };
+    assert!(matches!(api, ApiError::NoModel), "{}", api.message());
+}
+
+#[test]
+fn regression_a_request_model_name_never_escapes_the_store_as_a_path() {
+    let scan = StoreScan::default();
+    let resolve = |name: &str| resolve_in(&scan, name, &EngineOptions::default());
+    // regression: each was handed to `model_path`, which loads any existing file by path.
+    let absolute = if cfg!(windows) { "C:\\Windows\\win.ini" } else { "/etc/hostname" };
+    for name in [absolute, "/abs/m.gguf", "../m.gguf", "a/../../m.gguf", "./tenant/art_x/model.gguf", "org/./m.gguf", "..\\m.gguf"] {
+        let Err(api) = resolve(name) else { panic!("{name} resolved") };
+        assert!(matches!(&api, ApiError::BadRequest(_)), "{name}: {}", api.message());
+    }
+    // A store name that resolves to nothing is "no model loaded" (logged), never loaded by
+    // a path (MED-1: it was tried as one).
+    assert!(matches!(resolve("ghost_bfi_request_name_test"), Err(ApiError::NoModel)));
+}
+
+#[test]
 fn regression_the_serve_level_adapter_never_reaches_a_model_a_request_names() {
     let serve = EngineOptions { lora_adapter: Some(bfi_runtime::LoraDir::new("serve-lora")), prefix_cache_bytes: 7, ..EngineOptions::default() };
     let named = named_model_options(&serve);

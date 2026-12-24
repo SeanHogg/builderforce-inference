@@ -180,10 +180,7 @@ pub fn verify_file(path: &Path, file: &ArtifactFile) -> Result<(), String> {
     if let Some(why) = alg.unsupported() {
         return Err(format!("{name}: {why}"));
     }
-    let len = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
-    if len != file.bytes {
-        return Err(format!("{name}: {len} bytes on disk, the manifest says {}", file.bytes));
-    }
+    file.size_on_disk(path)?;
     let got = digest_file(path, &alg).map_err(|e| format!("{name}: {e}"))?;
     let want = file.sha256.to_ascii_lowercase();
     if got != want {

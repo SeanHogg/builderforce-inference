@@ -6,10 +6,12 @@
 //! `manifest.json` cannot drift.
 //!
 //! Where the fixture is: `BF_MANIFEST_GOLDEN` when set (bfi's CI sparse-checks-out
-//! Builderforce.ai and sets it; a missing file there FAILS), else the sibling
-//! Builderforce.ai checkout under the shared parent directory (a missing file there skips,
-//! with a line saying so, for a checkout of this repo alone).
+//! Builderforce.ai and sets it), else the sibling Builderforce.ai checkout under the shared
+//! parent directory. A missing fixture FAILS when `BF_MANIFEST_GOLDEN` is set or the `CI`
+//! env var is (every CI runner sets it, so a CI job that forgot the checkout cannot pass by
+//! skipping); only a local checkout of this repo alone skips, with a line saying so.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use bfi_runtime::digest::{digest_reader, DigestAlg};
@@ -27,12 +29,22 @@ fn sibling_path() -> PathBuf {
         .join("Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json")
 }
 
-/// The fixture's path, and whether it is required (named by [`GOLDEN_ENV`]).
-fn fixture_path() -> (PathBuf, bool) {
-    match std::env::var_os(GOLDEN_ENV).filter(|v| !v.is_empty()) {
+/// The env var every CI runner sets (GitHub Actions sets `CI=true`).
+const CI_ENV: &str = "CI";
+
+/// The fixture's path, and whether it is required, from the values of [`GOLDEN_ENV`] and
+/// [`CI_ENV`] (an empty value counts as unset): named by [`GOLDEN_ENV`] it is required;
+/// else it is the sibling checkout's, required only on CI.
+fn fixture_path_from(golden: Option<OsString>, ci: Option<OsString>) -> (PathBuf, bool) {
+    let on_ci = ci.is_some_and(|v| !v.is_empty());
+    match golden.filter(|v| !v.is_empty()) {
         Some(path) => (PathBuf::from(path), true),
-        None => (sibling_path(), false),
+        None => (sibling_path(), on_ci),
     }
+}
+
+fn fixture_path() -> (PathBuf, bool) {
+    fixture_path_from(std::env::var_os(GOLDEN_ENV), std::env::var_os(CI_ENV))
 }
 
 /// The fixture; `None` (with a skip line) only when it is optional and absent.
@@ -40,7 +52,10 @@ fn golden() -> Option<Value> {
     let (path, required) = fixture_path();
     match std::fs::read(&path) {
         Ok(bytes) => Some(serde_json::from_slice(&bytes).expect("manifest-golden.json is JSON")),
-        Err(e) if required => panic!("{GOLDEN_ENV}={} is not readable: {e}", path.display()),
+        Err(e) if required => panic!(
+            "the shared golden manifest fixture is required here ({GOLDEN_ENV} or {CI_ENV} is set) but {} is not readable: {e}",
+            path.display()
+        ),
         Err(e) => {
             eprintln!("skip: shared golden manifest fixture not found at {} ({e}); the Builderforce.ai checkout is not beside this one and {GOLDEN_ENV} is unset", path.display());
             None
@@ -125,6 +140,17 @@ fn every_golden_digest_vector_is_computed_as_stated() {
         assert_eq!(len, input.len() as u64);
         assert_eq!(got, v["expected"].as_str().expect("an expected digest"), "{alg:?} over {}", v["input"]);
     }
+}
+
+#[test]
+fn regression_a_missing_fixture_fails_on_ci_even_without_the_env_var() {
+    let some = |s: &str| Some(OsString::from(s));
+    // regression: on CI without BF_MANIFEST_GOLDEN the missing fixture skipped, invisibly.
+    assert_eq!(fixture_path_from(None, some("true")), (sibling_path(), true));
+    assert_eq!(fixture_path_from(some(""), some("1")), (sibling_path(), true), "an empty path is unset");
+    assert_eq!(fixture_path_from(some("/x/golden.json"), None), (PathBuf::from("/x/golden.json"), true));
+    assert_eq!(fixture_path_from(None, None), (sibling_path(), false), "a local checkout alone skips");
+    assert_eq!(fixture_path_from(None, some("")), (sibling_path(), false));
 }
 
 #[test]

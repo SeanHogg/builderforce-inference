@@ -21,6 +21,21 @@ fn override_path(value: Option<&str>) -> Option<PathBuf> {
     value.map(str::trim).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// `std::fs::canonicalize` without Windows' `\\?\` verbatim prefix, so a canonical path
+/// displays, stores and compares as users and clients spell it (`C:\x`, never `\\?\C:\x`).
+/// A verbatim UNC path (`\\?\UNC\server\share`) keeps its prefix: stripping it would not
+/// name the same place. Elsewhere this is `canonicalize` unchanged.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// Write `bytes` to `path` (create or truncate) readable by this user only: mode `0600`
 /// on Unix. Elsewhere a plain write — the file lives under the user's profile, whose ACL
 /// already excludes other users.
@@ -66,6 +81,18 @@ mod tests {
         std::env::set_var(var, "   ");
         assert_eq!(env_or_home(var, "models"), builderforce_dir().join("models"));
         std::env::remove_var(var);
+    }
+
+    #[test]
+    fn regression_canonicalize_strips_the_verbatim_prefix_but_keeps_unc() {
+        assert_eq!(without_verbatim_prefix(PathBuf::from(r"\\?\C:\store\m.gguf")), PathBuf::from(r"C:\store\m.gguf"));
+        let unc = PathBuf::from(r"\\?\UNC\server\share\m.gguf");
+        assert_eq!(without_verbatim_prefix(unc.clone()), unc);
+        assert_eq!(without_verbatim_prefix(PathBuf::from("/store/m.gguf")), PathBuf::from("/store/m.gguf"));
+        let dir = tempfile::tempdir().unwrap();
+        let canon = canonicalize(dir.path()).unwrap();
+        assert!(!canon.to_string_lossy().starts_with(r"\\?\"), "{}", canon.display());
+        assert_eq!(std::fs::canonicalize(&canon).unwrap(), std::fs::canonicalize(dir.path()).unwrap());
     }
 
     #[test]

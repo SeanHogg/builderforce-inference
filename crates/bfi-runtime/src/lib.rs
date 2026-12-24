@@ -40,7 +40,7 @@ pub use sample::{apply_constraint, sample, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
     aliases, list_models, list_models_in, model_path, models_dir, options_with_adapter, scan_store, AliasMap,
-    InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved,
+    InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
 pub use tokenize::Tokenizer;
 pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage};

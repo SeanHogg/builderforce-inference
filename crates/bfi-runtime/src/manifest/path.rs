@@ -1,0 +1,108 @@
+//! The artifact-path rules of a manifest's `files[].path` (own-model spec §2), held to
+//! BuilderForce's `isSafeArtifactPath` (`@builderforce/model-artifact`'s `artifactPath.ts`;
+//! the shared golden fixture is the spec): which paths are refused, where a listed file
+//! sits inside its artifact directory, and whether the file on disk has the listed size.
+
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+use super::{ArtifactFile, MANIFEST_FILE};
+
+/// The longest artifact file path, in UTF-16 code units (`MAX_ARTIFACT_PATH_LENGTH` in
+/// `artifactPath.ts`, which measures a JS string's `length`): the API's R2-key bound.
+pub const MAX_ARTIFACT_PATH_LENGTH: usize = 512;
+
+impl ArtifactFile {
+    /// `path` as a path INSIDE the artifact directory, held to BuilderForce's
+    /// `isSafeArtifactPath`: at most [`MAX_ARTIFACT_PATH_LENGTH`] UTF-16 units of
+    /// `/`-separated segments, none `..`, `.`, empty or blank, with no root, drive or stream
+    /// (`:`) and no `\` (so a manifest escapes on no platform, and one path names one file
+    /// everywhere). Anything else is a refusal reason. (A lone UTF-16 surrogate, which
+    /// TypeScript also refuses, cannot reach here: a Rust `String` cannot hold one.)
+    pub fn relative_path(&self) -> Result<PathBuf, String> {
+        let path = self.path.as_str();
+        let refuse = |why: &str| Err(format!("{MANIFEST_FILE}: file path {path:?} {why}"));
+        if is_blank(path) {
+            return refuse("is empty");
+        }
+        if path.encode_utf16().count() > MAX_ARTIFACT_PATH_LENGTH {
+            return refuse(&format!("is longer than {MAX_ARTIFACT_PATH_LENGTH} UTF-16 units"));
+        }
+        if path.chars().any(is_control) {
+            return refuse("has a control character (U+0000-U+001F or U+007F)");
+        }
+        if path.starts_with('/') || path.contains(':') {
+            return refuse("is absolute (a root, drive or stream)");
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments.contains(&"..") {
+            return refuse("leaves the artifact directory");
+        }
+        if path.contains('\\') {
+            return refuse("has a backslash (paths are /-separated)");
+        }
+        if segments.iter().any(|s| is_blank(s) || *s == ".") {
+            return refuse("has an empty, blank or `.` segment");
+        }
+        let relative: PathBuf = segments.iter().collect();
+        if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+            return refuse("is not a file inside the artifact directory");
+        }
+        Ok(relative)
+    }
+
+    /// This file's path inside the artifact directory `dir` ([`Self::relative_path`]), as
+    /// the canonical path it resolves to (what is opened is what was checked; spelled
+    /// without Windows' `\\?\` prefix, [`bf_home::canonicalize`]). Refused when `dir` is
+    /// itself a symlink, or when the file on disk resolves (through a symlink) outside
+    /// `dir`'s canonical path. A file not on disk (or `dir` not on disk) is its joined path:
+    /// the caller reports it missing. Any other I/O failure is a refusal.
+    pub fn path_in(&self, dir: &Path) -> Result<PathBuf, String> {
+        let path = dir.join(self.relative_path()?);
+        let io = |what: &Path, e: std::io::Error| format!("{MANIFEST_FILE}: {}: {e}", what.display());
+        match std::fs::symlink_metadata(dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("{MANIFEST_FILE}: artifact directory {} is a symlink", dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(io(dir, e)),
+        }
+        let real = match bf_home::canonicalize(&path) {
+            Ok(real) => real,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(io(&path, e)),
+        };
+        let root = bf_home::canonicalize(dir).map_err(|e| io(dir, e))?;
+        if !real.starts_with(&root) {
+            return Err(format!("{MANIFEST_FILE}: file path {:?} resolves outside the artifact directory", self.path));
+        }
+        Ok(real)
+    }
+
+    /// The size of this file at `path` on disk, refused when it is not the manifest's
+    /// `bytes` (a partial, truncated or swapped file). A size check only, never a hash.
+    pub fn size_on_disk(&self, path: &Path) -> Result<u64, String> {
+        let name = &self.path;
+        let len = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
+        if len != self.bytes {
+            return Err(format!("{name}: {len} bytes on disk, the manifest says {}", self.bytes));
+        }
+        Ok(len)
+    }
+}
+
+/// Whether a path (or one of its segments) is blank: empty, or every char whitespace, where
+/// whitespace is Rust's `char::is_whitespace` or U+FEFF. That is the union of what JS `\s`
+/// and Rust call whitespace, the rule the shared golden fixture states for both readers.
+pub fn is_blank(s: &str) -> bool {
+    s.chars().all(|c| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+/// A C0 control character or DEL (U+0000-U+001F, U+007F): never in an artifact path.
+fn is_control(c: char) -> bool {
+    matches!(c, '\u{0}'..='\u{1F}' | '\u{7F}')
+}
+
+#[cfg(test)]
+mod tests;

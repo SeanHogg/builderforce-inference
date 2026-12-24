@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::{models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, Unresolved};
+use bfi_runtime::{
+    models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, Unresolved, BASE_MISSING_HINT,
+};
 use serde_json::{json, Value};
 
 use crate::cli::EngineFlags;
@@ -124,7 +126,7 @@ fn resolve_in_store(dir: &Path, model: &str) -> Result<LocalModel> {
         Ok(Resolved { path, adapter, trace_id }) => Ok(LocalModel { path, adapter, trace_id }),
         Err(Unresolved::Refused(refusal)) => Err(match refusal.adapter_refusal() {
             Some(e) => {
-                eprintln!("bfi: {model}: its base is not installed (install the base artifact, or bfi pull a GGUF of it)");
+                eprintln!("bfi: {model}: {BASE_MISSING_HINT}");
                 anyhow!(e)
             }
             None => anyhow!("{model} is not served: {}", refusal.reason),

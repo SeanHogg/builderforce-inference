@@ -2,16 +2,17 @@
 //! blocking thread, and the error a request gets when that fails.
 
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::serve_metrics::{timed_load, GenerationClock};
+use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
     list_models, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
-    TokenEvent, Unresolved,
+    TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
 use crate::engine_port::{stop_if, ServeEngine};
@@ -295,15 +296,62 @@ fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, Engine
     resolve_in(&scan, name, options)
 }
 
-/// [`resolve_model`] over `scan`, by the one resolution ([`StoreScan::resolve`]): a tenant
-/// model the store refused is answered with its refusal ([`refused_model`]); a name that
-/// resolves to nothing is still tried as its path, so the load's own error is logged.
+/// [`resolve_in_at`] in the store, [`models_dir`].
 fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
-    match scan.resolve(name) {
+    resolve_in_at(scan, &models_dir(), name, options)
+}
+
+/// [`resolve_model`] over `scan` of the store `store`, for a model a REQUEST names: the
+/// store-only resolution ([`StoreScan::resolve_in_store`]: never the server's working
+/// directory, never a file outside `store` or under its `tenant/`), after
+/// [`request_name_problem`]. A tenant model the store refused is answered with its refusal
+/// ([`refused_model`]); a name under `tenant/` the store does not serve is a 404, never a
+/// file of an artifact loaded by its path; any other name that resolves to nothing is "no
+/// model loaded", logged, and never loaded. (`bfi run` keeps loading an explicit local
+/// file path: that is the operator's own.)
+fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+    if let Some(problem) = request_name_problem(name) {
+        return Err(ApiError::BadRequest(format!("model '{name}' {problem}")));
+    }
+    let not_found = || ApiError::NotFound(format!("model '{name}' not found"));
+    // Only the exact `tenant/<id>` spelling names a tenant model; `Tenant/...`, `tenant./...`
+    // or `tenant\...` would reach the same folder as a plain path.
+    if reaches_tenant(name) && tenant_artifact_id(name).is_none() {
+        return Err(not_found());
+    }
+    match scan.resolve_in_store(store, name) {
         Ok(model) => Ok((model.path.clone(), model.engine_options(options))),
         Err(Unresolved::Refused(refusal)) => Err(refused_model(&refusal)),
-        Err(Unresolved::NotFound(path)) => Ok((path, options.clone())),
+        Err(Unresolved::NotFound(_)) if reaches_tenant(name) => Err(not_found()),
+        Err(Unresolved::NotFound(path)) => {
+            eprintln!("bfi serve: model '{name}' is not in the store (no file at {})", path.display());
+            Err(ApiError::NoModel)
+        }
     }
+}
+
+/// Why a request's model name may not be read as a path, or `None` when it is a store
+/// name: it is absolute (a root or a drive), or has a `.` or `..` component (which could
+/// step out of the store, or round the `tenant/` rule as `./tenant/...`).
+fn request_name_problem(name: &str) -> Option<&'static str> {
+    use std::path::Component;
+    let path = std::path::Path::new(name);
+    if path.has_root() || path.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+        return Some("is an absolute path; a request names a store model");
+    }
+    // `components()` drops interior `.`; the raw segments are checked so none slips by.
+    if name.split(['/', '\\']).any(|s| s == "." || s == "..") {
+        return Some("has a `.` or `..` path segment; a request names a store model");
+    }
+    None
+}
+
+/// Whether `name` names something under the store's `tenant/`: its first segment passes
+/// [`is_tenant_dir_name`] (any case, and trailing dots or spaces, which Windows drops, so
+/// `Tenant`, `tenant.` and `tenant ` all open that folder there). Only a served tenant model
+/// loads from there.
+fn reaches_tenant(name: &str) -> bool {
+    name.split(['/', '\\']).next().is_some_and(is_tenant_dir_name)
 }
 
 /// What a request naming a refused tenant model gets: an adapter whose base is not
@@ -315,7 +363,7 @@ fn refused_model(refusal: &StoreRefusal) -> ApiError {
     match refusal.adapter_refusal() {
         Some(e) => {
             // The hint stays in the log: the message is exactly the code and the base ref.
-            eprintln!("bfi serve: {}: its base is not installed (install the base artifact, or bfi pull a GGUF of it)", refusal.path.display());
+            eprintln!("bfi serve: {}: {BASE_MISSING_HINT}", refusal.path.display());
             ApiError::BaseMissing(e.to_string())
         }
         None => {
