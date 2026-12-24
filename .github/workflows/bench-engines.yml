@@ -42,6 +42,11 @@ on:
         description: 'ik_llama.cpp commit'
         required: true
         default: '4b410dc16a0a1a2857d2744f7e29f3e4a2145273'
+      profile:
+        description: 'After the engines bench, run the per-op decode profile (decode_profile, bfi B) on the same runner and threads'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -200,12 +205,17 @@ jobs:
           sha256sum models/*.gguf | tee models.sha256
           ls -l models
 
-      - name: Run the benchmark (interleaved rounds, A/B order alternated)
+      - name: Pick the thread count (shared by the benchmark and the decode profile)
         run: |
           set -euo pipefail
           # physical cores, not hardware threads
           THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
           echo "physical cores: $THREADS (nproc $(nproc))"
+          echo "THREADS=$THREADS" >> "$GITHUB_ENV"
+
+      - name: Run the benchmark (interleaved rounds, A/B order alternated)
+        run: |
+          set -euo pipefail
           node repo/bench/engines-bench.mjs \
             --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
@@ -229,10 +239,33 @@ jobs:
             --meta "bfi_build=cargo build --release -p bfi (no RUSTFLAGS), $(rustc --version)" \
             --meta "models_sha256=$(tr '\n' ';' < models.sha256 | sed 's#models/##g')"
 
+      # Why bfi decode (tg128) trails llama.cpp: the per-op table (and GB/s per matmul shape) of
+      # the candidate build B on this same runner, thread count and models, 3 interleaved rounds.
+      # Built after the benchmark so the compile never overlaps a measured run.
+      - name: Build decode_profile (bfi B, release)
+        if: inputs.profile
+        run: |
+          set -euo pipefail
+          cargo build --release -p bfi-models --example decode_profile --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-b"
+          test -x target-b/release/examples/decode_profile
+
+      - name: Per-op decode profile (decode_profile 64, 3 interleaved rounds)
+        if: inputs.profile
+        run: |
+          set -euo pipefail
+          node repo/bench/decode-profile.mjs \
+            --out profile-out --threads "$THREADS" --rounds 3 \
+            --engine "decode_profile=$PWD/target-b/release/examples/decode_profile" \
+            --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
+            --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
+            --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf"
+          echo "bfi_b=$BFI_B_SHA runner=${{ matrix.runner }} threads=$THREADS" > profile-out/meta.txt
+
       - name: Job summary
         if: always()
         run: |
           if [ -f bench-out/results.md ]; then cat bench-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f profile-out/index.md ]; then cat profile-out/index.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -242,3 +275,9 @@ jobs:
             bench-out/results.json
             bench-out/results.md
             models.sha256
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.profile
+        with:
+          name: decode-profile-${{ matrix.arch }}
+          path: profile-out/

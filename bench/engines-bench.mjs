@@ -33,7 +33,7 @@ const PP = 512;
 const TG = 128;
 const RUN_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
-const LOAD_LIMIT_PCT = 25; // a run with other load above this (before, during or after it) is redone (up to MAX_ATTEMPTS)
+export const LOAD_LIMIT_PCT = 25; // a run with other load above this (before, during or after it) is redone (up to MAX_ATTEMPTS)
 const LOAD_SAMPLE_MS = 1000; // other-load sampling interval while a run is in flight
 export const DEFAULT_MIN_SAMPLES = 3; // the CLI's floor: clean samples a cell needs before a faster/slower verdict
 const NO_MIN_SAMPLES = 1; // verdict()/buildReport() without a floor argument: any sample counts
@@ -54,7 +54,7 @@ export function parseArgs(argv) {
   return o;
 }
 
-const kv = (s) => {
+export const kv = (s) => {
   const i = s.indexOf('=');
   if (i < 1) throw new Error(`expected name=value, got ${s}`);
   return [s.slice(0, i), s.slice(i + 1)];
@@ -155,7 +155,7 @@ function loadSample(pid) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// Machine busy % over `ms` with no benchmark running: the same math as during a run.
-async function machineBusyPct(ms = 2000) {
+export async function machineBusyPct(ms = 2000) {
   const a = loadSample();
   if (!a) return null;
   await sleep(ms);
@@ -163,7 +163,7 @@ async function machineBusyPct(ms = 2000) {
   return b ? otherBusyPct(a, b) : null;
 }
 
-function loadavg() {
+export function loadavg() {
   try {
     return Number(readFileSync('/proc/loadavg', 'utf8').split(' ')[0]);
   } catch {

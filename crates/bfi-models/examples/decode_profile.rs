@@ -7,21 +7,36 @@
 //! minus every timed op: the model's own copies (residual clones, KV prefix copies,
 //! reshapes, the logits row). Also prints the cost of one empty rayon fork-join and of
 //! the greedy sampler's full-vocab copies, so the synchronisation and logits overheads
-//! can be read against the per-token time.
+//! can be read against the per-token time. A matmul row's GB/s is the weight bytes it
+//! streamed over its time, to compare with the runner's memory bandwidth.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, RopeParams, Tensor};
+use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, RopeParams, Storage, Tensor};
 
 struct Timed {
     inner: CpuBackend,
-    ops: Mutex<BTreeMap<String, (Duration, u64)>>,
+    /// op -> (total time, calls, weight bytes read over all calls).
+    ops: Mutex<BTreeMap<String, (Duration, u64, u64)>>,
+}
+
+/// Bytes of a weight tensor as stored (what one matmul streams from memory).
+fn weight_bytes(w: &Tensor) -> u64 {
+    match &w.storage {
+        Storage::F32(v) => (v.len() * 4) as u64,
+        Storage::Quant { bytes, .. } => bytes.len() as u64,
+    }
 }
 
 impl Timed {
     fn time<R>(&self, op: impl Into<String>, f: impl FnOnce() -> R) -> R {
+        self.time_w(op, 0, f)
+    }
+
+    /// `time`, also adding the weight bytes the op reads (for the GB/s column).
+    fn time_w<R>(&self, op: impl Into<String>, bytes: u64, f: impl FnOnce() -> R) -> R {
         let t0 = Instant::now();
         let r = f();
         let dt = t0.elapsed();
@@ -29,6 +44,7 @@ impl Timed {
         let e = ops.entry(op.into()).or_default();
         e.0 += dt;
         e.1 += 1;
+        e.2 += bytes;
         r
     }
 }
@@ -53,7 +69,7 @@ impl Backend for Timed {
     }
     fn matmul_q(&self, w: &Tensor, x: &Tensor) -> R<Tensor> {
         let op = format!("matmul {:?} {:?}", w.dtype, w.shape);
-        self.time(op, || self.inner.matmul_q(w, x))
+        self.time_w(op, weight_bytes(w), || self.inner.matmul_q(w, x))
     }
     fn rms_norm(&self, x: &Tensor, w: &Tensor, eps: f32) -> R<Tensor> {
         self.time("rms_norm", || self.inner.rms_norm(x, w, eps))
@@ -102,15 +118,16 @@ impl Backend for Timed {
     }
     fn matmul_many(&self, ws: &[&Tensor], x: &Tensor) -> R<Vec<Tensor>> {
         let shapes: Vec<_> = ws.iter().map(|w| (w.dtype, w.shape[0])).collect();
-        self.time(format!("matmul_many {shapes:?}"), || self.inner.matmul_many(ws, x))
+        let bytes = ws.iter().map(|w| weight_bytes(w)).sum();
+        self.time_w(format!("matmul_many {shapes:?}"), bytes, || self.inner.matmul_many(ws, x))
     }
     fn matmul_swiglu(&self, g: &Tensor, u: &Tensor, x: &Tensor) -> R<Tensor> {
         let op = format!("matmul_swiglu {:?}+{:?} {:?}", g.dtype, u.dtype, g.shape);
-        self.time(op, || self.inner.matmul_swiglu(g, u, x))
+        self.time_w(op, weight_bytes(g) + weight_bytes(u), || self.inner.matmul_swiglu(g, u, x))
     }
     fn matmul_add(&self, w: &Tensor, x: &Tensor, r: &Tensor) -> R<Tensor> {
         let op = format!("matmul_add {:?} {:?}", w.dtype, w.shape);
-        self.time(op, || self.inner.matmul_add(w, x, r))
+        self.time_w(op, weight_bytes(w), || self.inner.matmul_add(w, x, r))
     }
     fn kv_store(&self, c: &mut Tensor, off: usize, rows: &Tensor) -> R<()> {
         self.time("kv_store", || self.inner.kv_store(c, off, rows))
@@ -156,14 +173,15 @@ fn main() -> anyhow::Result<()> {
     let in_ops: Duration = ops.values().map(|v| v.0).sum();
     println!("model {path}\nthreads {threads}, simd {:?}, {n_decode} decodes after a {}-token prompt, KV {:?}", bfi_core::simd_level(), prompt.len(), bfi_models::kv_cache::kv_dtype());
     println!("forward {:.3} ms/token ({:.2} tok/s), greedy sampler {:.3} ms/token", per(forward), n_decode as f64 / forward.as_secs_f64(), per(sampling));
-    println!("| op | calls/token | ms/token | % of forward |\n|---|---|---|---|");
+    println!("| op | calls/token | ms/token | % of forward | GB/s (weight bytes / op time) |\n|---|---|---|---|---|");
     let mut rows: Vec<_> = ops.iter().collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
-    for (op, (d, n)) in rows {
-        println!("| {op} | {:.1} | {:.3} | {:.1} |", *n as f64 / n_decode as f64, per(*d), 100.0 * d.as_secs_f64() / forward.as_secs_f64());
+    for (op, (d, n, bytes)) in rows {
+        let gbs = if *bytes > 0 { format!("{:.1}", *bytes as f64 / d.as_secs_f64() / 1e9) } else { "-".to_string() };
+        println!("| {op} | {:.1} | {:.3} | {:.1} | {gbs} |", *n as f64 / n_decode as f64, per(*d), 100.0 * d.as_secs_f64() / forward.as_secs_f64());
     }
     let outside = forward.saturating_sub(in_ops);
-    println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} |", per(outside), 100.0 * outside.as_secs_f64() / forward.as_secs_f64());
+    println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} | - |", per(outside), 100.0 * outside.as_secs_f64() / forward.as_secs_f64());
     println!("empty fork-join over {threads} chunks: {:.2} us", fork_join_us(threads));
     Ok(())
 }
