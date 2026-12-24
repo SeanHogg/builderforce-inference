@@ -72,28 +72,27 @@ pub fn is_chatml(template: &str) -> bool {
 
 /// `<|im_start|>{role}\n{content}<|im_end|>\n` per message, then the assistant header.
 pub fn chatml_prompt(messages: &[ChatMessage]) -> String {
-    let mut s = String::new();
-    for m in messages {
-        s.push_str("<|im_start|>");
-        s.push_str(&m.role);
-        s.push('\n');
-        s.push_str(&m.content);
-        s.push_str("<|im_end|>\n");
-    }
-    s.push_str("<|im_start|>assistant\n");
-    s
+    turns(messages, ["<|im_start|>", "\n", "<|im_end|>\n"], Some("<|im_start|>assistant\n"))
 }
 
+/// `{role}: {content}\n` per message, then `assistant:\n` when `add_generation_prompt`.
 pub fn naive_prompt(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
+    turns(messages, ["", ": ", "\n"], add_generation_prompt.then_some("assistant:\n"))
+}
+
+/// `{open}{role}{between}{content}{close}` per message, then `generation` if any — the
+/// one renderer behind the built-in prompt formats.
+fn turns(messages: &[ChatMessage], [open, between, close]: [&str; 3], generation: Option<&str>) -> String {
     let mut s = String::new();
     for m in messages {
+        s.push_str(open);
         s.push_str(&m.role);
-        s.push_str(": ");
+        s.push_str(between);
         s.push_str(&m.content);
-        s.push('\n');
+        s.push_str(close);
     }
-    if add_generation_prompt {
-        s.push_str("assistant:\n");
+    if let Some(g) = generation {
+        s.push_str(g);
     }
     s
 }
@@ -144,5 +143,20 @@ mod tests {
         assert!(out.contains("\"name\":\"f\""), "{out}");
         assert!(out.contains("<|im_start|>tool\nTR<|im_end|>"), "{out}");
         assert!(out.ends_with("<|im_start|>assistant\n"), "{out}");
+    }
+
+    #[test]
+    fn regression_builtin_formats_render_through_one_turn_renderer() {
+        let msgs = [
+            ChatMessage { role: "system".into(), content: "be brief".into() },
+            user("hi"),
+        ];
+        assert_eq!(
+            chatml_prompt(&msgs),
+            "<|im_start|>system\nbe brief<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(naive_prompt(&msgs, true), "system: be brief\nuser: hi\nassistant:\n");
+        assert_eq!(naive_prompt(&msgs, false), "system: be brief\nuser: hi\n");
+        assert_eq!(chatml_prompt(&[]), "<|im_start|>assistant\n");
     }
 }

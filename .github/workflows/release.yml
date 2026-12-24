@@ -50,6 +50,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p bf-index -p bf-context --no-default-features
       - run: cargo test -p bfi-server -p bfi-runtime -p bfi
+      - run: cargo test -p bf-home -p bfi-models
+      # The GPU host code (cuda/rocm/vulkan/metal) and the resident kernel tests (webgpu) only
+      # compile under those features; type-check them here (no device is needed to compile).
+      - name: Type-check the GPU paths and their tests
+        run: |
+          cargo check -p bfi-core --features vulkan --tests
+          cargo test -p bfi-core --features webgpu --no-run
       - name: Install Teach test dependencies
         run: |
           sudo apt-get update

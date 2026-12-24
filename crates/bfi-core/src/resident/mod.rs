@@ -20,7 +20,7 @@ mod ops;
 #[cfg(test)]
 mod tests;
 
-use bfi_gguf::{lookup_type, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
+use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 use cubecl::client::ComputeClient;
 use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
@@ -202,17 +202,17 @@ impl Gpu {
     }
 
     pub fn upload_f32(&self, v: &[f32]) -> DeviceTensor {
-        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        DeviceTensor {
-            handle: self.client.create_from_slice(&bytes),
-            len: v.len(),
-        }
+        self.upload_words(v)
     }
 
     pub fn upload_u32(&self, v: &[u32]) -> DeviceTensor {
-        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.upload_words(v)
+    }
+
+    /// One device buffer holding `v` little-endian, `v.len()` elements long.
+    fn upload_words<T: LeWord>(&self, v: &[T]) -> DeviceTensor {
         DeviceTensor {
-            handle: self.client.create_from_slice(&bytes),
+            handle: self.client.create_from_slice(&le_bytes_of(v)),
             len: v.len(),
         }
     }
@@ -233,11 +233,8 @@ impl Gpu {
             .await
             .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
         let bytes = out.remove(0);
-        Ok(bytes
-            .chunks_exact(4)
-            .take(x.len)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let n = (x.len * 4).min(bytes.len());
+        Ok(f32s_from_le(&bytes[..n]))
     }
 
     /// The first `n_words` storage words of a KV buffer, as raw bit patterns (an f16 cache

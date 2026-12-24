@@ -313,12 +313,12 @@ version = "2026.12.23"
 dependencies = [
  "anyhow",
  "bf-compress",
+ "bf-home",
  "bf-index",
  "bfi-gguf",
  "bfi-models",
  "bfi-runtime",
  "blake3",
- "dirs 5.0.1",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -328,10 +328,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bf-home"
+version = "2026.12.23"
+dependencies = [
+ "anyhow",
+ "dirs 5.0.1",
+ "tempfile",
+]
+
+[[package]]
 name = "bf-index"
 version = "2026.12.23"
 dependencies = [
  "anyhow",
+ "bfi-gguf",
  "blake3",
  "ignore",
  "notify",
@@ -477,11 +487,11 @@ name = "bfi-runtime"
 version = "2026.12.23"
 dependencies = [
  "anyhow",
+ "bf-home",
  "bfi-core",
  "bfi-gguf",
  "bfi-models",
  "bfi-prefix",
- "dirs 5.0.1",
  "fancy-regex",
  "minijinja",
  "parking_lot",
@@ -496,9 +506,9 @@ version = "2026.12.23"
 dependencies = [
  "anyhow",
  "axum",
+ "bf-home",
  "bfi-gguf",
  "bfi-runtime",
- "dirs 5.0.1",
  "futures-core",
  "http-body-util",
  "parking_lot",

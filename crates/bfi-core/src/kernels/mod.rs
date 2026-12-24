@@ -5,9 +5,10 @@
 //! block bytes per tensor, read as `u32` words and unpacked in-shader
 //! ([`bytes`]). Nothing here widens a weight matrix to f32.
 //!
-//! - [`gemm`]: `y[t, row] = Σ W[row, e] · x[t, e]` per weight type (one workgroup
-//!   per row, 64 lanes, a tile of 8 tokens per workgroup).
-//! - [`rows`]: embedding lookup (`get_rows`) per weight type.
+//! - [`gemm`]: `y[t, row] = Σ W[row, e] · x[t, e]` — `gemm_q1_0` and one `gemm_elems::<W>`
+//!   generic over the format's [`bytes::PackedRead`] (one workgroup per row, 64 lanes, a
+//!   tile of 8 tokens per workgroup).
+//! - [`rows`]: embedding lookup, one `get_rows::<W>` for every weight format.
 //! - [`ops`]: f32 activations — RMSNorm, NEOX RoPE, causal attention, SwiGLU, add, copy.
 
 pub mod bytes;

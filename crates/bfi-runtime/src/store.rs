@@ -7,13 +7,7 @@ use serde::Deserialize;
 
 /// The model store directory: `~/.builderforce/models/`.
 pub fn models_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("BFI_MODELS_DIR") {
-        return PathBuf::from(dir);
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".builderforce")
-        .join("models")
+    bf_home::env_or_home("BFI_MODELS_DIR", "models")
 }
 
 /// Path to a model by name or alias.

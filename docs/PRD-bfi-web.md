@@ -56,7 +56,7 @@ kernels are tested against `CpuBackend` without a browser.
 | Crate | Added | Notes |
 |---|---|---|
 | `bfi-gguf` | `types/q1_0.rs`; `source.rs` (`ByteSource`: mmap native, owned on wasm32); `stream.rs` (`TensorStream` push parser) | `memmap2` is a non-wasm32 dependency. Peak memory while streaming = header + one tensor. |
-| `bfi-core` | `kernels/` (`#[cube]`, feature `cube`): `bytes` (in-shader byte / f16 unpack), `gemm` (Q1_0, Q8_0, F16, F32), `rows` (get_rows), `ops` (RMSNorm, NEOX RoPE, causal GQA attention, SwiGLU, add, copy); `resident/` (feature `webgpu`); `par.rs` (rayon native, sequential wasm32); `DType::Q1_0`; `RopeParams::neox` | The Q1_0 GEMM kernel is shared: native `GpuBackend::matmul_q` (cuda/rocm/vulkan/metal) launches it through `gpu_kernels::gemv_q1_or_cpu`. |
+| `bfi-core` | `kernels/` (`#[cube]`, feature `cube`): `bytes` (in-shader byte / f16 unpack), `gemm` (Q1_0, Q8_0, F16, F32), `rows` (get_rows), `ops` (RMSNorm, NEOX RoPE, causal GQA attention, SwiGLU, add, copy); `resident/` (feature `webgpu`); `par.rs` (rayon native, sequential wasm32); `DType::Q1_0`; `RopeParams::neox` | The Q1_0 GEMM kernel is shared: native `GpuBackend::matmul_q` (cuda/rocm/vulkan/metal) launches it through `gpu_kernels::fused_gemv_or_cpu`. |
 | `bfi-models` | `kv_plan.rs` (pure served-context math, always compiled); `qwen3_resident.rs` (feature `webgpu`): `Qwen3ResidentLoader` (streaming upload, shape checks, `kv_shape`), `Qwen3Resident` (forward, prefix rewind, f16/f32 KV) | Untied lm_head supported (falls back to `token_embd` when `output.weight` is absent). |
 | `bfi-runtime` | `openai.rs` (request → `ChatPlan`; `ChatTurn` sampling / stop strings / tool calls / chunk JSON); `jinja_compat.rs`; `byte_level.rs`; ChatML fallback in `chat.rs` | `store` (filesystem) and `dirs` are native-only. `bfi-server` now uses the shared `content_text`, `apply_tools`, `prepend_tools_block`, `render_prompt`, `completion_value`, `chunk_value`. |
 | `bfi-web` (new) | `engine.rs` (the class), `support.rs`, `loader.rs`, `chat.rs`, `errors.rs`, `js.rs` | All deps are wasm32-only, so the native workspace never unifies `bfi-core/webgpu` into `bfi`. |
@@ -101,7 +101,7 @@ same probe and never creates a device.
   WebGPU's default 128 MiB `maxStorageBufferBindingSize`.
 - **KV cache precision.** f16 (two halves per `u32` word, packed in-shader so
   it needs no WGSL `f16`) when the adapter offers `shader-f16`; f32 otherwise.
-  Attention reads either layout (`attn_scores_f16` / `attn_values_f16`).
+  Attention reads either layout (`attn_scores::<F16Words>` / `attn_values::<F16Words>`, `F32Words` for f32).
 - **Served context** (`bfi_models::kv_plan::served_context`, also exposed as
   `BfiEngine.contextFor` so the host can predict it before downloading):
 

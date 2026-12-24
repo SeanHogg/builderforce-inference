@@ -6,7 +6,7 @@
 
 use cubecl::prelude::*;
 
-use super::bytes::{f32_to_half, weight_f16};
+use super::bytes::{f32_to_half, FlatRead};
 
 // Masked scores use -3.0e38 instead of -inf, written `f32::new(-3.0e38)`: a
 // mutable local initialised from a literal *expression* stays a host f32 in
@@ -134,11 +134,11 @@ pub fn rope_neox(
 
 /// Causal scores: `sc[r, s] = scale · q[r] · k[s, kv(r)]` for `s ≤ n_past + t(r)`,
 /// `-3e38` (masked) after. Rows `r = t · hq + h`; grid `(ceil(s_len/64), rows)`.
-/// KV cache layout `[ctx, hkv, d]`.
+/// KV cache layout `[ctx, hkv, d]`, its words read as `K` ([`super::bytes::F32Words`] or [`super::bytes::F16Words`]).
 #[cube(launch_unchecked)]
-pub fn attn_scores(
+pub fn attn_scores<K: FlatRead>(
     q: &Array<f32>,
-    kc: &Array<f32>,
+    kc: &Array<u32>,
     sc: &mut Array<f32>,
     hq: u32,
     hkv: u32,
@@ -158,7 +158,7 @@ pub fn attn_scores(
             let kb = (s * hkv + kvh) * d;
             let mut dot = 0.0f32;
             for i in 0..d {
-                dot += q[usize::cast_from(qb + i)] * kc[usize::cast_from(kb + i)];
+                dot += q[usize::cast_from(qb + i)] * K::flat(kc, kb + i);
             }
             v = dot * scale;
         }
@@ -203,11 +203,12 @@ pub fn softmax_rows(sc: &mut Array<f32>, s_len: u32) {
 }
 
 /// `out[r, i] = Σ_{s ≤ n_past + t(r)} p[r, s] · v[s, kv(r), i]`. Never touches
-/// cache rows past the causal limit (they may be uninitialised).
+/// cache rows past the causal limit (they may be uninitialised). The cache words are
+/// read as `K` ([`super::bytes::F32Words`] or [`super::bytes::F16Words`]).
 #[cube(launch_unchecked)]
-pub fn attn_values(
+pub fn attn_values<K: FlatRead>(
     sc: &Array<f32>,
-    vc: &Array<f32>,
+    vc: &Array<u32>,
     out: &mut Array<f32>,
     hq: u32,
     hkv: u32,
@@ -226,7 +227,7 @@ pub fn attn_values(
         let pb = r * s_len;
         let mut acc = 0.0f32;
         for s in 0..n_valid {
-            acc += sc[usize::cast_from(pb + s)] * vc[usize::cast_from((s * hkv + kvh) * d + i)];
+            acc += sc[usize::cast_from(pb + s)] * K::flat(vc, (s * hkv + kvh) * d + i);
         }
         out[usize::cast_from(gid)] = acc;
     }
@@ -274,63 +275,3 @@ pub fn pack_f16(src: &Array<f32>, dst: &mut Array<u32>, dst_word_off: u32, n_wor
     }
 }
 
-/// [`attn_scores`] over an f16 KV cache.
-#[cube(launch_unchecked)]
-pub fn attn_scores_f16(
-    q: &Array<f32>,
-    kc: &Array<u32>,
-    sc: &mut Array<f32>,
-    hq: u32,
-    hkv: u32,
-    d: u32,
-    s_len: u32,
-    n_past: u32,
-    scale: f32,
-) {
-    let s = CUBE_POS_X * 64u32 + UNIT_POS;
-    let r = CUBE_POS_Y;
-    if s < s_len {
-        let t = r / hq;
-        let kvh = (r % hq) / (hq / hkv);
-        let mut v = f32::new(-3.0e38);
-        if s <= n_past + t {
-            let qb = r * d;
-            let kb = (s * hkv + kvh) * d;
-            let mut dot = 0.0f32;
-            for i in 0..d {
-                dot += q[usize::cast_from(qb + i)] * weight_f16(kc, kb + i);
-            }
-            v = dot * scale;
-        }
-        sc[usize::cast_from(r * s_len + s)] = v;
-    }
-}
-
-/// [`attn_values`] over an f16 KV cache.
-#[cube(launch_unchecked)]
-pub fn attn_values_f16(
-    sc: &Array<f32>,
-    vc: &Array<u32>,
-    out: &mut Array<f32>,
-    hq: u32,
-    hkv: u32,
-    d: u32,
-    s_len: u32,
-    n_past: u32,
-    total: u32,
-) {
-    let gid = CUBE_POS_X * 64u32 + UNIT_POS;
-    if gid < total {
-        let i = gid % d;
-        let r = gid / d;
-        let t = r / hq;
-        let kvh = (r % hq) / (hq / hkv);
-        let n_valid = n_past + t + 1u32;
-        let pb = r * s_len;
-        let mut acc = 0.0f32;
-        for s in 0..n_valid {
-            acc += sc[usize::cast_from(pb + s)] * weight_f16(vc, (s * hkv + kvh) * d + i);
-        }
-        out[usize::cast_from(gid)] = acc;
-    }
-}

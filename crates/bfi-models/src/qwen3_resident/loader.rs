@@ -9,7 +9,7 @@ use bfi_gguf::{dequant_tensor, require_type, ModelHeader, StreamedTensor};
 
 use super::{Layer, Qwen3Resident};
 use crate::kv_plan::KvShape;
-use crate::qwen3::{dense_config, Qwen3Config, ARCH_NAME};
+use crate::qwen3::{streamed_dense_config, Qwen3Config};
 
 enum Slot {
     Matrix(Weight),
@@ -27,14 +27,7 @@ pub struct Qwen3ResidentLoader {
 
 impl Qwen3ResidentLoader {
     pub fn new(gpu: Gpu, header: &ModelHeader) -> Result<Self> {
-        let arch = header
-            .architecture()
-            .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
-        ensure!(
-            arch == ARCH_NAME,
-            "architecture '{arch}' is not supported by the WebGPU engine (qwen3 only)"
-        );
-        let cfg = dense_config(header)?;
+        let cfg = streamed_dense_config(header, "WebGPU engine")?;
         Ok(Self {
             gpu,
             cfg,
@@ -79,12 +72,7 @@ impl Qwen3ResidentLoader {
 
     /// The KV-relevant shape, for [`crate::kv_plan::served_context`].
     pub fn kv_shape(&self) -> KvShape {
-        KvShape {
-            n_layer: self.cfg.n_layer,
-            n_head_kv: self.cfg.n_head_kv,
-            head_dim: self.cfg.head_dim,
-            trained_ctx: self.cfg.n_ctx,
-        }
+        self.cfg.kv_shape()
     }
 
     /// Assemble the model with a KV cache of `n_ctx` tokens, stored as f16

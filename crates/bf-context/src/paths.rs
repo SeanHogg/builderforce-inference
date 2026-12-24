@@ -4,20 +4,14 @@ use std::path::{Path, PathBuf};
 
 /// `~/.builderforce/desktop` — indexes, the model cache, the workspace list.
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("BUILDERFORCE_DESKTOP_HOME") {
-        return PathBuf::from(dir);
-    }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".builderforce").join("desktop")
+    bf_home::env_or_home("BUILDERFORCE_DESKTOP_HOME", "desktop")
 }
 
 /// The discovery file clients read to find the running service: `{port, token, pid, version}`.
 /// It lives beside, not inside, the data dir so its location never depends on an override
 /// the client process might not share.
 pub fn discovery_file() -> PathBuf {
-    if let Ok(p) = std::env::var("BUILDERFORCE_DESKTOP_DISCOVERY") {
-        return PathBuf::from(p);
-    }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".builderforce").join("desktop.json")
+    bf_home::env_or_home("BUILDERFORCE_DESKTOP_DISCOVERY", "desktop.json")
 }
 
 pub fn index_db(data_dir: &Path, root: &Path) -> PathBuf {

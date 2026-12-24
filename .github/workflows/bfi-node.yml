@@ -20,6 +20,7 @@ on:
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/**'
       - 'crates/bfi-gguf/**'
+      - 'crates/bf-home/**'
       - 'Cargo.lock'
 
 permissions:

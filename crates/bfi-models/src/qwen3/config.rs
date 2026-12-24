@@ -3,16 +3,18 @@
 use anyhow::ensure;
 use bfi_gguf::ModelHeader;
 
-use super::{Qwen3Config, Qwen3Layer, ARCH_NAME};
+use super::{Qwen3Config, Qwen3Layer};
 use crate::dense::LayerDims;
 use crate::weights::arch_usize;
 
-pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen3Config> {
-    let n_layer = arch_usize(h, ARCH_NAME, "block_count")?;
-    let n_embd = arch_usize(h, ARCH_NAME, "embedding_length")?;
-    let n_ff = arch_usize(h, ARCH_NAME, "feed_forward_length")?;
-    let n_ctx = arch_usize(h, ARCH_NAME, "context_length")?;
-    let n_head = arch_usize(h, ARCH_NAME, "attention.head_count")?;
+/// The attention / RoPE hyperparameters of a qwen-family header under `arch` — the one
+/// parser behind qwen3 (whose config this is) and qwen35 (which adds its layer kinds).
+pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Result<Qwen3Config> {
+    let n_layer = arch_usize(h, arch, "block_count")?;
+    let n_embd = arch_usize(h, arch, "embedding_length")?;
+    let n_ff = arch_usize(h, arch, "feed_forward_length")?;
+    let n_ctx = arch_usize(h, arch, "context_length")?;
+    let n_head = arch_usize(h, arch, "attention.head_count")?;
     let n_head_kv = h
         .arch_u64("attention.head_count_kv")
         .map(|v| v as usize)

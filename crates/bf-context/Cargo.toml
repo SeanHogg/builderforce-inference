@@ -24,6 +24,7 @@ embeddings = ["dep:bfi-runtime", "dep:bfi-models", "dep:bfi-gguf"]
 compress = ["dep:bf-compress", "bf-compress/compress"]
 
 [dependencies]
+bf-home = { path = "../bf-home" }
 bf-index = { path = "../bf-index", default-features = false }
 bf-compress = { path = "../bf-compress", optional = true }
 bfi-runtime = { path = "../bfi-runtime", optional = true }
@@ -35,7 +36,6 @@ serde_json.workspace = true
 blake3.workspace = true
 tiny_http.workspace = true
 ureq.workspace = true
-dirs.workspace = true
 rand.workspace = true
 
 [dev-dependencies]

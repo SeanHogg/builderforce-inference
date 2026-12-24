@@ -26,7 +26,7 @@ pub fn publish(port: u16) -> Result<Discovery> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    write_private(&file, &serde_json::to_vec_pretty(&d)?)?;
+    bf_home::write_private(&file, &serde_json::to_vec_pretty(&d)?)?;
     Ok(d)
 }
 
@@ -52,20 +52,4 @@ pub fn find_live() -> Option<Discovery> {
         .call()
         .is_ok();
     ok.then_some(d)
-}
-
-#[cfg(unix)]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(bytes)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    // The file lives under the user's profile, whose ACL already excludes other users.
-    std::fs::write(path, bytes)?;
-    Ok(())
 }

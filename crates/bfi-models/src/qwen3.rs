@@ -17,7 +17,7 @@ use crate::tutil;
 use crate::weights::{check_in_out, load_weight};
 
 mod config;
-use config::parse_config;
+pub(crate) use config::parse_attention_config;
 
 pub const ARCH_NAME: &str = "qwen3";
 
@@ -85,7 +85,7 @@ impl Architecture for Qwen3Arch {
 /// file one above, the streaming CPU one (`qwen3_stream`) and the GPU-resident one —
 /// starts here.
 pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> {
-    let cfg = parse_config(header)?;
+    let cfg = parse_attention_config(header, ARCH_NAME)?;
     if let Some(n) = header.arch_u64("expert_count") {
         ensure!(
             n == 0,
@@ -93,6 +93,32 @@ pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> 
         );
     }
     Ok(cfg)
+}
+
+/// [`dense_config`] of a streamed header, refusing any architecture but qwen3 — the
+/// check both streaming loaders (`qwen3_stream` on the `engine` "browser engine",
+/// `qwen3_resident` on the "WebGPU engine") start with.
+pub(crate) fn streamed_dense_config(header: &ModelHeader, engine: &str) -> anyhow::Result<Qwen3Config> {
+    let arch = header
+        .architecture()
+        .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
+    ensure!(
+        arch == ARCH_NAME,
+        "architecture '{arch}' is not supported by the {engine} (qwen3 only)"
+    );
+    dense_config(header)
+}
+
+impl Qwen3Config {
+    /// The KV-relevant shape, for [`crate::kv_plan`].
+    pub(crate) fn kv_shape(&self) -> crate::kv_plan::KvShape {
+        crate::kv_plan::KvShape {
+            n_layer: self.n_layer,
+            n_head_kv: self.n_head_kv,
+            head_dim: self.head_dim,
+            trained_ctx: self.n_ctx,
+        }
+    }
 }
 
 /// Build the model from named weights. `take(backend, name)` yields `Ok(None)` for a

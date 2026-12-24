@@ -73,6 +73,71 @@ pub fn weight_f16(w: &Array<u32>, idx: u32) -> f32 {
     half_to_f32((word >> ((idx % 2u32) * 16u32)) & 65535u32)
 }
 
+/// A weight format read element by element from its packed words: element `(row, e)`
+/// of a matrix with rows of `n_in` weights. Kernels are generic over it, so each format
+/// monomorphizes to the read it had inline.
+#[cube]
+pub trait PackedRead: 'static + Send + Sync {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32;
+}
+
+/// A flat-array format (the KV cache, F32/F16 weights): element `idx` of the words.
+#[cube]
+pub trait FlatRead: 'static + Send + Sync {
+    fn flat(w: &Array<u32>, idx: u32) -> f32;
+}
+
+/// `F32` words ([`weight_f32`]).
+pub struct F32Words;
+/// `F16` words, two halves per word ([`weight_f16`]).
+pub struct F16Words;
+/// `Q8_0` blocks ([`weight_q8_0`]).
+pub struct Q8_0Words;
+/// `Q1_0` blocks ([`weight_q1_0`]).
+pub struct Q1_0Words;
+
+#[cube]
+impl FlatRead for F32Words {
+    fn flat(w: &Array<u32>, idx: u32) -> f32 {
+        weight_f32(w, idx)
+    }
+}
+
+#[cube]
+impl FlatRead for F16Words {
+    fn flat(w: &Array<u32>, idx: u32) -> f32 {
+        weight_f16(w, idx)
+    }
+}
+
+#[cube]
+impl PackedRead for F32Words {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        weight_f32(w, row * n_in + e)
+    }
+}
+
+#[cube]
+impl PackedRead for F16Words {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        weight_f16(w, row * n_in + e)
+    }
+}
+
+#[cube]
+impl PackedRead for Q8_0Words {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        weight_q8_0(w, row, e, n_in)
+    }
+}
+
+#[cube]
+impl PackedRead for Q1_0Words {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        weight_q1_0(w, row, e, n_in)
+    }
+}
+
 /// `Q8_0` element `(row, e)`: `block_q8_0 { f16 d; i8 qs[32]; }` (34 B).
 #[cube]
 pub fn weight_q8_0(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {

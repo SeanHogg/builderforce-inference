@@ -6,7 +6,7 @@
 
 use cubecl::prelude::*;
 
-use bfi_gguf::{TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0};
+use bfi_gguf::{f32s_from_le, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0};
 use crate::row_gemv;
 use crate::kernels::{gemm::gemm_q1_0, gemm_cubes, lanes};
 
@@ -113,85 +113,40 @@ fn gemv_ptq1(
     }
 }
 
-fn as_u8_u32(v: &[u32]) -> &[u8] {
-    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+/// Device-buffer bytes of a host slice of f32 / u32 words (native byte order, as the
+/// device reads them).
+fn as_bytes<T: bfi_gguf::LeWord>(v: &[T]) -> &[u8] {
+    // SAFETY: every caller here passes f32 or u32 slices (4-byte plain data, no padding).
+    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, core::mem::size_of_val(v)) }
 }
 
-fn as_u8_f32(v: &[f32]) -> &[u8] {
-    unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+/// The first `n` f32s of a read-back device buffer.
+fn first_f32s(bytes: &[u8], n: usize) -> Vec<f32> {
+    f32s_from_le(bytes)[..n].to_vec()
 }
 
-fn f32_from_bytes(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
-pub fn launch_gemv_pq2<R: Runtime>(
-    client: &ComputeClient<R>,
-    qs: &[u32],
-    scales: &[f32],
-    x: &[f32],
-    n_out: u32,
-    n_blocks: u32,
-) -> Vec<f32> {
-    let qs_h = client.create_from_slice(as_u8_u32(qs));
-    let sc_h = client.create_from_slice(as_u8_f32(scales));
-    let x_h = client.create_from_slice(as_u8_f32(x));
-    let n = n_out as usize;
-    let out_h = client.empty(n * 4);
-    let cube_dim = 64u32;
-    let cubes = n_out.div_ceil(cube_dim);
-    unsafe {
-        gemv_pq2::launch_unchecked::<R>(
-            client,
-            CubeCount::Static(cubes.max(1), 1, 1),
-            CubeDim::new_1d(cube_dim),
-            ArrayArg::from_raw_parts(qs_h, qs.len()),
-            ArrayArg::from_raw_parts(sc_h, scales.len()),
-            ArrayArg::from_raw_parts(x_h, x.len()),
-            ArrayArg::from_raw_parts(out_h.clone(), n),
-            n_out,
-            n_blocks,
-        );
-    }
-    let bytes = client.read_one_unchecked(out_h);
-    f32_from_bytes(&bytes)[..n].to_vec()
-}
-
-pub fn launch_gemv_ptq1<R: Runtime>(
-    client: &ComputeClient<R>,
-    qs: &[u32],
-    qh: &[u32],
-    scales: &[f32],
-    x: &[f32],
-    n_out: u32,
-    n_blocks: u32,
-) -> Vec<f32> {
-    let qs_h = client.create_from_slice(as_u8_u32(qs));
-    let qh_h = client.create_from_slice(as_u8_u32(qh));
-    let sc_h = client.create_from_slice(as_u8_f32(scales));
-    let x_h = client.create_from_slice(as_u8_f32(x));
-    let n = n_out as usize;
-    let out_h = client.empty(n * 4);
-    let cube_dim = 64u32;
-    let cubes = n_out.div_ceil(cube_dim);
-    unsafe {
-        gemv_ptq1::launch_unchecked::<R>(
-            client,
-            CubeCount::Static(cubes.max(1), 1, 1),
-            CubeDim::new_1d(cube_dim),
-            ArrayArg::from_raw_parts(qs_h, qs.len()),
-            ArrayArg::from_raw_parts(qh_h, qh.len()),
-            ArrayArg::from_raw_parts(sc_h, scales.len()),
-            ArrayArg::from_raw_parts(x_h, x.len()),
-            ArrayArg::from_raw_parts(out_h.clone(), n),
-            n_out,
-            n_blocks,
-        );
-    }
-    let bytes = client.read_one_unchecked(out_h);
-    f32_from_bytes(&bytes)[..n].to_vec()
+/// Upload each host slice, launch the one-lane-per-row GEMV `$kernel` over `$n_out`
+/// rows (64 per cube) with `($n_out, $n_blocks)`, and read the `$n_out` results back.
+macro_rules! launch_row_gemv {
+    ($kernel:ident, $client:expr, $n_out:expr, $n_blocks:expr; $($buf:ident),+) => {{
+        let client = $client;
+        let n = $n_out as usize;
+        $(let $buf = (client.create_from_slice(as_bytes(&$buf[..])), $buf.len());)+
+        let out_h = client.empty(n * 4);
+        let cube_dim = 64u32;
+        unsafe {
+            $kernel::launch_unchecked::<R>(
+                client,
+                CubeCount::Static($n_out.div_ceil(cube_dim).max(1), 1, 1),
+                CubeDim::new_1d(cube_dim),
+                $(ArrayArg::from_raw_parts($buf.0, $buf.1),)+
+                ArrayArg::from_raw_parts(out_h.clone(), n),
+                $n_out,
+                $n_blocks,
+            );
+        }
+        first_f32s(&client.read_one_unchecked(out_h), n)
+    }};
 }
 
 /// Raw GGUF bytes padded to whole `u32` words (kernels read words, unpack bytes).
@@ -212,7 +167,7 @@ pub fn launch_gemv_q1<R: Runtime>(
     let words = padded_words(weights);
     let n_words = words.len() / 4;
     let w_h = client.create_from_slice(&words);
-    let x_h = client.create_from_slice(as_u8_f32(x));
+    let x_h = client.create_from_slice(as_bytes(x));
     let n = n_out as usize;
     let out_h = client.empty(n * 4);
     let (count, row_stride) = gemm_cubes(n_out, 1);
@@ -230,139 +185,157 @@ pub fn launch_gemv_q1<R: Runtime>(
             row_stride,
         );
     }
-    let bytes = client.read_one_unchecked(out_h);
-    f32_from_bytes(&bytes)[..n].to_vec()
+    first_f32s(&client.read_one_unchecked(out_h), n)
 }
 
-pub fn gemv_q1_or_cpu<R: Runtime>(
-    client: &ComputeClient<R>,
-    weights: &[u8],
-    x: &[f32],
-    n_out: usize,
-    n_in: usize,
-) -> anyhow::Result<Vec<f32>> {
-    if !n_in.is_multiple_of(128) || weights.len() != n_out * (n_in / 128) * 18 {
-        anyhow::bail!("q1_0 gemv: bytes {} do not match {n_out}x{n_in}", weights.len());
-    }
-    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch_gemv_q1::<R>(client, weights, x, n_out as u32, n_in as u32)
-    }));
-    match launched {
-        Ok(y) => Ok(y),
-        Err(_) => row_gemv(TYPE_Q1_0, weights, x, n_out, n_in),
-    }
-}
-
-/// Host packing + kernel launch. Falls back to the CPU row GEMV (`row_gemv`) if the
+/// `launch()`, or the CPU row GEMV (`row_gemv`) of the same `ggml_type` weights if the
 /// launch panics (missing compiler feature, device reset).
-pub fn gemv_pq2_or_cpu<R: Runtime>(
+fn launched_or_cpu(
+    ggml_type: u32,
+    weights: &[u8],
+    x: &[f32],
+    n_out: usize,
+    n_in: usize,
+    launch: impl FnOnce() -> Vec<f32>,
+) -> anyhow::Result<Vec<f32>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(launch)) {
+        Ok(y) => Ok(y),
+        Err(_) => row_gemv(ggml_type, weights, x, n_out, n_in),
+    }
+}
+
+/// The fused GEMV of a `Q1_0`, `PQ2_0` or `PTQ1_0` weight on the device (the
+/// sub-byte formats get host packing first), with the CPU fallback of [`launched_or_cpu`].
+/// Any other `ggml_type` runs the CPU row GEMV.
+pub fn fused_gemv_or_cpu<R: Runtime>(
     client: &ComputeClient<R>,
+    ggml_type: u32,
     weights: &[u8],
     x: &[f32],
     n_out: usize,
     n_in: usize,
 ) -> anyhow::Result<Vec<f32>> {
-    let (qs, scales) = pack_pq2(weights, n_out, n_in)?;
-    let n_blocks = (n_in / 128) as u32;
-    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch_gemv_pq2::<R>(client, &qs, &scales, x, n_out as u32, n_blocks)
-    }));
-    match launched {
-        Ok(y) => Ok(y),
-        Err(_) => row_gemv(TYPE_PQ2_0, weights, x, n_out, n_in),
+    let (rows, n_blocks) = (n_out as u32, (n_in / 128) as u32);
+    match ggml_type {
+        TYPE_Q1_0 => {
+            if !n_in.is_multiple_of(128) || weights.len() != n_out * (n_in / 128) * 18 {
+                anyhow::bail!("q1_0 gemv: bytes {} do not match {n_out}x{n_in}", weights.len());
+            }
+            launched_or_cpu(ggml_type, weights, x, n_out, n_in, || {
+                launch_gemv_q1::<R>(client, weights, x, rows, n_in as u32)
+            })
+        }
+        TYPE_PQ2_0 => {
+            let (qs, scales) = pack_pq2(weights, n_out, n_in)?;
+            launched_or_cpu(ggml_type, weights, x, n_out, n_in, || {
+                launch_row_gemv!(gemv_pq2, client, rows, n_blocks; qs, scales, x)
+            })
+        }
+        TYPE_PTQ1_0 => {
+            let (qs, qh, scales) = pack_ptq1(weights, n_out, n_in)?;
+            launched_or_cpu(ggml_type, weights, x, n_out, n_in, || {
+                launch_row_gemv!(gemv_ptq1, client, rows, n_blocks; qs, qh, scales, x)
+            })
+        }
+        _ => row_gemv(ggml_type, weights, x, n_out, n_in),
     }
 }
 
-pub fn gemv_ptq1_or_cpu<R: Runtime>(
-    client: &ComputeClient<R>,
-    weights: &[u8],
-    x: &[f32],
-    n_out: usize,
-    n_in: usize,
-) -> anyhow::Result<Vec<f32>> {
-    let (qs, qh, scales) = pack_ptq1(weights, n_out, n_in)?;
-    let n_blocks = (n_in / 128) as u32;
-    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        launch_gemv_ptq1::<R>(client, &qs, &qh, &scales, x, n_out as u32, n_blocks)
-    }));
-    match launched {
-        Ok(y) => Ok(y),
-        Err(_) => row_gemv(TYPE_PTQ1_0, weights, x, n_out, n_in),
-    }
-}
-
-pub fn pack_pq2(
-    bytes: &[u8],
-    n_out: usize,
-    n_in: usize,
-) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+/// The number of 128-weight blocks in `bytes`, checked to be exactly `n_out` rows of
+/// `n_in` weights at `block_bytes` per block (`what` names the format in the error).
+fn checked_blocks(bytes: &[u8], n_out: usize, n_in: usize, block_bytes: usize, what: &str) -> anyhow::Result<usize> {
     if !n_in.is_multiple_of(128) {
-        anyhow::bail!("pq2 pack: n_in {n_in} % 128 != 0");
+        anyhow::bail!("{what} pack: n_in {n_in} % 128 != 0");
     }
     let n_blocks = n_in / 128;
-    let row_bytes = n_blocks * 34;
+    let row_bytes = n_blocks * block_bytes;
     if bytes.len() != n_out * row_bytes {
-        anyhow::bail!(
-            "pq2 pack: bytes {} != {n_out}*{row_bytes}",
-            bytes.len()
-        );
+        anyhow::bail!("{what} pack: bytes {} != {n_out}*{row_bytes}", bytes.len());
     }
-    let mut qs = Vec::with_capacity(n_out * n_blocks * 8);
-    let mut scales = Vec::with_capacity(n_out * n_blocks);
-    for row in 0..n_out {
-        for b in 0..n_blocks {
-            let off = (row * n_blocks + b) * 34;
-            let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-            scales.push(bfi_gguf::f16_to_f32(bits));
-            for w in 0..8 {
-                let i = off + 2 + w * 4;
-                qs.push(u32::from_le_bytes([
-                    bytes[i],
-                    bytes[i + 1],
-                    bytes[i + 2],
-                    bytes[i + 3],
-                ]));
-            }
-        }
+    Ok(n_out * n_blocks)
+}
+
+fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn le_f16(b: &[u8]) -> f32 {
+    bfi_gguf::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// PQ2_0 blocks (`f16 d`, 32 code bytes) → 8 code words and one f32 scale per block.
+pub fn pack_pq2(bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+    let total = checked_blocks(bytes, n_out, n_in, 34, "pq2")?;
+    let mut qs = Vec::with_capacity(total * 8);
+    let mut scales = Vec::with_capacity(total);
+    for blk in bytes.chunks_exact(34) {
+        scales.push(le_f16(&blk[0..2]));
+        qs.extend(blk[2..34].chunks_exact(4).map(le_u32));
     }
     Ok((qs, scales))
 }
 
-pub fn pack_ptq1(
-    bytes: &[u8],
-    n_out: usize,
-    n_in: usize,
-) -> anyhow::Result<(Vec<u32>, Vec<u32>, Vec<f32>)> {
-    if !n_in.is_multiple_of(128) {
-        anyhow::bail!("ptq1 pack: n_in {n_in} % 128 != 0");
-    }
-    let n_blocks = n_in / 128;
-    let row_bytes = n_blocks * 28;
-    if bytes.len() != n_out * row_bytes {
-        anyhow::bail!(
-            "ptq1 pack: bytes {} != {n_out}*{row_bytes}",
-            bytes.len()
-        );
-    }
-    let mut qs = Vec::with_capacity(n_out * n_blocks * 6);
-    let mut qh = Vec::with_capacity(n_out * n_blocks);
-    let mut scales = Vec::with_capacity(n_out * n_blocks);
-    for row in 0..n_out {
-        for b in 0..n_blocks {
-            let off = (row * n_blocks + b) * 28;
-            for w in 0..6 {
-                let i = off + w * 4;
-                qs.push(u32::from_le_bytes([
-                    bytes[i],
-                    bytes[i + 1],
-                    bytes[i + 2],
-                    bytes[i + 3],
-                ]));
-            }
-            qh.push(u32::from_le_bytes([bytes[off + 24], bytes[off + 25], 0, 0]));
-            let bits = u16::from_le_bytes([bytes[off + 26], bytes[off + 27]]);
-            scales.push(bfi_gguf::f16_to_f32(bits));
-        }
+/// PTQ1_0 blocks (24 `qs` bytes, 2 `qh` bytes, `f16 d`) → 6 `qs` words, one `qh`
+/// word and one f32 scale per block.
+pub fn pack_ptq1(bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<(Vec<u32>, Vec<u32>, Vec<f32>)> {
+    let total = checked_blocks(bytes, n_out, n_in, 28, "ptq1")?;
+    let mut qs = Vec::with_capacity(total * 6);
+    let mut qh = Vec::with_capacity(total);
+    let mut scales = Vec::with_capacity(total);
+    for blk in bytes.chunks_exact(28) {
+        qs.extend(blk[0..24].chunks_exact(4).map(le_u32));
+        qh.push(u32::from_le_bytes([blk[24], blk[25], 0, 0]));
+        scales.push(le_f16(&blk[26..28]));
     }
     Ok((qs, qh, scales))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(n: usize, seed: u8) -> Vec<u8> {
+        (0..n).map(|i| (i as u8).wrapping_mul(37).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn regression_pack_pq2_keeps_the_row_block_word_order() {
+        let (n_out, n_in) = (3, 256);
+        let w = bytes(n_out * 2 * 34, 5);
+        let (qs, scales) = pack_pq2(&w, n_out, n_in).unwrap();
+        assert_eq!((qs.len(), scales.len()), (3 * 2 * 8, 3 * 2));
+        for blk in 0..n_out * 2 {
+            let off = blk * 34;
+            assert_eq!(scales[blk].to_bits(), le_f16(&w[off..off + 2]).to_bits());
+            for k in 0..8 {
+                assert_eq!(qs[blk * 8 + k], le_u32(&w[off + 2 + k * 4..]));
+            }
+        }
+        assert!(pack_pq2(&w, n_out, 100).unwrap_err().to_string().contains("pq2 pack: n_in 100 % 128 != 0"));
+        assert!(pack_pq2(&w[1..], n_out, n_in).unwrap_err().to_string().contains("pq2 pack: bytes 203 != 3*68"));
+    }
+
+    #[test]
+    fn regression_pack_ptq1_keeps_the_row_block_word_order() {
+        let (n_out, n_in) = (2, 384);
+        let w = bytes(n_out * 3 * 28, 11);
+        let (qs, qh, scales) = pack_ptq1(&w, n_out, n_in).unwrap();
+        assert_eq!((qs.len(), qh.len(), scales.len()), (2 * 3 * 6, 6, 6));
+        for blk in 0..n_out * 3 {
+            let off = blk * 28;
+            for k in 0..6 {
+                assert_eq!(qs[blk * 6 + k], le_u32(&w[off + k * 4..]));
+            }
+            assert_eq!(qh[blk], w[off + 24] as u32 | (w[off + 25] as u32) << 8);
+            assert_eq!(scales[blk].to_bits(), le_f16(&w[off + 26..off + 28]).to_bits());
+        }
+        assert!(pack_ptq1(&w[..10], n_out, n_in).unwrap_err().to_string().contains("ptq1 pack: bytes 10 != 2*84"));
+    }
+
+    #[test]
+    fn regression_first_f32s_truncates_the_readback() {
+        let b = bfi_gguf::le_bytes_of(&[1.0f32, 2.0, 3.0]);
+        assert_eq!(first_f32s(&b, 2), vec![1.0, 2.0]);
+    }
+}
+

@@ -10,7 +10,7 @@
 
 use cubecl::prelude::*;
 
-use super::bytes::{byte_at, half_at, weight_f16, weight_f32, weight_q8_0};
+use super::bytes::{byte_at, half_at, PackedRead};
 
 /// Tokens in this workgroup's tile.
 #[cube]
@@ -136,8 +136,10 @@ pub fn gemm_q1_0(
     write_tile(&smem, y, u, row, n_out, tok0, ntile);
 }
 
+/// Every format read one weight at a time (`W` = [`F32Words`](super::bytes::F32Words),
+/// `F16Words`, `Q8_0Words`): lanes stride the row element by element.
 #[cube(launch_unchecked)]
-pub fn gemm_f32(
+pub fn gemm_elems<W: PackedRead>(
     w: &Array<u32>,
     x: &Array<f32>,
     y: &mut Array<f32>,
@@ -158,71 +160,7 @@ pub fn gemm_f32(
             let xb = (tok0 + t) * n_in;
             for k in 0..iters {
                 let e = u + k * 64u32;
-                acc += weight_f32(w, row * n_in + e) * x[usize::cast_from(xb + e)];
-            }
-        }
-        smem[usize::cast_from(t * 64u32 + u)] = acc;
-    }
-    sync_cube();
-    reduce_tile(&mut smem, u);
-    write_tile(&smem, y, u, row, n_out, tok0, ntile);
-}
-
-#[cube(launch_unchecked)]
-pub fn gemm_f16(
-    w: &Array<u32>,
-    x: &Array<f32>,
-    y: &mut Array<f32>,
-    n_out: u32,
-    n_in: u32,
-    n_tokens: u32,
-    row_stride: u32,
-) {
-    let mut smem = SharedMemory::<f32>::new(512usize);
-    let u = UNIT_POS;
-    let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
-    let tok0 = CUBE_POS_Y * 8u32;
-    let ntile = tile_len(tok0, n_tokens);
-    let iters = (n_in + 63u32 - u) / 64u32;
-    for t in 0..8u32 {
-        let mut acc = 0.0f32;
-        if row < n_out && t < ntile {
-            let xb = (tok0 + t) * n_in;
-            for k in 0..iters {
-                let e = u + k * 64u32;
-                acc += weight_f16(w, row * n_in + e) * x[usize::cast_from(xb + e)];
-            }
-        }
-        smem[usize::cast_from(t * 64u32 + u)] = acc;
-    }
-    sync_cube();
-    reduce_tile(&mut smem, u);
-    write_tile(&smem, y, u, row, n_out, tok0, ntile);
-}
-
-#[cube(launch_unchecked)]
-pub fn gemm_q8_0(
-    w: &Array<u32>,
-    x: &Array<f32>,
-    y: &mut Array<f32>,
-    n_out: u32,
-    n_in: u32,
-    n_tokens: u32,
-    row_stride: u32,
-) {
-    let mut smem = SharedMemory::<f32>::new(512usize);
-    let u = UNIT_POS;
-    let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
-    let tok0 = CUBE_POS_Y * 8u32;
-    let ntile = tile_len(tok0, n_tokens);
-    let iters = (n_in + 63u32 - u) / 64u32;
-    for t in 0..8u32 {
-        let mut acc = 0.0f32;
-        if row < n_out && t < ntile {
-            let xb = (tok0 + t) * n_in;
-            for k in 0..iters {
-                let e = u + k * 64u32;
-                acc += weight_q8_0(w, row, e, n_in) * x[usize::cast_from(xb + e)];
+                acc += W::at(w, row, e, n_in) * x[usize::cast_from(xb + e)];
             }
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;

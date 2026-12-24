@@ -11,73 +11,29 @@ pub(super) fn meta_str(s: &str) -> MetaValue {
     MetaValue::String(s.to_string())
 }
 
-pub(super) fn f32_write(name: &str, dims: Vec<u64>, fill: f32) -> TensorWrite {
+/// An F32 tensor of `dims` whose element `i` is `value(i)`.
+fn f32_tensor(name: &str, dims: Vec<u64>, value: impl Fn(usize) -> f32) -> TensorWrite {
     let n: usize = dims.iter().map(|d| *d as usize).product();
-    let mut data = Vec::with_capacity(n * 4);
-    for i in 0..n {
-        let v = fill + (i as f32) * 0.0001;
-        data.extend_from_slice(&v.to_le_bytes());
-    }
+    let vals: Vec<f32> = (0..n).map(value).collect();
     TensorWrite {
         name: name.into(),
         dims,
         ty: lookup_type(TYPE_F32).expect("F32 type"),
-        data,
+        data: bfi_gguf::le_bytes_of(&vals),
     }
 }
 
+pub(super) fn f32_write(name: &str, dims: Vec<u64>, fill: f32) -> TensorWrite {
+    f32_tensor(name, dims, |i| fill + (i as f32) * 0.0001)
+}
+
 pub(super) fn ones_write(name: &str, dims: Vec<u64>) -> TensorWrite {
-    let n: usize = dims.iter().map(|d| *d as usize).product();
-    let mut data = Vec::with_capacity(n * 4);
-    for _ in 0..n {
-        data.extend_from_slice(&1.0f32.to_le_bytes());
-    }
-    TensorWrite {
-        name: name.into(),
-        dims,
-        ty: lookup_type(TYPE_F32).expect("F32 type"),
-        data,
-    }
+    f32_tensor(name, dims, |_| 1.0)
 }
 
 /// Tiny dense qwen3: n_embd=8, n_head=2, n_kv=1, head_dim=4, n_ff=16, vocab=4.
 pub(super) fn synthetic_qwen3() -> Vec<u8> {
-    let mut meta = BTreeMap::new();
-    meta.insert("general.architecture".into(), meta_str("qwen3"));
-    meta.insert("general.name".into(), meta_str("synth"));
-    meta.insert("qwen3.block_count".into(), MetaValue::U32(1));
-    meta.insert("qwen3.embedding_length".into(), MetaValue::U32(8));
-    meta.insert("qwen3.feed_forward_length".into(), MetaValue::U32(16));
-    meta.insert("qwen3.context_length".into(), MetaValue::U32(8));
-    meta.insert("qwen3.attention.head_count".into(), MetaValue::U32(2));
-    meta.insert("qwen3.attention.head_count_kv".into(), MetaValue::U32(1));
-    meta.insert("qwen3.attention.key_length".into(), MetaValue::U32(4));
-    meta.insert("qwen3.attention.value_length".into(), MetaValue::U32(4));
-    meta.insert(
-        "qwen3.attention.layer_norm_rms_epsilon".into(),
-        MetaValue::F32(1e-6),
-    );
-    meta.insert("qwen3.rope.freq_base".into(), MetaValue::F32(10_000.0));
-    meta.insert("qwen3.rope.dimension_count".into(), MetaValue::U32(4));
-
-    // GGUF dims are innermost-first (ne[0] fastest).
-    let tensors = vec![
-        f32_write("token_embd.weight", vec![8, 4], 0.02),
-        ones_write("output_norm.weight", vec![8]),
-        f32_write("output.weight", vec![8, 4], 0.01),
-        ones_write("blk.0.attn_norm.weight", vec![8]),
-        f32_write("blk.0.attn_q.weight", vec![8, 8], 0.03),
-        f32_write("blk.0.attn_k.weight", vec![8, 4], 0.03),
-        f32_write("blk.0.attn_v.weight", vec![8, 4], 0.03),
-        f32_write("blk.0.attn_output.weight", vec![8, 8], 0.03),
-        ones_write("blk.0.attn_q_norm.weight", vec![4]),
-        ones_write("blk.0.attn_k_norm.weight", vec![4]),
-        ones_write("blk.0.ffn_norm.weight", vec![8]),
-        f32_write("blk.0.ffn_gate.weight", vec![8, 16], 0.02),
-        f32_write("blk.0.ffn_up.weight", vec![8, 16], 0.02),
-        f32_write("blk.0.ffn_down.weight", vec![16, 8], 0.02),
-    ];
-    write_gguf(&meta, &tensors).expect("write synthetic qwen3 gguf")
+    dense_qwen3(1, false, "write synthetic qwen3 gguf")
 }
 
 /// Tiny hybrid qwen35: 2 layers (linear + full), same toy dims as qwen3.
@@ -202,28 +158,31 @@ pub(super) fn qwen3_dense_layer_f32(i: usize, n_ff: u64) -> Vec<TensorWrite> {
     ]
 }
 
-/// Two-layer dense qwen3 (same toy dims as [`synthetic_qwen3`]).
-pub(super) fn synthetic_qwen3_two_layer() -> Vec<u8> {
-    let meta = qwen3_toy_meta(2, 16);
+/// The dense toy qwen3 (8-wide, n_ff 16, F32) with `n_layer` layers; `tied` leaves out
+/// `output.weight` (lm_head = token_embd). GGUF dims are innermost-first (ne[0] fastest).
+fn dense_qwen3(n_layer: u32, tied: bool, what: &str) -> Vec<u8> {
+    let meta = qwen3_toy_meta(n_layer, 16);
     let mut tensors = vec![
         f32_write("token_embd.weight", vec![8, 4], 0.02),
         ones_write("output_norm.weight", vec![8]),
-        f32_write("output.weight", vec![8, 4], 0.01),
     ];
-    tensors.extend(qwen3_dense_layer_f32(0, 16));
-    tensors.extend(qwen3_dense_layer_f32(1, 16));
-    write_gguf(&meta, &tensors).expect("write two-layer qwen3 gguf")
+    if !tied {
+        tensors.push(f32_write("output.weight", vec![8, 4], 0.01));
+    }
+    for i in 0..n_layer as usize {
+        tensors.extend(qwen3_dense_layer_f32(i, 16));
+    }
+    write_gguf(&meta, &tensors).expect(what)
+}
+
+/// Two-layer dense qwen3 (same toy dims as [`synthetic_qwen3`]).
+pub(super) fn synthetic_qwen3_two_layer() -> Vec<u8> {
+    dense_qwen3(2, false, "write two-layer qwen3 gguf")
 }
 
 /// Qwen3-0.6B-style tied output: no `output.weight`, lm_head = token_embd.
 pub(super) fn synthetic_qwen3_tied_output() -> Vec<u8> {
-    let meta = qwen3_toy_meta(1, 16);
-    let mut tensors = vec![
-        f32_write("token_embd.weight", vec![8, 4], 0.02),
-        ones_write("output_norm.weight", vec![8]),
-    ];
-    tensors.extend(qwen3_dense_layer_f32(0, 16));
-    write_gguf(&meta, &tensors).expect("write tied-output qwen3 gguf")
+    dense_qwen3(1, true, "write tied-output qwen3 gguf")
 }
 
 pub(super) fn quant_write(name: &str, dims: Vec<u64>, ty_id: u32) -> TensorWrite {
@@ -273,4 +232,55 @@ pub(super) fn assert_finite_logits(logits: &Logits, n_vocab: usize) {
         "logits not finite: {:?}",
         logits.as_slice()
     );
+}
+
+#[test]
+fn regression_dense_qwen3_fixtures_keep_their_tensor_layout() {
+    let names = |bytes: Vec<u8>| -> Vec<String> {
+        let (_dir, f) = open_bytes(&bytes);
+        f.header().tensors.iter().map(|t| t.name.clone()).collect()
+    };
+    let layer = |i: usize| -> Vec<String> {
+        ["attn_norm", "attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm", "ffn_norm", "ffn_gate", "ffn_up", "ffn_down"]
+            .iter()
+            .map(|t| format!("blk.{i}.{t}.weight"))
+            .collect()
+    };
+    let head = |tied: bool| -> Vec<String> {
+        let mut v = vec!["token_embd.weight".to_string(), "output_norm.weight".to_string()];
+        if !tied {
+            v.push("output.weight".into());
+        }
+        v
+    };
+    assert_eq!(names(synthetic_qwen3()), [head(false), layer(0)].concat());
+    assert_eq!(names(synthetic_qwen3_two_layer()), [head(false), layer(0), layer(1)].concat());
+    assert_eq!(names(synthetic_qwen3_tied_output()), [head(true), layer(0)].concat());
+}
+
+#[test]
+fn regression_one_attention_config_parser_reads_qwen3_and_qwen35_headers() {
+    for (bytes, arch, n_layer) in [(synthetic_qwen3(), "qwen3", 1), (synthetic_qwen35(), "qwen35", 2)] {
+        let (_dir, f) = open_bytes(&bytes);
+        let c = crate::qwen3::parse_attention_config(f.header(), arch).unwrap();
+        assert_eq!(
+            (c.n_layer, c.n_embd, c.n_ff, c.n_vocab, c.n_ctx, c.n_head, c.n_head_kv, c.head_dim, c.n_rot),
+            (n_layer, 8, 16, 0, 8, 2, 1, 4, 4),
+            "{arch}"
+        );
+        assert_eq!((c.rms_eps, c.rope_freq_base), (1e-6, 10_000.0), "{arch}");
+    }
+}
+
+#[test]
+fn regression_streaming_loaders_share_one_architecture_check_and_kv_shape() {
+    let (_d3, q3) = open_bytes(&synthetic_qwen3());
+    let cfg = crate::qwen3::streamed_dense_config(q3.header(), "browser engine").unwrap();
+    assert_eq!(
+        cfg.kv_shape(),
+        crate::kv_plan::KvShape { n_layer: 1, n_head_kv: 1, head_dim: 4, trained_ctx: 8 }
+    );
+    let (_d35, q35) = open_bytes(&synthetic_qwen35());
+    let err = crate::qwen3::streamed_dense_config(q35.header(), "WebGPU engine").err().expect("qwen35 is refused");
+    assert_eq!(err.to_string(), "architecture 'qwen35' is not supported by the WebGPU engine (qwen3 only)");
 }

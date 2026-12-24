@@ -11,6 +11,7 @@ mod error;
 mod f16;
 mod file;
 mod header;
+mod le;
 mod mlock;
 mod source;
 mod stream;
@@ -20,6 +21,7 @@ pub mod writer;
 pub use error::{GgufError, Result};
 pub use f16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 pub use file::GgufFile;
+pub use le::{f32s_from_le, le_bytes_of, LeWord};
 pub use mlock::{
     lock_if_requested, lock_resident, mlock_report, mlock_requested, set_mlock, MlockGuard, MlockReport,
 };

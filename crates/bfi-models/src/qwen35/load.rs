@@ -6,7 +6,7 @@ use bfi_gguf::{GgufFile, MetaValue, ModelHeader};
 
 use super::{AttnKind, Qwen35Config, Qwen35Layer, ARCH_NAME};
 use crate::dense::{DenseWeights, LayerDims};
-use crate::weights::{arch_usize, check_in_out, load_weight};
+use crate::weights::{check_in_out, load_weight};
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
@@ -28,33 +28,8 @@ pub(super) fn rope_sections(h: &ModelHeader, n_rot: usize) -> [usize; 4] {
 }
 
 pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
-    let n_layer = arch_usize(h, ARCH_NAME, "block_count")?;
-    let n_embd = arch_usize(h, ARCH_NAME, "embedding_length")?;
-    let n_ff = arch_usize(h, ARCH_NAME, "feed_forward_length")?;
-    let n_ctx = arch_usize(h, ARCH_NAME, "context_length")?;
-    let n_head = arch_usize(h, ARCH_NAME, "attention.head_count")?;
-    let n_head_kv = h
-        .arch_u64("attention.head_count_kv")
-        .map(|v| v as usize)
-        .unwrap_or(n_head);
-    ensure!(n_head > 0 && n_head_kv > 0, "head counts must be > 0");
-    ensure!(
-        n_head % n_head_kv == 0,
-        "GQA: n_head {n_head} % n_head_kv {n_head_kv} != 0"
-    );
-    let head_dim = h
-        .arch_u64("attention.key_length")
-        .map(|v| v as usize)
-        .unwrap_or_else(|| n_embd / n_head);
-    ensure!(head_dim > 0, "head_dim must be > 0");
-    let rms_eps = h
-        .arch_f64("attention.layer_norm_rms_epsilon")
-        .unwrap_or(1e-6) as f32;
-    let rope_freq_base = h.arch_f64("rope.freq_base").unwrap_or(1_000_000.0) as f32;
-    let n_rot = h
-        .arch_u64("rope.dimension_count")
-        .map(|v| v as usize)
-        .unwrap_or(head_dim);
+    let base = crate::qwen3::parse_attention_config(h, ARCH_NAME)?;
+    let n_layer = base.n_layer;
     let layer_recurrent = crate::layer_kinds::recurrent_layers(h, ARCH_NAME, n_layer);
     ensure!(
         layer_recurrent.len() == n_layer,
@@ -63,18 +38,18 @@ pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
     );
     Ok(Qwen35Config {
         n_layer,
-        n_embd,
-        n_ff,
-        n_vocab: 0,
-        n_ctx,
-        n_head,
-        n_head_kv,
-        head_dim,
-        rms_eps,
-        rope_freq_base,
-        n_rot,
+        n_embd: base.n_embd,
+        n_ff: base.n_ff,
+        n_vocab: base.n_vocab,
+        n_ctx: base.n_ctx,
+        n_head: base.n_head,
+        n_head_kv: base.n_head_kv,
+        head_dim: base.head_dim,
+        rms_eps: base.rms_eps,
+        rope_freq_base: base.rope_freq_base,
+        n_rot: base.n_rot,
         layer_recurrent,
-        kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
+        kv_dtype: base.kv_dtype,
     })
 }
 

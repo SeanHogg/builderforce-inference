@@ -73,11 +73,7 @@ pub fn f32_from_le_bytes(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
         "F32 tensor byte length {} is not a multiple of 4",
         bytes.len()
     );
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
-    }
-    Ok(out)
+    Ok(bfi_gguf::f32s_from_le(bytes))
 }
 
 pub fn is_f32(ggml_type: u32) -> bool {

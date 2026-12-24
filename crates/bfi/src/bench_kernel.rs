@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use bfi_core::{row_gemv, Backend, CpuBackend, DType, Tensor};
-use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats as activations, GgufFile};
+use bfi_gguf::{f32s_from_le, lookup_type, synthetic_blocks, synthetic_floats as activations, GgufFile};
 
 const SYNTH_LAYERS: usize = 48;
 const SYNTH_GEMV_PER_LAYER: usize = 7;
@@ -201,11 +201,7 @@ fn upload(
     bytes: &[u8],
 ) -> Result<Tensor> {
     if dtype == DType::F32 {
-        let f: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        return backend.upload_f32(&[n_out, n_in], &f);
+        return backend.upload_f32(&[n_out, n_in], &f32s_from_le(bytes));
     }
     backend.upload_quant(&[n_out, n_in], dtype, bytes)
 }

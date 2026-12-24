@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::Result;
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 
 use crate::kv_plan::KvShape;
-use crate::qwen3::{assemble, dense_config, Qwen3Config, ARCH_NAME};
+use crate::qwen3::{assemble, streamed_dense_config, Qwen3Config};
 use crate::weights::weight_from_bytes;
 use crate::session::Session;
 
@@ -25,16 +25,9 @@ pub struct Qwen3StreamLoader {
 
 impl Qwen3StreamLoader {
     pub fn new(backend: Arc<dyn Backend>, header: &ModelHeader) -> Result<Self> {
-        let arch = header
-            .architecture()
-            .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
-        ensure!(
-            arch == ARCH_NAME,
-            "architecture '{arch}' is not supported by the browser engine (qwen3 only)"
-        );
         Ok(Self {
             backend,
-            cfg: dense_config(header)?,
+            cfg: streamed_dense_config(header, "browser engine")?,
             tensors: HashMap::new(),
             params: 0,
         })
@@ -42,12 +35,7 @@ impl Qwen3StreamLoader {
 
     /// The KV-relevant shape, for [`crate::kv_plan::cpu_served_context`].
     pub fn kv_shape(&self) -> KvShape {
-        KvShape {
-            n_layer: self.cfg.n_layer,
-            n_head_kv: self.cfg.n_head_kv,
-            head_dim: self.cfg.head_dim,
-            trained_ctx: self.cfg.n_ctx,
-        }
+        self.cfg.kv_shape()
     }
 
     /// Put one streamed tensor on the backend; its host bytes are dropped after.

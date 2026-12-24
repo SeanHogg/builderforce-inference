@@ -48,13 +48,8 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-pub fn to_blob(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
-}
-
-pub fn from_blob(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
+/// The stored embedding blob is little-endian f32s: the one codec in `bfi-gguf`.
+pub use bfi_gguf::{f32s_from_le as from_blob, le_bytes_of as to_blob};
 
 #[cfg(test)]
 pub mod stub {

@@ -59,7 +59,7 @@ pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
 fn dequantized(t: TensorWrite) -> TensorWrite {
     let mut w = vec![0.0f32; t.dims.iter().product::<u64>() as usize];
     dequant_tensor(t.ty, &t.data, &mut w).unwrap();
-    let data = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let data = bfi_gguf::le_bytes_of(&w);
     TensorWrite { ty: lookup_type(TYPE_F32).unwrap(), data, ..t }
 }
 

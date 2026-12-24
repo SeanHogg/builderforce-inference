@@ -117,46 +117,15 @@ impl GpuBackend {
             feature = "metal"
         ))]
         {
-            let y = match (&self.client, dtype) {
+            let ty = dtype.ggml_id();
+            match &self.client {
                 #[cfg(feature = "cuda")]
-                (CubeClient::Cuda(c), DType::PQ2_0) => {
-                    gpu_kernels::gemv_pq2_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(feature = "cuda")]
-                (CubeClient::Cuda(c), DType::PTQ1_0) => {
-                    gpu_kernels::gemv_ptq1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(feature = "cuda")]
-                (CubeClient::Cuda(c), DType::Q1_0) => {
-                    gpu_kernels::gemv_q1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
+                CubeClient::Cuda(c) => gpu_kernels::fused_gemv_or_cpu(c, ty, bytes, x, n_out, n_in),
                 #[cfg(feature = "rocm")]
-                (CubeClient::Hip(c), DType::PQ2_0) => {
-                    gpu_kernels::gemv_pq2_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(feature = "rocm")]
-                (CubeClient::Hip(c), DType::PTQ1_0) => {
-                    gpu_kernels::gemv_ptq1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(feature = "rocm")]
-                (CubeClient::Hip(c), DType::Q1_0) => {
-                    gpu_kernels::gemv_q1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
+                CubeClient::Hip(c) => gpu_kernels::fused_gemv_or_cpu(c, ty, bytes, x, n_out, n_in),
                 #[cfg(any(feature = "vulkan", feature = "metal"))]
-                (CubeClient::Wgpu(c), DType::PQ2_0) => {
-                    gpu_kernels::gemv_pq2_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(any(feature = "vulkan", feature = "metal"))]
-                (CubeClient::Wgpu(c), DType::PTQ1_0) => {
-                    gpu_kernels::gemv_ptq1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                #[cfg(any(feature = "vulkan", feature = "metal"))]
-                (CubeClient::Wgpu(c), DType::Q1_0) => {
-                    gpu_kernels::gemv_q1_or_cpu(c, bytes, x, n_out, n_in)?
-                }
-                _ => crate::row_gemv(dtype.ggml_id(), bytes, x, n_out, n_in)?,
-            };
-            Ok(y)
+                CubeClient::Wgpu(c) => gpu_kernels::fused_gemv_or_cpu(c, ty, bytes, x, n_out, n_in),
+            }
         }
         #[cfg(not(any(
             feature = "cuda",

@@ -23,10 +23,7 @@ pub fn discovery_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".builderforce")
-        .join("bfi.json")
+    bf_home::builderforce_dir().join("bfi.json")
 }
 
 pub fn publish_discovery(port: u16, token: &str) -> Result<Discovery> {
@@ -43,7 +40,7 @@ pub fn publish_discovery_to(path: &Path, port: u16, token: &str) -> Result<Disco
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    write_private(path, &serde_json::to_vec_pretty(&d)?)?;
+    bf_home::write_private(path, &serde_json::to_vec_pretty(&d)?)?;
     Ok(d)
 }
 
@@ -93,27 +90,6 @@ impl Drop for DiscoveryGuard {
     fn drop(&mut self) {
         withdraw_at(&self.path, &self.discovery);
     }
-}
-
-#[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    // The file lives under the user's profile, whose ACL already excludes other users.
-    std::fs::write(path, bytes)?;
-    Ok(())
 }
 
 #[cfg(test)]

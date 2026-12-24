@@ -126,6 +126,20 @@ impl NativeEngine {
         events(on_event).inspect_err(|_| self.shared.busy.store(false, Ordering::SeqCst))
     }
 
+    /// Claim the engine and dispatch the abortable command `command(cancel, events)`,
+    /// its cancel flag registered for [`NativeEngine::abort`] (a chat, an embed).
+    fn run_abortable(
+        &self,
+        on_event: &JsFunction,
+        command: impl FnOnce(Arc<AtomicBool>, Events) -> Command,
+    ) -> napi::Result<()> {
+        self.claim()?;
+        let events = self.claimed_events(on_event)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.shared.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+        self.run_claimed(command(cancel, events))
+    }
+
     /// What `dispose` does — and what the finalizer does when the JS side goes away
     /// without one (a worker torn down mid-turn): end the running command and let the
     /// thread exit, so neither it nor the model outlives the engine.
@@ -187,11 +201,7 @@ impl NativeEngine {
     /// streamed chunk, then `done` (the completion JSON) or `error`.
     #[napi]
     pub fn chat(&self, request_json: String, on_event: JsFunction) -> napi::Result<()> {
-        self.claim()?;
-        let events = self.claimed_events(&on_event)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.shared.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
-        self.run_claimed(Command::Chat { request_json, cancel, events })
+        self.run_abortable(&on_event, |cancel, events| Command::Chat { request_json, cancel, events })
     }
 
     /// One OpenAI `embeddings` request (`{ input }`) on the loaded model — an engine created
@@ -199,11 +209,7 @@ impl NativeEngine {
     /// engine like a chat (`busy:` while another command runs), and `abort` ends it.
     #[napi]
     pub fn embed(&self, request_json: String, on_event: JsFunction) -> napi::Result<()> {
-        self.claim()?;
-        let events = self.claimed_events(&on_event)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.shared.cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
-        self.run_claimed(Command::Embed { request_json, cancel, events })
+        self.run_abortable(&on_event, |cancel, events| Command::Embed { request_json, cancel, events })
     }
 
     /// End the running chat at its next step (`aborted`).

@@ -7,6 +7,7 @@ use cubecl::wgpu::WgpuRuntime;
 use bfi_gguf::{TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 
 use super::{DeviceTensor, Gpu, KvBuffer, Weight};
+use crate::kernels::bytes::{F16Words, F32Words, Q1_0Words, Q8_0Words};
 use crate::kernels::{elementwise_cubes, gemm, gemm_cubes, lanes, ops, rows};
 
 type R = WgpuRuntime;
@@ -47,9 +48,9 @@ impl Gpu {
         }
         match w.ggml_type {
             TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>),
-            TYPE_Q8_0 => launch!(gemm::gemm_q8_0::launch_unchecked::<R>),
-            TYPE_F16 => launch!(gemm::gemm_f16::launch_unchecked::<R>),
-            TYPE_F32 => launch!(gemm::gemm_f32::launch_unchecked::<R>),
+            TYPE_Q8_0 => launch!(gemm::gemm_elems::launch_unchecked::<Q8_0Words, R>),
+            TYPE_F16 => launch!(gemm::gemm_elems::launch_unchecked::<F16Words, R>),
+            TYPE_F32 => launch!(gemm::gemm_elems::launch_unchecked::<F32Words, R>),
             other => unreachable!("upload_weight rejects GGML type {other}"),
         };
         y
@@ -67,10 +68,10 @@ impl Gpu {
             };
         }
         match w.ggml_type {
-            TYPE_Q1_0 => launch!(rows::rows_q1_0::launch_unchecked::<R>),
-            TYPE_Q8_0 => launch!(rows::rows_q8_0::launch_unchecked::<R>),
-            TYPE_F16 => launch!(rows::rows_f16::launch_unchecked::<R>),
-            TYPE_F32 => launch!(rows::rows_f32::launch_unchecked::<R>),
+            TYPE_Q1_0 => launch!(rows::get_rows::launch_unchecked::<Q1_0Words, R>),
+            TYPE_Q8_0 => launch!(rows::get_rows::launch_unchecked::<Q8_0Words, R>),
+            TYPE_F16 => launch!(rows::get_rows::launch_unchecked::<F16Words, R>),
+            TYPE_F32 => launch!(rows::get_rows::launch_unchecked::<F32Words, R>),
             other => unreachable!("upload_weight rejects GGML type {other}"),
         };
         out
@@ -202,9 +203,9 @@ impl Gpu {
             };
         }
         if k.f16 {
-            scores!(ops::attn_scores_f16::launch_unchecked::<R>);
+            scores!(ops::attn_scores::launch_unchecked::<F16Words, R>);
         } else {
-            scores!(ops::attn_scores::launch_unchecked::<R>);
+            scores!(ops::attn_scores::launch_unchecked::<F32Words, R>);
         }
         unsafe {
             ops::softmax_rows::launch_unchecked::<R>(
@@ -238,9 +239,9 @@ impl Gpu {
             };
         }
         if v.f16 {
-            values!(ops::attn_values_f16::launch_unchecked::<R>);
+            values!(ops::attn_values::launch_unchecked::<F16Words, R>);
         } else {
-            values!(ops::attn_values::launch_unchecked::<R>);
+            values!(ops::attn_values::launch_unchecked::<F32Words, R>);
         }
         out
     }

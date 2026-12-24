@@ -283,3 +283,30 @@ fn checked_runs_work_and_a_lost_device_refuses() {
     assert!(matches!(block_on(clone.drain()), Err(ResidentError::DeviceLost(_))));
     assert!(shared.lost().is_none(), "the shared device is untouched");
 }
+
+/// `get_rows::<W>` is one generic kernel for every weight format (it was a kernel per
+/// format); Q8_0, F16 and F32 tables still read the CPU reference's rows.
+#[test]
+fn regression_generic_get_rows_reads_q8_f16_f32_like_the_cpu() {
+    let Some(g) = gpu() else { return };
+    let cpu = CpuBackend;
+    let (n_vocab, n_embd) = (24, 64);
+    for (ggml, dtype, bytes) in [
+        (bfi_gguf::TYPE_Q8_0, DType::Q8_0, q8_bytes(n_vocab, n_embd)),
+        (bfi_gguf::TYPE_F16, DType::F16, f16_bytes(n_vocab * n_embd)),
+        (bfi_gguf::TYPE_F32, DType::F32, f32_bytes(n_vocab * n_embd)),
+    ] {
+        let table = match dtype {
+            DType::F32 => cpu.upload_f32(&[n_vocab, n_embd], &bfi_gguf::f32s_from_le(&bytes)),
+            _ => cpu.upload_quant(&[n_vocab, n_embd], dtype, &bytes),
+        };
+        let ids = [0i32, 23, 5, 5];
+        let want = cpu.get_rows(&table.unwrap(), &ids).unwrap();
+        let w = g
+            .upload_weight("tok", ggml, &[n_embd as u64, n_vocab as u64], &bytes)
+            .unwrap();
+        let ids_u: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+        let got = read(&g, &g.get_rows(&w, &g.upload_u32(&ids_u)));
+        assert_eq!(got, want.as_f32().unwrap(), "ggml type {ggml}");
+    }
+}
