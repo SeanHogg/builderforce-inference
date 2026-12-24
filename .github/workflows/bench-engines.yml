@@ -81,7 +81,7 @@ jobs:
       # Hugging Face revisions of the model repos (the files the 2026-12-24 run measured).
       QWEN3_REV: 50968a4468ef4233ed78cd7c3de230dd1d61a56b
       BONSAI_REV: 210a9e99f79cb184909d49595906526eb2b3dd9a
-      CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON
+      CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
     steps:
       - name: Fail fast when both inputs are off
         if: ${{ !inputs.engines && !inputs.profile }}
@@ -167,7 +167,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: llama-src/build/bin
-          key: llama-src-${{ inputs.llama_tag }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v2
+          key: llama-src-${{ inputs.llama_tag }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v3
 
       - name: Build llama.cpp from source (same gcc / OpenMP / flags as ik_llama.cpp)
         if: inputs.engines && steps.cache-llama.outputs.cache-hit != 'true'
@@ -177,13 +177,15 @@ jobs:
           cmake -S llama-src -B llama-src/build $CMAKE_FLAGS
           cmake --build llama-src/build --target llama-bench -j"$(nproc)"
 
+      # The cache holds only build/bin, so the builds must be static (-DBUILD_SHARED_LIBS=OFF in
+      # CMAKE_FLAGS); shared libs under build/src or build/ggml would not be restored.
       - name: Cache ik_llama.cpp build
         id: cache-ik
         if: inputs.engines
         uses: actions/cache@v4
         with:
           path: ik-src/build/bin
-          key: ik-src-${{ inputs.ik_sha }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v2
+          key: ik-src-${{ inputs.ik_sha }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v3
 
       - name: Build ik_llama.cpp (same gcc / OpenMP / flags as llama.cpp source)
         if: inputs.engines && steps.cache-ik.outputs.cache-hit != 'true'
@@ -197,6 +199,20 @@ jobs:
           cd ..
           cmake -S ik-src -B ik-src/build $CMAKE_FLAGS
           cmake --build ik-src/build --target llama-bench -j"$(nproc)"
+
+      - name: Fail fast if a source-built llama-bench cannot load its libraries
+        if: inputs.engines
+        run: |
+          set -euo pipefail
+          for b in llama-src/build/bin/llama-bench ik-src/build/bin/llama-bench; do
+            echo "== ldd $b"
+            out=$(ldd "$b" 2>&1) || true
+            echo "$out"
+            if echo "$out" | grep -q "not found"; then
+              echo "::error::$b has unresolved shared libraries (see ldd output above)"
+              exit 1
+            fi
+          done
 
       - name: Cache models
         id: cache-models
