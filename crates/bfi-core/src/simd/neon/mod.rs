@@ -7,6 +7,7 @@
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`idot`]: the two byte dots.
+//! - [`q1_rows`]: the one-token `Q1_0` pass, eight rows at a time (`simd::q1_rows`).
 
 use bfi_gguf::f16_to_f32;
 
@@ -18,9 +19,11 @@ mod float;
 mod group;
 mod idot;
 mod kquant;
+mod q1_rows;
 mod q8;
 
 use idot::{Mull, Sdot};
+use q1_rows::{rows_q1_0_mull, rows_q1_0_sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
 /// The dotprod table when the CPU has `sdot`, else the baseline one.
@@ -57,6 +60,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
+    decode_rows: &[(bfi_gguf::TYPE_Q1_0, rows_q1_0_mull)],
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -70,6 +74,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
+    decode_rows: &[(bfi_gguf::TYPE_Q1_0, rows_q1_0_sdot)],
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the
@@ -173,6 +178,15 @@ mod tests {
         assert_tiles_match_reference(&KERNELS);
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             assert_tiles_match_reference(&KERNELS_DOTPROD);
+        }
+    }
+
+    #[test]
+    fn neon_q1_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+        use super::super::q1_rows_tests::assert_decode_rows_match_reference;
+        assert_decode_rows_match_reference(&KERNELS);
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
 

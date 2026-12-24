@@ -10,8 +10,9 @@
 //! a task computes its rows' dots and applies the epilogue in place.
 //!
 //! Each row's dot is the same kernel call the 1-token matmul makes (`super::qmatmul`:
-//! the type's tile at width 1, or its row kernel), and the epilogues are the same float
-//! ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit —
+//! the type's tile at width 1, or its row kernel; a type with a multi-row decode kernel,
+//! `simd::decode_rows`, runs that over a task's rows at once and gets the tile's bits),
+//! and the epilogues are the same float ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit —
 //! and so a decode still equals the same token's prefill row.
 
 use anyhow::{bail, ensure};
@@ -19,6 +20,7 @@ use anyhow::{bail, ensure};
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
+use crate::simd::q1_rows::RowsFn;
 use crate::simd::{QuantTile, TileFn};
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, scratch, simd};
@@ -46,6 +48,9 @@ pub(crate) struct Job<'a> {
 pub(super) enum Kernel<'a> {
     Q8K(TileFn<BlockQ8K>, &'a [u8], usize),
     Q8_0(TileFn<BlockQ8_0>, &'a [u8], usize),
+    /// The type's multi-row decode kernel (`simd::decode_rows`): same bits as its
+    /// `Q8_0` tile, several rows per call ([`Kernel::dots`]).
+    Q8_0Rows(RowsFn, &'a [u8], usize),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
 }
@@ -60,7 +65,7 @@ pub(super) struct Acts<'a> {
 impl<'a> Kernel<'a> {
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
-        matches!(self, Kernel::Q8_0(..))
+        matches!(self, Kernel::Q8_0(..) | Kernel::Q8_0Rows(..))
     }
 
     /// `(type, packed rows, row bytes)` when [`Kernel::dot`] dequantizes the whole row
@@ -79,10 +84,25 @@ impl<'a> Kernel<'a> {
         match *self {
             Kernel::Q8K(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8k, a.q8k.len(), std::slice::from_mut(&mut y)),
             Kernel::Q8_0(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8_0, a.q8_0.len(), std::slice::from_mut(&mut y)),
+            Kernel::Q8_0Rows(rows, w, rb) => rows(&w[o * rb..(o + 1) * rb], a.q8_0, std::slice::from_mut(&mut y)),
             Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
             Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
         }
         y
+    }
+
+    /// `out[i]` = row `r0 + i` · the activations: one multi-row call for
+    /// [`Kernel::Q8_0Rows`], else [`Kernel::dot`] per row (the same bits either way).
+    #[inline]
+    pub(super) fn dots(&self, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
+        match *self {
+            Kernel::Q8_0Rows(rows, w, rb) => rows(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, out),
+            _ => {
+                for (i, v) in out.iter_mut().enumerate() {
+                    *v = self.dot(r0 + i, a);
+                }
+            }
+        }
     }
 
     /// The kernel `matmul_q` would run for one token of `w`, or `None` when that path
@@ -105,7 +125,10 @@ impl<'a> Kernel<'a> {
         let rb = n_in / ty.block_elems * ty.block_bytes;
         Ok(Some(match simd::quant_dot(ty.id).map(|q| q.tile) {
             Some(QuantTile::Q8K(tile, _)) => Kernel::Q8K(tile, bytes, rb),
-            Some(QuantTile::Q8_0(tile, _)) => Kernel::Q8_0(tile, bytes, rb),
+            Some(QuantTile::Q8_0(tile, _)) => match simd::decode_rows(ty.id) {
+                Some(rows) => Kernel::Q8_0Rows(rows, bytes, rb),
+                None => Kernel::Q8_0(tile, bytes, rb),
+            },
             _ => Kernel::Row(RowKernel::new(ty), bytes, rb),
         }))
     }
@@ -113,6 +136,10 @@ impl<'a> Kernel<'a> {
 
 /// Fewest rows in a task (a task's fixed cost against its work).
 const MIN_TASK_ROWS: usize = 16;
+
+/// Rows of the up projection a SwiGLU task holds on its stack at a time (the gate's go
+/// straight into the output).
+const SWIGLU_CHUNK: usize = 64;
 
 /// Run `jobs` for the single activation row `x` (`n_in` floats). `Ok(false)` (nothing
 /// written) when a weight has no row kernel on this path; the caller then composes the
@@ -134,7 +161,7 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
     }
     let needs = |f: fn(&Kernel<'_>) -> bool| kernels.iter().flatten().flatten().any(f);
     let n_q8k = if needs(|k| matches!(k, Kernel::Q8K(..))) { n_in / BlockQ8K::ELEMS } else { 0 };
-    let n_q8_0 = if needs(|k| matches!(k, Kernel::Q8_0(..))) { n_in / BlockQ8_0::ELEMS } else { 0 };
+    let n_q8_0 = if needs(|k| k.reads_q8_0()) { n_in / BlockQ8_0::ELEMS } else { 0 };
     scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
         scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
             if n_q8k > 0 {
@@ -164,20 +191,24 @@ fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: Vec<Job
         let [k0, k1] = &kernels[j];
         let k0 = k0.as_ref().expect("a job has a first weight");
         match epilogue {
-            Epilogue::Store => {
-                for (i, v) in out.iter_mut().enumerate() {
-                    *v = k0.dot(r0 + i, acts);
-                }
-            }
+            Epilogue::Store => k0.dots(r0, acts, out),
             Epilogue::Add(residual) => {
-                for (i, v) in out.iter_mut().enumerate() {
-                    *v = residual[r0 + i] + k0.dot(r0 + i, acts);
+                k0.dots(r0, acts, out);
+                // `residual + y` (IEEE addition commutes: the same bits as before).
+                for (v, &r) in out.iter_mut().zip(&residual[r0..]) {
+                    *v += r;
                 }
             }
             Epilogue::SwiGlu => {
                 let k1 = k1.as_ref().expect("swiglu takes two weights");
-                for (i, v) in out.iter_mut().enumerate() {
-                    *v = silu_f(k0.dot(r0 + i, acts)) * k1.dot(r0 + i, acts);
+                let mut up = [0.0f32; SWIGLU_CHUNK];
+                for (c, out) in out.chunks_mut(SWIGLU_CHUNK).enumerate() {
+                    let (r, up) = (r0 + c * SWIGLU_CHUNK, &mut up[..out.len()]);
+                    k0.dots(r, acts, out);
+                    k1.dots(r, acts, up);
+                    for (v, &u) in out.iter_mut().zip(up.iter()) {
+                        *v = silu_f(*v) * u;
+                    }
                 }
             }
         }

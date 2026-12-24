@@ -125,6 +125,38 @@ fn a_decode_through_the_fused_ops_equals_its_prefill_row_bit_for_bit() {
 }
 
 #[test]
+fn regression_q1_0_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
+    // regression: the Q1_0 decode ran the 1-row tile once per output row (a horizontal
+    // sum and a serial FMA per 32 weights); the multi-row decode kernel
+    // (`simd::decode_rows`) must give the same bits as the multi-token path, at row
+    // counts off the 8-row pass (tails), for every epilogue, and against a prefill
+    // batch long enough to run the repacked group kernels.
+    let t = 64;
+    for (n_in, n_out) in [(128, 1), (384, 7), (512, 9), (2048, 33), (1024, 150)] {
+        let xs = synthetic_floats(t * n_in, 30);
+        let one = &xs[..n_in];
+        let x = Tensor::f32(vec![1, n_in], one.to_vec());
+        let (w, up) = (weight(DType::Q1_0, n_out, n_in, 31), weight(DType::Q1_0, n_out, n_in, 32));
+        let case = format!("{n_out}x{n_in}");
+        let want = unfused(&w, one);
+        let got = CpuBackend.matmul_many(&[&w, &up], &x).unwrap();
+        assert_eq!(bits(&got[0]), want, "{case} matmul_many");
+        assert_eq!(bits(&got[1]), unfused(&up, one), "{case} matmul_many up");
+        let batch = unfused(&w, &xs);
+        assert_eq!(want[..], batch[..n_out], "{case}: the first token of a {t}-token batch");
+
+        let swiglu = CpuBackend.matmul_swiglu(&w, &up, &x).unwrap();
+        let fused: Vec<u32> = f(&want).zip(f(&unfused(&up, one))).map(|(g, u)| (silu_f(g) * u).to_bits()).collect();
+        assert_eq!(bits(&swiglu), fused, "{case} swiglu");
+
+        let rs = synthetic_floats(n_out, 33);
+        let added = CpuBackend.matmul_add(&w, &x, &Tensor::f32(vec![1, n_out], rs.clone())).unwrap();
+        let sum: Vec<u32> = rs.iter().zip(f(&want)).map(|(r, y)| (r + y).to_bits()).collect();
+        assert_eq!(bits(&added), sum, "{case} add");
+    }
+}
+
+#[test]
 fn single_thread_and_parallel_fused_calls_agree_bit_for_bit() {
     let n_in = 1024;
     let x = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 16));

@@ -14,6 +14,8 @@
 //!   per matmul ([`act`]: `Q8_K` for the K-quants, `Q8_0` for `Q8_0` / `Q1_0`) and dot
 //!   it in integers, ggml's `vec_dot_*_q8_*` scheme. A tile unpacks each weight block
 //!   ONCE and dots it against up to `max_tokens` activation rows.
+//! - `decode_rows` ([`q1_rows::RowsFn`]): the one-token `Q1_0` kernel of the AVX2 and
+//!   NEON tables, eight rows per pass so each activation load and reduction is shared.
 //!
 //! Numerics: the scalar table is bit-for-bit what `cpu.rs` ran before this module
 //! grew native SIMD. The `rows` kernels agree with it to float rounding (≤ 1e-5
@@ -36,6 +38,13 @@ pub(crate) mod act;
 pub(crate) mod tile;
 pub(crate) use tile::tile_width;
 mod lanes;
+// The driver is called where a decode-rows table exists (x86_64, aarch64).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) mod q1_rows;
+#[cfg(test)]
+// The table checks run where a decode-rows table exists (x86_64, aarch64).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+mod q1_rows_tests;
 pub(crate) mod repack;
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -135,6 +144,10 @@ pub(crate) struct Kernels {
     pub axpy: fn(&mut [f32], f32, &[f32]),
     pub rows: &'static [(u32, RowDot)],
     pub tiles: &'static [QuantDot],
+    /// One-token kernels over several rows at once ([`q1_rows`]), keyed by type id. A
+    /// decode (`cpu::gemv`) runs a type's entry here instead of its tile at width 1;
+    /// both give the same bits.
+    pub decode_rows: &'static [(u32, q1_rows::RowsFn)],
 }
 
 static SCALAR: Kernels = Kernels {
@@ -143,6 +156,7 @@ static SCALAR: Kernels = Kernels {
     axpy: scalar_axpy,
     rows: &[(TYPE_Q1_0, scalar_dot_q1_0_row)],
     tiles: &[],
+    decode_rows: &[],
 };
 
 /// The scalar reference table (what `BFI_SIMD=scalar` selects).
@@ -229,6 +243,11 @@ pub fn row_dot(type_id: u32) -> Option<RowDot> {
 /// The active integer tile kernel for GGML type `type_id`, if this level has one.
 pub(crate) fn quant_dot(type_id: u32) -> Option<&'static QuantDot> {
     kernels().tiles.iter().find(|q| q.type_id == type_id)
+}
+
+/// The active multi-row decode kernel for GGML type `type_id`, if this level has one.
+pub(crate) fn decode_rows(type_id: u32) -> Option<q1_rows::RowsFn> {
+    kernels().decode_rows.iter().find(|(id, _)| *id == type_id).map(|&(_, f)| f)
 }
 
 /// Dequantize the whole packed `row` (whole blocks of `ty`) into a per-thread scratch
