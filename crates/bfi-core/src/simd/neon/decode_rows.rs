@@ -88,7 +88,8 @@ fn f16x4(bits: u64) -> float32x4_t {
             "fcvtl {o:v}.4s, {h:v}.4h",
             o = lateout(vreg) out,
             h = in(vreg) vcreate_s16(bits),
-            options(pure, nomem, nostack, preserves_flags),
+            // Not `preserves_flags`: a signalling NaN sets FPSR.IOC.
+            options(pure, nomem, nostack),
         );
     }
     out
@@ -99,9 +100,7 @@ fn f16x4(bits: u64) -> float32x4_t {
 #[inline(always)]
 unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 2] {
     // SAFETY: the caller guarantees the scale bytes.
-    let h = |r: usize| u64::from(unsafe { ptr[r].add(off).cast::<u16>().read_unaligned() });
-    let lo = h(0) | (h(1) << 16) | (h(2) << 32) | (h(3) << 48);
-    let hi = h(4) | (h(5) << 16) | (h(6) << 32) | (h(7) << 48);
+    let (lo, hi) = unsafe { dr::pack_scales(ptr, off) };
     [f16x4(lo), f16x4(hi)]
 }
 

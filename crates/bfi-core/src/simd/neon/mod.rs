@@ -13,19 +13,19 @@
 use bfi_gguf::f16_to_f32;
 
 use super::act::{BlockQ8K, BlockQ8_0};
+use super::decode_rows::entry as rows_entry;
 use super::repack::GROUP_ROWS;
 use super::{Kernels, SimdLevel};
 
+mod decode_rows;
 mod float;
 mod group;
 mod idot;
 mod kquant;
-mod decode_rows;
 mod q8;
 
-use idot::{Mull, Sdot};
-use super::decode_rows::entry as rows_entry;
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
+use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
 /// The dotprod table when the CPU has `sdot`, else the baseline one.
@@ -62,7 +62,8 @@ pub(super) static KERNELS: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[rows_entry::<Neon<RowsQ1, Mull>>(), rows_entry::<Neon<RowsQ8, Mull>>()],
+    // SAFETY: NEON is baseline on aarch64, so this baseline (`smull`) table needs no detection.
+    decode_rows: &[unsafe { rows_entry::<Neon<RowsQ1, Mull>>() }, unsafe { rows_entry::<Neon<RowsQ8, Mull>>() }],
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -76,7 +77,8 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
         min_tokens: GROUP_MIN_TOKENS
     ),
-    decode_rows: &[rows_entry::<Neon<RowsQ1, Sdot>>(), rows_entry::<Neon<RowsQ8, Sdot>>()],
+    // SAFETY: `best()` installs this table only after it detected `dotprod`.
+    decode_rows: &[unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() }, unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() }],
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the

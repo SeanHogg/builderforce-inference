@@ -3,7 +3,7 @@
 //! ([`super::x86`], [`super::neon`]) run on their tables.
 
 use super::act::{ActBlock, BlockQ8_0, QK8_0};
-use super::decode_rows::{act_sums, drive, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
+use super::decode_rows::{act_sums, drive, pack_scales, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
 use super::{Kernels, QuantTile, TileFn, Q1_0_BLOCK_BYTES};
 use bfi_gguf::{synthetic_blocks, TYPE_Q1_0, TYPE_Q8_0};
 
@@ -265,6 +265,29 @@ fn every_format_is_its_ggml_block() {
         assert_eq!(fmt.codes + fmt.subs * fmt.sub_bytes, fmt.block_bytes, "{}: codes fill the block", fmt.name);
     }
     assert!(Q1_0.sums && !Q8_0.sums, "only Q1_0 reads the activation sums");
+}
+
+#[test]
+fn the_scale_packing_holds_each_rows_f16_bits_in_row_order() {
+    // Eight rows of three Q8_0 blocks; block 1's scale of row r gets distinct edge bits
+    // (one odd byte offset into a row buffer, so the reads are unaligned).
+    let bits: [u16; PASS_ROWS] = [0x0000, 0x0001, 0xBC00, 0x7BFF, 0x2E66, 0x8000, 0x3C00, 0xFBFF];
+    let rb = 3 * Q8_0.block_bytes;
+    let mut buf = vec![0xA5u8; 1 + PASS_ROWS * rb];
+    let off = Q8_0.block_bytes;
+    for (r, &h) in bits.iter().enumerate() {
+        buf[1 + r * rb + off..][..2].copy_from_slice(&h.to_le_bytes());
+    }
+    let ptr: [*const u8; PASS_ROWS] = core::array::from_fn(|r| buf[1 + r * rb..].as_ptr());
+    // SAFETY: every row holds its 2 scale bytes at `off`.
+    let (lo, hi) = unsafe { pack_scales(&ptr, off) };
+    for (r, &h) in bits.iter().enumerate() {
+        let word = if r < 4 { lo } else { hi };
+        let got = (word >> (16 * (r % 4))) as u16;
+        let scalar = u16::from_le_bytes([buf[1 + r * rb + off], buf[2 + r * rb + off]]);
+        assert_eq!((got, scalar), (h, h), "row {r}");
+        assert_eq!(bfi_gguf::f16_to_f32(got).to_bits(), bfi_gguf::f16_to_f32(scalar).to_bits(), "row {r}");
+    }
 }
 
 #[test]

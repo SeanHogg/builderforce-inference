@@ -64,17 +64,14 @@ impl<R: RowsDot> Pass for Avx2<R> {
     }
 }
 
-/// The eight rows' f16 scales at byte `off`, widened exactly (F16C). The halves are
-/// packed in two general registers and moved over in one go: gathering them through a
-/// stack array makes the vector load wait on a failed store-forward.
+/// The eight rows' f16 scales at byte `off`, widened exactly (F16C): packed in two
+/// general registers (`decode_rows::pack_scales`) and moved over in one go.
 /// SAFETY (caller): F16C present; 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
 unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> __m256 {
     // SAFETY: the caller guarantees the scale bytes and F16C.
     unsafe {
-        let h = |r: usize| u64::from(ptr[r].add(off).cast::<u16>().read_unaligned());
-        let lo = h(0) | (h(1) << 16) | (h(2) << 32) | (h(3) << 48);
-        let hi = h(4) | (h(5) << 16) | (h(6) << 32) | (h(7) << 48);
+        let (lo, hi) = dr::pack_scales(ptr, off);
         _mm256_cvtph_ps(_mm_set_epi64x(hi as i64, lo as i64))
     }
 }

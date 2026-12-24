@@ -97,7 +97,12 @@ pub(crate) trait Pass {
 }
 
 /// The `decode_rows` registry entry of pass `P`.
-pub(crate) const fn entry<P: Pass>() -> DecodeRows {
+///
+/// # Safety
+///
+/// The entry calls [`Pass::pass`] with no further check: install it only in a table
+/// that is selected after the CPU features `P` requires were detected.
+pub(crate) const unsafe fn entry<P: Pass>() -> DecodeRows {
     DecodeRows { format: P::FORMAT, rows: run::<P> }
 }
 
@@ -105,6 +110,19 @@ fn run<P: Pass>(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
     // SAFETY: an entry sits only in a table that is installed after its features were
     // detected; `drive` hands the pass the shape [`Pass::pass`] takes.
     drive(P::FORMAT, rows, xs, ysum, out, &|r, ysum, xs| unsafe { P::pass(r, ysum, xs) })
+}
+
+/// The eight rows' little-endian f16 scale bits at byte `off`, four per `u64` (rows
+/// 0..4 in `.0`, 4..8 in `.1`, row `r` in bits `16·(r % 4)..`): what every ISA's pass
+/// moves into one vector and widens (F16C `cvtph`, NEON `fcvtl`) instead of gathering
+/// the halves through a stack array, whose wide reload cannot be store-forwarded.
+/// SAFETY (caller): 2 readable bytes at every `ptr[r] + off`.
+#[inline(always)]
+pub(crate) unsafe fn pack_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> (u64, u64) {
+    // SAFETY: the caller guarantees the 2 scale bytes of every row.
+    let h = |r: usize| u64::from(u16::from_le_bytes(unsafe { ptr[r].add(off).cast::<[u8; 2]>().read_unaligned() }));
+    let four = |r0: usize| h(r0) | (h(r0 + 1) << 16) | (h(r0 + 2) << 32) | (h(r0 + 3) << 48);
+    (four(0), four(4))
 }
 
 /// `out[i] = Σ xs[i].qs`: the activation sums a [`Format::sums`] kernel takes, computed
