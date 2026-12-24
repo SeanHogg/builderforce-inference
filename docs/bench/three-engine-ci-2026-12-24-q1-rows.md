@@ -1,5 +1,34 @@
 # Three-engine CI bench — Q1_0 decode-rows kernel (2026-12-24)
 
+## Update: run 51675465602 — multi-row decode for Q8_0, x64 Q1_0 fixes
+
+- bfi_a = `828b96e`; bfi_b = `f380296`.
+- ik_llama now runs on arm64, after the switch to static source builds.
+- Verdicts use the same bar as below.
+
+### arm64: Neoverse-N2, 4 threads, tg128 tokens/s
+
+| Model | bfi_a | bfi_b | llama.cpp prebuilt | llama.cpp source | ik_llama | verdict for bfi_b |
+|---|---|---|---|---|---|---|
+| Bonsai-1.7B Q1_0 | 35.94 | **42.40 (42.12–42.59)** | 35.30 (34.70–35.42) | 34.49 | 31.76 (31.57–31.88) | **faster than all three**: 1.20× prebuilt, 1.23× source, 1.34× ik_llama |
+| Qwen3-0.6B Q8_0 | 54.16 | 68.27 (67.96–71.02) | 86.34 | 84.20 | 81.06 | 1.26× bfi_a; still slower, 0.79× prebuilt |
+| Qwen3-0.6B Q4_K_M | 63.48 | 63.49 | 82.97 | 81.88 | 62.42 (46.17–63.75) | within spread of ik_llama; slower than llama.cpp, 0.77× |
+
+On arm64 prefill, ik_llama leads: Q4_K_M 297, Q8_0 322. bfi is at 172 and 226, which is still ahead of llama.cpp's 145 and 169.
+For Bonsai, bfi's 98.8 beats ik_llama's 78.3.
+
+### x64: 2 threads, a slow and noisy VM (Q4_K_M tg about half the previous run's)
+
+| Model | bfi_a | bfi_b | llama.cpp prebuilt | ik_llama | verdict for bfi_b |
+|---|---|---|---|---|---|
+| Qwen3-0.6B Q8_0 | 17.74 | 25.89 (25.67–27.70) | 42.69 | 24.95 | 1.46× bfi_a; within spread of ik_llama; slower than llama.cpp |
+| Bonsai-1.7B Q1_0 | 22.67 | 23.53 (23.28–24.85) | 24.47 (24.27–25.06) | 30.00 | within spread of llama.cpp; slower than ik_llama |
+| Qwen3-0.6B Q4_K_M | 29.50 | 29.08 | 36.36 | 32.05 | slower |
+
+On this VM, Bonsai prefill is 59.5 for bfi, against 34.4 for llama.cpp and 52.7 for ik_llama.
+
+---
+
 Run: `bench-engines.yml` run 51668403945. Same job, same VM and same models (SHA256 pinned) for every engine.
 Five rounds; pp512 and tg128. Units are tokens/s, given as median (min–max).
 
