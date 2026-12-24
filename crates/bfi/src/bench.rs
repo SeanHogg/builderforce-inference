@@ -22,22 +22,22 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags) -> Result<()>
     engine.set_draft_len(0)?;
     let prompt: String = "The ".repeat(pp.max(1));
 
-    let pp_params = greedy(1);
-    let t0 = Instant::now();
-    let _ = engine.generate(&prompt, pp_params)?;
-    let pp_ts = tokens_per_sec(pp, t0.elapsed().as_secs_f64());
-
-    let t1 = Instant::now();
-    let _ = engine.generate("Hi", greedy(tg))?;
-    let tg_secs = t1.elapsed().as_secs_f64();
-    let tg_generated = engine.last_generated_tokens();
-    let tg_ts = tokens_per_sec(tg_generated, tg_secs);
+    let pp_run = timed_generation(&mut engine, &prompt, 1)?;
+    let tg_run = timed_generation(&mut engine, "Hi", tg)?;
+    let r = rates(&Measured {
+        prompt_tokens: pp_run.prompt_tokens,
+        prefill_secs: pp_run.prefill_secs,
+        requested: tg,
+        generated: tg_run.generated,
+        decode_secs: tg_run.decode_secs,
+    });
 
     let row = Row { model: path.display().to_string(), size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)) };
     println!("| model | size | backend | test | t/s |");
-    row.print(&format!("pp{pp}"), pp_ts);
-    row.print(&format!("tg{tg}"), tg_ts);
-    if let Some(line) = shortfall_line(tg, tg_generated) {
+    row.print(&format!("pp{pp}"), r.pp_ts);
+    row.print(&format!("tg{tg}"), r.tg_ts);
+    println!("{RATE_DEFINITION}");
+    if let Some(line) = r.shortfall {
         println!("{line}");
     }
 
@@ -81,8 +81,38 @@ fn tokens_per_sec(tokens: usize, secs: f64) -> f64 {
 /// line has no `|`, so it is never taken for a table row.
 fn shortfall_line(requested: usize, generated: usize) -> Option<String> {
     (generated < requested).then(|| {
-        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {generated} generated")
+        let decoded = generated.saturating_sub(1);
+        format!("tg{requested}: generated {generated} of {requested} requested tokens (stopped early); its t/s is over the {decoded} decoded after the first")
     })
+}
+
+/// Printed under the table: what the two rows divide (no `|`, so never a table row).
+const RATE_DEFINITION: &str = "rates: pp = prompt tokens the engine read / seconds from the call to the first token; \
+     tg = tokens decoded after the first / seconds from the first token to the end (decode only, as llama-bench tg)";
+
+/// What the pp and tg runs reported: the engine's own token counts and the two windows.
+struct Measured {
+    prompt_tokens: usize,
+    prefill_secs: f64,
+    requested: usize,
+    generated: usize,
+    decode_secs: f64,
+}
+
+struct Rates {
+    pp_ts: f64,
+    tg_ts: f64,
+    shortfall: Option<String>,
+}
+
+/// pp over the prompt tokens actually read (BOS included, truncation honoured), tg over the
+/// tokens actually decoded after the first, never over the counts asked for.
+fn rates(m: &Measured) -> Rates {
+    Rates {
+        pp_ts: tokens_per_sec(m.prompt_tokens, m.prefill_secs),
+        tg_ts: tokens_per_sec(m.generated.saturating_sub(1), m.decode_secs),
+        shortfall: shortfall_line(m.requested, m.generated),
+    }
 }
 
 fn greedy(n: usize) -> SampleParams {
@@ -113,13 +143,29 @@ fn ordinary_prompts(template: Option<&str>) -> Vec<String> {
     .collect()
 }
 
-/// Decode time of one generation: from the first token (prompt already cached) to the end.
-fn timed_decode(engine: &mut Engine, prompt: &str, tg: usize) -> Result<(String, usize, f64)> {
+/// One timed greedy generation of up to `n` tokens: the engine's token counts, the prefill
+/// window (call → first token) and the decode window (first token → end; zero when nothing
+/// came out). The one timer behind pp, tg and the speculative comparisons.
+struct Timed {
+    text: String,
+    prompt_tokens: usize,
+    generated: usize,
+    prefill_secs: f64,
+    decode_secs: f64,
+}
+
+fn timed_generation(engine: &mut Engine, prompt: &str, n: usize) -> Result<Timed> {
+    let t0 = Instant::now();
     let mut first = None;
-    let out = engine.generate_with_first(prompt, greedy(tg), |_| first = Some(Instant::now()))?;
-    let n = engine.last_generated_tokens();
-    let secs = first.map_or(0.0, |t| t.elapsed().as_secs_f64());
-    Ok((out, n, secs))
+    let text = engine.generate_with_first(prompt, greedy(n), |_| first = Some(Instant::now()))?;
+    let end = Instant::now();
+    Ok(Timed {
+        text,
+        prompt_tokens: engine.last_prompt_tokens(),
+        generated: engine.last_generated_tokens(),
+        prefill_secs: first.unwrap_or(end).duration_since(t0).as_secs_f64(),
+        decode_secs: first.map_or(0.0, |t| end.duration_since(t).as_secs_f64()),
+    })
 }
 
 /// `tg` greedy tokens per prompt with speculation off, then on (`toggle`), decode time
@@ -140,15 +186,15 @@ fn compare(
         toggle(engine, true);
         let _ = engine.generate(prompt, greedy(2))?;
         toggle(engine, false);
-        let (plain, n, s) = timed_decode(engine, prompt, tg)?;
-        plain_n += n.saturating_sub(1);
-        plain_s += s;
+        let plain = timed_generation(engine, prompt, tg)?;
+        plain_n += plain.generated.saturating_sub(1);
+        plain_s += plain.decode_secs;
         toggle(engine, true);
         let before = engine.spec_stats();
-        let (fast, n, s) = timed_decode(engine, prompt, tg)?;
-        fast_n += n.saturating_sub(1);
-        fast_s += s;
-        identical &= plain == fast;
+        let fast = timed_generation(engine, prompt, tg)?;
+        fast_n += fast.generated.saturating_sub(1);
+        fast_s += fast.decode_secs;
+        identical &= plain.text == fast.text;
         let after = engine.spec_stats();
         let head: String = prompt.chars().take(40).collect();
         eprintln!("{label}: prompt {head:?}… accepted {}/{}", after.accepted - before.accepted, after.drafted - before.drafted);
@@ -239,6 +285,21 @@ mod tests {
         assert!(line.contains("generated 32 of 128 requested tokens"), "{line}");
         assert!(!line.contains('|'), "never parsed as a table row: {line}");
         assert_eq!(shortfall_line(128, 128), None, "a full run prints no extra line");
+    }
+
+    #[test]
+    fn regression_bench_rates_use_the_counts_the_engine_reports_not_the_counts_requested() {
+        // pp512 read 513 prompt tokens (BOS) in 1 s; tg128 stopped after 33 tokens, the 32
+        // after the first decoded in 0.5 s.
+        let r = rates(&Measured { prompt_tokens: 513, prefill_secs: 1.0, requested: 128, generated: 33, decode_secs: 0.5 });
+        assert_eq!(r.pp_ts, 513.0, "pp over the prompt tokens read, not the 512 asked for");
+        assert_eq!(r.tg_ts, 64.0, "tg over the 32 decoded, not 128 / 0.5 = 256 nor 33 / 0.5");
+        assert!(r.shortfall.expect("a short run is named").contains("generated 33 of 128 requested tokens"));
+
+        let full = rates(&Measured { prompt_tokens: 512, prefill_secs: 2.0, requested: 128, generated: 128, decode_secs: 1.27 });
+        assert!((full.tg_ts - 100.0).abs() < 1e-9, "{}", full.tg_ts);
+        assert!(full.shortfall.is_none());
+        assert!(!RATE_DEFINITION.contains('|'), "the definition line is never parsed as a table row");
     }
 
     #[test]
