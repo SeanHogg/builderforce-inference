@@ -2,7 +2,7 @@
 //! reference and vs the 1-row tile" check the per-arch modules ([`super::x86`],
 //! [`super::neon`]) run on their tables.
 
-use super::act::BlockQ8_0;
+use super::act::{ActBlock, BlockQ8_0};
 use super::q1_rows::{act_sums, drive, reference, RowsFn, PASS_ROWS, SUBS};
 use super::{Kernels, QuantTile, Q1_0_BLOCK_BYTES};
 use bfi_gguf::{synthetic_blocks, TYPE_Q1_0};
