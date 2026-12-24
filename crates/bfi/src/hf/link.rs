@@ -18,27 +18,43 @@ pub(super) fn origin(url: &str) -> Option<&str> {
 /// `<url>; params` links is an error, never a silent end of paging.
 fn next_link(header: Option<&str>) -> Result<Option<String>> {
     let Some(mut rest) = header.filter(|h| !h.trim().is_empty()) else { return Ok(None) };
-    if !rest.trim_start().starts_with('<') {
-        bail!("malformed Link header {rest:?}");
-    }
-    while let Some(start) = rest.find('<') {
-        let after = &rest[start + 1..];
+    let mut found: Option<String> = None;
+    // Every link-value is `<url>` + params, separated by a `,` outside quotes; nothing else
+    // may sit between one link's params and the next `<`.
+    loop {
+        let Some(after) = rest.trim_start().strip_prefix('<') else {
+            bail!("malformed Link header {rest:?}");
+        };
         let end = after.find('>').ok_or_else(|| anyhow!("malformed Link header: unclosed <{after}"))?;
         let url = &after[..end];
         let tail = &after[end + 1..];
-        let params = &tail[..tail.find('<').unwrap_or(tail.len())];
-        let is_next = params.split([';', ',']).any(|p| {
+        let mut quoted = false;
+        let mut separator = None;
+        for (i, c) in tail.char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                ',' if !quoted => {
+                    separator = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let params = &tail[..separator.unwrap_or(tail.len())];
+        let is_next = params.split(';').any(|p| {
             p.split_once('=').is_some_and(|(k, v)| {
                 k.trim().eq_ignore_ascii_case("rel")
                     && v.trim().trim_matches('"').split_whitespace().any(|r| r.eq_ignore_ascii_case("next"))
             })
         });
-        if is_next {
-            return Ok(Some(url.trim().to_string()));
+        if is_next && found.is_none() {
+            found = Some(url.trim().to_string());
         }
-        rest = tail;
+        match separator {
+            Some(i) => rest = &tail[i + 1..],
+            None => return Ok(found),
+        }
     }
-    Ok(None)
 }
 
 /// The `rel="next"` URL across EVERY `Link` header of a response ([`next_link`]): HTTP lets
@@ -73,6 +89,15 @@ mod tests {
             assert!(next_link(Some(bad)).is_err(), "{bad:?}");
         }
         assert_eq!(next_link(Some("   ")).unwrap(), None, "a blank header is no header");
+    }
+
+    #[test]
+    fn regression_text_between_links_of_one_header_is_an_error() {
+        assert!(next_link(Some(r#"<https://hf.co/p1>; rel="prev", garbage"#)).is_err());
+        assert_eq!(
+            next_link(Some(r#"<https://hf.co/p1>; rel="prev", <https://hf.co/p2>; rel="next""#)).unwrap().as_deref(),
+            Some("https://hf.co/p2")
+        );
     }
 
     #[test]
