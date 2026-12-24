@@ -211,7 +211,13 @@ fn attend_unit(
                     }
                 }
             }
-            let query = |r: usize| Acts { x: qrow(r), q8k: &[], q8_0: &qb[r * n_qb..(r + 1) * n_qb] };
+            // Keys are dotted one row at a time (`Kernel::dot`), which needs no activation sums.
+            let query = |r: usize| Acts {
+                x: qrow(r),
+                q8k: &[],
+                q8_0: &qb[r * n_qb..(r + 1) * n_qb],
+                q8_0_sums: &[],
+            };
             // Row r's scores are `scores[r * n_keys..][..rows[r].1]`, each written below
             // before it is read; the rest of its stretch is never read.
             let rows = &*rows;

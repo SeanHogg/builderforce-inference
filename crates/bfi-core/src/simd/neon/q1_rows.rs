@@ -12,22 +12,30 @@ use core::arch::aarch64::*;
 
 use super::f16_at;
 use super::idot::{I8Dot, Mull, Sdot};
-use super::q8::ld;
+use super::q8::{ld, Q1_LANE_BIT};
 use crate::simd::act::BlockQ8_0;
 use crate::simd::q1_rows::{drive, PASS_ROWS, SUBS};
 use crate::simd::Q1_0_BLOCK_BYTES;
 
 /// The baseline table's `Q1_0` decode entry ([`crate::simd::q1_rows::RowsFn`]).
-pub(super) fn rows_q1_0_mull(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32]) {
+pub(super) fn rows_q1_0_mull(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
     // SAFETY: NEON is baseline on aarch64; `drive` hands `pass` rows of
     // `xs.len() / SUBS` whole blocks and one sum per activation block.
-    drive(rows, xs, out, &|r, ysum, xs| unsafe { pass::<Mull>(r, ysum, xs) })
+    drive(rows, xs, ysum, out, &|r, ysum, xs| unsafe { pass::<Mull>(r, ysum, xs) })
 }
 
 /// The `dotprod` table's `Q1_0` decode entry.
-pub(super) fn rows_q1_0_sdot(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32]) {
+pub(super) fn rows_q1_0_sdot(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]) {
     // SAFETY: as above; this table is installed only after `dotprod` was detected.
-    drive(rows, xs, out, &|r, ysum, xs| unsafe { pass_sdot(r, ysum, xs) })
+    drive(rows, xs, ysum, out, &|r, ysum, xs| unsafe { pass_sdot(r, ysum, xs) })
+}
+
+/// The pass's lookup tables: the `tbl` spreads of a sub-block's two halves and the
+/// `cmtst` lane bits.
+#[derive(Clone, Copy)]
+struct Tables {
+    spread: (uint8x16_t, uint8x16_t),
+    bit: uint8x16_t,
 }
 
 /// [`pass`] on `sdot`, compiled with `dotprod` on so the instruction inlines.
@@ -41,12 +49,12 @@ unsafe fn pass_sdot(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -
 /// `acc − Σ_set y` over the 32 weights whose bits are the 4 bytes at `bits`, in lanes.
 /// SAFETY (caller): 4 readable bytes at `bits`; the CPU supports `D`.
 #[inline(always)]
-unsafe fn neg_set<D: I8Dot>(bits: *const u8, y: (int8x16_t, int8x16_t), spread: (uint8x16_t, uint8x16_t), bit: uint8x16_t) -> int32x4_t {
+unsafe fn neg_set<D: I8Dot>(bits: *const u8, y: (int8x16_t, int8x16_t), t: Tables) -> int32x4_t {
     // SAFETY: the caller guarantees 4 bytes at `bits` and `D`.
     unsafe {
         let b = vreinterpretq_u8_u32(vdupq_n_u32(bits.cast::<u32>().read_unaligned()));
-        let m0 = vreinterpretq_s8_u8(vtstq_u8(vqtbl1q_u8(b, spread.0), bit));
-        let m1 = vreinterpretq_s8_u8(vtstq_u8(vqtbl1q_u8(b, spread.1), bit));
+        let m0 = vreinterpretq_s8_u8(vtstq_u8(vqtbl1q_u8(b, t.spread.0), t.bit));
+        let m1 = vreinterpretq_s8_u8(vtstq_u8(vqtbl1q_u8(b, t.spread.1), t.bit));
         D::dot(D::dot(vdupq_n_s32(0), m0, y.0), m1, y.1)
     }
 }
@@ -55,7 +63,6 @@ unsafe fn neg_set<D: I8Dot>(bits: *const u8, y: (int8x16_t, int8x16_t), spread: 
 /// `ysum.len() == xs.len()`.
 #[inline(always)]
 unsafe fn pass<D: I8Dot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
     // Lanes 0..16 of a sub-block take bit bytes 0, 1; lanes 16..32 take bytes 2, 3.
     const SPREAD: [[u8; 16]; 2] = [
         [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
@@ -68,8 +75,10 @@ unsafe fn pass<D: I8Dot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_
     // SAFETY: the tables are 16 bytes each; every other access is in bounds by the
     // caller's contract (block `b` of every row, activation block `i < xs.len()`).
     unsafe {
-        let bit = vld1q_u8(BIT.as_ptr());
-        let spread = (vld1q_u8(SPREAD[0].as_ptr()), vld1q_u8(SPREAD[1].as_ptr()));
+        let t = Tables {
+            spread: (vld1q_u8(SPREAD[0].as_ptr()), vld1q_u8(SPREAD[1].as_ptr())),
+            bit: vld1q_u8(Q1_LANE_BIT.as_ptr()),
+        };
         for b in 0..nb {
             let base = b * Q1_0_BLOCK_BYTES;
             let dw: [f32; PASS_ROWS] = core::array::from_fn(|r| f16_at(rows[r], base));
@@ -82,7 +91,7 @@ unsafe fn pass<D: I8Dot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_
                 // A macro, not a closure: `sdot` must inline with `dotprod` on.
                 macro_rules! n {
                     ($r:expr) => {
-                        neg_set::<D>(ptr[$r].add(off), ya, spread, bit)
+                        neg_set::<D>(ptr[$r].add(off), ya, t)
                     };
                 }
                 let lo = vpaddq_s32(vpaddq_s32(n!(0), n!(1)), vpaddq_s32(n!(2), n!(3)));

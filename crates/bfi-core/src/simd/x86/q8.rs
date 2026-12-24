@@ -101,10 +101,12 @@ impl Codes for Q8_0 {
     }
 }
 
-/// The 32 sign bits `bits` (LSB first) as bytes: `+1` where set, `-1` where clear.
+/// The 32 bits `bits` (LSB first) one per byte, in place: byte `k` is nonzero exactly
+/// when bit `k` is set. The 1-row tile ([`q1_signs`]) and the decode pass
+/// (`super::q1_rows`) both expand `Q1_0` bits through it.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn q1_signs(bits: u32) -> __m256i {
+pub(super) fn q1_lane_bits(bits: u32) -> __m256i {
     // Byte k of lane-half h holds source byte 2h + k/8 (`_mm256_shuffle_epi8` works per
     // 128-bit lane, and both lanes hold all four bytes).
     let spread = _mm256_shuffle_epi8(
@@ -114,8 +116,14 @@ fn q1_signs(bits: u32) -> __m256i {
             3, 3, 3,
         ),
     );
-    let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
-    let clear = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), _mm256_setzero_si256());
+    _mm256_and_si256(spread, _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64))
+}
+
+/// The 32 sign bits `bits` (LSB first) as bytes: `+1` where set, `-1` where clear.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+fn q1_signs(bits: u32) -> __m256i {
+    let clear = _mm256_cmpeq_epi8(q1_lane_bits(bits), _mm256_setzero_si256());
     _mm256_or_si256(clear, _mm256_set1_epi8(1))
 }
 

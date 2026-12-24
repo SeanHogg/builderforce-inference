@@ -95,13 +95,17 @@ impl Codes for Q8_0 {
     }
 }
 
+/// Lane `k`'s own bit (`1 << k % 8`) when bytes `k / 8` of `Q1_0` bits are spread one per
+/// lane: what `cmtst` tests each lane against, in the 1-row tile ([`q1_signs`]) and the
+/// decode pass (`super::q1_rows`).
+pub(super) const Q1_LANE_BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
 /// Sign bytes of 16 weights (bits of `lo` then `hi`, LSB first): `+1` set, `-1` clear.
 #[inline(always)]
 fn q1_signs(lo: u8, hi: u8) -> int8x16_t {
-    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    // SAFETY: `BITS` is 16 bytes; baseline NEON.
+    // SAFETY: `Q1_LANE_BIT` is 16 bytes; baseline NEON.
     unsafe {
-        let set = vtstq_u8(vcombine_u8(vdup_n_u8(lo), vdup_n_u8(hi)), vld1q_u8(BITS.as_ptr()));
+        let set = vtstq_u8(vcombine_u8(vdup_n_u8(lo), vdup_n_u8(hi)), vld1q_u8(Q1_LANE_BIT.as_ptr()));
         vorrq_s8(vreinterpretq_s8_u8(vmvnq_u8(set)), vdupq_n_s8(1))
     }
 }

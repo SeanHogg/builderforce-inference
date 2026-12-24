@@ -10,17 +10,18 @@
 //! a task computes its rows' dots and applies the epilogue in place.
 //!
 //! Each row's dot is the same kernel call the 1-token matmul makes (`super::qmatmul`:
-//! the type's tile at width 1, or its row kernel; a type with a multi-row decode kernel,
-//! `simd::decode_rows`, runs that over a task's rows at once and gets the tile's bits),
-//! and the epilogues are the same float ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit —
-//! and so a decode still equals the same token's prefill row.
+//! the type's tile at width 1, or its row kernel; a type with a multi-row decode
+//! kernel, `simd::decode_rows`, runs that over a task's rows at once and gets the
+//! tile's bits), and the epilogues are the same float ops as `add` / `swiglu`, so
+//! results equal `matmul_q` + `add` / `swiglu` bit for bit — and so a decode still
+//! equals the same token's prefill row.
 
 use anyhow::{bail, ensure};
 
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
-use crate::simd::q1_rows::RowsFn;
+use crate::simd::q1_rows::{self, RowsFn};
 use crate::simd::{QuantTile, TileFn};
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, scratch, simd};
@@ -48,9 +49,10 @@ pub(crate) struct Job<'a> {
 pub(super) enum Kernel<'a> {
     Q8K(TileFn<BlockQ8K>, &'a [u8], usize),
     Q8_0(TileFn<BlockQ8_0>, &'a [u8], usize),
-    /// The type's multi-row decode kernel (`simd::decode_rows`): same bits as its
-    /// `Q8_0` tile, several rows per call ([`Kernel::dots`]).
-    Q8_0Rows(RowsFn, &'a [u8], usize),
+    /// A type with a multi-row decode kernel (`simd::decode_rows`): [`Kernel::dots`]
+    /// runs it over many rows per call; a single row ([`Kernel::dot`]) keeps the type's
+    /// `Q8_0` tile. Both give the same bits.
+    Q8_0Rows(TileFn<BlockQ8_0>, RowsFn, &'a [u8], usize),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
 }
@@ -60,6 +62,9 @@ pub(super) struct Acts<'a> {
     pub x: &'a [f32],
     pub q8k: &'a [BlockQ8K],
     pub q8_0: &'a [BlockQ8_0],
+    /// `Σ qs` of each `q8_0` block (`q1_rows::act_sums`), for [`Kernel::Q8_0Rows`]'s
+    /// [`Kernel::dots`]; empty when no kernel of the call needs it.
+    pub q8_0_sums: &'a [i32],
 }
 
 impl<'a> Kernel<'a> {
@@ -83,8 +88,9 @@ impl<'a> Kernel<'a> {
         let mut y = 0.0f32;
         match *self {
             Kernel::Q8K(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8k, a.q8k.len(), std::slice::from_mut(&mut y)),
-            Kernel::Q8_0(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8_0, a.q8_0.len(), std::slice::from_mut(&mut y)),
-            Kernel::Q8_0Rows(rows, w, rb) => rows(&w[o * rb..(o + 1) * rb], a.q8_0, std::slice::from_mut(&mut y)),
+            Kernel::Q8_0(tile, w, rb) | Kernel::Q8_0Rows(tile, _, w, rb) => {
+                tile(&w[o * rb..(o + 1) * rb], a.q8_0, a.q8_0.len(), std::slice::from_mut(&mut y))
+            }
             Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
             Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
         }
@@ -96,7 +102,9 @@ impl<'a> Kernel<'a> {
     #[inline]
     pub(super) fn dots(&self, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
         match *self {
-            Kernel::Q8_0Rows(rows, w, rb) => rows(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, out),
+            Kernel::Q8_0Rows(_, rows, w, rb) => {
+                rows(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, a.q8_0_sums, out)
+            }
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
                     *v = self.dot(r0 + i, a);
@@ -126,7 +134,7 @@ impl<'a> Kernel<'a> {
         Ok(Some(match simd::quant_dot(ty.id).map(|q| q.tile) {
             Some(QuantTile::Q8K(tile, _)) => Kernel::Q8K(tile, bytes, rb),
             Some(QuantTile::Q8_0(tile, _)) => match simd::decode_rows(ty.id) {
-                Some(rows) => Kernel::Q8_0Rows(rows, bytes, rb),
+                Some(rows) => Kernel::Q8_0Rows(tile, rows, bytes, rb),
                 None => Kernel::Q8_0(tile, bytes, rb),
             },
             _ => Kernel::Row(RowKernel::new(ty), bytes, rb),
@@ -162,16 +170,23 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
     let needs = |f: fn(&Kernel<'_>) -> bool| kernels.iter().flatten().flatten().any(f);
     let n_q8k = if needs(|k| matches!(k, Kernel::Q8K(..))) { n_in / BlockQ8K::ELEMS } else { 0 };
     let n_q8_0 = if needs(|k| k.reads_q8_0()) { n_in / BlockQ8_0::ELEMS } else { 0 };
+    let n_sums = if needs(|k| matches!(k, Kernel::Q8_0Rows(..))) { n_q8_0 } else { 0 };
     scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
         scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
-            if n_q8k > 0 {
-                quantize_rows_into(x, 1, n_in, q8k);
-            }
-            if n_q8_0 > 0 {
-                quantize_rows_into(x, 1, n_in, q8_0);
-            }
-            let acts = Acts { x, q8k, q8_0 };
-            run_tasks(&acts, &kernels, jobs);
+            scratch::with(q1_rows::sums_scratch(), n_sums, 0, |q8_0_sums| {
+                if n_q8k > 0 {
+                    quantize_rows_into(x, 1, n_in, q8k);
+                }
+                if n_q8_0 > 0 {
+                    quantize_rows_into(x, 1, n_in, q8_0);
+                }
+                // Once per call: every task and SwiGLU chunk shares the sums.
+                if n_sums > 0 {
+                    q1_rows::act_sums(q8_0, q8_0_sums);
+                }
+                let acts = Acts { x, q8k, q8_0, q8_0_sums };
+                run_tasks(&acts, &kernels, jobs);
+            })
         })
     });
     Ok(true)
@@ -282,7 +297,7 @@ pub fn row_gemv(ggml_id: u32, bytes: &[u8], x: &[f32], n_out: usize, n_in: usize
     ensure!(bytes.len() == n_out * rb, "row gemv: {} bytes != {n_out} rows of {rb}", bytes.len());
     let mut out = vec![0.0f32; n_out];
     let kernels = [[Some(Kernel::Row(RowKernel::new(ty), bytes, rb)), None]];
-    let acts = Acts { x, q8k: &[], q8_0: &[] };
+    let acts = Acts { x, q8k: &[], q8_0: &[], q8_0_sums: &[] };
     run_tasks(&acts, &kernels, vec![Job { weights: &[], epilogue: Epilogue::Store, out: &mut out }]);
     Ok(out)
 }

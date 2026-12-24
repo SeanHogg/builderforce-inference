@@ -131,6 +131,11 @@ fn regression_q1_0_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
     // (`simd::decode_rows`) must give the same bits as the multi-token path, at row
     // counts off the 8-row pass (tails), for every epilogue, and against a prefill
     // batch long enough to run the repacked group kernels.
+    use crate::simd::{decode_rows, level, SimdLevel};
+    if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
+        // Else this would compare the tile with itself.
+        assert!(decode_rows(bfi_gguf::TYPE_Q1_0).is_some(), "{} runs the multi-row Q1_0 decode", level().name());
+    }
     let t = 64;
     for (n_in, n_out) in [(128, 1), (384, 7), (512, 9), (2048, 33), (1024, 150)] {
         let xs = synthetic_floats(t * n_in, 30);

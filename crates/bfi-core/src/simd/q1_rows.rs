@@ -8,7 +8,8 @@
 //! - each activation sub-block is loaded once and dotted with every row of the pass;
 //! - the weight bits expand straight to a byte mask (shuffle + bit test) and the dot
 //!   sums the activations under the mask, `S = Σ_set y`; then `Σ w·y = 2S − Σy` with the
-//!   activation sums `Σy` computed once per call ([`drive`]);
+//!   activation sums `Σy` computed once per activation row ([`act_sums`], by the
+//!   matmul caller, so every task and chunk of the call shares them);
 //! - the pass's per-row integer dots reduce together (one transposing tree, one vector
 //!   per pass), and the f32 accumulators of all its rows live in one vector, so the FMA
 //!   chain of each row runs beside the others instead of serially.
@@ -27,18 +28,36 @@ pub(crate) const PASS_ROWS: usize = 8;
 pub(crate) const SUBS: usize = Q1_0_BLOCK_ELEMS / super::act::QK8_0;
 
 /// `out.len()` packed `Q1_0` rows (`rows`, equal lengths of whole blocks, back to back) ·
-/// the one quantized activation row `xs` (at least the rows' block count · [`SUBS`]).
-pub type RowsFn = fn(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32]);
+/// the one quantized activation row `xs` (at least the rows' block count · [`SUBS`]),
+/// whose per-block sums are `ysum` ([`act_sums`] of `xs`).
+pub type RowsFn = fn(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32]);
+
+/// `out[i] = Σ xs[i].qs`: the activation sums every [`RowsFn`] takes, computed once per
+/// activation row.
+pub(crate) fn act_sums(xs: &[BlockQ8_0], out: &mut [i32]) {
+    debug_assert_eq!(xs.len(), out.len());
+    for (s, y) in out.iter_mut().zip(xs) {
+        *s = y.qs.iter().map(|&q| i32::from(q)).sum();
+    }
+}
+
+/// The per-thread buffer the matmul caller keeps [`act_sums`] in (`crate::scratch`).
+pub(crate) fn sums_scratch() -> &'static crate::scratch::Slot<i32> {
+    thread_local! {
+        static YSUM: std::cell::Cell<Vec<i32>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    &YSUM
+}
 
 /// One ISA's pass: rows `rows[r]` (each `xs.len() / SUBS` whole blocks) · `xs`, whose
 /// per-block activation sums are `ysum`. Returns each row's dot.
 pub(crate) type PassFn<'a> = &'a dyn Fn(&[&[u8]; PASS_ROWS], &[i32], &[BlockQ8_0]) -> [f32; PASS_ROWS];
 
-/// The shared driver of every ISA's [`RowsFn`]: check the shape, sum the activation
-/// blocks once, and run `pass` over the rows [`PASS_ROWS`] at a time. A short last pass
-/// repeats its last row in the unused slots (their results are dropped), so every pass
-/// is full width and no tail kernel exists.
-pub(crate) fn drive(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32], pass: PassFn<'_>) {
+/// The shared driver of every ISA's [`RowsFn`]: check the shape and run `pass` over the
+/// rows [`PASS_ROWS`] at a time. A short last pass repeats its last row in the unused
+/// slots (their results are dropped), so every pass is full width and no tail kernel
+/// exists.
+pub(crate) fn drive(rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32], pass: PassFn<'_>) {
     let n = out.len();
     if n == 0 {
         return;
@@ -46,29 +65,21 @@ pub(crate) fn drive(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32], pass: PassFn
     let rb = rows.len() / n;
     let nb = rb / Q1_0_BLOCK_BYTES;
     assert!(
-        rows.len() == n * rb && rb == nb * Q1_0_BLOCK_BYTES && xs.len() >= nb * SUBS,
-        "q1_0 rows shape: {} B for {n} rows ({Q1_0_BLOCK_BYTES} B blocks), {} act blocks",
+        rows.len() == n * rb && rb == nb * Q1_0_BLOCK_BYTES && xs.len() >= nb * SUBS && ysum.len() >= nb * SUBS,
+        "q1_0 rows shape: {} B for {n} rows ({Q1_0_BLOCK_BYTES} B blocks), {} act blocks, {} sums",
         rows.len(),
-        xs.len()
+        xs.len(),
+        ysum.len()
     );
-    let xs = &xs[..nb * SUBS];
-    crate::scratch::with(&YSUM, xs.len(), 0, |ysum| {
-        for (s, y) in ysum.iter_mut().zip(xs) {
-            *s = y.qs.iter().map(|&q| i32::from(q)).sum();
-        }
-        let row = |i: usize| &rows[i * rb..(i + 1) * rb];
-        for (p, out) in out.chunks_mut(PASS_ROWS).enumerate() {
-            let r0 = p * PASS_ROWS;
-            let last = out.len() - 1;
-            let pass_rows: [&[u8]; PASS_ROWS] = core::array::from_fn(|r| row(r0 + r.min(last)));
-            let got = pass(&pass_rows, ysum, xs);
-            out.copy_from_slice(&got[..out.len()]);
-        }
-    });
-}
-
-thread_local! {
-    static YSUM: std::cell::Cell<Vec<i32>> = const { std::cell::Cell::new(Vec::new()) };
+    let (xs, ysum) = (&xs[..nb * SUBS], &ysum[..nb * SUBS]);
+    let row = |i: usize| &rows[i * rb..(i + 1) * rb];
+    for (p, out) in out.chunks_mut(PASS_ROWS).enumerate() {
+        let r0 = p * PASS_ROWS;
+        let last = out.len() - 1;
+        let pass_rows: [&[u8]; PASS_ROWS] = core::array::from_fn(|r| row(r0 + r.min(last)));
+        let got = pass(&pass_rows, ysum, xs);
+        out.copy_from_slice(&got[..out.len()]);
+    }
 }
 
 /// The portable reference every ISA's pass must equal bit for bit: per row, per

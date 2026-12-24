@@ -3,7 +3,7 @@
 //! [`super::neon`]) run on their tables.
 
 use super::act::BlockQ8_0;
-use super::q1_rows::{drive, reference, RowsFn, PASS_ROWS, SUBS};
+use super::q1_rows::{act_sums, drive, reference, RowsFn, PASS_ROWS, SUBS};
 use super::{Kernels, QuantTile, Q1_0_BLOCK_BYTES};
 use bfi_gguf::{synthetic_blocks, TYPE_Q1_0};
 
@@ -119,8 +119,10 @@ pub(super) fn assert_decode_rows_match_reference(k: &Kernels) {
                     let w = rows(n_rows, nb, bits, &mut rng);
                     // One block of padding past the row's own: the kernel reads only its own.
                     let xs = acts(nb * SUBS + 1, mode, &mut rng);
+                    let mut ysum = vec![0i32; xs.len()];
+                    act_sums(&xs, &mut ysum);
                     let mut got = vec![f32::NAN; n_rows];
-                    decode(&w, &xs, &mut got);
+                    decode(&w, &xs, &ysum, &mut got);
                     let mut want = vec![0.0f32; n_rows];
                     reference(&w, &xs[..nb * SUBS], &mut want);
                     let case = format!("{name}: {bits:?} bits, {mode:?} acts, {nb} blocks, {n_rows} rows");
@@ -154,9 +156,11 @@ fn the_driver_runs_full_passes_and_keeps_only_the_real_rows() {
         for (i, row) in w.chunks_exact_mut(rb).enumerate() {
             row[0] = i as u8 + 1;
         }
-        let xs = vec![BlockQ8_0::ZERO; nb * SUBS];
+        // One spare block and sum past the rows' own: the pass sees only the rows' own.
+        let xs = vec![BlockQ8_0::ZERO; nb * SUBS + 1];
+        let ysum = vec![0i32; nb * SUBS + 1];
         let mut out = vec![-1.0f32; n];
-        drive(&w, &xs, &mut out, &|r, ysum, x| {
+        drive(&w, &xs, &ysum, &mut out, &|r, ysum, x| {
             assert_eq!((ysum.len(), x.len()), (nb * SUBS, nb * SUBS));
             assert!(r.iter().all(|row| row.len() == rb));
             core::array::from_fn(|i| f32::from(r[i][0]))
@@ -167,14 +171,17 @@ fn the_driver_runs_full_passes_and_keeps_only_the_real_rows() {
 }
 
 #[test]
-fn the_driver_hands_the_pass_each_activation_blocks_sum() {
+fn the_activation_sums_reach_the_pass_unchanged() {
     let xs: Vec<BlockQ8_0> = (0..SUBS)
         .map(|i| BlockQ8_0 { d: 1.0, qs: core::array::from_fn(|k| [127, -128, i as i8, -(k as i8)][k % 4]) })
         .collect();
     let want: Vec<i32> = xs.iter().map(|b| b.qs.iter().map(|&q| i32::from(q)).sum()).collect();
+    let mut ysum = vec![0i32; SUBS];
+    act_sums(&xs, &mut ysum);
+    assert_eq!(ysum, want, "act_sums is Σ qs per block");
     let w = vec![0u8; Q1_0_BLOCK_BYTES];
     let mut out = [0.0f32];
-    drive(&w, &xs, &mut out, &|_, ysum, _| {
+    drive(&w, &xs, &ysum, &mut out, &|_, ysum, _| {
         assert_eq!(ysum, &want[..]);
         [0.0; PASS_ROWS]
     });
@@ -183,9 +190,17 @@ fn the_driver_hands_the_pass_each_activation_blocks_sum() {
 #[test]
 #[should_panic(expected = "q1_0 rows shape")]
 fn a_short_decode_activation_buffer_is_refused() {
-    let w = vec![0u8; 2 * Q1_0_BLOCK_BYTES];
+    let w = vec![0u8; Q1_0_BLOCK_BYTES];
     let xs = vec![BlockQ8_0::ZERO; SUBS - 1];
-    drive(&w, &xs, &mut [0.0f32; 2], &|_, _, _| [0.0; PASS_ROWS]);
+    drive(&w, &xs, &[0; SUBS], &mut [0.0f32; 1], &|_, _, _| [0.0; PASS_ROWS]);
+}
+
+#[test]
+#[should_panic(expected = "q1_0 rows shape")]
+fn a_short_activation_sums_buffer_is_refused() {
+    let w = vec![0u8; Q1_0_BLOCK_BYTES];
+    let xs = vec![BlockQ8_0::ZERO; SUBS];
+    drive(&w, &xs, &[0; SUBS - 1], &mut [0.0f32; 1], &|_, _, _| [0.0; PASS_ROWS]);
 }
 
 #[test]
@@ -193,7 +208,8 @@ fn the_reference_is_the_signed_sum_of_the_bits() {
     // All bits set: w = +1, the dot is Σ y; all clear: −Σ y. One block, d_w = 1.
     let mut w = vec![0u8; Q1_0_BLOCK_BYTES];
     w[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
-    let xs: Vec<BlockQ8_0> = (0..SUBS).map(|_| BlockQ8_0 { d: 1.0, qs: core::array::from_fn(|k| k as i8 - 16) }).collect();
+    let block = BlockQ8_0 { d: 1.0, qs: core::array::from_fn(|k| k as i8 - 16) };
+    let xs = vec![block; SUBS];
     let sum: i32 = (0..32).map(|k| k - 16).sum::<i32>() * SUBS as i32;
     let mut out = [0.0f32];
     w[2..].fill(0xFF);
