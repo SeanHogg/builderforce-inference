@@ -41,7 +41,9 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    # 24.04: bf-teach's screenshot crate (xcap) builds libspa, which needs PipeWire >= 1.0
+    # headers; 22.04's libpipewire-0.3-dev (0.3.48) fails to compile it.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
