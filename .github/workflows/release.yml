@@ -177,6 +177,9 @@ jobs:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_PASSWORD }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
           import-for-codesign: 'true'
       # Signed when the Developer ID certificate is configured; until then the helper ships unsigned.
       - name: Sign and verify the macOS Teach helper
@@ -187,6 +190,21 @@ jobs:
           helper="target/${{ matrix.target }}/release/bf-teach-helper"
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp "$helper"
           codesign --verify --strict "$helper"
+      # Notarized when the notarization credentials are set too. A bare executable cannot be
+      # stapled, so Gatekeeper checks the ticket online on first run.
+      - name: Notarize the macOS Teach helper
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_SIGNING_IDENTITY != '' && env.APPLE_ID != '' && env.APPLE_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          helper="target/${{ matrix.target }}/release/bf-teach-helper"
+          zip="$RUNNER_TEMP/bf-teach-helper-${{ matrix.target }}.zip"
+          ditto -c -k --keepParent "$helper" "$zip"
+          xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+      - name: Note an unnotarized macOS Teach helper
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' && env.APPLE_SIGNING_IDENTITY != '' && (env.APPLE_ID == '' || env.APPLE_PASSWORD == '' || env.APPLE_TEAM_ID == '')
+        shell: bash
+        run: echo "::warning::No Apple notarization credentials (APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID); bf-teach-helper-${{ matrix.target }} is signed but not notarized."
       - name: Note an unsigned macOS Teach helper
         if: runner.os == 'macOS' && (env.APPLE_CERTIFICATE == '' || env.APPLE_SIGNING_IDENTITY == '')
         shell: bash

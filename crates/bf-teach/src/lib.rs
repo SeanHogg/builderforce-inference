@@ -22,6 +22,7 @@ pub mod helper;
 pub mod model;
 pub mod platform;
 pub mod procs;
+pub mod search;
 pub mod shot;
 
 // Only the Windows and macOS implementations observe input; elsewhere there is no hook to build.

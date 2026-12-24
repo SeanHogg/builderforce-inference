@@ -226,6 +226,16 @@ mod tests {
     }
 
     #[test]
+    fn regression_injecting_suppresses_the_hook_only_while_it_runs() {
+        assert!(!INJECTING.load(Ordering::SeqCst));
+        let inside = injecting(|| INJECTING.load(Ordering::SeqCst));
+        assert!(inside, "the hook must ignore input while replay injects it");
+        assert!(!INJECTING.load(Ordering::SeqCst));
+        // The closure's result passes through unchanged.
+        assert_eq!(injecting(|| 7), 7);
+    }
+
+    #[test]
     fn regression_parse_combo_rejects_unknown_labels() {
         assert_eq!(parse_combo("Meta+A"), None);
         assert_eq!(parse_combo("F13"), None);

@@ -1,5 +1,5 @@
 //! macOS: the [`Platform`] implementation built on the Accessibility API (element
-//! identity, [`ax`]) and `CGEvent` (input injection, [`keys`]). Input observation is the
+//! identity, [`ax`]) and `CGEvent` (input injection, [`keys`] plans it and [`inject`] posts it). Input observation is the
 //! shared [`crate::input`] hook (`rdev` supports macOS natively) and screenshots are the
 //! shared [`crate::shot`] (`xcap` supports macOS natively).
 //!
@@ -8,17 +8,28 @@
 //! grants it.
 
 mod ax;
+mod inject;
 mod keys;
+mod layout;
 
 use crate::input;
 use crate::platform::{Element, Observed, Platform, Window};
 use crate::{procs, shot};
 use accessibility::{AXUIElement, AXUIElementActions};
-use anyhow::{anyhow, Result};
-use core_graphics::event::KeyCode;
+use anyhow::Result;
 use std::any::Any;
 use std::path::Path;
 use std::time::Duration;
+
+/// An element lookup for a [`Platform`] method that can only answer "none": a real error
+/// (above all a missing Accessibility permission) is reported on stderr, the helper's log,
+/// instead of passing for "no element there".
+fn reported(lookup: Result<Option<AXUIElement>>) -> Option<AXUIElement> {
+    lookup.unwrap_or_else(|e| {
+        eprintln!("bf-teach: {e:#}");
+        None
+    })
+}
 
 pub struct MacPlatform;
 
@@ -50,11 +61,11 @@ impl Platform for MacPlatform {
     }
 
     fn element_at(&mut self, x: i32, y: i32) -> Option<Box<dyn Element>> {
-        ax::element_at(x, y).map(|el| Box::new(MacEl(el)) as Box<dyn Element>)
+        reported(ax::element_at(x, y)).map(|el| Box::new(MacEl(el)) as Box<dyn Element>)
     }
 
     fn focused_element(&mut self) -> Option<Box<dyn Element>> {
-        ax::focused().map(|el| Box::new(MacEl(el)) as Box<dyn Element>)
+        reported(ax::focused()).map(|el| Box::new(MacEl(el)) as Box<dyn Element>)
     }
 
     fn describe_element(&mut self, element: &dyn Element, click: Option<(i32, i32)>, process_name: &str) -> crate::model::ElementRef {
@@ -97,26 +108,24 @@ impl Platform for MacPlatform {
     }
 
     fn click_at(&mut self, x: i32, y: i32) -> Result<()> {
-        keys::click_at(x, y)
+        inject::click_at(x, y)
     }
 
     fn replace_text(&mut self, text: &str) -> Result<()> {
-        // Cmd+A selects the focused field; Backspace clears the selection; then the text.
+        // Select the focused field's contents through Accessibility when it allows it (no
+        // keystroke, so no layout); otherwise Cmd+A. Then Backspace clears it and the text
+        // is typed.
+        let selected = reported(ax::focused()).is_some_and(|el| ax::select_all(&el));
+        let steps = inject::replace_text(text, !selected)?;
         let mut out = Ok(());
-        self.injecting(&mut || {
-            out = (|| {
-                keys::chord(&[KeyCode::COMMAND], keys::MacKey::Char('a'))?;
-                keys::tap(KeyCode::DELETE)?;
-                text.chars().try_for_each(keys::unicode)
-            })();
-        });
+        self.injecting(&mut || out = inject::post_all(&steps));
         out
     }
 
     fn send_keys(&mut self, combo: &str) -> Result<()> {
-        let (mods, key) = keys::parse_combo(combo).ok_or_else(|| anyhow!("unknown key “{combo}”"))?;
+        let steps = inject::combo(combo)?;
         let mut out = Ok(());
-        self.injecting(&mut || out = keys::chord(&mods, key));
+        self.injecting(&mut || out = inject::post_all(&steps));
         out
     }
 
@@ -150,7 +159,7 @@ impl Element for MacEl {
     }
     fn click(&self) -> bool {
         let (x, y) = ax::centre(&self.0);
-        keys::click_at(x, y).is_ok()
+        inject::click_at(x, y).is_ok()
     }
     fn set_value(&self, value: &str) -> bool {
         ax::set_value(&self.0, value)

@@ -5,14 +5,10 @@
 use super::err;
 use anyhow::Result;
 use crate::model::ElementRef;
+use crate::search;
 use uiautomation::patterns::{UIInvokePattern, UIValuePattern};
 use uiautomation::types::{Point, Rect};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
-
-/// How far a search walks a window's tree before giving up — large apps have tens of
-/// thousands of nodes, and a replay step should fail over to the recorded position well
-/// before a full walk.
-const MAX_NODES: usize = 6000;
 
 pub struct Uia {
     auto: UIAutomation,
@@ -69,37 +65,19 @@ impl Uia {
     /// Find the element a step recorded, inside `win`, by accessibility identity: its
     /// automation id when it has one, else its name — always with its control type.
     pub fn find(&self, win: &Window, target: &ElementRef) -> Option<UIElement> {
-        let by_id = !target.automation_id.is_empty();
-        let matches = |el: &UIElement| {
-            if control_type(el) != target.control_type {
-                return false;
-            }
-            if by_id {
-                el.get_automation_id().map(|id| id == target.automation_id).unwrap_or(false)
-            } else {
-                !target.name.is_empty() && el.get_name().map(|n| n == target.name).unwrap_or(false)
-            }
-        };
-        if matches(&win.element) {
-            return Some(win.element.clone());
-        }
-        let mut queue = std::collections::VecDeque::from([win.element.clone()]);
-        let mut seen = 0usize;
-        while let Some(node) = queue.pop_front() {
-            let mut child = self.walker.get_first_child(&node).ok();
-            while let Some(c) = child {
-                seen += 1;
-                if seen > MAX_NODES {
-                    return None;
-                }
-                if matches(&c) {
-                    return Some(c);
-                }
-                child = self.walker.get_next_sibling(&c).ok();
-                queue.push_back(c);
-            }
-        }
-        None
+        let walker = &self.walker;
+        search::find_bounded(
+            win.element.clone(),
+            move |node| std::iter::successors(walker.get_first_child(node).ok(), move |c| walker.get_next_sibling(c).ok()),
+            |el| {
+                search::identity_matches(
+                    target,
+                    &control_type(el),
+                    || el.get_automation_id().unwrap_or_default(),
+                    || el.get_name().unwrap_or_default(),
+                )
+            },
+        )
     }
 }
 

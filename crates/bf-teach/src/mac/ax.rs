@@ -1,36 +1,37 @@
 //! The Accessibility (AX) half of the macOS platform: permission, element lookup, the
-//! attributes a recorded step needs, and the bounded search replay uses — the macOS
-//! counterpart of `win/uia.rs`.
+//! attributes a recorded step needs, and the search replay uses — the macOS counterpart of
+//! `win/uia.rs`. The identity rule and the bounded walk are the shared [`crate::search`].
 //!
 //! The `accessibility` 0.2 crate wraps the typed attributes (role, title, children…); the
 //! ones it does not (the element under a point, the focused element, the pid, position and
 //! size) go straight to `accessibility-sys`.
 
+use crate::search;
 use accessibility::{AXAttribute, AXUIElement, AXUIElementAttributes};
 use accessibility_sys::{
-    kAXFocusedUIElementAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXTrustedCheckOptionPrompt,
-    kAXValueTypeCGPoint, kAXValueTypeCGSize, AXIsProcessTrustedWithOptions, AXUIElementCopyElementAtPosition,
-    AXUIElementGetPid, AXUIElementRef, AXValueGetTypeID, AXValueGetValue, AXValueRef, AXValueType,
+    error_string, kAXErrorAPIDisabled, kAXErrorSuccess, kAXFocusedUIElementAttribute, kAXNumberOfCharactersAttribute,
+    kAXPositionAttribute, kAXSelectedTextRangeAttribute, kAXSizeAttribute, kAXTrustedCheckOptionPrompt,
+    kAXValueTypeCFRange, kAXValueTypeCGPoint, kAXValueTypeCGSize, AXError, AXIsProcessTrustedWithOptions,
+    AXUIElementCopyElementAtPosition, AXUIElementGetPid, AXUIElementRef, AXValueCreate, AXValueGetTypeID,
+    AXValueGetValue, AXValueRef, AXValueType,
 };
-use anyhow::{bail, Result};
-use core_foundation::base::{CFType, TCFType};
+use anyhow::{anyhow, bail, Result};
+use core_foundation::base::{CFIndex, CFRange, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::geometry::{CGPoint, CGSize};
-use std::collections::VecDeque;
 use std::ffi::c_void;
 
 /// The maximum attribute string length, so a walk does not copy megabytes from one
 /// broken node.
 const MAX_ATTR_LEN: usize = 4096;
-/// How far a search walks a window's tree before giving up — large apps have tens of
-/// thousands of nodes, and a replay step should fail over to the recorded position well
-/// before a full walk.
-const MAX_NODES: usize = 6000;
 /// How many parents `window_of` climbs before giving up on a detached element.
 const MAX_DEPTH: usize = 64;
+
+const PERMISSION: &str =
+    "Synapse needs Accessibility permission (System Settings → Privacy & Security → Accessibility); grant it and try again";
 
 /// Whether this process may drive the UI; prompts for permission the first time.
 pub(super) fn ensure_trusted() -> Result<()> {
@@ -42,32 +43,53 @@ pub(super) fn ensure_trusted() -> Result<()> {
     if trusted {
         Ok(())
     } else {
-        bail!("Synapse needs Accessibility permission (System Settings → Privacy & Security → Accessibility); grant it and try again")
+        bail!("{PERMISSION}")
     }
 }
 
-/// The element under a screen point.
-pub(super) fn element_at(x: i32, y: i32) -> Option<AXUIElement> {
+/// What an AXError means for a lookup: success, "nothing there" (`Ok(false)`), or an error
+/// worth reporting — above all a missing Accessibility permission, which would otherwise
+/// look exactly like "no element".
+pub(super) fn lookup_outcome(err: AXError) -> Result<bool> {
+    match err {
+        e if e == kAXErrorSuccess => Ok(true),
+        e if e == kAXErrorAPIDisabled => Err(anyhow!("{PERMISSION}")),
+        // No element, no value, unsupported attribute, a busy or dead app: nothing to act on.
+        -25214..=-25200 => Ok(false),
+        other => Err(anyhow!("accessibility error {}", error_string(other))),
+    }
+}
+
+/// The element under a screen point; `Ok(None)` when there is none.
+pub(super) fn element_at(x: i32, y: i32) -> Result<Option<AXUIElement>> {
     let sys = AXUIElement::system_wide();
     let mut out: AXUIElementRef = std::ptr::null_mut();
     // SAFETY: `sys` is a live system-wide element and `out` a valid out-pointer; on success
     // the framework hands back a +1 reference, which `wrap_under_create_rule` owns.
     let err = unsafe { AXUIElementCopyElementAtPosition(sys.as_concrete_TypeRef(), x as f32, y as f32, &mut out) };
-    if err != 0 || out.is_null() {
-        return None;
+    if !lookup_outcome(err)? || out.is_null() {
+        return Ok(None);
     }
-    Some(unsafe { AXUIElement::wrap_under_create_rule(out) })
+    Ok(Some(unsafe { AXUIElement::wrap_under_create_rule(out) }))
 }
 
-/// The element with keyboard focus, system-wide.
-pub(super) fn focused() -> Option<AXUIElement> {
+/// The element with keyboard focus, system-wide; `Ok(None)` when nothing has focus.
+pub(super) fn focused() -> Result<Option<AXUIElement>> {
     let sys = AXUIElement::system_wide();
-    raw_attribute(&sys, kAXFocusedUIElementAttribute)?.downcast_into::<AXUIElement>()
+    match sys.attribute(&attr(kAXFocusedUIElementAttribute)) {
+        Ok(v) => Ok(v.downcast_into::<AXUIElement>()),
+        Err(accessibility::Error::Ax(e)) => lookup_outcome(e).map(|_| None),
+        Err(_) => Ok(None),
+    }
+}
+
+fn attr(name: &'static str) -> AXAttribute<CFType> {
+    AXAttribute::new(&CFString::from_static_string(name))
 }
 
 /// An attribute the typed `accessibility` accessors do not cover, as a plain CFType.
 fn raw_attribute(el: &AXUIElement, name: &'static str) -> Option<CFType> {
-    el.attribute(&AXAttribute::new(&CFString::from_static_string(name))).ok()
+    el.attribute(&attr(name)).ok()
 }
 
 /// A string no longer than [`MAX_ATTR_LEN`], or none.
@@ -109,6 +131,28 @@ pub(super) fn set_value(el: &AXUIElement, value: &str) -> bool {
     el.set_value(CFString::new(value).as_CFType()).is_ok()
 }
 
+/// Select a text field's whole contents through its selected-text range — no keystroke, so
+/// no keyboard layout involved. False when the element has no settable range.
+pub(super) fn select_all(el: &AXUIElement) -> bool {
+    let Some(len) = raw_attribute(el, kAXNumberOfCharactersAttribute)
+        .and_then(|v| v.downcast::<CFNumber>())
+        .and_then(|n| n.to_i64())
+    else {
+        return false;
+    };
+    let range = CFRange { location: 0, length: len as CFIndex };
+    // SAFETY: `range` is the CFRange `kAXValueTypeCFRange` describes; the +1 AXValue is
+    // owned by the CFType wrapper.
+    let value = unsafe {
+        let v = AXValueCreate(kAXValueTypeCFRange, &range as *const CFRange as *const c_void);
+        if v.is_null() {
+            return false;
+        }
+        CFType::wrap_under_create_rule(v as CFTypeRef)
+    };
+    el.set_attribute(&attr(kAXSelectedTextRangeAttribute), value).is_ok()
+}
+
 pub(super) fn set_focused(el: &AXUIElement) -> bool {
     el.set_attribute(&AXAttribute::focused(), CFBoolean::true_value()).is_ok()
 }
@@ -117,7 +161,7 @@ pub(super) fn pid(el: &AXUIElement) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: `el` is a live element and `pid` a valid out-pointer.
     let err = unsafe { AXUIElementGetPid(el.as_concrete_TypeRef(), &mut pid) };
-    (err == 0 && pid > 0).then_some(pid as u32)
+    (err == kAXErrorSuccess && pid > 0).then_some(pid as u32)
 }
 
 /// Read an AXValue attribute (position, size) into its C struct.
@@ -155,6 +199,10 @@ pub(super) fn is_window_role(role: &str) -> bool {
     role.contains("Window") || role.contains("Sheet") || role.contains("Drawer")
 }
 
+fn children(el: &AXUIElement) -> Vec<AXUIElement> {
+    el.children().map(|cs| cs.iter().map(|c| (*c).clone()).collect()).unwrap_or_default()
+}
+
 /// The top-level windows of an application, with their titles and origins.
 pub(super) fn windows_of(pid: u32) -> Vec<(AXUIElement, String, (i32, i32))> {
     let app = AXUIElement::application(pid as i32);
@@ -182,67 +230,16 @@ pub(super) fn window_of(el: &AXUIElement) -> Option<((i32, i32), String)> {
     None
 }
 
-/// Whether an element's identity matches a recorded step's target. Pure, so the matching
-/// rule is testable without a desktop.
-pub(super) fn identity_matches(role: &str, identifier: &str, title: &str, target: &crate::model::ElementRef) -> bool {
-    if !role.is_empty() && !target.control_type.is_empty() && role != target.control_type {
-        return false;
-    }
-    if !target.automation_id.is_empty() {
-        identifier == target.automation_id
-    } else {
-        !target.name.is_empty() && title == target.name
-    }
-}
-
-/// Find the recorded element inside `window` by accessibility identity, breadth-first and
-/// bounded.
+/// Find the recorded element inside `window` by accessibility identity.
 pub(super) fn find_in(window: &AXUIElement, target: &crate::model::ElementRef) -> Option<AXUIElement> {
-    let matches = |el: &AXUIElement| identity_matches(&role(el), &identifier(el), &title(el), target);
-    if matches(window) {
-        return Some(window.clone());
-    }
-    let mut queue = VecDeque::from([window.clone()]);
-    let mut seen = 0usize;
-    while let Some(node) = queue.pop_front() {
-        let Ok(children) = node.children() else { continue };
-        for c in children.iter() {
-            let c: AXUIElement = (*c).clone();
-            seen += 1;
-            if seen > MAX_NODES {
-                return None;
-            }
-            if matches(&c) {
-                return Some(c);
-            }
-            queue.push_back(c);
-        }
-    }
-    None
+    search::find_bounded(window.clone(), children, |el| {
+        search::identity_matches(target, &role(el), || identifier(el), || title(el))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ElementRef;
-
-    #[test]
-    fn regression_identity_prefers_the_identifier_and_checks_the_role() {
-        let target = ElementRef {
-            automation_id: "save".into(),
-            name: "Save".into(),
-            control_type: "AXButton".into(),
-            ..Default::default()
-        };
-        assert!(identity_matches("AXButton", "save", "Other title", &target));
-        assert!(!identity_matches("AXButton", "other", "Save", &target));
-        assert!(!identity_matches("AXTextField", "save", "Save", &target));
-        // An element exposing no role is not ruled out by it.
-        assert!(identity_matches("", "save", "", &target));
-        let by_title = ElementRef { name: "Save".into(), ..Default::default() };
-        assert!(identity_matches("AXButton", "", "Save", &by_title));
-        assert!(!identity_matches("AXButton", "", "", &ElementRef::default()));
-    }
 
     #[test]
     fn regression_window_roles_and_frame_centre() {
@@ -253,5 +250,16 @@ mod tests {
         assert_eq!(centre_of((10, 20), (100, 50)), (60, 45));
         assert_eq!(bounded("x".repeat(MAX_ATTR_LEN)).map(|s| s.len()), Some(MAX_ATTR_LEN));
         assert_eq!(bounded("x".repeat(MAX_ATTR_LEN + 1)), None);
+    }
+
+    #[test]
+    fn regression_a_missing_permission_is_an_error_not_no_element() {
+        assert!(lookup_outcome(kAXErrorSuccess).unwrap());
+        let e = lookup_outcome(kAXErrorAPIDisabled).unwrap_err().to_string();
+        assert!(e.contains("Accessibility permission"), "{e}");
+        // kAXErrorNoValue / kAXErrorCannotComplete: nothing under the point, not a failure.
+        assert!(!lookup_outcome(-25212).unwrap());
+        assert!(!lookup_outcome(-25204).unwrap());
+        assert!(lookup_outcome(-1).is_err());
     }
 }
