@@ -63,12 +63,14 @@ function checkDmg(dmg, platform) {
   const mount = mkdtempSync(join(tmpdir(), 'synapse-dmg-'));
   const attach = spawnSync('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, dmg], { encoding: 'utf8' });
   if (attach.status !== 0) fail(`hdiutil attach ${dmg} failed: ${attach.stderr}`);
+  let present;
   try {
-    requireBundle(dmg, platform, listBfiDir(join(mount, 'Synapse.app', 'Contents', 'Resources', 'app')));
+    present = listBfiDir(join(mount, 'Synapse.app', 'Contents', 'Resources', 'app'));
   } finally {
     spawnSync('hdiutil', ['detach', mount, '-force'], { stdio: 'inherit' });
     rmSync(mount, { recursive: true, force: true });
   }
+  requireBundle(dmg, platform, present); // after the detach: a failure exits the process
 }
 
 function main() {

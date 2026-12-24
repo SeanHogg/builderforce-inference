@@ -156,10 +156,10 @@ fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineF
 
 /// The `bfi serve` start line: the bound host and the port written to `bfi.json`.
 pub(crate) fn serve_banner(addr: std::net::SocketAddr, d: &bfi_server::Discovery) -> String {
+    // SocketAddr's Display brackets an IPv6 host ([::1]:11435).
     format!(
-        "bfi serve on {}:{} (written to {})",
-        addr.ip(),
-        d.port,
+        "bfi serve on {} (written to {})",
+        std::net::SocketAddr::new(addr.ip(), d.port),
         bfi_server::discovery_path().display()
     )
 }

@@ -162,10 +162,13 @@ jobs:
           else
             # No URL given: the newest builderforce.builderforce-ai on the Visual Studio Marketplace,
             # which Builderforce.ai's release workflow publishes after its own VSIX gates pass.
-            query='{"filters":[{"criteria":[{"filterType":7,"value":"builderforce.builderforce-ai"}]}],"flags":131}'
+            # flags 147 = versions + files + version properties + asset URIs; pre-release versions are skipped.
+            query='{"filters":[{"criteria":[{"filterType":7,"value":"builderforce.builderforce-ai"}]}],"flags":147}'
             src=$(curl -fsS --retry 3 -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
               -H 'Content-Type: application/json' -H 'Accept: application/json;api-version=7.2-preview.1' -d "$query" |
-              jq -er '.results[0].extensions[0].versions[0] as $v | ($v.version + " " + ($v.files[] | select(.assetType == "Microsoft.VisualStudio.Services.VSIXPackage") | .source))')
+              jq -er '[.results[0].extensions[0].versions[]
+                       | select(any(.properties[]?; .key == "Microsoft.VisualStudio.Code.PreRelease" and .value == "true") | not)][0] as $v
+                      | ($v.version + " " + ($v.files[] | select(.assetType == "Microsoft.VisualStudio.Services.VSIXPackage") | .source))')
             echo "::notice::Bundling builderforce-ai ${src%% *} from the Visual Studio Marketplace"
             curl -fsSL --compressed --retry 3 "${src#* }" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           fi

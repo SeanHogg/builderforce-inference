@@ -211,6 +211,8 @@ jobs:
         run: |
           set -euo pipefail
           cp LICENSE THIRD_PARTY_NOTICES dist/
+          # Actions artifacts drop the executable bit; restore it so the release files run as downloaded.
+          chmod +x dist/bfi-* dist/bf-context-* dist/bf-teach-helper-*
           cd dist
           # Never an installer-looking name: the site's resolver must not mistake this for Synapse.
           if ls | grep -E '(_x64-setup\.exe|_x64_en-US\.msi|_aarch64\.dmg|_x64\.dmg|_amd64\.deb)$'; then
