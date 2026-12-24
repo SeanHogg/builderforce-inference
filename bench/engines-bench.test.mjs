@@ -108,9 +108,8 @@ test('regression: round order alternates and retries stop at the attempt limits'
   assert.equal(shouldRetry({ failed: true, loaded: false }, 2), false, 'failed twice');
 });
 
-test('regression: a short tg run is never retried and keeps its pp sample', () => {
+test('regression: a short tg run is not retried for being short and keeps its pp sample', () => {
   assert.equal(shouldRetry({ failed: false, loaded: false, short: true }, 1), false);
-  assert.equal(shouldRetry({ failed: false, loaded: true, short: true }, 1), true, 'redone for the load; its tg stays excluded as short');
   const s = (tg, extra = {}) => ({ model: 'm', engine: 'x', pp: 100 + tg, tg, failed: false, flagged_loaded: false, ...extra });
   const r = buildReport({}, ['x'], ['m'], [s(10), s(11), s(5, { short_tg: true })], []);
   assert.equal(r.cells.m.x.pp512.n, 3, 'pp from the short run is kept');

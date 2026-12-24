@@ -13,8 +13,8 @@
 // clean samples gets "insufficient samples". Clean = not failed (exit, no row) and not loaded:
 // other load (the machine's busy time minus the run's own) is sampled before, during (every
 // LOAD_SAMPLE_MS) and after each run; a loaded run is redone, and one still loaded after its
-// retries is excluded. A bfi tg run that stopped short is not redone (greedy decode would stop
-// at the same token): its tg is excluded, its pp kept.
+// retries is excluded. A bfi tg run that stopped short is not redone for being short (greedy
+// decode would stop at the same token), only for load or failure: its tg is excluded, its pp kept.
 //
 // Usage:
 //   node bench/engines-bench.mjs --out out --threads 4 --rounds 5 \
@@ -264,7 +264,7 @@ export function toMarkdown(r) {
   L.push(
     'Verdict bar: "faster" only if min(X) > max(Y); "slower" only if max(X) < min(Y); otherwise "within spread". ' +
       `"insufficient samples" when either cell has fewer than ${r.meta.min_samples ?? NO_MIN_SAMPLES} clean samples. ` +
-      'Failed runs (non-zero exit, no row) and runs still loaded after their retries are excluded; a bfi tg run that stopped short of tg128 is not redone and only its tg is excluded. ' +
+      'Failed runs (non-zero exit, no row) and runs still loaded after their retries are excluded; a bfi tg run that stopped short of tg128 is not redone for being short (only for load or failure) and only its tg is excluded. ' +
       'Load columns cover every attempt, excluded ones included.',
     '',
   );
