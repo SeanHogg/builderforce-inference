@@ -1,0 +1,131 @@
+# How well search by meaning finds code: Bonsai 4B (the product's embedder) in four recipes,
+# Qwen3-Embedding 0.6B in its documented one, and the keyword search (bench/embed-quality.mjs).
+# A measurement: no limit, bench branches only, and nothing of it ships.
+name: Embedding quality
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['bench/**']
+    paths:
+      - 'bench/embed-quality*.mjs'
+      - 'crates/bf-context/examples/embed_quality.rs'
+      - '.github/workflows/embed-quality.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embed-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_TAG: b13628
+  # Code to search: this repository before the test was written, and VS Code 1.95.0 (MIT).
+  RUST_REF: fd8b3f9c87360735f368bf783c008a5f4d35b28c
+  TS_REF: 912bb683695358a54ae0c670461738984cbb5b95
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RUST_REF }}
+          path: code-rust
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vscode
+          ref: ${{ env.TS_REF }}
+          path: code-ts
+          sparse-checkout: src/vs/base/common
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+      - name: Tests of the bench
+        run: node --test bench/embed-quality.test.mjs
+      - name: Chunks and questions
+        run: |
+          cargo build --release -p bf-context --example embed_quality
+          node bench/embed-quality.mjs prepare --tool target/release/examples/embed_quality --code rust=code-rust/crates --code ts=code-ts/src/vs/base/common
+          cp target/release/examples/embed_quality quality/tool
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-set
+          path: quality/
+
+  embed:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      max-parallel: 2
+      matrix:
+        model: [bonsai-4b]
+        shard: ['0/6', '1/6', '2/6', '3/6', '4/6', '5/6']
+        url: ['https://huggingface.co/prism-ml/Bonsai-4B-gguf/resolve/78f2c2bacd0904ffaba24b4873ed975e5818354a/Bonsai-4B-Q1_0.gguf']
+        sha: [4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168]
+        include:
+          # Apache-2.0.
+          - model: qwen3-embedding-0.6b
+            shard: 0/1
+            url: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/370f27d7550e0def9b39c1f16d3fbaa13aa67728/Qwen3-Embedding-0.6B-Q8_0.gguf
+            sha: 06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: quality-set
+          path: quality
+      - name: llama.cpp and the model
+        run: |
+          set -euo pipefail
+          mkdir -p dl llama
+          curl -fL --retry 5 -o dl/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          tar -xzf dl/llama.tar.gz -C llama
+          curl -fL --retry 5 -o dl/model.gguf "${{ matrix.url }}"
+          echo "${{ matrix.sha }}  dl/model.gguf" | sha256sum -c -
+          echo "SERVER=$(find "$PWD/llama" -name llama-server -type f | head -1)" >> "$GITHUB_ENV"
+      - name: Embed
+        run: node bench/embed-quality.mjs embed --server "$SERVER" --gguf dl/model.gguf --model ${{ matrix.model }} --shard ${{ matrix.shard }} --threads 4
+      - id: name
+        run: echo "shard=$(echo '${{ matrix.shard }}' | tr / -)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-vectors-${{ matrix.model }}-${{ steps.name.outputs.shard }}
+          path: quality/vectors-*.jsonl
+
+  report:
+    needs: embed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quality-*
+          path: quality
+          merge-multiple: true
+      - name: Search and report
+        run: |
+          chmod +x quality/tool
+          node bench/embed-quality.mjs report --tool quality/tool
+          cat quality/results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-results
+          path: |
+            quality/results.md
+            quality/ranks.json
+            quality/set.json
