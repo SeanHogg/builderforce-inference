@@ -12,8 +12,6 @@
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
 
-use bfi_gguf::f16_to_f32;
-
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
 use super::repack::GROUP_ROWS;
@@ -205,10 +203,26 @@ width_dispatch!(group sdot_gk, BlockQ8K, s_gk);
 width_dispatch!(group sdot_gk6, BlockQ8K, s_gk6);
 width_dispatch!(group i8mm_gq8, BlockQ8_0, q8_group_mm);
 
-/// The little-endian f16 at `b[off..off + 2]`, widened exactly.
+/// The little-endian f16 at `b[off..off + 2]`, widened exactly by one base-ISA `fcvt`.
+/// (`bfi_gguf::f16_to_f32` checks for `fp16` and calls out of line on every use: too much
+/// for a tile that converts one scale per 34 weight bytes.)
 #[inline(always)]
 fn f16_at(b: &[u8], off: usize) -> f32 {
-    f16_to_f32(u16::from_le_bytes([b[off], b[off + 1]]))
+    let h = &b[off..off + 2];
+    let out: f32;
+    // SAFETY: reads the 2 bytes of `h` (`ldr h` takes any alignment); half-to-single
+    // `fcvt` is baseline aarch64.
+    unsafe {
+        core::arch::asm!(
+            "ldr {t:h}, [{p}]",
+            "fcvt {t:s}, {t:h}",
+            p = in(reg) h.as_ptr(),
+            t = lateout(vreg) out,
+            // Not `preserves_flags`: a signalling NaN sets FPSR.IOC.
+            options(pure, readonly, nostack),
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -216,6 +230,15 @@ mod tests {
     use super::super::tests::assert_row_kernels_match_reference;
     use super::super::tile_tests::assert_tiles_match_reference;
     use super::*;
+
+    #[test]
+    fn regression_f16_at_widens_every_half_to_the_bits_of_the_reference() {
+        for h in 0..=u16::MAX {
+            let [lo, hi] = h.to_le_bytes();
+            let (got, want) = (f16_at(&[0xFF, lo, hi], 1), bfi_gguf::f16_to_f32(h));
+            assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()), "{h:#06x}: {got} vs {want}");
+        }
+    }
 
     #[test]
     fn neon_kernels_match_their_scalar_references() {
