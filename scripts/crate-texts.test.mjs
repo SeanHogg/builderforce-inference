@@ -74,6 +74,47 @@ test('regression: a notice that only a source file has is printed, and one of an
   assert.match(complete([record()], { LICENSE: 'A', 'x.c': '/* Copyright Ann\nPermission to use, copy and sell */' }).problems.join(), /a 1\.0\.0: x\.c has a notice of a licence/);
 });
 
+test('regression: a comment that only looks like a notice can be listed with a reason, until it is gone', () => {
+  // regression: NOT_SHIPPED knew licence files only, so an entry for a source file failed with "has no src/x.c any more".
+  const files = { LICENSE: 'A', 'src/x.c': '/* The copyright holder is asked first.\n * Permission is granted by the caller. */' };
+  const entry = { crate: 'a', version: '1.0.0', file: 'src/x.c', reason: 'describes a function' };
+  assert.match(complete([record()], files).problems.join(), /src\/x\.c has a notice .* LICENSES in .*, or, .* NOT_SHIPPED in scripts\/crate-texts\.mjs with the reason/);
+  const reported = record({ sourcePath: '/reg/a/src/x.c', text: files['src/x.c'] });
+  const known = complete([record(), reported], files, { notShipped: [entry] });
+  assert.deepEqual([texts(known), known.problems], [['A'], []]);
+  const gone = complete([record()], { LICENSE: 'A', 'src/x.c': 'int x;' }, { notShipped: [entry] });
+  assert.match(gone.problems.join(), /has no src\/x\.c any more, or no notice in it/);
+});
+
+const ZLIB = 'Permission is granted to anyone to use this software for any purpose,';
+const BOOST = 'Permission is hereby granted, free of charge, to any person or organization\nobtaining a copy of the software';
+const MIT = 'Permission is hereby granted, free of charge, to any person obtaining a copy';
+const commented = (mark, ...lines) => lines.join('\n').split('\n').map((line) => `${mark} ${line}\n`).join('');
+
+test('regression: zlib and Boost notices, and those in # and ; comments, are found under their own licence', () => {
+  // regression: a zlib text and every # comment were skipped without a word, and a Boost header was labelled MIT.
+  const found = (path, source) => sourceNotices([[path, source]]).notices.map(({ license, text }) => [license, text]);
+  assert.deepEqual(found('a.c', `/*\n  Copyright Ann\n\n  ${ZLIB}\n*/`).map(([license]) => license), ['Zlib']);
+  assert.deepEqual(found('a.h', commented('//', 'Copyright Ann', BOOST)), [['BSL-1.0', `Copyright Ann\n${BOOST}`]]);
+  assert.deepEqual(found('a.h', commented('//', 'Copyright Ann', MIT)), [['MIT', `Copyright Ann\n${MIT}`]]);
+  for (const path of ['a.S', 'a.pl', 'a.py']) assert.deepEqual(found(path, `x\n${commented('#', 'Copyright Ann', '', ISC)}`), [['ISC', `Copyright Ann\n\n${ISC}`]], path);
+  assert.deepEqual(found('a.asm', commented(';', 'Copyright Ann', ISC)), [['ISC', `Copyright Ann\n${ISC}`]]);
+  assert.deepEqual(found('a.c', commented('#', 'Copyright Ann', ISC)), [], '# starts no comment in C');
+});
+
+test('regression: a block comment copied into line comments leaves no marks of its own', () => {
+  // regression: the notices of libm and ring kept a closing mark at the end of a line, or a line with only a dash.
+  const [text] = noticesOf(`// origin: FreeBSD s_exp2.c */\n//-\n// Copyright Ann\n//\n// ${ISC} */\n// - a list item\n`);
+  assert.equal(text, `origin: FreeBSD s_exp2.c\n\nCopyright Ann\n\n${ISC}\n- a list item`);
+});
+
+test('regression: the LICENSE-ISC of a crate that we use under MIT is not printed, least of all as MIT', () => {
+  // regression: "MIT: rustls 0.23.46" printed the text of its LICENSE-ISC.
+  const files = { 'LICENSE-MIT': 'A', 'LICENSE-ISC': 'Isc', LICENSE_ISC: 'Isc 2', 'LICENSE-misc': 'Misc' };
+  assert.deepEqual(texts(complete([record()], files)), ['A', 'Misc']);
+  assert.deepEqual(texts(complete([record({ found: false, licenseId: 'ISC' })], { 'LICENSE-ISC': 'Isc', 'LICENSE-MIT': 'A' })), ['Isc']);
+});
+
 test('regression: licence files of every usual name are seen, and a root one is printed unless we do not use it', () => {
   // regression: the LICENSE of ring that says which part has which licence was not printed, and nothing said so.
   for (const file of ['LICENSES/MIT.txt', 'vendor/x/NOTICE', 'vendor/x/MIT-LICENSE.txt', 'x/THIRD_PARTY_NOTICES.txt', 'x/THIRD-PARTY-NOTICES', 'x/LICENSE-foo']) {

@@ -15,41 +15,53 @@ const LICENSES = [
   { id: 'BSD-2-Clause', is: /redistribution and use in source and binary forms/i },
   { id: 'ISC', is: /permission to use, copy, modify, and\/or distribute this software for any purpose/i },
   { id: 'SunPro', is: /permission to use, copy, modify, and distribute this software is freely granted/i },
-  { id: 'MIT', is: /permission is hereby granted, free of charge/i },
+  { id: 'Zlib', is: /permission is granted to anyone to use this software for any purpose/i },
+  { id: 'BSL-1.0', is: /permission is hereby granted, free of charge, to any person or organi[sz]ation obtaining a copy/i },
+  { id: 'MIT', is: /permission is hereby granted, free of charge, to any person obtaining a copy/i },
 ];
 const COPYRIGHT = /copyright|©/i;
-const GRANT = /permission is hereby granted|permission to use, copy|redistribution and use/i;
+const GRANT = /permission is (?:hereby )?granted|permission to use, copy|redistribution and use/i;
+/** Languages whose line comments start with `#` or `;`, besides the `//` and block comments of the others. */
+const HASH_COMMENTS = /\.(s|asm|py|pl)$/i;
 
 export const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 export const isSource = (path) => SOURCE_FILE.test(path);
 /** Whether `path` (relative to the crate) is a source file a build can compile in. */
 export const mayCompile = (path) => isSource(path) && !NOT_COMPILED.test(path);
 
-/** A comment's text: no comment marks, no `====` rules, no blank lines around it. */
+/**
+ * A comment's text: no comment marks, no `====` rules, no blank lines around it. A block comment copied into `//` lines
+ * leaves its own marks inside: a line that ends in its closing mark, or the `-` of an opening one.
+ */
 function uncomment(comment) {
-  return comment
-    .replace(/^\s*\/\*+|\*+\/\s*$/g, '')
+  const lines = /^\s*[#;]/.test(comment) ? comment.replace(/^[ \t]*[#;]+!? ?/gm, '') : comment;
+  return lines
+    .replace(/^\s*\/\*+/, '')
+    .replace(/[ \t]*\*+\/[ \t]*$/gm, '')
     .replace(/^[ \t]*\*?[ \t]*(?:\/\/[/!]?)? ?/gm, '')
-    .replace(/^[ \t]*[=*-]{4,}[ \t]*$/gm, '')
+    .replace(/^[ \t]*(?:-|[=*-]{4,})[ \t]*$/gm, '')
     .replace(/[ \t]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^\n+|\n+$/g, '');
 }
 
-/** Every comment that starts a line, a run of `//` lines being one. */
-const commentsIn = (source) => source.match(/^[ \t]*\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*(?:\n|$))+/gm) ?? [];
-
-/** The notice at the top of a source file, without comment marks. The whole text when its first comment holds none. */
-export function headerOf(source) {
-  const text = source.replace(/\r\n?/g, '\n').trimStart();
-  const [first = ''] = commentsIn(text);
-  return text.startsWith(first) && COPYRIGHT.test(first) ? uncomment(first) : text;
+/** Every comment of the file `path` that starts a line, a run of line comments being one. */
+function commentsIn(source, path) {
+  const found = source.match(/^[ \t]*\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*(?:\n|$))+/gm) ?? [];
+  return HASH_COMMENTS.test(path) ? [...found, ...(source.match(/(?:^[ \t]*[#;].*(?:\n|$))+/gm) ?? [])] : found;
 }
 
-/** The comments of a source file that hold a copyright line and the permission that goes with it. */
-export function noticesOf(source) {
+/** The notice at the top of a source file, without comment marks. The whole text when its first comment holds none. */
+export function headerOf(source, path = '') {
+  const text = source.replace(/\r\n?/g, '\n').trimStart();
+  const first = commentsIn(text, path).find((comment) => text.startsWith(comment)) ?? '';
+  return COPYRIGHT.test(first) ? uncomment(first) : text;
+}
+
+/** The comments of the source file `path` that hold a copyright line and the permission that goes with it. */
+export function noticesOf(source, path = '') {
   if (!COPYRIGHT.test(source) || !/permission|redistribution/i.test(source)) return [];
-  return commentsIn(source.replace(/\r\n?/g, '\n')).map(uncomment).filter((text) => COPYRIGHT.test(text) && GRANT.test(squeeze(text)));
+  return commentsIn(source.replace(/\r\n?/g, '\n'), path).map(uncomment).filter((text) => COPYRIGHT.test(text) && GRANT.test(squeeze(text)));
 }
 
 /** `text` as its first copyright lines and what follows them. */
@@ -68,7 +80,7 @@ export function sourceNotices(files) {
   const unknown = [];
   const texts = new Set();
   for (const [path, source] of files) {
-    for (const text of noticesOf(source)) {
+    for (const text of noticesOf(source, path)) {
       const license = LICENSES.find(({ is }) => is.test(squeeze(text)));
       if (!license) {
         unknown.push(path);

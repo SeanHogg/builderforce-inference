@@ -1,10 +1,10 @@
 # bfi-node — Synapse's engine as a native Node addon, built for every platform the
 # Builderforce VS Code extension ships to (Vulkan on Windows / Linux, Metal on macOS).
 # Each job uploads `bfi_node.<platform>-<arch>.node` with the stamp `build.mjs` writes
-# (the commit, clean or dirty); Builderforce vendors them with
+# (the commit, clean or dirty), and the licence notices of its toolchain; Builderforce vendors
+# all of them from one run on main with
 #
-#   gh run download <run-id> -R SeanHogg/builderforce-inference -p 'bfi-node-*' -D <dir>
-#   node scripts/vendor-bfi-node.mjs --from <dir>
+#   node scripts/vendor-bfi-node.mjs --run <run-id>
 #
 # By hand, or when the engine's crates change on main — never on every push.
 name: bfi-node

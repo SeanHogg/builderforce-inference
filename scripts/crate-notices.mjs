@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { byText, completeTexts, label } from './crate-texts.mjs';
+import { byText, completeTexts, label, placeholdersIn } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 export const CARGO_ABOUT_VERSION = '0.9.3';
@@ -62,6 +62,18 @@ export function recordsOf(report, artefact) {
   return report.licenses.flatMap((license) =>
     license.used_by.map(({ crate }) => ({ ...crate, artefact, licenseId: license.id, text: license.text, sourcePath: license.source_path, found: Boolean(license.source_path) })),
   );
+}
+
+/**
+ * The records of the crates in `tree`, the output of `cargo tree` for each target of an artefact. cargo-about takes all
+ * targets at once, and then also follows a dependency of one target into a crate that only another target needs.
+ */
+export function builtRecords(records, tree) {
+  const built = new Set([...tree.matchAll(/^(\S+) v(\S+)/gm)].map(([, name, version]) => label({ name, version })));
+  const reported = new Set(records.map(label));
+  const missing = [...built].filter((crate) => !reported.has(crate));
+  if (!built.size || missing.length) throw new Error(`cargo-about does not report ${missing.join(', ') || 'any crate'}, which cargo builds in`);
+  return records.filter((record) => built.has(label(record)));
 }
 
 /** What breaks an exception's terms: another crate, version or source under its licence, or nothing left to except. */
@@ -168,7 +180,8 @@ function collect() {
       const manifest = join(REPO_ROOT, 'crates', crate, 'Cargo.toml');
       const out = join(tmp, 'report.json');
       run(cargoAbout, ['generate', '--format', 'json', '--locked', '--fail', '-c', config, '-m', manifest, ...targets.flatMap((t) => ['--target', t]), ...args, '-o', out]);
-      return recordsOf(JSON.parse(readFileSync(out, 'utf8')), name);
+      const tree = targets.map((t) => run('cargo', ['tree', '--locked', '--edges', 'normal', '--prefix', 'none', '--format', '{p}', '-p', crate, '--target', t, ...args])).join('\n');
+      return builtRecords(recordsOf(JSON.parse(readFileSync(out, 'utf8')), name), tree);
     });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -183,6 +196,8 @@ function main() {
   if (problems.length) throw new Error(`crate licences:\n  - ${problems.join('\n  - ')}`);
   const current = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   const next = withSection(current, renderSection(records));
+  const unfilled = placeholdersIn(next);
+  if (unfilled.length) throw new Error(`THIRD_PARTY_NOTICES has template lines without a name: ${unfilled.join(' | ')}`);
   if (!process.argv.includes('--check')) writeFileSync(file, next);
   else if (next !== current) throw new Error('THIRD_PARTY_NOTICES does not match Cargo.lock: run node scripts/crate-notices.mjs and commit the result');
   console.log(`crate notices: ok (${ARTEFACTS.length} artefacts, ${records.length} crate texts, ${next.length} characters)`);

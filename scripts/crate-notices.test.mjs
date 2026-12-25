@@ -5,10 +5,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  aboutConfig, ARTEFACTS, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, recordsOf, renderSection, SECTION_START,
-  thirdParty, withSection,
+  aboutConfig, ARTEFACTS, builtRecords, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, recordsOf, renderSection,
+  SECTION_START, thirdParty, withSection,
 } from './crate-notices.mjs';
-import { licenseFileFor, noticeText } from './crate-texts.mjs';
+import { licenseFileFor, noticeText, placeholdersIn } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
@@ -78,6 +78,29 @@ test('regression: a template licence is replaced by the crate\'s own file, or na
   assert.match(named, /MIT License\n\nPermission$/);
   assert.match(noticeText(record({ found: false, text: template }), fs([])), /The package names no authors\./);
   assert.doesNotMatch(named, /copyright \(c\)|<year>/i);
+});
+
+test('regression: a template line that ends in blanks is replaced too, and an unfilled one never ships', () => {
+  // regression: cargo-about's BSD template ends "Copyright (c) <year> <owner>." with a blank, so the line stayed.
+  for (const line of ['Copyright (c) <year> <owner>. ', 'Copyright (c) <year> <owner> \t', 'Copyright (c) <year> <owner>. All rights reserved. \r', 'Copyright (c) <year> <copyright holders>']) {
+    const text = noticeText(record({ found: false, text: `${line}\n\nRedistribution` }), { readDir: () => [], read: () => '' });
+    assert.deepEqual(placeholdersIn(text), [], line);
+    assert.match(text, /\n\nRedistribution$/, line);
+    assert.equal(placeholdersIn(line).length, 1, line);
+  }
+  assert.equal(placeholdersIn("Copyright (c) 4-digit year, Company or Person's Name\n<copyright notice>\n(c) [year] [fullname]").length, 3);
+  assert.deepEqual(placeholdersIn('   Copyright [yyyy] [name of copyright owner]\nauthors <a@example.com>'), [], 'the appendix of Apache-2.0');
+  assert.deepEqual(placeholdersIn(read('THIRD_PARTY_NOTICES')), []);
+});
+
+test('regression: a crate that no target builds is left out, and one that cargo-about left out fails', () => {
+  // regression: Windows and Linux in one cargo-about call gave windows_x86_64_gnu, which neither build has.
+  const tree = 'bfi v2.0.0 (C:\\r\\crates\\bfi)\na v1.0.0\nb v1.0.0+4 (proc-macro)\na v1.0.0 (*)\n';
+  const records = [record({ name: 'bfi', version: '2.0.0' }), record(), record({ name: 'b', version: '1.0.0+4' }), record({ name: 'gnu' }), record({ version: '1.0.1' })];
+  assert.deepEqual(builtRecords(records, tree).map((r) => `${r.name} ${r.version}`), ['bfi 2.0.0', 'a 1.0.0', 'b 1.0.0+4']);
+  assert.throws(() => builtRecords(records.slice(1), tree), /does not report bfi 2\.0\.0, which cargo builds in/);
+  assert.throws(() => builtRecords(records, ''), /does not report any crate/);
+  assert.doesNotMatch(read('THIRD_PARTY_NOTICES'), /windows_x86_64_gnu/);
 });
 
 test('noticeText: a NOTICE file is kept with the licence', () => {

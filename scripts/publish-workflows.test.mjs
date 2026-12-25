@@ -59,7 +59,51 @@ const RELEASES = [
 ];
 const stepsOf = (job) => job.split(/^ {6}- /m).slice(1);
 const stepIf = (step) => step.match(/^(?: {8})?if: *(.*?) *$/m)?.[1];
-const RELEASING = /gh release (create|upload|edit)/;
+
+/** Every action these workflows may use. None can publish; a new one is added here after a look at what it does. */
+const KNOWN_ACTIONS = [
+  'actions/checkout', 'actions/download-artifact', 'actions/setup-node', 'actions/upload-artifact', 'dtolnay/rust-toolchain',
+  'Swatinem/rust-cache', './.github/actions/crate-notices', './.github/actions/macos-signing', './.github/actions/windows-signing',
+];
+const unknownActions = (text) => [...text.matchAll(/^\s*(?:- )?uses: *['"]?([^\s'"@]+)/gm)].map((m) => m[1]).filter((action) => !KNOWN_ACTIONS.includes(action));
+
+/** What a `gh` command may be without a guard: one that only reads. */
+const GH_READS = /^gh (release (view|download|list)\b|api\b(?!.*\s(-X|--method|-f|-F|--field|--raw-field|--input)\b))/;
+/** `curl` posts this query to search the Marketplace; it changes nothing. */
+const CURL_READS = /marketplace\.visualstudio\.com\/_apis\/public\/gallery\/extensionquery/;
+const CURL_WRITES = /\bcurl\b.*\s(-X|--request|-d|--data\S*|--json|-F|--form|-T|--upload-file)\b/;
+const PUBLISH_COMMAND = /\bgit\b.*\s(push|send-pack)\b|\b(npm|pnpm|yarn|cargo|vsce|ovsx)\s.*\bpublish\b|npm-publish\.mjs/;
+
+/** Whether a step (or a job's text) has a command that can publish, tag or change a release. */
+function releases(text) {
+  const lines = text.replace(/\\\n\s*/g, ' ').split('\n').filter((line) => !/^\s*(?:- )?name:/.test(line));
+  return lines.some((line) => PUBLISH_COMMAND.test(line)
+    || (CURL_WRITES.test(line) && !CURL_READS.test(line))
+    || (line.match(/\bgh [a-z].*?(?=\bgh [a-z]|$)/g) ?? []).some((command) => !GH_READS.test(command)));
+}
+
+test('regression: every way to publish counts as one, and an unknown action is refused', () => {
+  // regression: only `gh release create|upload|edit` was known, so each of these passed without a guard.
+  for (const command of [
+    'gh release create v1', 'gh release upload v1 a', 'gh release edit v1', 'gh release delete v1', 'gh workflow run x.yml',
+    'gh api -X POST repos/a/b/releases', 'gh api repos/a/b/releases \\\n            -f tag_name=v1', 'x=$(gh release view v1); gh release delete v1',
+    'git push origin v1', 'git -C dist push --tags', 'npm publish', 'npm --prefix x publish', 'cargo publish -p a', 'node scripts/npm-publish.mjs x',
+    'curl -X POST https://api.github.com/repos/a/b/releases', 'curl https://uploads.github.com/x --data-binary @a',
+  ]) assert.ok(releases(`- run: ${command}\n`), command);
+  for (const command of [
+    'gh release view v1 --json isDraft', 'gh release download v1', 'gh api "repos/a/b/compare/x...y" --jq .status', 'curl -fsSL https://x/a -o a',
+    'npm --prefix x run package', 'node --test scripts/npm-publish.test.mjs', 'git rev-parse HEAD',
+  ]) assert.equal(releases(`- run: ${command}\n`), false, command);
+  assert.deepEqual(unknownActions('      - uses: actions/checkout@v4\n      - uses: softprops/action-gh-release@v2\n        uses: "a/b@v1"\n'), ['softprops/action-gh-release', 'a/b']);
+});
+
+test('the actions of this repository publish nothing', () => {
+  for (const action of KNOWN_ACTIONS.filter((name) => name.startsWith('./'))) {
+    const text = readFileSync(new URL(`../${action.slice(2)}/action.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n').replace(/(^|\s)#.*$/gm, '');
+    assert.equal(releases(text), false, action);
+    assert.deepEqual(unknownActions(text), [], action);
+  }
+});
 
 for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASES) {
   test(`regression: ${file} releases from main or a ${tag}* tag only`, () => {
@@ -80,7 +124,8 @@ for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASE
     // Every job that can release waits for the gate, and no condition of its own runs it regardless.
     const waits = (name) => (jobKey(jobs[name], 'needs') ?? '').match(/[\w-]+/g) ?? [];
     const held = (name) => name === gate || (jobKey(jobs[name], 'if') === conditions[name] && waits(name).some(held));
-    assert.deepEqual(Object.keys(jobs).filter((name) => RELEASING.test(jobs[name])), releasing);
+    assert.deepEqual(Object.keys(jobs).filter((name) => releases(jobs[name])), releasing);
+    for (const name of Object.keys(jobs)) assert.deepEqual(unknownActions(jobs[name]), [], name);
     for (const name of releasing) assert.ok(held(name), name);
     assert.equal(jobKey(jobs[gate], 'if'), undefined);
   });
@@ -90,7 +135,7 @@ for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASE
     const { jobs } = parse(file);
     for (const name of releasing) {
       if (conditions[name]?.includes(`&& !inputs.${dry} &&`)) continue;
-      for (const step of stepsOf(jobs[name]).filter((text) => RELEASING.test(text))) {
+      for (const step of stepsOf(jobs[name]).filter(releases)) {
         assert.equal(stepIf(step), `\${{ !inputs.${dry} }}`, `${name}: ${step.split('\n')[0]}`);
       }
     }
