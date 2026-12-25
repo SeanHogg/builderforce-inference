@@ -17,6 +17,8 @@ import { PROMPTS } from './parity-prompts.mjs';
 
 const PORT = 18090;
 const CONTEXT = 16384;
+/** One build of bfi embeds the whole corpus in one run. */
+const BFI_TIMEOUT_MS = 70 * 60 * 1000;
 /** What an index embeds: queries, a chunk of code, prose, the app's longest input, and one past 8192 tokens; code from `root`. */
 export function textsOf(root) {
   const source = (file, length) => readFileSync(join(root, 'crates', file), 'utf8').slice(0, length);
@@ -66,7 +68,7 @@ async function llamaEmbeddings(o, gguf, inputs, extra = []) {
 async function bfiEmbeddings(exe, o, texts) {
   const file = join(o.out, 'texts.json');
   writeFileSync(file, JSON.stringify(texts));
-  const r = await spawnCapture(exe, [o.gguf, file]);
+  const r = await spawnCapture(exe, [o.gguf, file], process.env, BFI_TIMEOUT_MS);
   if (r.code !== 0) throw new Error(`${exe} exited ${r.code}: ${r.err.slice(-400)}`);
   return r.out.trim().split('\n').map((line) => JSON.parse(line));
 }
