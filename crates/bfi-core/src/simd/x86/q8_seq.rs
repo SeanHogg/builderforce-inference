@@ -131,7 +131,7 @@ mod tests {
                     quantize_rows(&synthetic_floats(nb * BlockQ8_0::ELEMS, 5 + n as u32), 1, nb * BlockQ8_0::ELEMS);
                 let mut sums = vec![0; nb];
                 act_sums(&xs, &mut sums);
-                let acts = DecodeActs { q8_0: &xs, q8_0_sums: &sums };
+                let acts = DecodeActs { q8k: &[], q8_0: &xs, q8_0_sums: &sums };
                 let mut got = vec![f32::NAN; n];
                 rows_ahead(&w, &acts, w.as_ptr_range().end, &mut got);
                 for (row, g) in w.chunks_exact(nb * BLOCK_Q8_0_BYTES).zip(&got) {

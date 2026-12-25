@@ -27,7 +27,7 @@
 
 use core::marker::PhantomData;
 
-use super::act::{BlockQ8_0, QK8_0};
+use super::act::{BlockQ8K, BlockQ8_0, QK8_0};
 use super::ahead::{Ahead, Hint, Off};
 
 /// Rows of one pass (one f32 vector lane per row on AVX2, two vectors on NEON).
@@ -94,6 +94,8 @@ pub(crate) const Q8_0: Format = Format {
 /// The one activation row of a decode, as the passes read it.
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeActs<'a> {
+    /// For a K-quant's rows ([`super::Kernels::decode_streams`]); empty when no such type decodes.
+    pub q8k: &'a [BlockQ8K],
     pub q8_0: &'a [BlockQ8_0],
     /// [`act_sums`] of `q8_0` when a [`Format::sums`] entry reads them, else empty.
     pub q8_0_sums: &'a [i32],

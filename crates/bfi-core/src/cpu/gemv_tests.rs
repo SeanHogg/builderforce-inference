@@ -261,10 +261,9 @@ fn every_decode_step_of_every_type_gives_the_multi_token_bits() {
 fn a_repeated_region_settles_on_samples_of_every_candidate() {
     // `run` hands out each candidate of a shape no other test has, on one thread (no other test
     // can hold the team); a sample counts for the step that ran, with the multi-token bits.
-    use super::super::gemv_kernel::RAN_AHEAD;
+    use super::super::gemv_kernel::RAN;
     use super::decode_pick::{samples_of, Part, Shape};
     use super::{run, Epilogue, Job, Kernel};
-    use crate::simd::decode_step::StepKernel;
     let (n_out, n_in) = (43, 768);
     let (w, xs) = (weight(DType::Q5_K, n_out, n_in, 71), synthetic_floats(n_in, 72));
     let want = unfused(&w, &xs);
@@ -273,8 +272,9 @@ fn a_repeated_region_settles_on_samples_of_every_candidate() {
     if n < 2 || std::env::var_os("BFI_DECODE_STEP").is_some() {
         return;
     }
-    let ahead: Vec<bool> = (0..n).map(|c| matches!(k.on_candidate(c), Kernel::Tile(_, StepKernel::Tile { ahead: true }, ..))).collect();
-    assert_eq!(ahead, [false, true], "the K-quant candidates: the tile, and the tile with hints");
+    let kind = |k: Kernel| if let Kernel::Tile(_, step, ..) = k { step.kind() } else { panic!("not a tile type") };
+    let kinds: Vec<(bool, bool)> = (0..n).map(|c| kind(k.on_candidate(c))).collect();
+    assert!(kinds[0] == (false, false) && (1..n).all(|c| !kinds[..c].contains(&kinds[c])), "the tile, then others: {kinds:?}");
     let shape = Shape::of([Part { job: 0, ..k.part() }].into_iter(), 1).unwrap();
     let seen = || samples_of(&shape).map_or(vec![0; n], |s| s.1);
     crate::par::with_sequential(|| {
@@ -285,7 +285,7 @@ fn a_repeated_region_settles_on_samples_of_every_candidate() {
             assert!(run(&xs, n_in, vec![Job { weights: &ws, epilogue: Epilogue::Store, out: &mut out }]).unwrap());
             assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
             let timed = seen().iter().zip(&before).position(|(now, before)| now > before);
-            assert!(timed.is_none_or(|c| RAN_AHEAD.take() == Some(ahead[c])), "candidate {timed:?} was timed, another ran");
+            assert!(timed.is_none_or(|c| RAN.take() == Some(kinds[c])), "candidate {timed:?} was timed, another ran");
         }
     });
     let (settled, seen) = samples_of(&shape).expect("the shape was timed");
