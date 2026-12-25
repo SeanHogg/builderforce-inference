@@ -18,13 +18,8 @@ on:
     branches: [main]
     paths:
       - 'crates/bfi-models/**'
-      - 'crates/bfi-core/**'
-      - 'crates/bfi-gguf/**'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
-      - 'crates/bfi-runtime/examples/greedy_ids.rs'
-      - 'bench/arch-parity.mjs'
-      - '.github/workflows/arch-parity.yml'
 
 permissions:
   contents: read
