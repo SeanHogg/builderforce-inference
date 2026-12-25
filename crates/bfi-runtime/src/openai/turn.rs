@@ -10,9 +10,9 @@ use super::stream_text::StreamText;
 use super::{
     chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish,
 };
-use crate::engine::{judge, slot_rng, Verdict};
+use crate::engine::{judge, Verdict};
 use crate::prompt_error::PromptError;
-use crate::sample::{constrains, masked_next, sample, target, ReplyPrefix, Rng, SampleParams};
+use crate::sample::{constrains, masked_next, target, ReplyPrefix, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{ParsedToolCall, ToolCallWatch};
 
@@ -54,8 +54,8 @@ pub struct ChatTurn {
     sent_role: bool,
     finish: Option<Finish>,
     tool_calls: Option<Vec<ParsedToolCall>>,
-    /// Uniform draws for [`Self::judge_draft`] (distinct from the sampler's fixed draw).
-    accept_rng: Rng,
+    /// The turn's one generator: every draw moves it on.
+    rng: Rng,
 }
 
 impl ChatTurn {
@@ -87,7 +87,7 @@ impl ChatTurn {
             sent_role: false,
             finish: None,
             tool_calls: None,
-            accept_rng: slot_rng(&plan.params, prompt_ids.len()),
+            rng: Rng(plan.params.seed),
         })
     }
 
@@ -122,7 +122,7 @@ impl ChatTurn {
             return Ok((Step::Done, self.stop_now()));
         }
         let masked = self.masked(logits, tok, pieces)?;
-        let next = sample(&masked, &self.history, &self.params);
+        let next = target(&masked, &self.history, &self.params).pick(&mut self.rng);
         Ok(self.accept_token(next, tok))
     }
 
@@ -145,7 +145,7 @@ impl ChatTurn {
     /// [`Self::accept_token`] (`draft` on `Accept`, the replacement on `Reject`).
     pub fn judge_draft(&mut self, logits: &[f32], tok: &Tokenizer, pieces: &[String], draft: u32) -> Result<Verdict, PromptError> {
         let masked = self.masked(logits, tok, pieces)?;
-        let (u, u2) = (self.accept_rng.f32(), self.accept_rng.f32());
+        let (u, u2) = (self.rng.f32(), self.rng.f32());
         Ok(judge(&target(&masked, &self.history, &self.params), draft, u, u2))
     }
 

@@ -9,6 +9,7 @@ use crate::tools::ToolChoice;
 mod constraint;
 mod filter;
 mod prefix;
+mod seed;
 
 pub use constraint::{apply_constraint, token_pieces};
 pub(crate) use constraint::{constrains, masked_next};
@@ -16,6 +17,8 @@ use constraint::parse_id_union;
 #[cfg(test)]
 use constraint::masked;
 pub(crate) use prefix::ReplyPrefix;
+pub(crate) use seed::Rng;
+pub use seed::{fresh_seed, RequestSeed};
 
 /// Sampling parameters for token generation.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +34,8 @@ pub struct SampleParams {
     pub repeat_penalty: f32,
     /// Presence penalty (applied after repeat penalty). 0 = no penalty.
     pub presence_penalty: f32,
+    /// Where the request's one generator starts, any number as good as another: the same
+    /// seed gives the same text. A request that gives none gets a [`fresh_seed`].
     pub seed: u64,
     /// GBNF grammar. Only a documented subset is enforced (see [`apply_constraint`]).
     pub grammar: Option<String>,
@@ -79,38 +84,50 @@ impl Default for SampleParams {
 
 
 /// What [`sample`] draws from after penalties, temperature and top-k/p/min-p: a forced
-/// token (greedy, or a filter that left nothing) or `(id, weight)` pairs whose weights
-/// need not sum to 1. Speculative verification judges a drafted token against exactly
+/// token (greedy, or a filter that left nothing) or `(id, weight)` pairs and the sum of
+/// their weights, which need not be 1. Speculative verification judges a drafted token against exactly
 /// this distribution, so the two can never disagree about what "the target" is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Target {
     Token(u32),
-    Weights(Vec<(u32, f32)>),
+    Weights(Vec<(u32, f32)>, f32),
 }
 
-/// Sample a token id from `logits`. Greedy when `temperature == 0`.
-pub fn sample(logits: &[f32], prev: &[u32], p: &SampleParams) -> u32 {
-    match target(logits, prev, p) {
-        Target::Token(id) => id,
-        Target::Weights(vals) => draw(&vals, Rng(p.seed).f32()),
+impl Target {
+    /// The next token: the forced one, or a draw from `rng`, which moves on.
+    pub(crate) fn pick(self, rng: &mut Rng) -> u32 {
+        match self {
+            Target::Token(id) => id,
+            // `target` always leaves a weight above 0, the largest logit's.
+            Target::Weights(vals, sum) => draw(&vals, sum, rng.f32()).unwrap_or_else(|| argmax(vals.into_iter())),
+        }
     }
 }
 
-/// Inverse-CDF pick from `(id, weight)` pairs at `u ∈ [0, 1)`.
-pub(crate) fn draw(vals: &[(u32, f32)], u: f32) -> u32 {
-    let sum: f32 = vals.iter().map(|(_, pr)| *pr).sum();
-    let r = u * sum.max(0.0);
+/// One token id from `logits`, with a generator of its own from `p.seed`. Greedy when
+/// `temperature == 0`. A decode loop keeps one generator for the whole request instead
+/// ([`Target::pick`]), or every token would get the same draw.
+pub fn sample(logits: &[f32], prev: &[u32], p: &SampleParams) -> u32 {
+    target(logits, prev, p).pick(&mut Rng(p.seed))
+}
+
+/// Inverse-CDF pick at `u ∈ [0, 1)` from `(id, weight)` pairs whose weights add up to `sum`. Only an id whose weight is
+/// above 0 is ever picked, whatever `u` is; `None` when there is none.
+pub(crate) fn draw(vals: &[(u32, f32)], sum: f32, u: f32) -> Option<u32> {
+    let r = u * sum;
     let mut cum = 0.0f32;
     for (id, prob) in vals {
         cum += *prob;
-        if r <= cum {
-            return *id;
+        // A weight of 0 leaves `cum` where it was, at or under `r`.
+        if r < cum {
+            return Some(*id);
         }
     }
-    vals.last().map(|(id, _)| *id).unwrap_or(0)
+    // Rounding left the whole sum under `r`.
+    vals.iter().rev().find(|(_, pr)| *pr > 0.0).map(|(id, _)| *id)
 }
 
-/// The distribution [`sample`] draws from (see [`Target`]).
+/// The distribution [`sample`] draws from (see [`Target`]); one of its weights is above 0.
 pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     if logits.is_empty() {
         return Target::Token(0);
@@ -155,8 +172,10 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         sum = vals.iter().map(|(_, l)| *l).sum();
     }
     // At least 1: the largest logit's own weight.
+    let mut total = 0.0f32;
     for (_, l) in vals.iter_mut() {
         *l /= sum;
+        total += *l;
     }
 
     filter::top_k_top_p(&mut vals, p);
@@ -170,7 +189,15 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         }
     }
 
-    Target::Weights(vals)
+    // What a cut left, in the order it left it.
+    if p.top_p < 1.0 || vals.len() < logits.len() {
+        total = weight(&vals);
+    }
+    Target::Weights(vals, total)
+}
+
+pub(crate) fn weight(vals: &[(u32, f32)]) -> f32 {
+    vals.iter().map(|(_, w)| *w).sum()
 }
 
 /// The first id with the largest value (0 when none beats -inf).
@@ -186,32 +213,13 @@ fn argmax(vals: impl Iterator<Item = (u32, f32)>) -> u32 {
     best_i
 }
 
-/// xorshift64* — no extra rand crate.
-pub(crate) struct Rng(pub(crate) u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        if x == 0 {
-            x = 0x9E37_79B9_7F4A_7C15;
-        }
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    pub(crate) fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)
-    }
-}
-
 #[cfg(test)]
 mod constraint_tests;
 #[cfg(test)]
 mod filter_tests;
 #[cfg(test)]
 mod nonfinite_tests;
+#[cfg(test)]
+mod seed_tests;
 #[cfg(test)]
 mod tests;

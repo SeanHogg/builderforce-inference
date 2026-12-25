@@ -20,7 +20,7 @@ use bfi_gguf::GgufFile;
 
 use crate::openai::Finish;
 use crate::prompt_error::PromptError;
-use crate::sample::{masked_next, sample, token_pieces, ReplyPrefix, Rng, SampleParams};
+use crate::sample::{masked_next, target, token_pieces, ReplyPrefix, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use bfi_prefix::PrefixCache;
 
@@ -33,7 +33,7 @@ pub use self::options::{EngineOptions, LoraDir, SpecDraft, SpecLookup, DEFAULT_P
 use self::spec::Proposer;
 use self::tool_stop::ToolStop;
 pub use self::spec::{SpecStats, Verdict};
-pub(crate) use self::spec::{judge, slot_rng};
+pub(crate) use self::spec::judge;
 
 /// One greedy run: generated ids, decoded text, last-token logits.
 #[derive(Debug, Clone)]
@@ -232,7 +232,7 @@ impl Engine {
         }
         let next = match slot.pending.take() {
             Some(t) => t,
-            None => self.pick(&slot.logits.values, slot, params)?,
+            None => self.pick(slot, params)?,
         };
         if self.push_token(slot, next) != Pushed::Continue {
             return Ok(());
@@ -261,9 +261,9 @@ impl Engine {
         })
     }
 
-    /// The next token plain decode would emit from `logits`.
-    fn pick(&self, logits: &[f32], slot: &GenSlot, params: &SampleParams) -> Result<u32, PromptError> {
-        Ok(sample(&self.masked(logits, slot, params)?, &slot.all_ids, params))
+    /// The next token plain decode emits from the slot's logits.
+    fn pick(&self, slot: &mut GenSlot, params: &SampleParams) -> Result<u32, PromptError> {
+        Ok(target(&self.masked(&slot.logits.values, slot, params)?, &slot.all_ids, params).pick(&mut slot.rng))
     }
 
     /// Append a chosen token under the stop rules. An end token is never appended; the token that
@@ -381,7 +381,7 @@ struct GenSlot {
     constraint: Option<ReplyPrefix>,
     /// Prompt lookup's index of `all_ids`.
     lookup: LookupIndex,
-    /// Speculative acceptance draws (sampling mode only).
+    /// The request's one generator: every draw of the sequence moves it on.
     rng: Rng,
 }
 

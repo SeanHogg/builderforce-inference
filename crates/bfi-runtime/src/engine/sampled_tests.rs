@@ -1,11 +1,46 @@
-//! Whole generations on the toy `Model` of [`super::decode_tests`]: where an
-//! answer ends.
+//! Whole generations on the toy `Model` of [`super::decode_tests`]: what a seed gives, and
+//! where an answer ends.
 
-use super::decode_tests::{engine, greedy, CTX};
+use std::collections::HashSet;
+
+use super::decode_tests::{engine, greedy, run, CTX, PROMPT};
 use super::*;
+
+/// So hot that the toy's six tokens are all about as likely.
+fn hot(seed: u64) -> SampleParams {
+    SampleParams { max_tokens: 40, temperature: 1_000.0, seed, ..SampleParams::default() }
+}
 
 fn modes() -> [Option<SpecLookup>; 2] {
     [None, Some(SpecLookup::default())]
+}
+
+#[test]
+fn regression_a_request_draws_from_one_generator_that_moves_on_with_each_token() {
+    // regression: every token took the first draw of the same seed, so a flat distribution
+    // gave the same token for the whole answer.
+    for spec in modes() {
+        let text = |seed| run(&mut engine(false, spec), &PROMPT, &hot(seed));
+        let first = text(1);
+        assert!(first.iter().collect::<HashSet<_>>().len() >= 4, "{first:?}");
+        assert_eq!(text(1), first, "the same seed, the same text");
+        assert_ne!(text(2), first, "another seed, another text");
+    }
+}
+
+#[test]
+fn regression_two_sequences_of_a_batch_do_not_share_their_draws() {
+    let texts = engine(false, None).generate_batch(&["bcde", "bcde"], hot(1)).unwrap();
+    assert_ne!(texts[0], texts[1]);
+    assert_eq!(engine(false, None).generate_batch(&["bcde", "bcde"], hot(1)).unwrap(), texts);
+}
+
+#[test]
+fn greedy_output_does_not_depend_on_the_seed() {
+    for spec in modes() {
+        let text = |seed| run(&mut engine(false, spec), &PROMPT, &SampleParams { seed, ..greedy(40) });
+        assert_eq!(text(0), text(99));
+    }
 }
 
 #[test]

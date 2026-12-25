@@ -12,11 +12,11 @@ use crate::AppState;
 
 pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatRequest>) -> Answer {
     let prompt = Prompt::Chat(to_chat_messages(&req.messages));
-    ollama(&state, &req.model, prompt, ollama_params(&req.options), req.stream, OllamaApi::Chat).await
+    ollama(&state, &req.model, prompt, ollama_params(&req.options)?, req.stream, OllamaApi::Chat).await
 }
 
 pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Answer {
-    let params = ollama_params(&req.options);
+    let params = ollama_params(&req.options)?;
     ollama(&state, &req.model, Prompt::Raw(req.prompt), params, req.stream, OllamaApi::Generate).await
 }
 

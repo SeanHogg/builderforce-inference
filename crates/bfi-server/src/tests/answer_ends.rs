@@ -1,5 +1,5 @@
 //! How an answer ends, in each dialect: at the length asked for or the end of the context
-//! (`length`), or on its own (`stop`).
+//! (`length`), or on its own (`stop`); and what the sampler's seed does to it.
 
 use bfi_gguf::MetaValue;
 use serde_json::Value;
@@ -203,5 +203,59 @@ async fn regression_a_constraint_no_token_satisfies_is_a_400() {
         let (status, text) = post(&state, ROUTES[0].uri, &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
         assert!(text.contains("constraint_unsatisfiable"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn regression_a_seed_repeats_an_answer_and_requests_without_one_share_no_draws() {
+    let (state, _dir) = toy(None);
+    for route in &ROUTES {
+        for stream in [false, true] {
+            // Hot, so that the toy's few logits do not decide the answer.
+            let answer = async |more: &str| {
+                let (_, got) = route.ask(&state, "hi", 30, &format!(r#","temperature":5{more}"#), stream).await;
+                route.text(&got, stream)
+            };
+            assert_ne!(answer("").await, answer("").await, "{} stream {stream}", route.uri);
+            // The Messages API has no seed.
+            if route.wire != Wire::Anthropic {
+                let first = answer(r#","seed":1"#).await;
+                assert_eq!(answer(r#","seed":1"#).await, first, "{} stream {stream}", route.uri);
+                assert_ne!(answer(r#","seed":2"#).await, first, "{} stream {stream}", route.uri);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_a_json_answer_stops_at_its_closing_brace() {
+    // regression: `{}`, then blanks up to `max_tokens`, with `length`.
+    let chat = &ROUTES[0];
+    let (state, _dir) = toy(Some(IM_END));
+    for stream in [false, true] {
+        let mut reasons = std::collections::HashSet::new();
+        for seed in 0..40 {
+            let more = format!(r#","response_format":{{"type":"json_object"}},"temperature":5,"seed":{seed}"#);
+            let (reason, got) = chat.ask(&state, "hi", 40, &more, stream).await;
+            let text = chat.text(&got, stream);
+            assert!(!text.contains("im_end"), "{text}");
+            assert!(if reason == "stop" { text.ends_with(['}', ']']) } else { text.len() == 40 }, "{reason}: {text}");
+            reasons.insert(reason);
+        }
+        assert_eq!(reasons.len(), 2, "some close within 40 tokens and some do not: {reasons:?}");
+    }
+}
+
+#[tokio::test]
+async fn regression_a_seed_no_generator_takes_is_a_400_that_says_so() {
+    // regression: `1.0` was accepted, then refused; what is out of range got a parser's text.
+    let (state, _dir) = toy(None);
+    for route in ROUTES.iter().filter(|r| r.wire != Wire::Anthropic) {
+        for (seed, want) in [("1.0", 200), ("-1", 200), ("1.5", 400), ("1e30", 400), ("true", 400)] {
+            let body = format!("{{{},{},\"stream\":false}}", (route.prompt)("hi"), (route.options)(2, &format!(r#","seed":{seed}"#)));
+            let (status, text) = post(&state, route.uri, &body).await;
+            assert_eq!(status.as_u16(), want, "{} {seed}: {text}", route.uri);
+            assert!(want == 200 || text.contains("seed must be an integer"), "{text}");
+        }
     }
 }

@@ -1,8 +1,10 @@
 //! Request bodies of every API, and the sampling parameters they map to.
 
-use bfi_runtime::SampleParams;
+use bfi_runtime::{RequestSeed, SampleParams};
 use serde::Deserialize;
 use serde_json::Value;
+
+use super::ApiError;
 
 pub use bfi_runtime::IncomingMessage;
 
@@ -37,6 +39,7 @@ pub struct ChatCompletionRequest {
     pub(super) messages: Vec<IncomingMessage>,
     pub(super) max_tokens: Option<u32>,
     pub(super) temperature: Option<f32>,
+    pub(super) seed: Option<RequestSeed>,
     #[serde(default)]
     pub(super) stream: bool,
     /// OpenAI tools. Parsed and applied as decode constraints / tool_calls.
@@ -59,6 +62,7 @@ pub struct CompletionRequest {
     pub(super) prompt: Value,
     pub(super) max_tokens: Option<u32>,
     pub(super) temperature: Option<f32>,
+    pub(super) seed: Option<RequestSeed>,
     #[serde(default)]
     pub(super) stream: bool,
 }
@@ -107,7 +111,11 @@ pub struct OllamaGenerateRequest {
 pub(super) struct OllamaOptions {
     pub(super) temperature: Option<f32>,
     pub(super) num_predict: Option<u32>,
+    pub(super) seed: Option<RequestSeed>,
 }
+
+/// Ollama's `seed` for "a random one", its default.
+const OLLAMA_RANDOM_SEED: i128 = -1;
 
 #[derive(Debug, Deserialize)]
 pub struct ModelNameRequest {
@@ -133,19 +141,24 @@ fn default_true() -> bool {
     true
 }
 
-pub(super) fn sample_params(max_tokens: Option<u32>, temperature: Option<f32>) -> SampleParams {
-    SampleParams {
+/// The sampling a request asks for; without a `seed`, one of its own.
+pub(super) fn sample_params(max_tokens: Option<u32>, temperature: Option<f32>, seed: Option<&RequestSeed>) -> Result<SampleParams, ApiError> {
+    Ok(SampleParams {
         max_tokens: max_tokens.unwrap_or(256),
         temperature: temperature.unwrap_or(0.8),
+        seed: RequestSeed::or_fresh(seed).map_err(ApiError::BadRequest)?,
         ..SampleParams::default()
-    }
+    })
 }
 
-/// Sampling params from Ollama `options` (`num_predict`, `temperature`).
-pub(super) fn ollama_params(options: &Option<OllamaOptions>) -> SampleParams {
+/// Sampling params from Ollama `options` (`num_predict`, `temperature`, `seed`).
+pub(super) fn ollama_params(options: &Option<OllamaOptions>) -> Result<SampleParams, ApiError> {
     match options {
-        Some(o) => sample_params(o.num_predict, o.temperature),
-        None => sample_params(None, None),
+        Some(o) => {
+            let seed = o.seed.as_ref().filter(|seed| seed.integer() != Ok(OLLAMA_RANDOM_SEED));
+            sample_params(o.num_predict, o.temperature, seed)
+        }
+        None => sample_params(None, None, None),
     }
 }
 
@@ -155,11 +168,11 @@ mod tests {
 
     #[test]
     fn ollama_params_maps_options_and_applies_defaults() {
-        let p = ollama_params(&Some(OllamaOptions { temperature: Some(0.3), num_predict: Some(64) }));
+        let p = ollama_params(&Some(OllamaOptions { temperature: Some(0.3), num_predict: Some(64), seed: None })).unwrap();
         assert_eq!(p.max_tokens, 64);
         assert_eq!(p.temperature, 0.3);
 
-        let p = ollama_params(&None);
+        let p = ollama_params(&None).unwrap();
         assert_eq!(p.max_tokens, 256);
         assert_eq!(p.temperature, 0.8);
     }
@@ -170,7 +183,22 @@ mod tests {
             r#"{"model":"m","options":{"num_ctx":8192,"temperature":0.5}}"#,
         )
         .unwrap();
-        assert_eq!(ollama_params(&req.options).temperature, 0.5);
+        assert_eq!(ollama_params(&req.options).unwrap().temperature, 0.5);
+    }
+
+    #[test]
+    fn regression_a_request_keeps_its_seed_and_one_without_gets_its_own() {
+        // regression: `seed` was not read, and every request sampled from seed 0.
+        for (json, want) in [("7", 7), ("0", 0), ("-9223372036854775808", 1 << 63), ("18446744073709551615", u64::MAX)] {
+            let chat: ChatCompletionRequest = serde_json::from_str(&format!(r#"{{"seed":{json}}}"#)).unwrap();
+            let ollama: OllamaOptions = serde_json::from_str(&format!(r#"{{"seed":{json}}}"#)).unwrap();
+            assert_eq!(sample_params(None, None, chat.seed.as_ref()).unwrap().seed, want);
+            assert_eq!(ollama_params(&Some(ollama)).unwrap().seed, want);
+        }
+        let random = || ollama_params(&serde_json::from_str(r#"{"seed":-1}"#).unwrap()).unwrap().seed;
+        let absent = || sample_params(None, None, None).unwrap().seed;
+        assert_ne!(random(), random());
+        assert_ne!(absent(), absent());
     }
 
     #[test]

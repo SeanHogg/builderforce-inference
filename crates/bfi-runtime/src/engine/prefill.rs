@@ -3,9 +3,9 @@
 
 use anyhow::Result;
 
-use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
+use super::{Engine, GenSlot, LookupIndex, ToolStop};
 use crate::openai::Finish;
-use crate::sample::{ReplyPrefix, SampleParams};
+use crate::sample::{ReplyPrefix, Rng, SampleParams};
 
 impl Engine {
     /// Say on stderr what had no memory where the request goes on, and what follows from it.
@@ -84,7 +84,7 @@ impl Engine {
             prompt_logits,
             tool_stop: ToolStop::new(params),
             lookup: LookupIndex::default(),
-            rng: spec::slot_rng(params, prompt_len),
+            rng: Rng(params.seed),
         })
     }
 }

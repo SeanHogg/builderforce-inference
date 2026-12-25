@@ -28,7 +28,7 @@ use bfi_models::Checkpoint;
 
 use super::options::SpecLookup;
 use super::{Engine, GenSlot, LookupIndex, Pushed};
-use crate::sample::{draw, target, Rng, SampleParams, Target};
+use crate::sample::{draw, target, weight, SampleParams, Target};
 
 /// Where a speculative step's draft comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,18 +100,14 @@ pub(crate) fn judge(target: &Target, d: u32, u: f32, u2: f32) -> Verdict {
     match target {
         Target::Token(t) if *t == d => Verdict::Accept,
         Target::Token(t) => Verdict::Reject(*t),
-        Target::Weights(vals) => {
-            let sum: f32 = vals.iter().map(|(_, w)| *w).sum();
+        Target::Weights(vals, sum) => {
             let p_d = vals.iter().find(|(id, _)| *id == d).map(|(_, w)| *w).unwrap_or(0.0);
-            if sum > 0.0 && u < p_d / sum {
+            if *sum > 0.0 && u < p_d / sum {
                 return Verdict::Accept;
             }
             let residual: Vec<(u32, f32)> = vals.iter().copied().filter(|(id, _)| *id != d).collect();
-            if residual.is_empty() || residual.iter().all(|(_, w)| *w <= 0.0) {
-                // p(d) == 1 up to rounding: there is nothing else to emit.
-                return Verdict::Accept;
-            }
-            Verdict::Reject(draw(&residual, u2))
+            // None: p(d) == 1 up to rounding, there is nothing else to emit.
+            draw(&residual, weight(&residual), u2).map_or(Verdict::Accept, Verdict::Reject)
         }
     }
 }
@@ -124,7 +120,7 @@ impl Engine {
         }
         let t0 = match slot.pending.take() {
             Some(t) => t,
-            None => self.pick(&slot.logits.values, slot, params)?,
+            None => self.pick(slot, params)?,
         };
         if self.push_token(slot, t0) != Pushed::Continue {
             return Ok(());
@@ -222,11 +218,6 @@ impl Engine {
     }
 }
 
-/// A fresh per-sequence RNG for acceptance tests (distinct from the sampler's fixed draw).
-pub(crate) fn slot_rng(params: &SampleParams, prompt_len: usize) -> Rng {
-    Rng(params.seed ^ 0xa076_1d64_78bd_642f ^ (prompt_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-}
-
 /// One proposal over a whole context.
 #[cfg(test)]
 fn lookup_draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u32> {
@@ -236,6 +227,7 @@ fn lookup_draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample::Rng;
 
     #[test]
     fn draft_copies_what_followed_the_last_trigram() {
@@ -265,20 +257,20 @@ mod tests {
 
     #[test]
     fn sampled_judging_follows_target_probability() {
-        let t = Target::Weights(vec![(1, 0.75), (2, 0.25)]);
+        let t = Target::Weights(vec![(1, 0.75), (2, 0.25)], 1.0);
         assert_eq!(judge(&t, 1, 0.5, 0.0), Verdict::Accept, "u < p(d)");
         // Rejected: the replacement comes from the residual (token 1 removed).
         assert_eq!(judge(&t, 1, 0.9, 0.3), Verdict::Reject(2));
         // A token outside the support is always rejected.
         assert_eq!(judge(&t, 9, 0.0, 0.0), Verdict::Reject(1));
         // p(d) = 1: nothing else to emit.
-        assert_eq!(judge(&Target::Weights(vec![(4, 1.0)]), 4, 0.999_999, 0.0), Verdict::Accept);
+        assert_eq!(judge(&Target::Weights(vec![(4, 1.0)], 1.0), 4, 0.999_999, 0.0), Verdict::Accept);
     }
 
     /// Acceptance + residual reproduces the target distribution (Monte Carlo).
     #[test]
     fn speculative_acceptance_preserves_distribution() {
-        let t = Target::Weights(vec![(0, 0.5), (1, 0.3), (2, 0.2)]);
+        let t = Target::Weights(vec![(0, 0.5), (1, 0.3), (2, 0.2)], 1.0);
         let mut rng = Rng(12345);
         let mut counts = [0usize; 3];
         let n = 60_000;

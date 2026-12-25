@@ -62,7 +62,7 @@ fn random_params(g: &mut Gen, v: usize) -> SampleParams {
 fn as_bits(t: Target) -> (Option<u32>, Vec<(u32, u32)>) {
     match t {
         Target::Token(id) => (Some(id), Vec::new()),
-        Target::Weights(w) => (None, w.into_iter().map(|(id, p)| (id, p.to_bits())).collect()),
+        Target::Weights(w, _) => (None, w.into_iter().map(|(id, p)| (id, p.to_bits())).collect()),
     }
 }
 
@@ -87,7 +87,7 @@ fn regression_the_target_is_bit_identical_to_full_sorts() {
         // Where the softmax itself gave NaN, `target` gives weights without any instead
         // (`nonfinite_tests`).
         let uncut = SampleParams { top_k: 0, top_p: 1.0, min_p: 0.0, ..p.clone() };
-        if matches!(reference::target(&logits, &prev, &uncut), Target::Weights(w) if w.iter().any(|w| w.1.is_nan())) {
+        if matches!(reference::target(&logits, &prev, &uncut), Target::Weights(w, _) if w.iter().any(|w| w.1.is_nan())) {
             let (_, weights) = got.expect("NaN logits do not panic");
             assert!(weights.iter().all(|w| f32::from_bits(w.1).is_finite()), "{shape:?} v={v} {p:?}");
             replaced += 1;
@@ -99,7 +99,7 @@ fn regression_the_target_is_bit_identical_to_full_sorts() {
                 let p = SampleParams { seed, ..p.clone() };
                 let old = match reference::target(&logits, &prev, &p) {
                     Target::Token(id) => id,
-                    Target::Weights(w) => draw(&w, Rng(seed).f32()),
+                    Target::Weights(w, sum) => draw(&w, sum, Rng(seed).f32()).expect("a weight above 0"),
                 };
                 assert_eq!(sample(&logits, &prev, &p), old);
             }

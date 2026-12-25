@@ -26,7 +26,8 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
         }
     }
     messages.extend(to_chat_messages(&req.messages));
-    let params = sample_params(req.max_tokens, req.temperature);
+    // The Messages API has no seed.
+    let params = sample_params(req.max_tokens, req.temperature, None)?;
     let chat = Chat {
         model: &req.model,
         messages,

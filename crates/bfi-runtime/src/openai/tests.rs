@@ -192,6 +192,25 @@ fn regression_greedy_draft_is_accepted_iff_it_is_the_targets_token() {
 }
 
 #[test]
+fn regression_a_turn_draws_from_one_generator_seeded_by_the_request() {
+    // regression: every token took the first draw of the same seed, and a request without
+    // one sampled from seed 0.
+    let text = |seed: &str| {
+        let p = plan(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":40{seed}}}"#));
+        let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
+        // Four tokens as likely as each other, and none that ends the turn.
+        let flat = [0.0, 0.0, 0.0, 0.0, -1e9, -1e9, -1e9, -1e9];
+        while turn.step(&flat, &tok(), &[]).unwrap().0 != Step::Done {}
+        turn.generated().to_vec()
+    };
+    let first = text(r#","seed":1"#);
+    assert!((0..4).all(|id| first.contains(&id)), "{first:?}");
+    assert_eq!(text(r#","seed":1"#), first, "the same seed, the same text");
+    assert_ne!(text(r#","seed":2"#), first);
+    assert_ne!(text(""), text(""), "no seed, a draw of its own");
+}
+
+#[test]
 fn regression_sampled_draft_outside_the_support_is_replaced_from_the_target() {
     let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":1,"top_k":1}"#);
     let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();

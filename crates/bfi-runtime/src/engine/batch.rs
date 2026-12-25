@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use super::spec::Proposer;
 use super::Engine;
-use crate::sample::SampleParams;
+use crate::sample::{Rng, SampleParams};
 
 impl Engine {
     /// Continuous batch: every live sequence takes one token per shared decode step.
@@ -19,8 +19,12 @@ impl Engine {
             return Ok(Vec::new());
         }
         let mut slots = Vec::with_capacity(prompts.len());
+        // A generator for each sequence, or two of the same prompt would be the same text.
+        let mut seeds = Rng(params.seed);
         for p in prompts {
-            slots.push(self.prefill(p, &params, true)?);
+            let mut slot = self.prefill(p, &params, true)?;
+            slot.rng = Rng(seeds.next_u64());
+            slots.push(slot);
         }
         let how = self.batch_proposer();
         // Inline mixer: cannot close over `&mut self` and `&mut slots` in mix_decode.

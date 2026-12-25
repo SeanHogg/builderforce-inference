@@ -212,7 +212,7 @@ impl Engine {
     fn decode_reporting(&mut self, slot: &mut GenSlot, params: &SampleParams, on_token: &mut Report<'_>) -> Result<()> {
         let mut reported = 0;
         if !slot.done {
-            let first = self.pick(&slot.logits.values, slot, params)?;
+            let first = self.pick(slot, params)?;
             slot.pending = Some(first);
             if !self.tokenizer.is_end(first) {
                 reported = 1;

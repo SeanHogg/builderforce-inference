@@ -31,7 +31,7 @@ fn regression_nan_logits_weigh_nothing_and_never_reach_the_sort() {
     // regression: one NaN logit made every weight unnormalised or NaN, and the sort may
     // panic on an order that is not total.
     let mut g = Gen::new(4);
-    for round in 0..200 {
+    for round in 0..200u64 {
         let logits: Vec<f32> = (0..700).map(|_| if g.below(3) == 0 { f32::NAN } else { g.unit() * 5.0 }).collect();
         let clean: Vec<f32> = logits.iter().map(|&l| if l.is_nan() { f32::NEG_INFINITY } else { l }).collect();
         for p in cuts(0.8) {

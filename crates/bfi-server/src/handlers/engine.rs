@@ -26,6 +26,7 @@ use crate::{AppState, Inner, Loaded};
 /// nginx's "client closed request": nobody is left to read it.
 const CLIENT_CLOSED_REQUEST: u16 = 499;
 
+#[derive(Debug)]
 pub(crate) enum ApiError {
     /// The request itself is wrong (400).
     BadRequest(String),

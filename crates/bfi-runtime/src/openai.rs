@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::chat::{chatml_prompt, is_chatml, naive_prompt, render_template, ChatMessage};
-use crate::sample::SampleParams;
+use crate::sample::{RequestSeed, SampleParams};
 use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
 
 mod holdback;
@@ -156,7 +156,7 @@ pub struct ChatRequest {
     pub top_k: Option<i32>,
     pub min_p: Option<f32>,
     pub presence_penalty: Option<f32>,
-    pub seed: Option<u64>,
+    pub seed: Option<RequestSeed>,
     /// `"stop"` or `["a", "b"]`.
     #[serde(default)]
     pub stop: Option<Value>,
@@ -207,7 +207,7 @@ impl ChatRequest {
             top_k: self.top_k.unwrap_or(0),
             min_p: self.min_p.unwrap_or(0.0),
             presence_penalty: self.presence_penalty.unwrap_or(0.0),
-            seed: self.seed.unwrap_or(0),
+            seed: RequestSeed::or_fresh(self.seed.as_ref())?,
             ..SampleParams::default()
         };
         if let Some(rf) = &self.response_format {

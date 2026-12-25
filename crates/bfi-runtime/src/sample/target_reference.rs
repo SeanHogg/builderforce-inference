@@ -119,5 +119,6 @@ pub(super) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         }
     }
 
-    Target::Weights(vals)
+    let sum = vals.iter().map(|(_, pr)| *pr).sum();
+    Target::Weights(vals, sum)
 }

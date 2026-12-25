@@ -238,7 +238,7 @@ fn regression_a_recurrent_prompt_is_still_cached_at_prefill() {
 fn regression_unconstrained_logits_are_sampled_without_a_copy() {
     let mut e = engine(false, None);
     let params = greedy(5);
-    let slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
+    let mut slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
     let logits = &slot.logits.values;
     let view = e.masked(logits, &slot, &params).unwrap();
     assert!(matches!(view, std::borrow::Cow::Borrowed(_)), "no constraint, no copy");
@@ -249,9 +249,9 @@ fn regression_unconstrained_logits_are_sampled_without_a_copy() {
     let before = logits.clone();
     let masked = e.masked(logits, &slot, &only_two).unwrap();
     assert!(matches!(masked, std::borrow::Cow::Owned(_)));
-    assert_eq!(e.pick(logits, &slot, &only_two).unwrap(), 2);
+    assert_eq!(e.pick(&mut slot, &only_two).unwrap(), 2);
     assert_eq!(&slot.logits.values, &before);
-    assert_eq!(e.pick(logits, &slot, &params).unwrap(), sample(&before, &slot.all_ids, &params), "greedy over the originals");
+    assert_eq!(e.pick(&mut slot, &params).unwrap(), crate::sample(&before, &slot.all_ids, &params), "greedy over the originals");
 }
 
 #[test]

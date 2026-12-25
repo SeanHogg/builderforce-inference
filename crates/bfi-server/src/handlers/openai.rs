@@ -30,7 +30,7 @@ pub async fn v1_chat_completions(
 ) -> Answer {
     let constraint =
         parse_output_constraint(req.response_format.as_ref(), req.grammar.as_deref()).map_err(ApiError::BadRequest)?;
-    let mut params = sample_params(req.max_tokens, req.temperature);
+    let mut params = sample_params(req.max_tokens, req.temperature, req.seed.as_ref())?;
     apply_output_constraint(&mut params, constraint, req.grammar.as_deref());
     let chat = Chat {
         model: &req.model,
@@ -48,7 +48,7 @@ pub async fn v1_completions(
     Json(req): Json<CompletionRequest>,
 ) -> Answer {
     let prompt = Prompt::Raw(content_text(&req.prompt));
-    let params = sample_params(req.max_tokens, req.temperature);
+    let params = sample_params(req.max_tokens, req.temperature, req.seed.as_ref())?;
     answer(&state, &req.model, prompt, params, req.stream, Wire::OpenAiCompletion, |g| {
         Json(completion_envelope(&g.name, &g.text, Some(g.usage.finish.as_str()), Some(g.usage))).into_response()
     })
