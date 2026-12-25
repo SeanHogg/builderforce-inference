@@ -9,11 +9,11 @@
 //!
 //! Each backend also lists `architectures`: the `general.architecture` values its
 //! `BfiEngine` loader accepts, so a host can refuse another GGUF before downloading it. The
-//! list is the one that loader checks ([`STREAMED_ARCHITECTURES`]); it is empty only on a
+//! list is the one that loader checks ([`streamed_architectures`]); it is empty only on a
 //! backend that is not supported here. It covers `BfiEngine` alone (the `bfi` CLI and server
 //! accept more families), and a listed family can still have files `load` refuses.
 
-use bfi_models::STREAMED_ARCHITECTURES;
+use bfi_models::{streamed_architectures, StreamBackend};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -40,7 +40,7 @@ impl AdapterInfo {
     }
 
     fn backend_json(&self) -> Value {
-        let architectures: &[&str] = if self.supported { STREAMED_ARCHITECTURES } else { &[] };
+        let architectures = if self.supported { streamed_architectures(StreamBackend::WebGpu) } else { vec![] };
         let mut v = json!({
             "supported": self.supported,
             "maxBufferBytes": self.max_buffer_bytes,
@@ -78,7 +78,7 @@ impl CpuInfo {
             "threads": self.threads,
             "kvBudgetBytes": self.kv_budget_bytes,
             "maxMemoryBytes": self.max_memory_bytes,
-            "architectures": STREAMED_ARCHITECTURES,
+            "architectures": streamed_architectures(StreamBackend::Cpu),
         });
         if let Some(m) = self.device_memory_bytes {
             v["deviceMemoryBytes"] = json!(m);
