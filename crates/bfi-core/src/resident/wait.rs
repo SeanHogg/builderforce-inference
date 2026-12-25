@@ -38,6 +38,13 @@ const LIMIT: Duration = Duration::from_secs(600);
 /// [`LIMIT`] to be seen: [`block_on`] does natively, `bfi-web` with a timer.
 pub const RECHECK: Duration = Duration::from_secs(5);
 
+/// How often to look for a loss that explains a failure, 10 ms apart. An error that names its
+/// own cause (out of memory, say) is held up as briefly as possible.
+const LOOKS_AFTER_ERROR: u32 = 20;
+/// A panic taken for a bug costs the host its worker, so the driver gets 3 s to report the
+/// loss. A JUDGEMENT: how late drivers report one is not measured.
+const LOOKS_AFTER_PANIC: u32 = 300;
+
 /// Why a wait ended without its answer.
 pub(super) enum Stopped {
     Lost(String),
@@ -111,18 +118,19 @@ impl Gpu {
 
     /// The loss behind `error`, when that is what caused it.
     pub(super) fn lost_or(&self, error: ResidentError) -> ResidentError {
-        self.confirm_loss().unwrap_or(error)
+        self.confirm_loss(LOOKS_AFTER_ERROR).unwrap_or(error)
     }
 
     pub(super) fn lost_or_resume(&self, panic: Box<dyn Any + Send>) -> ResidentError {
-        self.confirm_loss().unwrap_or_else(|| resume_unwind(panic))
+        self.confirm_loss(LOOKS_AFTER_PANIC).unwrap_or_else(|| resume_unwind(panic))
     }
 
     /// Something failed: was the device lost? wgpu reports a destroyed device only from a
     /// later poll, and its callback may still be running on another thread.
-    fn confirm_loss(&self) -> Option<ResidentError> {
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+    fn confirm_loss(&self, looks: u32) -> Option<ResidentError> {
         #[cfg(not(target_family = "wasm"))]
-        for _ in 0..20 {
+        for _ in 0..looks {
             if self.health.is_lost() {
                 break;
             }
