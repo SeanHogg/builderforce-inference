@@ -25,11 +25,6 @@ fn within(got: f32, want: f32, magnitude: f32) -> bool {
     (got - want).abs() <= 1e-5 * magnitude.max(1.0)
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(super) fn skip_note(msg: &str) {
-    eprintln!("note: {msg}");
-}
-
 /// The reference row dot: the registry's per-block `vec_dot`, summed block by block.
 fn reference_row(type_id: u32, row: &[u8], x: &[f32]) -> f32 {
     let ty = lookup_type(type_id).unwrap();

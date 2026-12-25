@@ -17,7 +17,7 @@ use crate::simd::repack::{
     GROUP_BLOCK_BYTES, GROUP_ELEMS, GROUP_ROWS, K_A, K_GROUP_BYTES,
 };
 use crate::simd::kernel_cases::k_reference;
-use crate::simd::tests::skip_note;
+use crate::skip_test;
 use crate::simd::tile::MAX_TILE_TOKENS;
 use crate::simd::GroupFn;
 
@@ -254,7 +254,7 @@ fn assert_k_groups(name: &str, pair: GroupFn<BlockQ8K>, merged: GroupFn<BlockQ8K
 #[test]
 fn avx_vnni_q8_group_equals_the_avx2_group_and_the_reference_bit_for_bit() {
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI q8 group test skipped");
+        skip_test("AVX-VNNI not detected; VNNI q8 group test skipped");
         return;
     }
     assert_q8_group("avxvnni", vex_q8, QUANT_EDGES, &[1, 2, 5, 40]);
@@ -263,7 +263,7 @@ fn avx_vnni_q8_group_equals_the_avx2_group_and_the_reference_bit_for_bit() {
 #[test]
 fn avx512_vnni_q8_group_equals_the_avx2_group_and_the_reference_bit_for_bit() {
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI q8 group test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI q8 group test skipped");
         return;
     }
     assert_q8_group("avx512vnni", zmm_q8, QUANT_EDGES, &[1, 2, 5, 40]);
@@ -272,7 +272,7 @@ fn avx512_vnni_q8_group_equals_the_avx2_group_and_the_reference_bit_for_bit() {
 #[test]
 fn avx_vnni_k_groups_equal_the_avx2_groups_and_the_reference_bit_for_bit() {
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI k group test skipped");
+        skip_test("AVX-VNNI not detected; VNNI k group test skipped");
         return;
     }
     assert_k_groups("avxvnni", vex_k_pair, vex_k_merged, QUANT_EDGES, &[1, 2, 3]);
@@ -281,7 +281,7 @@ fn avx_vnni_k_groups_equal_the_avx2_groups_and_the_reference_bit_for_bit() {
 #[test]
 fn avx512_vnni_k_groups_equal_the_avx2_groups_and_the_reference_bit_for_bit() {
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI k group test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI k group test skipped");
         return;
     }
     assert_k_groups("avx512vnni", evex_k_pair, evex_k_merged, QUANT_EDGES, &[1, 2, 3]);
@@ -293,7 +293,7 @@ fn regression_avx_vnni_q8_group_is_the_exact_dot_on_every_activation_byte() {
     // −128 codes too (where the AVX2 sign trick wraps), so it never drifts from the
     // reference.
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI q8 group test skipped");
+        skip_test("AVX-VNNI not detected; VNNI q8 group test skipped");
         return;
     }
     assert_q8_group("avxvnni", vex_q8, ALL_EDGES, &[3]);
@@ -303,7 +303,7 @@ fn regression_avx_vnni_q8_group_is_the_exact_dot_on_every_activation_byte() {
 fn regression_avx512_vnni_q8_group_is_the_exact_dot_on_every_activation_byte() {
     // regression: as above for the zmm step-pair kernel (the halves' exact sum).
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI q8 group test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI q8 group test skipped");
         return;
     }
     assert_q8_group("avx512vnni", zmm_q8, ALL_EDGES, &[3]);
@@ -314,7 +314,7 @@ fn regression_avx_vnni_k_groups_equal_avx2_on_every_activation_byte() {
     // regression: unsigned K weights need no offset, so −128 activations must give the
     // AVX2 kernel's (also exact) bits.
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI k group test skipped");
+        skip_test("AVX-VNNI not detected; VNNI k group test skipped");
         return;
     }
     assert_k_groups("avxvnni", vex_k_pair, vex_k_merged, ALL_EDGES, &[2]);
@@ -324,7 +324,7 @@ fn regression_avx_vnni_k_groups_equal_avx2_on_every_activation_byte() {
 fn regression_avx512_vnni_k_groups_equal_avx2_on_every_activation_byte() {
     // regression: as above on the EVEX encoding.
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI k group test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI k group test skipped");
         return;
     }
     assert_k_groups("avx512vnni", evex_k_pair, evex_k_merged, ALL_EDGES, &[2]);
