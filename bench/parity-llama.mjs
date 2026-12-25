@@ -1,44 +1,32 @@
 // The llama.cpp side of bench/arch-parity.mjs (COM-G042): start `llama-server` on a model,
 // read its raw log-probabilities one step at a time, and do so again under each control
-// configuration of bench/parity-verdict.mjs.
+// configuration of bench/parity-verdict.mjs and on the float reference.
 import { spawn } from 'node:child_process';
-import { cpSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { rmSync, statfsSync, statSync } from 'node:fs';
+import { freemem } from 'node:os';
+import { dirname, join } from 'node:path';
 
+import { spawnCapture } from './engines-bench.mjs';
 import { CONTROLS, N_PROBS } from './parity-verdict.mjs';
 
 const PORT = 18080;
 
-// A CPU backend build of a llama.cpp release: libggml-cpu-haswell.so, ggml-cpu-x64.dll, ...
-const CPU_LIB = /^(?:lib)?ggml-cpu-(.+)\.(?:so|dll)$/;
-
 /**
- * Copy the release `server` belongs to into `dest` with `variant` as its only CPU backend, and
- * return the copied server. llama.cpp loads the best-scoring CPU library found beside its
- * executable (/proc/self/exe, so a symlink to the server would not do) and has no switch to
- * pick another; GGML_BACKEND_PATH only adds one.
+ * What the reference's weights may be stored as, best first. `growth` bounds the float file's
+ * size over the quantized one's, which has 4 bits per weight or more. F32 computes in f32
+ * throughout; F16 rounds weights and matmul inputs to 11 bits, far finer than the 8 bits per
+ * block (activations) whose effect the reference is there to leave out.
  */
-export function singleVariantServer(server, variant, dest) {
-  const exe = realpathSync(server);
-  const release = dirname(exe);
-  const variants = readdirSync(release).map((f) => CPU_LIB.exec(f)?.[1]).filter(Boolean);
-  if (!variants.includes(variant)) throw new Error(`no ggml-cpu-${variant} library beside ${exe} (found: ${variants.join(', ') || 'none'})`);
-  const wanted = (path) => (CPU_LIB.exec(basename(path))?.[1] ?? variant) === variant;
-  // verbatim: libfoo.so.1 -> libfoo.so.1.2 must stay a link inside the copy
-  cpSync(release, dest, { recursive: true, verbatimSymlinks: true, filter: wanted });
-  return join(dest, basename(exe));
-}
+export const REFERENCE_TYPES = [
+  { type: 'F32', growth: 8 },
+  { type: 'F16', growth: 4 },
+];
 
-/** CONTROLS with the server each one runs, or the `error` that keeps it from running. */
-export function controlServers(server, root) {
-  return CONTROLS.map((c) => {
-    if (!c.cpuVariant) return { ...c, server };
-    try {
-      return { ...c, server: singleVariantServer(server, c.cpuVariant, join(root, c.name)) };
-    } catch (e) {
-      return { ...c, error: e.message }; // reported per model: the control is listed as not run
-    }
-  });
+/** The best reference type of a GGUF of `bytes` that fits in `room` bytes. */
+export function referenceType(bytes, room) {
+  const fit = REFERENCE_TYPES.find((t) => bytes * t.growth <= room);
+  if (!fit) throw new Error(`no float reference fits: up to ${bytes * REFERENCE_TYPES.at(-1).growth} bytes needed, ${room} free`);
+  return fit.type;
 }
 
 /**
@@ -146,12 +134,30 @@ export const llamaRun = (o, gguf, text) =>
     return { ...input, generated: steps.map((s) => s.id), steps };
   });
 
-/** Every control of `controls` (controlServers), teacher-forced on the base run's ids. */
-export async function controlRuns(o, gguf, llama, controls) {
+/** Every control configuration, teacher-forced on the plain run's ids. */
+export async function controlRuns(o, gguf, llama) {
   const runs = [];
-  for (const { name, matmul, args, server, error } of controls) {
-    const steps = error ? null : await withServer(server, gguf, o.threads, args, () => decodeSteps(llama, o.n, llama.generated));
-    runs.push({ name, matmul, error, steps });
+  for (const { name, args } of CONTROLS) {
+    const steps = await withServer(o.server, gguf, o.threads, args, () => decodeSteps(llama, o.n, llama.generated));
+    runs.push({ name, steps });
   }
   return runs;
+}
+
+/**
+ * The reference, teacher-forced on the plain run's ids: `gguf` converted to float by the
+ * release's llama-quantize into `dir` (deleted afterwards), with the KV cache in f32 too.
+ */
+export async function referenceRun(o, gguf, llama, dir) {
+  const { bavail, bsize } = statfsSync(dir);
+  const type = referenceType(statSync(gguf).size, Math.min(freemem(), bavail * bsize));
+  const file = join(dir, 'reference.gguf');
+  try {
+    const r = await spawnCapture(join(dirname(o.server), 'llama-quantize'), ['--allow-requantize', gguf, file, type, String(o.threads)]);
+    if (r.code !== 0) throw new Error(`llama-quantize to ${type} exited ${r.code}: ${r.err.trim().slice(-400)}`);
+    const steps = await withServer(o.server, file, o.threads, ['-ctk', 'f32', '-ctv', 'f32'], () => decodeSteps(llama, o.n, llama.generated));
+    return { type, steps };
+  } finally {
+    rmSync(file, { force: true });
+  }
 }

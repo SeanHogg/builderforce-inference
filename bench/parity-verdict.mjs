@@ -1,52 +1,49 @@
-// How close bfi's log-probabilities are to llama.cpp's, and what a differing greedy id means
+// How close bfi is to the exact answer, next to llama.cpp, and what a differing greedy id means
 // (bench/arch-parity.mjs, COM-G042). Pure functions: no process, no file, no network.
 //
 // A step is `{ id, top: [{ id, logprob }] }`: the id fed next and llama.cpp's most likely
 // tokens before it, best first. Every engine is read on the SAME ids (teacher forcing), so
 // step i always compares the same context.
 //
-// The verdict rule (judge). The numbers it reads:
-//   max, mean   |log-prob difference| bfi vs llama.cpp over every step's candidates;
-//   margins     at EVERY step where bfi's teacher-forced argmax is not llama.cpp's token: how far
-//               llama.cpp puts its own token above bfi's, and bfi its own above llama.cpp's.
-// max and the margins are held to TOLERANCE_FACTOR x the largest max llama.cpp shows against
-// ITSELF on that model, over the same steps and tokens (CONTROLS); mean to TOLERANCE_FACTOR x
-// the largest mean, so one outlier in a control does not excuse a difference everywhere.
-//   identical  the greedy ids are the same and max and mean are within tolerance.
-//   drift      the ids are the same, but the log-probs are outside tolerance: an error that
-//              keeps the order of the tokens (a missing final soft cap) shows only here.
-//   near-tie   the ids differ, and max, mean and all margins are within tolerance.
-//   different  anything else, missing numbers included.
-// The tolerance is measured per model and per run. A control whose max is exactly 0 changed
-// nothing and is 'not exercised'. The tolerance is sound only if an exercised control changes
-// the weight matmuls, the bulk of what bfi computes by its own code. Without one it is too
-// small to condemn a run by: a drift then warns and does not fail. The other verdicts stand.
+// The reference is the same GGUF with its weights dequantized to float, run by llama.cpp: the
+// same function without the 8-bit rounding of the activations that every quantized matmul does
+// in both engines. That rounding is why two correct engines differ at all, by a tenth of a
+// log-prob and more: a last-bit difference moves an activation over a rounding edge, and the
+// step from there is 1/127 of its block's largest value. So the engines are not asked to agree
+// with each other but to be equally close to the reference.
+//
+// The verdict rule (judge). Error = |log-prob - the reference's| over every step's candidates.
+//   identical     the greedy ids are the same and bfi's errors are within the limits.
+//   drift         the ids are the same, but an error is over its limit: a mistake that keeps
+//                 the order of the tokens (a missing final soft cap) shows only here.
+//   within-noise  the ids differ, and bfi's errors are within the limits.
+//   different     anything else, missing numbers included.
+// The limits are ERROR_FACTORS x the largest error among llama.cpp's own runs (the plain one
+// and the CONTROLS), measured per model and per run.
 
 /**
- * llama.cpp configurations that compute the same function by other kernels or another graph.
- * `matmul`: the control replaces weight matmul kernels (when it changes anything at all).
- * `cpuVariant`: run on the release with only that ggml-cpu library (parity-llama.mjs).
+ * llama.cpp configurations that compute the same function by other kernels or another graph:
+ * more draws of its rounding noise than the plain run alone. (The type of the KV cache is not
+ * one: `-ctk f32 -ctv f32` gave the plain run's log-probs bit for bit on all five models.)
  */
 export const CONTROLS = [
-  { name: 'no-repack', matmul: true, args: ['--no-repack'], why: 'weights stay in GGUF row order: the plain dot kernels, not the interleaved ones; no change for Q8_0 on AVX2 or AVX-512, where it is never interleaved' },
-  {
-    name: 'cpu-piledriver',
-    matmul: true,
-    cpuVariant: 'piledriver',
-    args: ['--no-repack'],
-    // Any runner with AVX2 can run it; its flags are haswell's without AVX2 and BMI2.
-    why: 'the AVX build of every CPU kernel: its quantized dot products multiply, then add (two roundings; the AVX2 ones fuse them) and for Q8_0 sum the blocks in pairs, half a vector each',
-  },
-  { name: 'fa-off', matmul: false, args: ['-fa', 'off'], why: 'separate K·Q, softmax and V products in place of the fused flash-attention op' },
-  { name: 'kv-f32', matmul: false, args: ['-ctk', 'f32', '-ctv', 'f32'], why: 'KV cache in f32 (as bfi keeps it) in place of f16' },
+  { name: 'no-repack', args: ['--no-repack'], why: 'weights stay in GGUF row order: the plain dot kernels, not the interleaved or AMX ones' },
+  { name: 'fa-off', args: ['-fa', 'off'], why: 'separate K·Q, softmax and V products in place of the fused flash-attention op' },
 ];
 
-// A control replaces part of llama.cpp's arithmetic; bfi replaces all of it (weight matmuls,
-// attention and its cache, norms, activations, RoPE), so it may differ by more than any one
-// control does. 2 is the allowance for that: a judgement, not a bound derived from the
-// controls (nothing shows their errors are independent or cover every group), and not fitted
-// to a run.
-export const TOLERANCE_FACTOR = 2;
+// How much larger than llama.cpp's an error of bfi may be. Set by this argument, before any
+// run was compared with a reference:
+//   Both engines round the activations to the same 8-bit formats, so a correct bfi's errors are
+//   another draw from llama.cpp's distribution, and the ratio of the two is 1 up to sampling.
+//   mean: the 10 candidates of a step share its hidden state, so 32 steps give about 32
+//     independent errors, not 320. |e| of a normal e has a standard deviation of 0.76 of its
+//     mean, so a mean over 32 varies by 0.76 / sqrt(32) = 13% and the ratio of two by 19%.
+//     1.5 is 2.6 of those. An extra error of bfi's own passes only up to sqrt(1.5^2 - 1) = 1.1
+//     times the rounding noise that is there anyway.
+//   max: one value, the most fragile step's. The largest of 32 normal draws varies by about 20%
+//     and steps differ in how much they amplify, so it gets 2. It is there to catch a single
+//     wrong step, which a mean hides.
+export const ERROR_FACTORS = { max: 2, mean: 1.5 };
 
 /** Tokens asked of llama.cpp per step: enough to find the other engine's choice among them. */
 export const N_PROBS = 64;
@@ -54,8 +51,7 @@ export const N_PROBS = 64;
 export const CANDIDATES = 10;
 // llama-server takes the softmax in f32, where exp() leaves the normal range near -87 (and it
 // reports a probability of 0 as the lowest float). Such a value is not a measurement.
-// Its f32 running sum over the vocabulary (greedy_ids sums in f64) also shifts a whole step's
-// log-probs by a rounding error that no control shows: it is part of bfi's difference.
+// Its running sum is f32 too (greedy_ids sums in f64); the reference carries the same rounding.
 export const MIN_LOGPROB = -80;
 
 /** The first index where two id lists differ, or -1 when they are equal. */
@@ -114,42 +110,44 @@ export function margin(lookup, step, a, b) {
   return measured(x) && measured(y) ? x - y : null;
 }
 
-/**
- * Every step where bfi's teacher-forced argmax is not llama.cpp's token, with each engine's
- * preference for its own token there (null when the other's is not among its measured ones).
- */
-function disagreementsOf(llama, bfi, base, own) {
-  return bfi.forced.flatMap(({ argmax }, at) => {
-    const theirs = llama.generated[at];
-    if (argmax === theirs) return [];
-    return [{ at, llama: theirs, bfi: argmax, llamaMargin: margin(base, at, theirs, argmax), bfiMargin: margin(own, at, argmax, theirs) }];
+/** The candidates of each step, and bfi's own choice there when llama.cpp lists it at all. */
+function judgedIds(asked, bfi, base) {
+  return asked.map((step, i) => {
+    const ids = step.map((t) => t.id);
+    const { argmax } = bfi.forced[i];
+    return ids.includes(argmax) || base(i, argmax) === undefined ? ids : [...ids, argmax];
   });
 }
 
 /**
- * Every number the verdict and the report read. `llama.steps` is the base run, `bfi.forced`
- * greedy_ids' teacher-forced pass over its ids, `controls` `[{ name, matmul, steps }]` over the
- * same ids, or `{ name, matmul, error }` for one that could not run.
+ * Every number the verdict and the report read. `llama.steps` is the plain run, `bfi.forced`
+ * greedy_ids' teacher-forced pass over its ids, `controls` `[{ name, steps }]` and `reference`
+ * `{ type, steps }` over the same ids. A disagreement is a step where bfi's teacher-forced
+ * argmax is not llama.cpp's token; its `margins` say, per run, how far that run puts
+ * llama.cpp's token above bfi's (negative: it prefers bfi's; null: not measured).
  */
-export function closeness(llama, bfi, controls) {
-  const candidates = candidatesOf(llama.steps);
-  const [base, own] = [stepLookup(llama.steps), forcedLookup(bfi.forced, candidates)];
-  const self = controls.map(({ name, matmul = false, steps, error }) => {
-    const d = steps ? logprobDiff(candidates, stepLookup(steps)) : { max: 0, mean: 0, compared: 0, missing: 0, error };
-    return { name, matmul, exercised: d.max > 0, ...d };
-  });
-  const [selfMax, selfMean] = ['max', 'mean'].map((k) => Math.max(0, ...self.map((c) => c[k])));
-  const disagreements = disagreementsOf(llama, bfi, base, own);
+export function closeness(llama, bfi, controls, reference) {
+  const asked = candidatesOf(llama.steps);
+  const [base, own, ref] = [stepLookup(llama.steps), forcedLookup(bfi.forced, asked), stepLookup(reference.steps)];
+  const ids = judgedIds(asked, bfi, base);
+  const exact = ids.map((step, i) => step.map((id) => ({ id, logprob: ref(i, id) })).filter((t) => measured(t.logprob)));
+  const count = (steps) => steps.reduce((n, s) => n + s.length, 0);
+  const runs = [{ name: 'llama.cpp', lookup: base }, ...controls.map((c) => ({ name: `llama.cpp ${c.name}`, lookup: stepLookup(c.steps) }))];
+  const errors = runs.map(({ name, lookup }) => ({ name, ...logprobDiff(exact, lookup) }));
+  const worst = (k) => Math.max(...errors.map((e) => e[k]));
+  const everyRun = [...runs, { name: 'bfi', lookup: own }, { name: 'reference', lookup: ref }];
   return {
-    bfi: logprobDiff(candidates, own),
-    controls: self,
-    selfMax,
-    selfMean,
-    tolerance: TOLERANCE_FACTOR * selfMax,
-    meanTolerance: TOLERANCE_FACTOR * selfMean,
-    sound: self.some((c) => c.matmul && c.exercised),
-    disagreements,
-    competing: disagreements[0] ?? null, // the first one is where the greedy ids part
+    referenceType: reference.type,
+    unreferenced: count(ids) - count(exact),
+    bfi: logprobDiff(exact, own),
+    llama: errors,
+    worst: { max: worst('max'), mean: worst('mean') },
+    limits: { max: ERROR_FACTORS.max * worst('max'), mean: ERROR_FACTORS.mean * worst('mean') },
+    disagreements: bfi.forced.flatMap(({ argmax }, at) => {
+      const theirs = llama.generated[at];
+      if (argmax === theirs) return [];
+      return [{ at, llama: theirs, bfi: argmax, margins: everyRun.map(({ name, lookup }) => ({ name, margin: margin(lookup, at, theirs, argmax) })) }];
+    }),
   };
 }
 
@@ -158,21 +156,16 @@ export function judge(divergesAt, c) {
   const same = divergesAt === -1;
   if (!c) return same ? { verdict: 'identical', reasons: [] } : { verdict: 'different', reasons: ['log-probabilities were not measured'] };
   const reasons = [];
-  const within = (what, value, tolerance = c.tolerance) => {
-    if (value === null) reasons.push(`${what} could not be measured (a token is outside llama.cpp's top ${N_PROBS})`);
-    else if (!(value <= tolerance)) reasons.push(`${what} ${fmt(value)} > tolerance ${fmt(tolerance)}`);
-    else return true;
-    return false;
-  };
-  if (!c.controls.some((k) => k.compared > 0)) reasons.push('no control run to derive a tolerance from');
+  if (c.unreferenced > 0) reasons.push(`the reference gave no usable log-prob for ${c.unreferenced} candidates`);
   if (c.bfi.compared === 0 || c.bfi.missing > 0) reasons.push(`bfi gave no usable log-prob for ${c.bfi.missing} candidates`);
-  for (const d of c.disagreements) {
-    within(`at token ${d.at} llama.cpp's margin`, d.llamaMargin);
-    within(`at token ${d.at} bfi's margin`, d.bfiMargin);
+  for (const { at, bfi, margins } of c.disagreements) {
+    const unmeasured = ['llama.cpp', 'bfi', 'reference'].filter((run) => margins.find((m) => m.name === run).margin === null);
+    if (unmeasured.length) reasons.push(`at token ${at} bfi's choice ${bfi} could not be measured in: ${unmeasured.join(', ')} (llama.cpp lists its top ${N_PROBS})`);
   }
-  // a max outside its tolerance already decides; the mean is for a max that an outlier excuses
-  if (within('max |log-prob difference|', c.bfi.max)) within('mean |log-prob difference|', c.bfi.mean, c.meanTolerance);
-  const [pass, fail] = same ? ['identical', 'drift'] : ['near-tie', 'different'];
+  for (const k of ['max', 'mean']) {
+    if (!(c.bfi[k] <= c.limits[k])) reasons.push(`bfi's ${k} error ${fmt(c.bfi[k])} > ${ERROR_FACTORS[k]} x llama.cpp's ${fmt(c.worst[k])}`);
+  }
+  const [pass, fail] = same ? ['identical', 'drift'] : ['within-noise', 'different'];
   return { verdict: reasons.length ? fail : pass, reasons };
 }
 

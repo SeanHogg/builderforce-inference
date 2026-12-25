@@ -1,8 +1,8 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, warned, N_TOKENS } from './arch-parity.mjs';
-import { CANDIDATES, CONTROLS, TOLERANCE_FACTOR, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, N_TOKENS } from './arch-parity.mjs';
+import { CANDIDATES, CONTROLS, ERROR_FACTORS, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
   const o = parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', '--model', 'phi3=/m/b=c.gguf', '--threads', '2']);
@@ -49,131 +49,99 @@ const bfiOf = (gap, shift = 0) => ({
     { argmax: 4, argmax_logprob: -1, logprobs: [-1 - gap, -1, -4 + shift] },
   ],
 });
-// llama.cpp under another configuration: every candidate moved by `d`, so max Δ = mean Δ = d.
-const control = (gap, d) => ({ name: 'fa-off', steps: [step(7, [7, -0.1 + d], [8, -3 + d]), step(3, [3, -1 + d], [4, -1 - gap + d], [5, -4 + d])] });
-// The same from a control that replaces the weight matmul kernels.
-const matmulControl = (gap, d) => ({ ...control(gap, d), name: 'cpu-piledriver', matmul: true });
-
-test('a small margin in both engines within the control difference is a near-tie, never identical', () => {
-  const r = compareRun('llama', base(0.02), bfiOf(0.01, 0.03), [control(0.02, 0.05)]);
-  assert.equal(r.verdict, 'near-tie');
-  assert.equal(r.generatedEqual, false);
-  assert.equal(failed(r), false);
-  assert.ok(Math.abs(r.closeness.tolerance - TOLERANCE_FACTOR * 0.05) < 1e-9);
-  assert.ok(Math.abs(r.closeness.competing.llamaMargin - 0.02) < 1e-9);
-  assert.ok(Math.abs(r.closeness.competing.bfiMargin - 0.01) < 1e-9);
-  const md = toMarkdown([r], { prompt: 'hi', n: 2 });
-  assert.match(md, /\| llama \| NEAR-TIE \(ids differ\) \| 1 \| identical \| 0\.0300 \|/);
-  assert.match(md, /llama\.cpp fa-off vs itself: max Δ 0\.0500/);
-  assert.match(md, /llama\.cpp picks 3 by 0\.0200, bfi picks 4 by 0\.0100/);
-});
-
-test('each number alone over the tolerance makes it different', () => {
-  const why = (llama, bfi, c) => {
-    const r = compareRun('m', llama, bfi, c);
-    assert.equal(r.verdict, 'different');
-    assert.equal(failed(r), true);
-    return r.reasons.join('; ');
-  };
-  const small = [control(0.02, 0.05)];
-  // a large margin moves that candidate's log-prob too, so the max difference may join in
-  assert.match(why(base(0.3), bfiOf(0.01), [control(0.3, 0.05)]), /llama\.cpp's margin 0\.3000 > tolerance 0\.1000/);
-  assert.match(why(base(0.02), bfiOf(0.3), small), /bfi's margin 0\.3000 > tolerance/);
-  assert.match(why(base(0.02), bfiOf(0.01, 0.5), small), /^max \|log-prob difference\| 0\.5000 > tolerance 0\.1000$/);
-});
-
-test('without a measured control difference no divergence passes', () => {
-  assert.equal(compareRun('m', base(0.02), bfiOf(0.01), [control(0.02, 0)]).verdict, 'different');
-  assert.match(compareRun('m', base(0.02), bfiOf(0.01), []).reasons[0], /no control run/);
-  assert.match(compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [4] }).reasons[0], /not measured/);
-});
-
-test('a competing token llama.cpp does not list, or a NaN from bfi, is different', () => {
-  const llama = base(0.02);
-  llama.steps[1].top = llama.steps[1].top.filter((t) => t.id !== 4);
-  const bfi = bfiOf(0.01);
-  bfi.forced[1].logprobs = [-1.01, -4];
-  assert.match(compareRun('m', llama, bfi, [control(0.02, 0.05)]).reasons.join(), /llama\.cpp's margin could not be measured/);
-  const nan = bfiOf(0.01);
-  nan.forced[0].logprobs[1] = null; // serde_json writes NaN as null
-  assert.match(compareRun('m', base(0.02), nan, [control(0.02, 0.05)]).reasons.join(), /no usable log-prob for 1/);
-});
-
-test('regression: identical ids with log-probs outside the tolerance are a drift, not identical', () => {
-  const bfi = { ...bfiOf(0), generated: [7, 3] };
-  bfi.forced[1] = { argmax: 3, argmax_logprob: -1, logprobs: [-1, -1.02, -4.2] };
-  const r = compareRun('mistral', base(0.02), bfi, [matmulControl(0.02, 0.05)]);
-  assert.deepEqual([r.verdict, failed(r), warned(r), r.closeness.competing], ['drift', true, false, null]);
-  const md = toMarkdown([r], { prompt: 'hi', n: 2 });
-  assert.match(md, /\| mistral \| DRIFT \(identical ids, log-probs outside tolerance\) \| - \| identical \| 0\.2000 \|/);
-  assert.match(md, /mistral: outside tolerance: max \|log-prob difference\| 0\.2000 > tolerance 0\.1000/);
-});
-
 // bfi with llama.cpp's own ids, every log-prob moved by `shift`.
-const sameIds = (shift) => ({
-  tokenized: [1],
-  generated: [7, 3],
-  forced: [
-    { argmax: 7, argmax_logprob: -0.1 + shift, logprobs: [-0.1 + shift, -3 + shift] },
-    { argmax: 3, argmax_logprob: -1 + shift, logprobs: [-1 + shift, -1.02 + shift, -4 + shift] },
-  ],
+const sameIds = (shift) => {
+  const bfi = bfiOf(0, shift);
+  bfi.generated[1] = 3;
+  bfi.forced[1] = { argmax: 3, argmax_logprob: -1 + shift, logprobs: [-1 + shift, -1.02 + shift, -4 + shift] };
+  return bfi;
+};
+// llama.cpp's steps with every log-prob moved by `d`, so the plain run's max = mean error = |d|.
+const moved = (llama, d) => llama.steps.map((s) => ({ ...s, top: s.top.map((t) => ({ ...t, logprob: t.logprob + d })) }));
+const reference = (llama, d) => ({ type: 'F32', steps: moved(llama, d) });
+const judged = (llama, bfi, d, controls = []) => compareRun('m', llama, bfi, controls, reference(llama, d));
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
+const md = (r) => toMarkdown([r], { prompt: 'hi', n: 2 });
+
+test('differing ids pass as within noise when bfi is as close to the reference as llama.cpp, never as identical', () => {
+  // errors: llama.cpp 0.05 everywhere; bfi 0.02 (0.03 - 0.05), 0.06 and 0.03
+  const r = judged(base(0.02), bfiOf(0.01, 0.03), 0.05);
+  assert.deepEqual([r.verdict, r.reasons, r.generatedEqual, failed(r)], ['within-noise', [], false, false]);
+  near(r.closeness.limits.max, ERROR_FACTORS.max * 0.05);
+  near(r.closeness.limits.mean, ERROR_FACTORS.mean * 0.05);
+  near(r.closeness.bfi.max, 0.06);
+  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0600 \| 0\.0500 \| 0\.1000 \|/);
 });
 
-test('identical ids within the tolerance are identical and report their numbers', () => {
-  const r = compareRun('m', base(0.02), sameIds(0.03), [matmulControl(0.02, 0.05)]);
-  assert.deepEqual([r.verdict, r.reasons, failed(r), warned(r)], ['identical', [], false, false]);
-  assert.match(toMarkdown([r], { prompt: 'hi', n: 2 }), /\| m \| identical \| - \| identical \| 0\.0300 \| 0\.0500 \| 0\.1000 \| 0\.0300 \| 0\.0500 \| 0\.1000 \| yes \|/);
+test('bfi may be far from llama.cpp when it is near the reference, and not the reverse', () => {
+  assert.equal(judged(base(0.02), sameIds(0.5), 0.5).verdict, 'identical');
+  const r = judged(base(0.02), sameIds(-0.5), 0.5);
+  assert.deepEqual([r.verdict, failed(r)], ['drift', true]);
 });
 
-test('regression: a drift only warns when no exercised control changes the weight matmuls', () => {
-  const unsound = [
-    [control(0.02, 0.05)], // exercised, but not a matmul control
-    [control(0.02, 0.05), matmulControl(0.02, 0)], // a matmul control that changed nothing
-    [control(0.02, 0.05), { name: 'cpu-piledriver', matmul: true, error: 'no library', steps: null }],
-  ];
-  for (const controls of unsound) {
-    const r = compareRun('m', base(0.02), sameIds(0.5), controls);
-    assert.deepEqual([r.verdict, r.closeness.sound, failed(r), warned(r)], ['drift', false, false, true]);
-    const md = toMarkdown([r], { prompt: 'hi', n: 2 });
-    assert.match(md, /the tolerance is NOT SOUND/);
-    assert.match(md, /\| NO \|/);
-  }
-  assert.equal(failed(compareRun('m', base(0.02), bfiOf(0.3), [control(0.02, 0.05)])), true, 'different ids still fail');
+test('regression: identical ids with log-probs off the reference are a drift and fail', () => {
+  const bfi = sameIds(0);
+  bfi.forced[1].logprobs[2] = -4.2;
+  const r = judged(base(0.02), bfi, 0.05);
+  assert.deepEqual([r.verdict, failed(r), r.closeness.disagreements], ['drift', true, []]);
+  assert.match(md(r), /\| m \| DRIFT \(identical ids, log-probs off\) \| - \| identical \| F32 \| 0\.2500 \|/);
+  assert.match(r.reasons[0], /^bfi's max error 0\.2500 > 2 x llama\.cpp's 0\.0500$/);
 });
 
-test('regression: a control whose max difference is exactly 0 is listed as not exercised, one that could not run as not run', () => {
-  const r = compareRun('m', base(0.02), sameIds(0), [matmulControl(0.02, 0), { name: 'x', matmul: true, error: 'no library', steps: null }]);
-  const md = toMarkdown([r], { prompt: 'hi', n: 2 });
-  assert.match(md, /llama\.cpp cpu-piledriver vs itself: not exercised, max Δ 0\.0000/);
-  assert.match(md, /llama\.cpp x not run: no library/);
-});
-
-test('regression: one outlier in a control does not excuse a difference everywhere', () => {
-  const outlier = matmulControl(0.02, 0);
+test('regression: one outlier of llama.cpp does not excuse an error everywhere', () => {
+  const llama = base(0.02);
+  const outlier = { name: 'fa-off', steps: moved(llama, 0) };
   outlier.steps[0].top[1].logprob += 0.5; // max 0.5, mean 0.1
-  const r = compareRun('m', base(0.02), sameIds(0.3), [outlier]);
+  const r = judged(llama, sameIds(0.3), 0, [outlier]);
   assert.equal(r.verdict, 'drift');
-  assert.match(r.reasons.join('; '), /^mean \|log-prob difference\| 0\.3000 > tolerance 0\.2000$/);
+  assert.match(r.reasons.join('; '), /^bfi's mean error 0\.3000 > 1\.5 x llama\.cpp's 0\.1000$/);
 });
 
-test('regression: every later argmax disagreement is held to the margins, not only the first', () => {
+test('the limit comes from the worst llama.cpp run, and every run is reported', () => {
+  const llama = base(0.02);
+  const r = judged(llama, sameIds(0.25), 0, [{ name: 'fa-off', steps: moved(llama, 0.2) }]);
+  assert.equal(r.verdict, 'identical');
+  assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.0000/);
+  assert.match(md(r), /m: llama\.cpp fa-off vs reference: max error 0\.2000/);
+  assert.match(md(r), /m: bfi vs reference: max error 0\.2500/);
+});
+
+test('regression: every differing step is reported with the margin of every run and the side the reference takes', () => {
   const llama = base(0.02);
   llama.generated.push(9);
   llama.steps.push(step(9, [9, -1], [10, -1.5]));
   const bfi = bfiOf(0.01);
   bfi.generated.push(6); // free-running, so after the first divergence it says nothing
   bfi.forced.push({ argmax: 10, argmax_logprob: -1, logprobs: [-1.01, -1] });
-  const c = control(0.02, 0.4);
-  c.steps.push(step(9, [9, -0.6], [10, -1.1]));
-  const near = compareRun('m', llama, bfi, [c]);
-  assert.deepEqual(near.closeness.disagreements.map((d) => [d.at, d.llama, d.bfi]), [[1, 3, 4], [2, 9, 10]]);
-  assert.equal(near.verdict, 'near-tie');
-  c.steps = c.steps.map((s, i) => ({ ...s, top: llama.steps[i].top.map((t) => ({ ...t, logprob: t.logprob + 0.2 })) }));
-  const r = compareRun('m', llama, bfi, [c]);
-  assert.equal(r.verdict, 'different');
-  assert.match(r.reasons.join('; '), /at token 2 llama\.cpp's margin 0\.5000 > tolerance 0\.4000/);
+  const ref = reference(llama, 0.4);
+  ref.steps[2].top[1].logprob = -0.1; // the reference prefers bfi's 10 by 0.5
+  const r = compareRun('m', llama, bfi, [{ name: 'fa-off', steps: moved(llama, 0.1) }], ref);
+  assert.deepEqual(r.closeness.disagreements.map((d) => [d.at, d.llama, d.bfi]), [[1, 3, 4], [2, 9, 10]]);
+  assert.match(md(r), /at token 1 llama\.cpp picks 3, bfi picks 4; the reference agrees with llama\.cpp\. 3 over 4 by: llama\.cpp 0\.0200, llama\.cpp fa-off 0\.0200, bfi -0\.0100, reference 0\.0200/);
+  assert.match(md(r), /at token 2 llama\.cpp picks 9, bfi picks 10; the reference agrees with bfi\. 9 over 10 by: llama\.cpp 0\.5000, .*reference -0\.5000/);
   bfi.forced[2].argmax = 11; // not among llama.cpp's tokens
-  assert.match(compareRun('m', llama, bfi, [c]).reasons.join('; '), /at token 2 llama\.cpp's margin could not be measured/);
+  const unlisted = compareRun('m', llama, bfi, [], ref);
+  assert.equal(unlisted.verdict, 'different');
+  assert.match(unlisted.reasons.join('; '), /at token 2 bfi's choice 11 could not be measured in: llama\.cpp, reference/);
+});
+
+test("bfi's choice is judged even when it is outside the compared candidates", () => {
+  const top = Array.from({ length: CANDIDATES + 1 }, (_, i) => [i, -1 - i / 10]);
+  const llama = { prompt: [1], generated: [0], steps: [step(0, ...top)] };
+  const bfi = { tokenized: [1], generated: [CANDIDATES], forced: [{ argmax: CANDIDATES, argmax_logprob: -0.5, logprobs: top.slice(0, CANDIDATES).map(([, lp]) => lp) }] };
+  const r = judged(llama, bfi, 0.1);
+  assert.deepEqual([r.verdict, r.closeness.bfi.compared, r.closeness.bfi.maxId], ['different', CANDIDATES + 1, CANDIDATES]);
+});
+
+test('missing numbers never pass', () => {
+  const nan = sameIds(0);
+  nan.forced[0].logprobs[1] = null; // serde_json writes NaN as null
+  assert.match(judged(base(0.02), nan, 0.05).reasons.join(), /bfi gave no usable log-prob for 1/);
+  const llama = base(0.02);
+  const ref = reference(llama, 0.05);
+  ref.steps[0].top.pop();
+  assert.match(compareRun('m', llama, sameIds(0), [], ref).reasons.join(), /reference gave no usable log-prob for 1/);
+  assert.match(compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [4] }).reasons[0], /not measured/);
 });
 
 test('a tokenizer difference fails whatever the model verdict', () => {
@@ -207,5 +175,4 @@ test('regression: llama.cpp ids come from the raw log-probs, so an end token its
 test('every control has a unique name, its own flags and a reason', () => {
   assert.equal(new Set(CONTROLS.map((c) => c.name)).size, CONTROLS.length);
   for (const c of CONTROLS) assert.ok(c.args.length > 0 && c.why, c.name);
-  assert.ok(CONTROLS.some((c) => c.matmul && c.cpuVariant), 'one that changes the matmuls of every quantization');
 });
