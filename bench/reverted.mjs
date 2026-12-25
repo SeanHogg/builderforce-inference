@@ -21,13 +21,23 @@ const FIXES = [
   ['9 in use', 'crates/bf-context/src/registry/removal.rs', 'closing.iter().any(|(of, index)| of == root && index.strong_count() > 0)', 'false', 'regression_an_index_in_use_is_reported_and_deleted_later', 'bf-context'],
   ['9 round', 'crates/bf-context/src/registry/removal.rs', 'if let Err(e) = self.delete_index(&root) {', 'if let Err(e) = Ok::<(), anyhow::Error>(()) {', 'regression_a_round_deletes_what_a_removal_had_to_leave', 'bf-context'],
   ['9 again', 'crates/bf-context/src/registry/removal.rs', 'Ok(Deletion::OpenedAgain) => bail!("{} was added again meanwhile, and keeps its index", root.display()),', 'Ok(Deletion::OpenedAgain) => anyhow!("opened again"),', 'regression_a_workspace_added_again_during_its_removal_stays_and_the_removal_ends', 'bf-context'],
-  ['9 batch', `${I}vectors.rs`, 'if self.closed.load(Ordering::SeqCst) {', 'if false {', 'a_removal_during_an_embedding_ends_it_after_the_batch', 'bf-context'],
-  ['9 scan', 'crates/bf-index/src/index.rs', 'if self.closed.load(Ordering::SeqCst) {', 'if false {', 'a_closed_index_ends_its_scan_and_forgets_no_file'],
+  ['9 batch', `${I}vectors.rs`, 'if self.is_closed() {', 'if false {', 'a_removal_during_an_embedding_ends_it_after_the_batch', 'bf-context'],
+  ['9 scan', 'crates/bf-index/src/index.rs', 'if self.is_closed() {', 'if false {', 'a_closed_index_ends_its_scan_and_forgets_no_file'],
   ['10 gap', 'crates/bf-context/src/registry/removal.rs', 'let entry = workspaces.remove(&root);', 'let entry = workspaces.remove(&root); drop(workspaces);', 'regression_a_removal_shows_no_moment_without_the_workspace_and_without_its_index_in_use', 'bf-context'],
   ['10 lock', 'crates/bf-context/src/saved_list.rs', 'lock.lock().context("lock the list of workspaces")?;', '', 'regression_processes_that_add_at_once_lose_nothing', 'bf-context'],
   ['10 unreadable', 'crates/bf-context/src/saved_list.rs', 'serde_json::from_str(&text).with_context(|| self.unreadable())', 'Ok(serde_json::from_str(&text).unwrap_or_default())', 'regression_a_list_that_cannot_be_read_is_left_as_it_is', 'bf-context'],
   ['10 index', 'crates/bf-context/src/saved_list.rs', 'if new {', 'if new { roots.clear();', 'regression_indexing_a_folder_keeps_the_other_workspaces_on_the_list', 'bf-context'],
   ['10 remove', 'crates/bf-context/src/saved_list.rs', 'roots.retain(|r| r != root);', 'roots.retain(|r| r != root && r.is_dir());', 'regression_removing_a_workspace_takes_only_that_one_off_the_list', 'bf-context'],
+  ['11 order', 'crates/bf-context/src/registry/removal.rs', '(entry, self.saved.remove(&root))', 'drop(workspaces);\n            (entry, self.saved.remove(&root))', 'regression_the_saved_list_changes_before_anyone_finds_the_workspace_gone', 'bf-context'],
+  ['11 restart', 'crates/bf-context/src/registry/removal.rs', 'if paths::index_db(&self.data_dir, &root).exists() {', 'if false {', 'regression_what_a_removal_had_to_leave_is_deleted_after_a_restart', 'bf-context'],
+  ['11 listed', 'crates/bf-context/src/saved_list.rs', 'if self.read()?.iter().any(|r| r == root) {', 'if self.read()?.iter().any(|r| r == root) && false {', 'regression_a_round_keeps_an_index_that_another_process_has_added_again', 'bf-context'],
+  ['11 changed', 'crates/bf-context/src/registry/removal.rs', 'if !self.leftovers.unchanged(', 'if false && !self.leftovers.unchanged(', 'regression_a_round_leaves_a_file_that_somebody_writes_to', 'bf-context'],
+  ['11 spelling', 'crates/bf-context/src/registry/removal.rs', 'let root = paths::canonical_root_or_gone(root);', 'let root = paths::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());', 'regression_the_index_of_a_deleted_folder_is_found_by_another_spelling_of_the_path', 'bf-context'],
+  ['11 not found', 'crates/bf-context/src/main.rs', 'if out["removed"] == false {', 'if false {', 'regression_a_removal_that_finds_no_index_says_which_path_it_looked_for', 'bf-context'],
+  ['11 not saved', 'crates/bf-context/src/registry.rs', 'if let Err(e) = listed {', 'if let Err(e) = listed.or(Ok::<bool, anyhow::Error>(true)) {', 'regression_a_list_that_cannot_be_changed_is_reported_and_left_alone', 'bf-context'],
+  ['11 orphans', `${I}clean_up.rs`, 'while !self.is_closed() {\n            let looked', 'loop {\n            let looked', 'regression_a_closed_index_ends_its_clean_up'],
+  ['11 unused', `${I}clean_up.rs`, 'while !self.is_closed() {\n                let n =', 'loop {\n                let n =', 'regression_a_closed_index_ends_its_clean_up'],
+  ['11 column', `${I}clean_up.rs`, 'while !self.is_closed() {\n            let last', 'loop {\n            let last', 'regression_a_closed_index_ends_its_clean_up'],
   ...(process.platform === 'win32' ? [
     ['9 as before', 'crates/bf-context/src/registry/removal.rs', 'match self.delete_index(&root) {', 'match Ok::<Deletion, anyhow::Error>(Deletion::Done(std::fs::remove_file(paths::index_db(&self.data_dir, &root)).is_ok())) {', 'regression_a_removed_workspace_leaves_no_index_file', 'bf-context'],
     ['9 not told', 'crates/bf-context/src/registry/removal.rs', 'Err(e) => return Err(e).with_context(', 'Err(e) if e.kind() != ErrorKind::NotFound => return Ok(Deletion::Done(deleted)),\n                Err(e) => return Err(e).with_context(', 'regression_a_file_that_another_process_has_open_is_reported', 'bf-context'],
@@ -37,7 +47,7 @@ const FIXES = [
 let missed = 0;
 for (const [name, file, fixed, reverted, test, crate = 'bf-index'] of FIXES) {
   // On Windows only what differs there.
-  if (process.platform === 'win32' && !/^(9|10) /.test(name)) continue;
+  if (process.platform === 'win32' && !/^(9|10|11) /.test(name)) continue;
   const source = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   if (source.split(fixed).length !== 2) throw new Error(`${name}: ${fixed} is not there once`);
   writeFileSync(file, source.replace(fixed, () => reverted));
