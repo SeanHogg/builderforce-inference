@@ -47,6 +47,8 @@ jobs:
       - name: CPU features (asimddp = dotprod, the sdot table)
         run: grep -m1 -i '^features' /proc/cpuinfo
       - run: cargo test -p bfi-core -p bfi-gguf
+      # The models and the engine on those kernels.
+      - run: cargo test -p bfi-models -p bfi-engine
       # Group-threshold data for the NEON tables (AI-15): tile-only (BFI_GROUP_MIN_TOKENS huge)
       # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4 to 64 tokens, synthetic 3072x1024
       # weights (no model download). Five interleaved rounds; the median of each is printed
