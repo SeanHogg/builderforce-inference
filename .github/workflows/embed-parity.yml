@@ -1,0 +1,77 @@
+# bfi's Bonsai 4B embeddings (the default embedder of code and knowledge search) against
+# llama.cpp's, before and after a change (bench/embed-parity.mjs). It prints cosine similarities
+# and has no pass limit. Start it by hand, or push a change to it on a bench branch.
+name: Embedding parity (bfi vs llama.cpp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      before:
+        description: 'Commit to compare with'
+        required: true
+        default: 'd3877d6034682056435c3da24ed78e2726a34d04'
+  push:
+    branches: ['bench/**']
+    paths:
+      - 'bench/embed-parity.mjs'
+      - 'crates/bfi-runtime/examples/embed_ids.rs'
+      - '.github/workflows/embed-parity.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embed-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  embed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLAMA_TAG: b13628
+      BEFORE: ${{ inputs.before || 'd3877d6034682056435c3da24ed78e2726a34d04' }}
+      MODEL_URL: https://huggingface.co/prism-ml/Bonsai-4B-gguf/resolve/78f2c2bacd0904ffaba24b4873ed975e5818354a/Bonsai-4B-Q1_0.gguf
+      MODEL_SHA: 4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BEFORE }}
+          path: before
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+      - name: Build both (release)
+        run: |
+          set -euo pipefail
+          cp crates/bfi-runtime/examples/embed_ids.rs before/crates/bfi-runtime/examples/
+          cargo build --release -p bfi-runtime --example embed_ids
+          cargo build --release -p bfi-runtime --example embed_ids --manifest-path before/Cargo.toml --target-dir "$PWD/target-before"
+      - name: llama.cpp and the model
+        run: |
+          set -euo pipefail
+          mkdir -p dl llama
+          curl -fL --retry 5 -o dl/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          tar -xzf dl/llama.tar.gz -C llama
+          curl -fL --retry 5 -o dl/model.gguf "$MODEL_URL"
+          echo "$MODEL_SHA  dl/model.gguf" | sha256sum -c -
+          SERVER=$(find "$PWD/llama" -name llama-server -type f | head -1)
+          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
+          df -h . && free -g
+          "$(dirname "$SERVER")/llama-quantize" --allow-requantize dl/model.gguf dl/f16.gguf F16 4
+      - name: Compare
+        run: |
+          node bench/embed-parity.mjs --server "$SERVER" --gguf dl/model.gguf --float dl/f16.gguf --threads 4 --out embed-out \
+            --bfi "before=$PWD/target-before/release/examples/embed_ids" --bfi "after=$PWD/target/release/examples/embed_ids"
+      - name: Job summary
+        if: always()
+        run: if [ -f embed-out/results.md ]; then cat embed-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: embed-parity
+          path: embed-out/
