@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   isPublished, isNotFound, tagName, missingFiles, expandPlatformGlobs,
   missingFromPack, strayGitignores, publishArgs, npmView, tagTarget,
+  isCommitSha, fetchCommit, resolveTagTarget,
 } from './npm-publish.mjs';
 
 test('isPublished: exact version match only', () => {
@@ -71,6 +72,60 @@ test('tagTarget: new publish tags this commit; already-published tags its gitHea
   assert.equal(tagTarget({ alreadyPublished: true, gitHead: 'def\n', sha: 'abc' }), 'def');
   assert.equal(tagTarget({ alreadyPublished: true, gitHead: '', sha: 'abc' }), null);
   assert.equal(tagTarget({ alreadyPublished: true, gitHead: undefined, sha: 'abc' }), null);
+});
+
+const HEAD = 'a1'.repeat(20);
+const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+const failed = (stderr) => ({ status: 128, stdout: '', stderr });
+
+/** An exec answering npm with `gitHead` and git with `fetch`, recording each git call. */
+function fakeExec({ gitHead = '', fetch = ok() }) {
+  const git = [];
+  const exec = (cmd, args) => {
+    if (cmd === 'npm') return ok(gitHead);
+    git.push(args);
+    return fetch;
+  };
+  return { exec, git };
+}
+const published = { alreadyPublished: true, spec: '@s/x@1', sha: 'abc' };
+
+test('isCommitSha: 40 lowercase hex digits only', () => {
+  assert.equal(isCommitSha(HEAD), true);
+  for (const bad of ['', undefined, 'main', HEAD.slice(1), `${HEAD}0`, `${HEAD}\n`, '--upload-pack=x']) {
+    assert.equal(isCommitSha(bad), false, String(bad));
+  }
+});
+
+test('regression: an already-published version fetches its gitHead before it is tagged', () => {
+  // regression: CI checks out at depth 1, so `git tag -a <tag> <gitHead>` exited 128.
+  const { exec, git } = fakeExec({ gitHead: `${HEAD}\n` });
+  assert.deepEqual(resolveTagTarget(published, exec), { target: HEAD });
+  assert.deepEqual(git, [['fetch', '--no-tags', '--depth=1', 'origin', HEAD]]);
+});
+
+test('regression: a gitHead that was never pushed is skipped with a reason', () => {
+  const { exec } = fakeExec({ gitHead: HEAD, fetch: failed(`fatal: remote error: upload-pack: not our ref ${HEAD}`) });
+  const { target, reason } = resolveTagTarget(published, exec);
+  assert.equal(target, null);
+  assert.match(reason, /never pushed/);
+});
+
+test('fetchCommit: a failure other than a missing commit throws', () => {
+  assert.throws(() => fetchCommit(HEAD, () => failed('fatal: Could not resolve host: github.com')), /resolve host/);
+});
+
+test('resolveTagTarget: no git call for a missing or malformed gitHead, or a new publish', () => {
+  for (const [gitHead, why] of [['', /no gitHead/], ['--upload-pack=x', /not a commit sha/]]) {
+    const { exec, git } = fakeExec({ gitHead });
+    const { target, reason } = resolveTagTarget(published, exec);
+    assert.equal(target, null);
+    assert.match(reason, why);
+    assert.deepEqual(git, []);
+  }
+  const { exec, git } = fakeExec({});
+  assert.deepEqual(resolveTagTarget({ ...published, alreadyPublished: false }, exec), { target: 'abc' });
+  assert.deepEqual(git, []);
 });
 
 test('regression: platforms.json matches the bfi-node.yml build matrix', () => {

@@ -89,6 +89,38 @@ export function npmView(spec, field = 'version', exec = runCaptured) {
   throw new Error(`npm view ${spec} failed (exit ${r.status}): ${r.stderr}`);
 }
 
+/** A full lowercase commit sha: the only `gitHead` that may reach a git command line. */
+export function isCommitSha(text) {
+  return /^[0-9a-f]{40}$/.test(String(text ?? ''));
+}
+
+/** git's "origin does not have this commit" — it was published from a commit never pushed. */
+export function isNotOnRemote(text) {
+  return /not our ref|unadvertised object|couldn't find remote ref/i.test(String(text ?? ''));
+}
+
+/** Fetch one commit into a depth-1 checkout. false ⇒ origin does not have it; throws on any other failure. */
+export function fetchCommit(sha, exec = runCaptured) {
+  const r = exec('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha]);
+  if (r.status === 0) return true;
+  if (isNotOnRemote(r.stderr)) return false;
+  throw new Error(`git fetch ${sha} failed (exit ${r.status}): ${r.stderr}`);
+}
+
+/**
+ * The commit to tag, present in this checkout: `{ target }`, or `{ target: null, reason }` when
+ * the published version has no commit a tag can point at.
+ */
+export function resolveTagTarget({ alreadyPublished, spec, sha }, exec = runCaptured) {
+  const gitHead = alreadyPublished ? npmView(spec, 'gitHead', exec) : '';
+  const target = tagTarget({ alreadyPublished, gitHead, sha });
+  if (!alreadyPublished) return { target };
+  if (!target) return { target: null, reason: 'has no gitHead' };
+  if (!isCommitSha(target)) return { target: null, reason: `has a gitHead that is not a commit sha (${JSON.stringify(target)})` };
+  if (!fetchCommit(target, exec)) return { target: null, reason: `was published from ${target}, which was never pushed to origin` };
+  return { target };
+}
+
 function expectedFiles(dir, pkg) {
   const platformsPath = join(dir, 'platforms.json');
   const platforms = existsSync(platformsPath)
@@ -140,13 +172,9 @@ function main() {
     console.log(`${tag} already exists on origin — skipping tag`);
     return;
   }
-  const target = tagTarget({
-    alreadyPublished,
-    gitHead: alreadyPublished ? npmView(spec, 'gitHead') : '',
-    sha: process.env.GITHUB_SHA,
-  });
+  const { target, reason } = resolveTagTarget({ alreadyPublished, spec, sha: process.env.GITHUB_SHA });
   if (!target) {
-    console.log(`::warning::${spec} is on npm but has no gitHead, so ${tag} cannot be placed on the published commit — not tagging`);
+    console.log(`::warning::${spec} is on npm but ${reason}, so ${tag} cannot be placed on the published commit — not tagging`);
     return;
   }
   run('git', ['config', 'user.name', 'github-actions[bot]']);
