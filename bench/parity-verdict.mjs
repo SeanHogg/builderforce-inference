@@ -43,33 +43,34 @@ export const CONTROLS = [
 // the same 8-bit formats, so a correct bfi's errors come from llama.cpp's distribution and the
 // ratio of the two is 1 up to sampling. How far sampling takes it is read off llama.cpp alone:
 // each distinct run judged against its other runs on that model, prompt and machine
-// (parity-calibrate.mjs; bfi has no part in it). A factor was taken as the smallest, on a grid of
-// 0.25 for the mean and 1 for a step, that by a power-law fit to the largest 5% of those ratios
-// fails a correct engine in at most 0.01 of new measurements. The sample: 5 models x 5 prompts
-// on 2 CPU types.
-//   mean: 120 ratios, none above 1.24. The fit gives 0.05 failures per measurement (25 tests) at
-//     1.25 and 0.0001 at 1.5.
-//   step: one step is one draw, so it varies far more. Of 3840 ratios 33 were above 2, one above
-//     3 and none above 3.43. The fit gives 0.18 failures per measurement (800 tests) at 4, 0.02
-//     at 6 and 0.0095 at 7; with qwen35 (960 tests) 0.012 at 7, kept.
-//   candidate: 255 ratios of a run's largest single error, 8 models, 3 CPU types; none above 2.24.
-//     The fit gives 0.02 failures per measurement (40 tests) at 3 and 0.008 at 3.5 (grid of 0.5).
+// (parity-calibrate.mjs; bfi has no part in it). The factors for the mean and a step were taken
+// as the smallest, on a grid of 0.25 and 1, that by a power-law fit to the largest 5% of those
+// ratios fail a correct engine in at most 0.01 of new measurements (then 5 models x 5 prompts).
+// They are not raised when the sample grows; this is what they are worth now, with 10
+// models (of qwen35-bonsai2-9b the first 8 blocks), 51 rows and 4 CPU types, not every model on
+// every one:
+//   mean: 243 ratios, none above 1.25. The fit gives fewer than 0.0001 failures per measurement
+//     (51 tests) at 1.5.
+//   step: one step is one draw, so it varies far more. Of 7776 ratios 54 are above 2, five above
+//     3 and none above 3.83. The fit gives 0.010 failures per measurement (1632 tests) at 7.
+//   candidate: 243 ratios of a run's largest single error, one above 2.24, at 3.14. The fit gives
+//     0.05 failures per measurement (51 tests) at 3.5: the first limit to doubt when one candidate
+//     alone fails on a CPU not seen before.
 //   stepWarning: a step over it is reported and does not fail. At 4 the fit has a correct engine
-//     cross it in about one measurement in five.
+//     cross it in about one measurement in four.
 // How far to trust those rates:
 //   - A measurement is a new CPU type or a change of code. A run is deterministic, so repeating
 //     it on the same CPU repeats the result and is no further test.
 //   - The ratios are not independent: the steps of a run share its context, and two runs judged
 //     against each other give two views of one difference. no-repack is bit-identical to the
-//     plain run for llama, mistral, gemma3 and qwen35 (they have Q8_0 weights), which leaves two
+//     plain run for all models but llama-spm and phi3, on some CPU at least, which leaves two
 //     runs there, not three.
-//   - At 3 the fit expects four of the sample's ratios and there is one, so it errs high there.
 // Calibrate again when adding models or prompts, which are more tests.
 //
 // What passes. An error of bfi's own is hidden by rounding noise as large, and that is a matter of
 // the model: parity-calibrate.mjs gives the smallest error found, in nats, and every report has
 // it per model. phi3 and gemma3 are weak detectors, with noise ten times mistral's: one wrong
-// candidate there passes up to about 11 nats (llama.cpp's own largest is up to 2.8) unless it
+// candidate there passes up to about 11 nats (llama.cpp's own largest is up to 2.9) unless it
 // changes the choice, which MAX_FLIP_MARGIN catches. And two llama.cpp controls that are wrong at
 // the same step, in different ways, vouch for each other: bfi's room there grows with theirs, up
 // to where their whole-run means are over MAX_CONTROL_SPREAD.
@@ -83,7 +84,7 @@ export const ERROR_FACTORS = { mean: 1.5, step: 7, candidate: 3.5, stepWarning: 
 
 /**
  * The largest mean error, in nats, of a llama.cpp run that still leaves a reference to judge by.
- * Activation rounding gave at most 0.47 (phi3/chat) over 8 models; one much further off is
+ * Activation rounding gave at most 0.47 (phi3/chat) over 10 models; one much further off is
  * another model, not rounding, and a limit scaled from it would pass anything.
  */
 export const MAX_REFERENCE_DISTANCE = 0.75;
