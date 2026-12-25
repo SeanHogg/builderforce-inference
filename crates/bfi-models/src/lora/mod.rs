@@ -81,11 +81,18 @@ impl LoraAdapter {
     /// A PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`).
     /// (A browser has no filesystem; its host streams the bytes to [`Self::from_parts`].)
     pub fn from_dir(dir: &std::path::Path) -> Result<Self, LoraError> {
+        Self::from_files(dir, ADAPTER_WEIGHTS_FILE)
+    }
+
+    /// The adapter in `dir` whose weights are the file `weights` there, beside its
+    /// `adapter_config.json`: THE one read of an adapter from disk. The caller vouches for
+    /// `weights` being a file name of `dir`.
+    pub fn from_files(dir: &std::path::Path, weights: &str) -> Result<Self, LoraError> {
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).map_err(|e| LoraError::Io(format!("read {}: {e}", path.display())))
         };
-        Self::from_bytes(&read(ADAPTER_CONFIG_FILE)?, &read(ADAPTER_WEIGHTS_FILE)?)
+        Self::from_bytes(&read(ADAPTER_CONFIG_FILE)?, &read(weights)?)
     }
 
     /// Require the base to be `architecture` (a manifest's `architecture`).
@@ -224,5 +231,7 @@ fn check_shape(tensor: &str, pair: &LoraPair, dims: &[u64]) -> Result<(), LoraEr
     Ok(())
 }
 
+#[cfg(test)]
+mod dir_tests;
 #[cfg(test)]
 mod tests;
