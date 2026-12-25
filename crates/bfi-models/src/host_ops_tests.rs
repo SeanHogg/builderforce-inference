@@ -5,6 +5,11 @@ use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
 use crate::test_fixtures::pattern;
 use crate::test_recording::{NoWindow, Recording};
 
+/// One element read from the table.
+fn geglu_one(g: f32, u: f32) -> f32 {
+    geglu_with(g, u, |h| gelu_table()[usize::from(h)])
+}
+
 #[test]
 fn geglu_matches_ggml_fp16_table_gelu_and_its_clamps() {
     assert_eq!(geglu_one(0.0, 3.0), 0.0);
@@ -52,11 +57,6 @@ fn split_rows_cuts_f32_and_packed_weights_into_their_row_blocks() {
     };
     assert_eq!((raw(&parts[0]), raw(&parts[1])), (bytes[..68].to_vec(), bytes[68..].to_vec()));
     assert_eq!(parts[1].dtype, DType::Q8_0);
-}
-
-#[test]
-fn the_window_starts_w_minus_one_keys_back() {
-    assert_eq!((window_start(0, 4), window_start(3, 4), window_start(4, 4), window_start(9, 4)), (0, 0, 1, 6));
 }
 
 #[test]
@@ -178,12 +178,14 @@ fn regression_geglu_reads_the_gelu_table_and_keeps_every_bit() {
     let direct = |g: f32| f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(f32_to_f16(g)))));
     for bits in 0..=u16::MAX {
         let g = f16_to_f32(bits);
-        if g > -10.0 && g < 10.0 {
+        if g.is_nan() {
+            assert!(geglu_one(g, 1.5).is_nan() && direct(g).is_nan(), "a NaN gate stays NaN ({bits:#06x})");
+        } else if g > -10.0 && g < 10.0 {
             assert_eq!(geglu_one(g, 1.5).to_bits(), (direct(g) * 1.5).to_bits(), "g={g}");
         }
     }
     let gelus = || GELUS.with(|c| c.get());
-    for n in [256, 4096, 65_536] {
+    for n in [1024, 4096, 65_536] {
         let (g, u) = (tutil::f32_tensor(vec![1, n], pattern(n, 24)), tutil::f32_tensor(vec![1, n], pattern(n, 25)));
         let before = gelus();
         let out = geglu(&g, &u).unwrap();
@@ -191,5 +193,28 @@ fn regression_geglu_reads_the_gelu_table_and_keeps_every_bit() {
         for ((o, &g), &u) in tutil::as_f32(&out).unwrap().iter().zip(tutil::as_f32(&g).unwrap()).zip(tutil::as_f32(&u).unwrap()) {
             assert_eq!(o.to_bits(), (direct(g) * u).to_bits());
         }
+    }
+}
+
+#[test]
+fn regression_geglu_gives_the_same_bits_direct_from_the_table_and_threaded() {
+    // regression: a toy FFN's few elements paid for the whole 65,536-entry table, and a
+    // prefill's ran on one thread. Below the table's size, above it and split over the
+    // threads (rayon for 64 tokens, the decode team for 8), every element is `geglu_one`,
+    // a NaN gate or up value and the clamped ends included.
+    let gelus = || GELUS.with(|c| c.get());
+    for (t, d) in [(1, 8), (1, 2048), (8, 8192), (64, 2048)] {
+        let n = t * d;
+        let mut gate: Vec<f32> = pattern(n, 26).iter().map(|v| v * 40.0).collect();
+        let mut up = pattern(n, 27);
+        (gate[1], gate[n - 1], up[2]) = (f32::NAN, f32::NEG_INFINITY, f32::NAN);
+        let want: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| geglu_one(g, u)).collect();
+        let before = gelus();
+        let out = geglu(&tutil::f32_tensor(vec![t, d], gate), &tutil::f32_tensor(vec![t, d], up)).unwrap();
+        assert!(gelus() - before <= if n < MIN_TABLE_ELEMS { n } else { 0 }, "{t} x {d}");
+        for (i, (o, w)) in tutil::as_f32(&out).unwrap().iter().zip(&want).enumerate() {
+            assert!(o.to_bits() == w.to_bits() || (o.is_nan() && w.is_nan()), "{t} x {d} [{i}]: {o} vs {w}");
+        }
+        assert!(tutil::as_f32(&out).unwrap()[1].is_nan());
     }
 }

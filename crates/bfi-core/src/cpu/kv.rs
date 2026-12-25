@@ -58,7 +58,7 @@ pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize
     ensure!(n_kv <= cap && tq <= n_kv, "attention_cached: {tq} queries over {n_kv} of {cap} rows");
     ensure!(hkv > 0 && hq.is_multiple_of(hkv), "attention_cached: hq {hq} % hkv {hkv} != 0");
     // No query sees a key before the first query's window: the rows read start there.
-    let first = window.map_or(0, |w| (n_kv - tq + 1).saturating_sub(w.keys)).min(n_kv - tq);
+    let first = window.map_or(0, |w| w.first_key(n_kv - tq)).min(n_kv - tq);
     let (from, to) = (first * hkv, n_kv * hkv);
     let keys = match &k.storage {
         Storage::F32(data) => Kernel::F32(&data[from * d..to * d], d),
@@ -181,8 +181,11 @@ mod tests {
     fn regression_windowed_attention_reads_a_long_cache_from_its_first_window() {
         // regression: the model copied the window's K/V rows out of the cache for every
         // step; the whole cache is now attended in place. Its rows before the first
-        // query's window are unread (NaN here), and the bits are those of a cache that
-        // holds the window's rows alone, however far into the sequence it starts.
+        // query's window (NaN here) must not reach the output: the bits are those of a
+        // cache that holds the window's rows alone, however far into the sequence it
+        // starts. This checks the values only: a masked key weighs 0 even when it is
+        // scored, so it does not show the rows go unread
+        // (`regression_a_windowed_unit_scores_no_key_before_its_first_window` counts).
         let (hkv, hq, d, w) = (2, 4, 32, 5);
         for dtype in [DType::F32, DType::F16, DType::Q8_0] {
             for (n_kv, tq) in [(9, 1), (40, 3), (200, w)] {

@@ -48,6 +48,10 @@ impl Backend for CpuBackend {
     }
 
     fn upload_f32(&self, shape: &[usize], data: &[f32]) -> anyhow::Result<Tensor> {
+        self.upload_f32_vec(shape, data.to_vec())
+    }
+
+    fn upload_f32_vec(&self, shape: &[usize], data: Vec<f32>) -> anyhow::Result<Tensor> {
         let n = n_elems_of(shape);
         if data.len() != n {
             return Err(shape_err(
@@ -55,7 +59,7 @@ impl Backend for CpuBackend {
                 format!("data len {} != n_elems {n}", data.len()),
             ));
         }
-        Ok(Tensor::f32(shape.to_vec(), data.to_vec()))
+        Ok(Tensor::f32(shape.to_vec(), data))
     }
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {

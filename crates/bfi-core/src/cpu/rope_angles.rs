@@ -28,6 +28,15 @@ thread_local! {
     pub(super) static COMPUTED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Bytes of the tables this thread keeps.
+#[cfg(test)]
+pub(super) fn kept_bytes() -> usize {
+    let recent = RECENT.with(Cell::take);
+    let bytes = recent.iter().map(|a| a.bytes()).sum();
+    RECENT.with(|c| c.set(recent));
+    bytes
+}
+
 /// How a mode pairs the dims of a head and indexes the frequency of each pair.
 #[derive(Clone, Copy)]
 pub(super) enum Pairing {
@@ -77,6 +86,10 @@ impl Angles {
         &self.table[t * self.pairs..(t + 1) * self.pairs]
     }
 
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.table.as_slice())
+    }
+
     fn new(key: Key, pos: &[i32]) -> Self {
         let spans = spans(&key);
         let pairs: usize = spans.iter().map(|s| s.half).sum();
@@ -102,7 +115,8 @@ impl Angles {
 }
 
 /// The table for heads of `head_dim` at `pos`: this thread's kept one, or a new one. A
-/// table over [`scratch::RETAIN_BYTES`] is not kept. As in [`scratch::with`], the kept
+/// table over [`scratch::RETAIN_BYTES`] is kept for its own step only: the first call at
+/// other positions (the next step's) drops it. As in [`scratch::with`], the kept
 /// tables are taken out of their cell and put back, so no borrow is held.
 pub(super) fn angles(head_dim: usize, params: &RopeParams, multi: bool, pos: &[i32]) -> Rc<Angles> {
     let n_rot = if params.n_rot > 0 { params.n_rot } else { params.n_dims };
@@ -117,14 +131,13 @@ pub(super) fn angles(head_dim: usize, params: &RopeParams, multi: bool, pos: &[i
         sections: params.sections.filter(|_| multi),
     };
     let mut recent = RECENT.with(Cell::take);
+    recent.retain(|a| a.bytes() <= scratch::RETAIN_BYTES || a.pos == pos);
     let found = match recent.iter().position(|a| a.key == key && a.pos == pos) {
         Some(i) => recent.remove(i),
         None => Rc::new(Angles::new(key, pos)),
     };
-    if found.table.len() * std::mem::size_of::<(f32, f32)>() <= scratch::RETAIN_BYTES {
-        recent.truncate(KEPT - 1);
-        recent.insert(0, Rc::clone(&found));
-    }
+    recent.truncate(KEPT - 1);
+    recent.insert(0, Rc::clone(&found));
     RECENT.with(|c| c.set(recent));
     found
 }

@@ -181,7 +181,7 @@ pub(super) fn attend_window(
     let qpos = |t: usize| if tq == tk { t } else { tk.saturating_sub(tq) + t };
     // Row `t` sees keys `first(t)..visible(t)`.
     let visible = |t: usize| if causal { (qpos(t) + 1).min(tk) } else { tk };
-    let first = |t: usize| window.map_or(0, |w| (qpos(t) + 1).saturating_sub(w.keys)).min(visible(t));
+    let first = |t: usize| window.map_or(0, |w| w.first_key(qpos(t))).min(visible(t));
     let seen = |t: usize| (first(t), visible(t));
     let run = |unit: &mut [Piece<'_>]| attend_unit(unit, q, d, keys, values, (unit[0].unit.0, hkv, reps), &seen);
     let n_tokens = step_tokens(tq, window);

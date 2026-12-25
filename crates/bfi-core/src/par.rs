@@ -211,6 +211,17 @@ pub fn zip_map<A: Sync, B: Sync, U: Send + Copy + Default>(
     a.iter().zip(b.iter()).map(|(x, y)| f(x, y)).collect()
 }
 
+/// [`zip_map`] on the pool of an `n_tokens`-token step, for a crate whose elementwise step
+/// has no backend op.
+pub fn zip_map_step<A: Sync, B: Sync, U: Send + Copy + Default>(
+    n_tokens: usize,
+    a: &[A],
+    b: &[B],
+    f: impl Fn(&A, &B) -> U + Sync + Send,
+) -> Vec<U> {
+    zip_map(Pool::for_tokens(n_tokens), a, b, f)
+}
+
 /// An explicit thread request above `MAX_OVERSUBSCRIBE ×` the logical CPUs is clamped.
 pub const MAX_OVERSUBSCRIBE: usize = 4;
 

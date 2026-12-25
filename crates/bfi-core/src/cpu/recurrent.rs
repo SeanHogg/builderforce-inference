@@ -88,30 +88,30 @@ pub(super) fn gated_delta_step(p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor
     let state = p.state.as_f32_mut()?;
     let group = hq / hkv;
     let mut out = vec![0.0f32; tq * hq * d];
+    if d == 0 {
+        return Ok(Tensor::f32(vec![tq, hq, d], out));
+    }
 
+    // Both passes walk the state row by row. An output value still adds its `q[i] · state[i][j]`
+    // terms in order of `i`, from 0, so it has the bits of a sum down column `j`.
     for t in 0..tq {
         for h in 0..hkv {
             let decay = sigmoid_f(scalar_at(g, t, h, tq, hkv, "g")?);
             let b = scalar_at(beta, t, h, tq, hkv, "beta")?;
-            let sbase = h * d * d;
-            let kbase = (t * hkv + h) * d;
-            let vbase = (t * hkv + h) * d;
-            for i in 0..d {
-                let ki = k[kbase + i];
-                for j in 0..d {
-                    let idx = sbase + i * d + j;
-                    state[idx] = state[idx] * decay + ki * v[vbase + j] * b;
+            let head = &mut state[h * d * d..(h + 1) * d * d];
+            let kv = (t * hkv + h) * d..(t * hkv + h + 1) * d;
+            for (row, &ki) in head.chunks_exact_mut(d).zip(&k[kv.clone()]) {
+                for (s, &vj) in row.iter_mut().zip(&v[kv.clone()]) {
+                    *s = *s * decay + ki * vj * b;
                 }
             }
             for gq in 0..group {
                 let qh = h * group + gq;
-                let qbase = (t * hq + qh) * d;
-                for j in 0..d {
-                    let mut s = 0.0f32;
-                    for i in 0..d {
-                        s += q[qbase + i] * state[sbase + i * d + j];
+                let at = (t * hq + qh) * d..(t * hq + qh + 1) * d;
+                for (row, &qi) in head.chunks_exact(d).zip(&q[at.clone()]) {
+                    for (o, &s) in out[at.clone()].iter_mut().zip(row) {
+                        *o += qi * s;
                     }
-                    out[qbase + j] = s;
                 }
             }
         }
@@ -135,4 +135,50 @@ fn scalar_at(data: &[f32], t: usize, h: usize, n_tokens: usize, n_heads: usize, 
         "gated_delta",
         format!("{what} len {n} does not match tokens={n_tokens} heads={n_heads}"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bfi_gguf::synthetic_floats;
+
+    #[test]
+    fn regression_walking_the_state_by_rows_keeps_the_column_sums_bits() {
+        // regression: each output value summed down a column of the state, a stride of `d`
+        // floats per term. The state is now walked by rows; every output and state value
+        // must keep the bits of the former loops, copied here.
+        for d in [4usize, 32, 128] {
+            let (tq, hq, hkv) = (3, 4, 2);
+            let input = |heads: usize, seed| Tensor::f32(vec![tq, heads, d], synthetic_floats(tq * heads * d, seed));
+            let (q, k, v) = (input(hq, 1), input(hkv, 2), input(hkv, 3));
+            let per_head = |seed| Tensor::f32(vec![tq, hkv], synthetic_floats(tq * hkv, seed));
+            let (g, beta) = (per_head(4), per_head(5));
+            let mut state = Tensor::f32(vec![hkv, d, d], synthetic_floats(hkv * d * d, 6));
+            let mut want_state = state.as_f32().unwrap().to_vec();
+            let got = gated_delta_step(GatedDeltaParams { q: &q, k: &k, v: &v, g: &g, beta: &beta, state: &mut state }).unwrap();
+
+            let [q, k, v, g, beta] = [&q, &k, &v, &g, &beta].map(|x| x.as_f32().unwrap());
+            let mut want = vec![0.0f32; tq * hq * d];
+            for (t, h) in (0..tq).flat_map(|t| (0..hkv).map(move |h| (t, h))) {
+                let (kv, group) = (t * hkv + h, hq / hkv);
+                let (decay, b) = (sigmoid_f(g[kv]), beta[kv]);
+                for (i, j) in (0..d).flat_map(|i| (0..d).map(move |j| (i, j))) {
+                    let idx = h * d * d + i * d + j;
+                    want_state[idx] = want_state[idx] * decay + k[kv * d + i] * v[kv * d + j] * b;
+                }
+                for qbase in (0..group).map(|gq| (t * hq + h * group + gq) * d) {
+                    for j in 0..d {
+                        let mut s = 0.0f32;
+                        for i in 0..d {
+                            s += q[qbase + i] * want_state[h * d * d + i * d + j];
+                        }
+                        want[qbase + j] = s;
+                    }
+                }
+            }
+            let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(got.as_f32().unwrap()), bits(&want), "d={d}");
+            assert_eq!(bits(state.as_f32().unwrap()), bits(&want_state), "d={d}: state");
+        }
+    }
 }

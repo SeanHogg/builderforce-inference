@@ -43,10 +43,23 @@ pub struct KeyWindow {
     pub n_tokens: usize,
 }
 
+impl KeyWindow {
+    /// The first key a query at absolute position `p` sees (llama.cpp
+    /// `LLAMA_SWA_TYPE_STANDARD`: key `p0` is masked when `p - p0 >= keys`).
+    pub fn first_key(&self, p: usize) -> usize {
+        (p + 1).saturating_sub(self.keys)
+    }
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn alloc(&self, shape: &[usize], dtype: DType) -> anyhow::Result<Tensor>;
     fn upload_f32(&self, shape: &[usize], data: &[f32]) -> anyhow::Result<Tensor>;
+    /// [`Self::upload_f32`] of data the caller is done with: a backend with host storage
+    /// keeps the buffer instead of copying it.
+    fn upload_f32_vec(&self, shape: &[usize], data: Vec<f32>) -> anyhow::Result<Tensor> {
+        self.upload_f32(shape, &data)
+    }
     /// Host→device upload of F32 data (PRD 5.2 `upload`).
     fn upload(&self, shape: &[usize], data: &[f32]) -> anyhow::Result<Tensor> {
         self.upload_f32(shape, data)
@@ -213,6 +226,12 @@ pub fn select_backend() -> Box<dyn Backend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_starts_w_minus_one_keys_back() {
+        let first = |p| KeyWindow { keys: 4, n_tokens: 1 }.first_key(p);
+        assert_eq!((first(0), first(3), first(4), first(9)), (0, 0, 1, 6));
+    }
 
     #[test]
     fn device_kind_parse_aliases() {

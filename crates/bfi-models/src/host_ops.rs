@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, ensure};
-use bfi_core::{Backend, KeyWindow, Pin, Storage, Tensor};
+use bfi_core::{zip_map_step, Backend, KeyWindow, Pin, Storage, Tensor};
 use bfi_gguf::{f16_to_f32, f32_to_f16};
 
 use crate::tutil;
@@ -29,31 +29,47 @@ fn gelu_tanh(x: f32) -> f32 {
     0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
 }
 
-/// llama.cpp's `ggml_table_gelu_f16`, its values widened: [`gelu_tanh`] of every f16,
-/// rounded to f16, indexed by the f16's bits. Computed once a process.
-fn gelu_table() -> &'static [f32] {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
-    TABLE.get_or_init(|| (0..=u16::MAX).map(|g| f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(g))))).collect())
+/// [`gelu_tanh`] of the f16 with bits `g`, rounded to f16 and widened: one entry of
+/// llama.cpp's `ggml_table_gelu_f16`.
+fn gelu_f16(g: u16) -> f32 {
+    f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(g))))
 }
 
+/// [`gelu_f16`] of every f16, indexed by its bits. Computed once a process.
+fn gelu_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(gelu_f16).collect())
+}
+
+/// Fewest elements a [`geglu`] reads [`gelu_table`] for. A real FFN row is wider; a toy
+/// model's few elements are not worth its 65,536 entries. The bits are the same.
+const MIN_TABLE_ELEMS: usize = 1 << 10;
+
 /// One GeGLU element as llama.cpp's CPU `ggml_vec_geglu_f32` computes it: `gelu(g) · u`,
-/// where `gelu` reads the fp16 table (`g` rounded to f16, the result rounded to f16), 0
-/// at `g ≤ -10` and `g` at `g ≥ 10`.
-pub(crate) fn geglu_one(g: f32, u: f32) -> f32 {
+/// where `gelu` is given `g` rounded to f16 ([`gelu_f16`] or its table), 0 at `g ≤ -10`
+/// and `g` at `g ≥ 10`.
+fn geglu_with(g: f32, u: f32, gelu: impl Fn(u16) -> f32) -> f32 {
     if g <= -10.0 {
         0.0
     } else if g >= 10.0 {
         g * u
     } else {
-        gelu_table()[usize::from(f32_to_f16(g))] * u
+        gelu(f32_to_f16(g)) * u
     }
 }
 
-/// `gelu(gate) ⊙ up` over two F32 tensors of one shape.
+/// `gelu(gate) ⊙ up` over two F32 tensors of one shape, a long one split over the step's
+/// threads (elementwise, so the bits do not depend on it).
 pub(crate) fn geglu(gate: &Tensor, up: &Tensor) -> anyhow::Result<Tensor> {
     ensure!(gate.shape == up.shape, "geglu: gate {:?} != up {:?}", gate.shape, up.shape);
     let (g, u) = (tutil::as_f32(gate)?, tutil::as_f32(up)?);
-    let out = g.iter().zip(u).map(|(&g, &u)| geglu_one(g, u)).collect();
+    let n_tokens = gate.shape.first().copied().unwrap_or(0);
+    let out = if g.len() < MIN_TABLE_ELEMS {
+        g.iter().zip(u).map(|(&g, &u)| geglu_with(g, u, gelu_f16)).collect()
+    } else {
+        let table = gelu_table();
+        zip_map_step(n_tokens, g, u, |&g, &u| geglu_with(g, u, |h| table[usize::from(h)]))
+    };
     Ok(tutil::f32_tensor(gate.shape.clone(), out))
 }
 
@@ -106,12 +122,6 @@ pub(crate) fn cache_rows(cache: &Tensor, start: usize, len: usize) -> anyhow::Re
         }
     };
     Ok(Tensor { shape: vec![len, s[1], s[2]], dtype: cache.dtype, storage })
-}
-
-/// The first key a query at absolute position `p` sees under a sliding window of `w`
-/// (llama.cpp `LLAMA_SWA_TYPE_STANDARD`: key `p0` is masked when `p - p0 >= w`).
-pub(crate) fn window_start(p: usize, w: usize) -> usize {
-    (p + 1).saturating_sub(w)
 }
 
 /// Causal attention of `q` (`[t, hq, d]`, rows at positions `n_past..n_past + t`) over the
@@ -185,8 +195,9 @@ pub(crate) fn per_query_attention(
     w: usize,
 ) -> anyhow::Result<Tensor> {
     ensure!(w > 0, "windowed_attention: window {w}");
+    let window = KeyWindow { keys: w, n_tokens: 1 };
     by_chunks(q, n_past, 1, |q, n_kv| {
-        let start = window_start(n_kv - 1, w);
+        let start = window.first_key(n_kv - 1);
         let len = n_kv - start;
         b.attention_cached(q, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len).map(Some)
     })?

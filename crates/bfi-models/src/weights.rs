@@ -70,15 +70,10 @@ pub(crate) fn adapted_weight(
 ) -> anyhow::Result<Tensor> {
     let shape = tutil::logical_shape(dims);
     if let Some(data) = adapter.map(|a| merged_values(name, ggml_type, dims, bytes, a)).transpose()?.flatten() {
-        return backend.upload_f32(&shape, &data);
+        return backend.upload_f32_vec(&shape, data);
     }
-    if tutil::is_f32(ggml_type) {
-        let data = tutil::f32_from_le_bytes(bytes)?;
-        return backend.upload_f32(&shape, &data);
-    }
-    if dims.len() <= 1 {
-        let data = dequantized(name, ggml_type, &shape, bytes)?;
-        return backend.upload_f32(&shape, &data);
+    if tutil::is_f32(ggml_type) || dims.len() <= 1 {
+        return backend.upload_f32_vec(&shape, dequantized(name, ggml_type, &shape, bytes)?);
     }
     let dtype = DType::from_ggml(ggml_type)
         .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;

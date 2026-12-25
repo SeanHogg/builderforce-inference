@@ -152,6 +152,10 @@ impl Backend for GpuBackend {
         self.cpu.upload_f32(shape, data)
     }
 
+    fn upload_f32_vec(&self, shape: &[usize], data: Vec<f32>) -> anyhow::Result<Tensor> {
+        self.cpu.upload_f32_vec(shape, data)
+    }
+
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.cpu.upload_quant(shape, dtype, bytes)
     }

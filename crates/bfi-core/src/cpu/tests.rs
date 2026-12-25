@@ -244,3 +244,17 @@ fn rope_neox_pairs_i_with_i_plus_half() {
     assert!(v[1].abs() < 1e-6 && v[3].abs() < 1e-6, "{v:?}");
     assert!((l2(v) - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn regression_an_upload_of_owned_data_keeps_the_buffer() {
+    // regression: a loader decoded a tensor into a Vec and `upload_f32` copied it, so every
+    // F32 weight was written twice and held twice for a moment.
+    for n in [64, 4096, 262_144] {
+        let data = bfi_gguf::synthetic_floats(n, 3);
+        let (at, copy) = (data.as_ptr(), data.clone());
+        let t = cpu().upload_f32_vec(&[n / 32, 32], data).unwrap();
+        assert_eq!((t.shape.as_slice(), t.as_f32().unwrap()), (&[n / 32, 32][..], &copy[..]));
+        assert_eq!(t.as_f32().unwrap().as_ptr(), at, "n={n}: the same buffer");
+    }
+    assert!(cpu().upload_f32_vec(&[3], vec![0.0; 4]).is_err());
+}

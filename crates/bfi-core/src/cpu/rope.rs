@@ -73,6 +73,7 @@ fn rotate_token(rows: &mut [f32], head_dim: usize, spans: &[Span], mut table: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch;
     use bfi_gguf::synthetic_floats;
 
     /// The former per-head angle loops, verbatim.
@@ -253,5 +254,106 @@ mod tests {
                 assert_eq!(computed() - before, 2 * t * (d / 2), "t={t} layers={layers}");
             }
         }
+    }
+
+    /// `x` rotated head by head by [`reference`], as bits.
+    fn reference_bits(xs: &[f32], pos: &[i32], d: usize, p: &RopeParams) -> Vec<u32> {
+        let mut want = xs.to_vec();
+        let heads = xs.len() / d / pos.len();
+        for (i, row) in want.chunks_mut(d).enumerate() {
+            let at = pos[i / heads] as f32;
+            let Some(sections) = p.sections else {
+                reference(row, at, p.n_rot, p.freq_base, p.freq_scale, p.attn_factor, p.neox);
+                continue;
+            };
+            // Whole sections only: one that does not fit the head ends the rotation.
+            let mut rest = row;
+            for ne in sections.iter().map(|pairs| 2 * pairs).filter(|&ne| ne > 0) {
+                if ne > rest.len() {
+                    break;
+                }
+                let (section, after) = std::mem::take(&mut rest).split_at_mut(ne);
+                reference(section, at, ne, p.freq_base, p.freq_scale, p.attn_factor, false);
+                rest = after;
+            }
+        }
+        want.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn params(n_rot: usize) -> RopeParams {
+        RopeParams {
+            n_dims: 64,
+            n_ctx: 4096,
+            freq_base: 10_000.0,
+            freq_scale: 1.0,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            n_rot,
+            sections: None,
+            neox: true,
+        }
+    }
+
+    #[test]
+    fn regression_a_kept_table_serves_no_other_params_at_the_same_positions() {
+        // regression: a step's table is kept and reused, so every param it depends on must
+        // tell two tables apart. Each pair differs in one of them, at the same positions,
+        // and is called alternately while both tables are kept.
+        let (t, h, pos) = (3, 2, [2, 7, 901]);
+        let neox = params(32);
+        // `n_rot` 16 fits both head dims; the third 16-dim section fits only the wider.
+        let multi = RopeParams { sections: Some([8, 8, 8, 0]), neox: false, ..params(16) };
+        let cases = [
+            ("freq_base", (64, neox.clone()), (64, RopeParams { freq_base: 1_000_000.0, ..neox.clone() })),
+            ("freq_scale", (64, neox.clone()), (64, RopeParams { freq_scale: 0.5, ..neox.clone() })),
+            ("attn_factor", (64, neox.clone()), (64, RopeParams { attn_factor: 1.25, ..neox.clone() })),
+            ("n_rot", (64, neox.clone()), (64, RopeParams { n_rot: 48, ..neox.clone() })),
+            ("neox", (64, neox.clone()), (64, RopeParams { neox: false, ..neox.clone() })),
+            ("sections", (64, multi.clone()), (64, RopeParams { sections: Some([16, 8, 0, 0]), ..multi.clone() })),
+            ("head_dim", (64, multi.clone()), (32, multi.clone())),
+        ];
+        for (field, a, b) in cases {
+            for (d, p) in [&a, &b, &a, &b] {
+                let xs = synthetic_floats(t * h * d, 41);
+                let mut x = Tensor::f32(vec![t, h, *d], xs.clone());
+                rope_impl(&mut x, &pos, p, p.sections.is_some()).unwrap();
+                let got: Vec<u32> = x.as_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, reference_bits(&xs, &pos, *d, p), "{field}: d={d} {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_two_tables_are_kept_and_a_large_one_for_its_own_step_only() {
+        use super::super::rope_angles::{kept_bytes, COMPUTED};
+        // Angles the call computed: 0 when it reused a kept table.
+        let built = |freq_base: f32, d: usize, pos: &[i32]| {
+            let before = COMPUTED.with(|c| c.get());
+            angles(d, &RopeParams { freq_base, ..params(d) }, false, pos);
+            COMPUTED.with(|c| c.get()) - before
+        };
+        let (d, pos) = (32, [1, 2, 3]);
+        let one = pos.len() * d / 2;
+        let calls = [(10.0, one), (20.0, one), (10.0, 0), (20.0, 0), (30.0, one), (20.0, 0), (10.0, one)];
+        for (i, (base, want)) in calls.into_iter().enumerate() {
+            assert_eq!(built(base, d, &pos), want, "call {i}: a third table drops the least recent");
+        }
+
+        // regression: a table over the 16 MiB cap was never kept, so a long prefill built
+        // it again for Q and K of every layer. It lives until the next step's positions.
+        let d = 1024;
+        let fits = scratch::RETAIN_BYTES / std::mem::size_of::<(f32, f32)>() / (d / 2);
+        let pos: Vec<i32> = (0..fits as i32 + 1).collect();
+        assert_eq!(built(10.0, d, &pos), pos.len() * d / 2);
+        assert_eq!(built(10.0, d, &pos), 0, "K of the same step reuses it");
+        assert!(kept_bytes() > scratch::RETAIN_BYTES);
+        assert_eq!(built(10.0, d, &pos[..1]), d / 2);
+        assert!(kept_bytes() <= scratch::RETAIN_BYTES, "the next step drops it");
+        // One token fewer is at the cap: kept across steps.
+        assert_eq!(built(10.0, d, &pos[..fits]), fits * d / 2);
+        assert_eq!(built(10.0, d, &pos[1..2]), d / 2);
+        assert_eq!(built(10.0, d, &pos[..fits]), 0);
     }
 }
