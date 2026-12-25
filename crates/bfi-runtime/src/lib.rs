@@ -3,6 +3,7 @@
 //! Everything except the model store compiles for wasm32 (the browser engine
 //! `bfi-web` uses the tokenizer, templates, sampler, tools and [`openai`]).
 
+mod artifact_path;
 mod byte_level;
 mod chat;
 mod draft_sync;

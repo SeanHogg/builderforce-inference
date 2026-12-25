@@ -1,17 +1,14 @@
-//! The artifact-path rules of a manifest's `files[].path` (own-model spec §2), held to
-//! BuilderForce's `isSafeArtifactPath` (`@builderforce/model-artifact`'s `artifactPath.ts`;
-//! the shared golden fixture is the spec): which paths are refused, where a listed file
-//! sits inside its artifact directory, and whether the file on disk has the listed size.
+//! A manifest's `files[].path` (own-model spec §2) on disk: where a listed file sits inside
+//! its artifact directory, whether the file there has the listed size, and which two paths
+//! name one file. Which paths are refused at all is `crate::artifact_path`.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::{tally, ArtifactFile, MANIFEST_FILE};
-
-/// The longest artifact file path, in UTF-16 code units (`MAX_ARTIFACT_PATH_LENGTH` in
-/// `artifactPath.ts`, which measures a JS string's `length`): the API's R2-key bound.
-pub const MAX_ARTIFACT_PATH_LENGTH: usize = 512;
+use crate::artifact_path::{drop_trailing, safe_path};
+pub use crate::artifact_path::{is_blank, MAX_ARTIFACT_PATH_LENGTH};
 
 impl ArtifactFile {
     /// `path` as a path INSIDE the artifact directory, held to BuilderForce's
@@ -48,47 +45,6 @@ impl ArtifactFile {
         }
         Ok(len)
     }
-}
-
-/// `path` held to the rules of [`ArtifactFile::relative_path`], or why it breaks one: THE one
-/// check of a path that must stay inside a folder.
-pub(crate) fn safe_path(path: &str) -> Result<PathBuf, String> {
-    let refuse = |why: &str| Err(why.to_string());
-    if is_blank(path) {
-        return refuse("is empty");
-    }
-    if path.encode_utf16().count() > MAX_ARTIFACT_PATH_LENGTH {
-        return refuse(&format!("is longer than {MAX_ARTIFACT_PATH_LENGTH} UTF-16 units"));
-    }
-    if path.chars().any(is_control) {
-        return refuse("has a control character (U+0000-U+001F or U+007F)");
-    }
-    if path.starts_with('/') || path.contains(':') {
-        return refuse("is absolute (a root, drive or stream)");
-    }
-    let segments: Vec<&str> = path.split('/').collect();
-    if drop_trailing(segments[0]).eq_ignore_ascii_case(MANIFEST_FILE) {
-        return refuse("conflicts with the artifact completion marker");
-    }
-    if segments.contains(&"..") {
-        return refuse("leaves the artifact directory");
-    }
-    if path.contains('\\') {
-        return refuse("has a backslash (paths are /-separated)");
-    }
-    if segments.iter().any(|s| is_blank(s) || *s == ".") {
-        return refuse("has an empty, blank or `.` segment");
-    }
-    let relative: PathBuf = segments.iter().collect();
-    if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
-        return refuse("is not a file inside the artifact directory");
-    }
-    Ok(relative)
-}
-
-/// `segment` without the trailing dots and spaces Windows drops from a file name.
-fn drop_trailing(segment: &str) -> &str {
-    segment.trim_end_matches(['.', ' '])
 }
 
 /// The first two of `files` that name ONE file on some platform (a filesystem that ignores
@@ -146,18 +102,6 @@ impl<'a> ArtifactDir<'a> {
 
 fn io_refusal(what: &Path, e: &std::io::Error) -> String {
     format!("{MANIFEST_FILE}: {}: {e}", what.display())
-}
-
-/// Whether a path (or one of its segments) is blank: empty, or every char whitespace, where
-/// whitespace is Rust's `char::is_whitespace` or U+FEFF. That is the union of what JS `\s`
-/// and Rust call whitespace, the rule the shared golden fixture states for both readers.
-pub fn is_blank(s: &str) -> bool {
-    s.chars().all(|c| c.is_whitespace() || c == '\u{FEFF}')
-}
-
-/// A C0 control character or DEL (U+0000-U+001F, U+007F): never in an artifact path.
-fn is_control(c: char) -> bool {
-    matches!(c, '\u{0}'..='\u{1F}' | '\u{7F}')
 }
 
 #[cfg(test)]

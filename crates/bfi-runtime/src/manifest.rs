@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::artifact_path::MANIFEST_FILE;
 use crate::digest::DigestAlg;
 
 mod adapter;
@@ -20,11 +21,9 @@ mod validate;
 
 pub use adapter::AdapterFiles;
 pub use numbers::MAX_SAFE_INTEGER;
-pub(crate) use path::{safe_path, ArtifactDir};
+pub(crate) use path::ArtifactDir;
 pub use path::{is_blank, MAX_ARTIFACT_PATH_LENGTH};
 
-/// The sidecar's file name in an artifact directory.
-pub const MANIFEST_FILE: &str = "manifest.json";
 /// The longest manifest read: tens of thousands of listed files, and never a model file put
 /// in its place (a scan would read it into memory at every listing).
 const MAX_MANIFEST_BYTES: u64 = 16 << 20;
