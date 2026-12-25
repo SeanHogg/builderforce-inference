@@ -26,7 +26,8 @@ Q and K RMS norm per head, RoPE, softmax attention, then each head's output time
 
 **RoPE** turns the first `rope.dimension_count` dims, pair `(i, i + n_rot / 2)`. llama.cpp picks
 one of four positions per pair (interleaved M-RoPE). For text the first three are equal, so this
-is qwen3's RoPE. Sections that give a pair to the fourth position are refused.
+is qwen3's RoPE. Sections that give a pair to the fourth position are refused. A linear or YaRN
+`rope.scaling` is applied as for every architecture (`src/rope_scaling.rs`).
 
 **Hadamard-folded weights** (`src/hadamard.rs`, keys `prism.hadamard.*`; the published Bonsai 2
 and 2.5 files have them). A listed weight is stored as `W·D·H`: signs `D`, then the normalized Walsh-Hadamard
@@ -39,7 +40,7 @@ does not apply this refuses the file. The untied version-1 files (9B, 27B, 2.5-2
 run on real weights yet.
 
 **Refused at load**: biases other than `ssm_dt.bias`, a conv kernel that is not a matrix, a
-`rope.dimension_count` wider than a head, over 512 blocks or none to run, and delta layers that
+`rope.dimension_count` wider than a head, another `rope.scaling` type or key, over 512 blocks or none to run, and delta layers that
 would keep over 2^24 values each.
 
 **Gated delta** (`delta.rs`). Its heads come from `ssm.group_count` (Q/K), `ssm.time_step_rank`

@@ -177,7 +177,7 @@ impl Qwen3Config {
         self.rope_scaling.params(freq_base, self.head_dim, self.n_rot, neox)
     }
 
-    /// The one RoPE of every qwen3 layer, on the CPU and the GPU.
+    /// The one RoPE of every layer of a qwen model, on the CPU and the GPU.
     pub(crate) fn rope(&self) -> RopeParams {
         // llama.cpp `llama_model_rope_type`: QWEN3 → LLAMA_ROPE_TYPE_NEOX.
         self.rope_params(self.rope_freq_base, true)
