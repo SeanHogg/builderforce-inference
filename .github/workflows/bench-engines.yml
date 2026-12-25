@@ -272,7 +272,7 @@ jobs:
           cat /sys/kernel/mm/transparent_hugepage/enabled
           lscpu | sed -n 's/^Model name:[[:space:]]*//p' | tee bench-out/cpu.txt
           # p = bfi B, n = bfi C; the decode step forced (tile, tile+prefetch, rows, rows+prefetch).
-          for v in tile tile+prefetch rows rows+prefetch; do
+          for v in tile tile+prefetch rows rows+prefetch stream+prefetch; do
             n=$(echo "$v" | sed 's/+prefetch/p/')
             printf '#!/bin/sh\nexport BFI_DECODE_STEP=%s\nexec "%s" "$@"\n' "$v" "$PWD/target-b/release/bfi" > "v-p-$n"
             printf '#!/bin/sh\nexport BFI_DECODE_STEP=%s\nexec "%s" "$@"\n' "$v" "$PWD/target-c/release/bfi" > "v-n-$n"
@@ -287,16 +287,13 @@ jobs:
             --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
             --engine "bfi_p_auto=$PWD/target-b/release/bfi" \
-            --engine "bfi_p_tile=$PWD/v-p-tile" \
-            --engine "bfi_p_tilep=$PWD/v-p-tilep" \
-            --engine "bfi_p_rows=$PWD/v-p-rows" \
             --engine "bfi_p_rowsp=$PWD/v-p-rowsp" \
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
             --engine "bfi_n_auto=$PWD/target-c/release/bfi" \
             --engine "bfi_n_tile=$PWD/v-n-tile" \
             --engine "bfi_n_tilep=$PWD/v-n-tilep" \
-            --engine "bfi_n_rows=$PWD/v-n-rows" \
             --engine "bfi_n_rowsp=$PWD/v-n-rowsp" \
+            --engine "bfi_n_streamp=$PWD/v-n-streamp" \
             --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
@@ -329,19 +326,18 @@ jobs:
           done | tee bench-out/peak-rss.txt
           mkdir -p models2 bench-out2
           get() { curl -fL --retry 5 -o "models2/$1" "$2"; }
-          get Qwen3-0.6B-Q5_K_M.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q5_K_M.gguf"
           get Qwen3-1.7B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
           get Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
           node repo/bench/engines-bench.mjs \
-            --out bench-out2 --threads "$THREADS" --rounds 3 \
+            --out bench-out2 --threads "$THREADS" --rounds 7 \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
             --engine "bfi_p_auto=$PWD/target-b/release/bfi" \
             --engine "bfi_p_tile=$PWD/v-p-tile" \
             --engine "bfi_p_tilep=$PWD/v-p-tilep" \
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
             --engine "bfi_n_auto=$PWD/target-c/release/bfi" \
+            --engine "bfi_n_tile=$PWD/v-n-tile" \
             --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
-            --model "Qwen3-0.6B-Q5_K_M=$PWD/models2/Qwen3-0.6B-Q5_K_M.gguf" \
             --model "Qwen3-1.7B-Q4_K_M=$PWD/models2/Qwen3-1.7B-Q4_K_M.gguf" \
             --model "Qwen3-4B-Q4_K_M=$PWD/models2/Qwen3-4B-Q4_K_M.gguf" \
             --pair bfi_p_auto:bfi_a --pair bfi_p_auto:llamacpp_source --pair bfi_n_auto:bfi_p_auto --pair bfi_n_auto:llamacpp_source
