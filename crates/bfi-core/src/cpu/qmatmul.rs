@@ -7,7 +7,9 @@
 //!   (`simd::repack`), then, one L2-sized block of tokens at a time ([`token_block`]),
 //!   runs every group against that block in register tiles of 8 rows × up to the group
 //!   kernel's `max_tokens` tokens. A task's leftover rows, and shorter prefills, run the
-//!   1-row tiles of up to the tile's `max_tokens` tokens.
+//!   1-row tiles of up to the tile's `max_tokens` tokens. A level with 16-row groups
+//!   (`simd::wide`) runs a task's rows through those first (`super::qmatmul_wide`); the
+//!   8-row groups then take what is left.
 //! - Several weights that read one activation format (gate and up) run in ONE region
 //!   ([`matmul_tiled_fused`]): the activations are quantized once, a task computes its
 //!   rows of every weight and applies the call's [`Epilogue`] to those rows in place.
@@ -27,10 +29,13 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::gemv::Epilogue;
-use super::silu_f;
+use super::qmatmul_wide::{run_wide, with_panels};
+use super::swiglu_into;
 use crate::simd::act::{quantize_rows_into, ActBlock};
+use crate::simd::prefill;
 use crate::simd::repack::GROUP_ROWS;
 use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
+use crate::simd::wide::{PanelBlock, WideGroup, WIDE_ROWS};
 use crate::simd::{tile_width, GroupDot, QuantDot, QuantTile, TileFn};
 use crate::{par, scratch};
 
@@ -69,6 +74,8 @@ struct Operand<'a, B: 'static> {
     tile_max: usize,
     /// The group kernel, when this call is long enough to repack.
     group: Option<GroupDot<B>>,
+    /// The 16-row group kernel, on a level that has one, when `group` is used.
+    wide: Option<&'static WideGroup>,
     bytes: &'a [u8],
     row_bytes: usize,
 }
@@ -117,10 +124,12 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
     ws.iter()
         .map(|w| {
             let (tile, group) = pick(&w.q.tile)?;
+            let group = Some(group).filter(|g| n_tokens >= group_min_tokens(g.min_tokens));
             Some(Operand {
                 tile,
                 tile_max: tile_width(w.q.max_tokens),
-                group: Some(group).filter(|g| n_tokens >= group_min_tokens(g.min_tokens)),
+                group,
+                wide: group.and_then(|_| prefill::wide(w.q.type_id)),
                 bytes: w.bytes,
                 row_bytes: w.row_bytes,
             })
@@ -128,7 +137,7 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
         .collect()
 }
 
-fn matmul_int<B: ActBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
+fn matmul_int<B: PanelBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
     // The second weight's products (swiglu's `up`), consumed by the epilogue: every
     // entry a task's epilogue reads, that task's tiles wrote first.
@@ -139,29 +148,38 @@ fn matmul_int<B: ActBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mu
         for g in ops.iter().filter_map(|op| op.group) {
             rows = pack_rows(rows, stride * g.group_bytes);
         }
+        let any_wide = ops.iter().any(|op| op.wide.is_some());
+        if any_wide {
+            rows = rows.next_multiple_of(WIDE_ROWS);
+        }
         let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
-        let task = |c: usize| {
-            let r = c * rows..((c + 1) * rows).min(s.n_out);
-            for (op, col) in ops.iter().zip(&cols) {
-                let grouped = match op.group {
-                    Some(g) => {
-                        let n = r.len() / GROUP_ROWS * GROUP_ROWS;
-                        run_groups(g, &|o| op.row(o), r.start, n, xs, s, col);
-                        n
+        with_panels(any_wide, xs, stride, |panels| {
+            let task = |c: usize| {
+                let r = c * rows..((c + 1) * rows).min(s.n_out);
+                for (op, col) in ops.iter().zip(&cols) {
+                    let mut at = r.start;
+                    if let Some(g) = op.wide {
+                        let n = r.len() / WIDE_ROWS * WIDE_ROWS;
+                        run_wide::<B>(g, &|o| op.row(o), at, n, panels, (stride, s.n_tokens), col);
+                        at += n;
                     }
-                    None => 0,
-                };
-                run_tiles(op.tile, op.tile_max, &|o| op.row(o), r.start + grouped..r.end, xs, s, col);
-            }
-            match epilogue {
-                Epilogue::Store => {}
-                Epilogue::Add(residual) => cols[0].update(s.n_tokens, r, |at, y| residual[at] + y),
-                Epilogue::SwiGlu => cols[0].update(s.n_tokens, r, |at, g| silu_f(g) * cols[1].read(at)),
-            }
-        };
-        // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
-        // team like the 1-token GEMV and that step's attention; prefill on rayon.
-        par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
+                    if let Some(g) = op.group {
+                        let n = (r.end - at) / GROUP_ROWS * GROUP_ROWS;
+                        run_groups(g, &|o| op.row(o), at, n, xs, s, col);
+                        at += n;
+                    }
+                    run_tiles(op.tile, op.tile_max, &|o| op.row(o), at..r.end, xs, s, col);
+                }
+                match epilogue {
+                    Epilogue::Store => {}
+                    Epilogue::Add(residual) => cols[0].update(s.n_tokens, r, |at, y| residual[at] + y),
+                    Epilogue::SwiGlu => cols[0].swiglu(&cols[1], s.n_tokens, r),
+                }
+            };
+            // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
+            // team like the 1-token GEMV and that step's attention; prefill on rayon.
+            par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
+        });
     }));
 }
 
@@ -181,7 +199,7 @@ fn pack_rows(rows: usize, per_group: usize) -> usize {
 
 /// Tokens per block whose activations (`row_bytes` each) stay hot while every group of
 /// a task meets them: a multiple of `width`, at least one tile.
-fn token_block(row_bytes: usize, width: usize) -> usize {
+pub(super) fn token_block(row_bytes: usize, width: usize) -> usize {
     (TOKEN_BLOCK_BYTES / row_bytes.max(1) / width).max(1) * width
 }
 
@@ -250,7 +268,7 @@ fn run_tiles<'a, B: ActBlock>(
 
 /// The token-major output `[n_tokens][n_out]`, written by row-disjoint tasks: a task
 /// writes only its own rows' columns, so no two threads ever write the same element.
-struct Columns<'a> {
+pub(super) struct Columns<'a> {
     ptr: *mut f32,
     len: usize,
     n_out: usize,
@@ -283,18 +301,24 @@ impl<'a> Columns<'a> {
         }
     }
 
-    /// `out[at]`, an element of the calling task's own rows (written by that task).
-    #[inline]
-    fn read(&self, at: usize) -> f32 {
-        assert!(at < self.len, "column read out of bounds");
-        // SAFETY: in bounds; the element belongs to the calling task's rows, which no
-        // other thread writes.
-        unsafe { *self.ptr.add(at) }
+    /// `out[t][rows] = silu(out[t][rows]) · up[t][rows]` for every token and the caller's
+    /// `rows`, which it wrote in both.
+    fn swiglu(&self, up: &Columns<'_>, n_tokens: usize, rows: Range<usize>) {
+        let n = rows.len();
+        for c in [self, up] {
+            assert!(c.n_out == self.n_out && rows.end <= c.n_out && n_tokens * c.n_out <= c.len, "column swiglu out of bounds");
+        }
+        for t in 0..n_tokens {
+            let at = t * self.n_out + rows.start;
+            // SAFETY: in bounds (checked above) and two buffers; the rows are the calling
+            // task's own in both, so no other thread touches them.
+            unsafe { swiglu_into(std::slice::from_raw_parts_mut(self.ptr.add(at), n), std::slice::from_raw_parts(up.ptr.add(at), n)) };
+        }
     }
 
     /// `out[t][r..r + v.len()] = v`. Callers own rows `r..r + v.len()` for every token.
     #[inline]
-    fn write(&self, t: usize, r: usize, v: &[f32]) {
+    pub(super) fn write(&self, t: usize, r: usize, v: &[f32]) {
         let at = t * self.n_out + r;
         assert!(r + v.len() <= self.n_out && at + v.len() <= self.len, "column write out of bounds");
         // SAFETY: in bounds (checked above); the row range is owned by the calling task

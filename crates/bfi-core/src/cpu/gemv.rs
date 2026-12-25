@@ -21,7 +21,8 @@ use std::cell::Cell;
 use anyhow::{bail, ensure};
 
 use super::matmul::RowKernel;
-use super::{ggml_ty, silu_f};
+use super::elementwise::swiglu_into;
+use super::ggml_ty;
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
 use crate::simd::decode_rows::{self as rows_decode, DecodeActs, DecodeRows};
 use crate::simd::QuantTile;
@@ -295,9 +296,7 @@ fn run_task(acts: &Acts<'_>, [k0, k1]: &[Option<Kernel<'_>>; 2], r0: usize, epil
                 let (r, up) = (r0 + c * SWIGLU_CHUNK, &mut up[..out.len()]);
                 k0.dots(r, acts, out);
                 k1.dots(r, acts, up);
-                for (v, &u) in out.iter_mut().zip(up.iter()) {
-                    *v = silu_f(*v) * u;
-                }
+                swiglu_into(out, up);
             }
         }
     }

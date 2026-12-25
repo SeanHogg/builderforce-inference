@@ -3,6 +3,7 @@
 
 use super::{last_dim, shape_err, tokens};
 use crate::par;
+use crate::simd::prefill;
 use crate::tensor::Tensor;
 
 /// `f` applied to every element of `x` on the token pool — the one body behind the
@@ -29,6 +30,22 @@ pub(super) fn silu_f(x: f32) -> f32 {
     x * sigmoid_f(x)
 }
 
+/// `gate[i] = silu(gate[i]) · up[i]`: the one SwiGLU loop of the decode, prefill and
+/// composed paths, through the level's kernel where it has one.
+pub(super) fn swiglu_into(gate: &mut [f32], up: &[f32]) {
+    match prefill::active().swiglu {
+        Some(f) => f(gate, up),
+        None => swiglu_scalar(gate, up),
+    }
+}
+
+/// The scalar reference of [`swiglu_into`].
+pub(super) fn swiglu_scalar(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up) {
+        *g = silu_f(*g) * u;
+    }
+}
+
 pub(super) fn softplus_f(x: f32) -> f32 {
     if x > 20.0 {
         x
@@ -47,6 +64,14 @@ pub(super) fn softplus_f(x: f32) -> f32 {
 /// the textbook op sequence, so every caller (the backend's softmax, attention)
 /// produces the same bits for the same row.
 pub(super) fn softmax_row(row: &mut [f32]) {
+    match prefill::active().softmax {
+        Some(f) => f(row),
+        None => softmax_row_scalar(row),
+    }
+}
+
+/// The scalar reference of [`softmax_row`].
+pub(super) fn softmax_row_scalar(row: &mut [f32]) {
     let mut max = f32::NEG_INFINITY;
     for &v in row.iter() {
         if v > max {
@@ -233,3 +258,7 @@ mod tests {
         assert_eq!(inf, [0.0; 3], "+inf weighs 0 and zeroes the finite scores");
     }
 }
+
+#[cfg(test)]
+#[path = "elementwise_simd_tests.rs"]
+mod simd_tests;
