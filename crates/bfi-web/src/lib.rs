@@ -10,6 +10,7 @@
 //! - [`support`]: the capability probe (`navigator.gpu` adapter, `navigator.deviceMemory`).
 //! - [`js`]: `Reflect` helpers, the realm's [`bfi_engine::Host`] (clock + macrotask
 //!   yield), the `ReadableStream` byte source, JSON ↔ JS.
+//! - [`recheck`]: a timer, so a GPU that stops answering ends the wait.
 //! - [`threads`]: the threaded artifact's rayon pool.
 //!
 //! Natively this crate is empty (all dependencies are wasm32-only); build it with
@@ -19,6 +20,8 @@
 mod engine;
 #[cfg(target_arch = "wasm32")]
 mod js;
+#[cfg(target_arch = "wasm32")]
+mod recheck;
 #[cfg(target_arch = "wasm32")]
 mod support;
 #[cfg(target_arch = "wasm32")]
