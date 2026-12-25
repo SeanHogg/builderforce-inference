@@ -1,5 +1,5 @@
 # Greedy equivalence of bfi against llama.cpp, one public GGUF per architecture family bfi
-# loads besides qwen3 / qwen35 (COM-G042): the same prompt token ids into both engines, 32
+# loads besides qwen3 (COM-G042): the same prompt token ids into both engines, 32
 # greedy tokens and their log-probabilities. bfi passes when it is as close as llama.cpp is to
 # the same weights run as floats, whether or not the ids are identical (the rule and the
 # verdicts: bench/parity-verdict.mjs). bfi's own tokenization of the prompt is checked against
@@ -54,6 +54,7 @@ jobs:
         mistral|tinymistral-248m.q8_0.gguf|afrideva/TinyMistral-248M-GGUF|0f29010c4bb4fb72d9df79e7b3212b3987cbd84d|dc363a8e84cd930b4ab25265ae147a2b9724381fc51d055fa05366565275ebd0
         gemma3|gemma-3-270m-it-Q8_0.gguf|ggml-org/gemma-3-270m-it-GGUF|e7647be17ae1108f2f605ed061ca0608b171afff|0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
         phi3|Phi-3-mini-4k-instruct-q4.gguf|microsoft/Phi-3-mini-4k-instruct-gguf|a64113399c2f6b8ad3e11c394733a2ddadaa7f33|8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef
+        qwen35|Qwen3.5-0.8B-Q8_0.gguf|unsloth/Qwen3.5-0.8B-GGUF|6ab461498e2023f6e3c1baea90a8f0fe38ab64d0|0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c
     steps:
       - uses: actions/checkout@v4
 

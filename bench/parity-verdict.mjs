@@ -48,7 +48,8 @@ export const CONTROLS = [
 //   step: one step is one draw, so it varies far more. Of 3840 ratios 33 were above 2, one above
 //     3 and none above 3.43. The fit gives 0.18 false failures per CI run (800 tests) at 4, 0.02
 //     at 6 and 0.0095 at 7. It errs high: at 3 it expects four of the sample's ratios, not one.
-// More prompts are more tests, so adding any widens the step factor a little: calibrate again.
+// More models or prompts are more tests: with qwen35 (960) the fit gives 0.012 at 7, kept because
+// it errs high. Calibrate again when adding any.
 // A max over single candidates has no limit. It is one draw of a heavy tail (llama.cpp's own
 // ranged from 0.95 to 2.65 on gemma3 between CI runs), so it is wide where a step is fragile and
 // flaky elsewhere. It is reported only. What that leaves out: one wrong candidate in a step is
