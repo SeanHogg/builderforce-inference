@@ -43,6 +43,41 @@ jobs:
       - name: Group-threshold bench (median of 5 interleaved rounds)
         run: bash bench/group-thresholds.sh
 
+  # Desktop CPUs with AVX-VNNI and no AVX-512 run a table of their own, and no hosted runner is
+  # one (a server CPU with AVX-VNNI has AVX-512 too, so it picks the other table). Intel's
+  # emulator stands in for an Alder Lake: correctness only, its times mean nothing. Intel offers
+  # it "free of charge for any type of use"; it is fetched from Intel, used unmodified and not
+  # passed on.
+  test-avx-vnni-emulated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SDE: sde-external-10.17.0-2026-12-02-lin
+      # The SHA-512 Intel's download page gives for the archive.
+      SDE_SHA512: 9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-avx-vnni
+      - name: Fetch the emulator
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/934942/$SDE.tar.xz"
+          echo "$SDE_SHA512  $RUNNER_TEMP/sde.tar.xz" | sha512sum -c -
+          tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
+          # The emulator attaches to its child process.
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/$SDE/sde64 -adl --" >> "$GITHUB_ENV"
+      - name: The emulated CPU runs the AVX-VNNI table
+        run: |
+          set -o pipefail
+          test=simd::x86::tests::the_avx_vnni_table_is_the_one_this_cpu_runs
+          cargo test --release -p bfi-core --lib -- --ignored --exact "$test" | tee "$RUNNER_TEMP/table.txt"
+          grep -q "$test ... ok" "$RUNNER_TEMP/table.txt"
+      - name: Kernels, and whole models decoding what their prefill gives
+        run: cargo test --release -p bfi-core -p bfi-models
+
   # Most users run Windows, and macOS has a libm of its own: the same tests there (no timings).
   test-desktop:
     strategy:
