@@ -8,7 +8,7 @@ use cubecl::prelude::*;
 
 use super::bytes::{f32_to_half, FlatRead};
 
-// Masked scores use -3.0e38 instead of -inf, written `f32::new(-3.0e38)`: a
+// Masked scores use -3.0e38 instead of -inf, written `f32::new(-3.0e38_f32)`: a
 // mutable local initialised from a literal *expression* stays a host f32 in
 // CubeCL 0.10 and cannot later take a runtime value. Instead of -inf: `exp(-3e38 - max)` underflows to
 // exactly 0 without inf arithmetic (some WebGPU compilers fold -inf badly).
@@ -152,7 +152,7 @@ pub fn attn_scores<K: FlatRead>(
     if s < s_len {
         let t = r / hq;
         let kvh = (r % hq) / (hq / hkv);
-        let mut v = f32::new(-3.0e38);
+        let mut v = f32::new(-3.0e38_f32);
         if s <= n_past + t {
             let qb = r * d;
             let kb = (s * hkv + kvh) * d;
@@ -173,7 +173,7 @@ pub fn softmax_rows(sc: &mut Array<f32>, s_len: u32) {
     let u = UNIT_POS;
     let base = CUBE_POS_X * s_len;
     let iters = (s_len + 63u32 - u) / 64u32;
-    let mut m = f32::new(-3.0e38);
+    let mut m = f32::new(-3.0e38_f32);
     for k in 0..iters {
         let v = sc[usize::cast_from(base + u + k * 64u32)];
         if v > m {

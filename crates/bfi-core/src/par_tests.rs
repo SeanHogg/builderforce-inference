@@ -126,6 +126,18 @@ fn is_token_count(arg: &str) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn regression_windowed_attention_sizes_its_pool_from_the_step_not_the_chunk() {
+    // regression: `attend_window` sized its regions by `tq`, which for a chunk of a
+    // windowed prefill is the chunk's rows, not the step's tokens (`KeyWindow::n_tokens`).
+    // `tq` passes the general guard above, so attention's regions are held to more here.
+    let text = include_str!("cpu/attention.rs");
+    let args: Vec<_> = text.match_indices("par::Pool::for_tokens(").map(|(at, _)| token_count_arg(&text[at..])).collect();
+    assert_eq!(args, [Some("n_tokens"); 2], "one query, and many");
+    assert!(text.contains("let n_tokens = step_tokens(tq, window);"), "n_tokens is the step's count");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn the_token_count_check_refuses_other_arguments() {
     assert_eq!(token_count_arg("par::Pool::for_tokens(tokens(x)), x_f"), Some("tokens(x)"));
     assert_eq!(token_count_arg("par::Pool::for_tokens(s.n_tokens), t"), Some("s.n_tokens"));
