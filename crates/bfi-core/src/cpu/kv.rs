@@ -14,21 +14,33 @@ use bfi_gguf::{f32_to_f16, GgmlType, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_
 
 use super::attention::{attend_window, Values};
 use super::gemv::Kernel;
-use super::ggml_ty;
+use super::{ggml_ty, tokens};
 use crate::backend::KeyWindow;
-use crate::compose::{kv_dims, kv_store_f32};
+use crate::compose::kv_dims;
 use crate::simd::act::{ActBlock, BlockQ8_0};
+use crate::par;
 use crate::tensor::{Storage, Tensor};
 
 /// One (position, head) row of F32 into the cache format.
 type PackRow = fn(&[f32], &mut [u8]);
 
+/// Tokens of rows one task stores: a decode step is one task, a prefill's are split over
+/// the pool (an untouched cache page is also zeroed by the thread that first writes it).
+const STORE_TOKENS: usize = 32;
 
 /// Store F32 `rows` into `cache` at row `offset`, in the cache's dtype.
 pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
     let (t, h, d) = kv_dims(cache, offset, rows)?;
     let (pack, out_row): (PackRow, usize) = match &cache.storage {
-        Storage::F32(_) => return kv_store_f32(cache, offset, rows),
+        Storage::F32(_) => {
+            let row = h * d;
+            let src = &rows.as_f32()?[..t * row];
+            let dst = &mut cache.as_f32_mut()?[offset * row..(offset + t) * row];
+            par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, STORE_TOKENS * row, |c, out| {
+                out.copy_from_slice(&src[c * STORE_TOKENS * row..][..out.len()]);
+            });
+            return Ok(());
+        }
         Storage::Quant { ggml_id: TYPE_F16, .. } => (pack_f16, 2 * d),
         Storage::Quant { ggml_id: TYPE_Q8_0, .. } if d.is_multiple_of(QK8_0) => (pack_q8_0, d / QK8_0 * BLOCK_Q8_0_BYTES),
         _ => bail!("kv_store: unsupported KV cache {:?} (head dim {d})", cache.dtype),
@@ -36,9 +48,11 @@ pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow:
     let src = rows.as_f32()?;
     let Storage::Quant { bytes, .. } = &mut cache.storage else { unreachable!("matched above") };
     let dst = &mut bytes[offset * h * out_row..(offset + t) * h * out_row];
-    for (x, out) in src.chunks_exact(d).zip(dst.chunks_exact_mut(out_row)) {
-        pack(x, out);
-    }
+    par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, STORE_TOKENS * h * out_row, |c, out| {
+        for (x, out) in src[c * STORE_TOKENS * h * d..].chunks_exact(d).zip(out.chunks_exact_mut(out_row)) {
+            pack(x, out);
+        }
+    });
     Ok(())
 }
 
@@ -153,6 +167,22 @@ mod tests {
             for i in 0..t {
                 let row = Tensor::f32(vec![1, h, d], xs[i * h * d..(i + 1) * h * d].to_vec());
                 store(&mut single, i, &row).unwrap();
+            }
+            assert_eq!(raw(&batch), raw(&single), "{dtype:?}");
+        }
+    }
+
+    #[test]
+    fn regression_a_long_batch_split_over_tasks_stores_each_row_in_place() {
+        // regression: one thread stored a prefill's rows; more tokens than one task holds
+        // must land where a row at a time puts them, after an offset, in every format.
+        let (h, d, t, at) = (2, 32, 2 * STORE_TOKENS + 5, 3);
+        let xs = synthetic_floats(t * h * d, 8);
+        for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            let (mut batch, mut single) = (cache(dtype, at + t + 1, h, d), cache(dtype, at + t + 1, h, d));
+            store(&mut batch, at, &Tensor::f32(vec![t, h, d], xs.clone())).unwrap();
+            for (i, row) in xs.chunks(h * d).enumerate() {
+                store(&mut single, at + i, &Tensor::f32(vec![1, h, d], row.to_vec())).unwrap();
             }
             assert_eq!(raw(&batch), raw(&single), "{dtype:?}");
         }
