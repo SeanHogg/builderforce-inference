@@ -81,7 +81,7 @@ fn quantized_acts(n: usize, seed: u32, edge: usize) -> Vec<BlockQ8_0> {
 
 /// `P`'s pass over all rows through the driver (8 at a time, the tail rule), as bits.
 /// SAFETY (caller): the CPU has `P`'s features.
-unsafe fn run<P: Pass<Act = BlockQ8_0>>(rows: &[u8], n_rows: usize, xs: &[BlockQ8_0], ysum: &[i32]) -> Vec<u32> {
+unsafe fn run<P: Pass>(rows: &[u8], n_rows: usize, xs: &[BlockQ8_0], ysum: &[i32]) -> Vec<u32> {
     let mut out = vec![f32::NAN; n_rows];
     // SAFETY: the caller guarantees the features; `drive` hands the pass its shape.
     drive(P::FORMAT, rows, xs, ysum, &mut out, &|r, ys, x| unsafe { P::pass(r, ys, x) });
@@ -106,8 +106,8 @@ fn tiled<C: Codes>(rows: &[u8], n_rows: usize, xs: &[BlockQ8_0]) -> Vec<u32> {
 /// the pass and short / long rows.
 fn assert_pass_equals_avx2<V, A, C>(fmt: &Format, name: &str)
 where
-    V: Pass<Act = BlockQ8_0>,
-    A: Pass<Act = BlockQ8_0>,
+    V: Pass,
+    A: Pass,
     C: Codes,
 {
     let mut seed = 0x0B5E_u32;

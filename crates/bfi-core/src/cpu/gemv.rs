@@ -118,7 +118,7 @@ impl<'a> Kernel<'a> {
     pub(super) fn dots(&self, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
         match *self {
             Kernel::Tile(_, Some(entry), w, rb) => {
-                let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums, q8k: a.q8k };
+                let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums };
                 (entry.rows)(&w[r0 * rb..(r0 + out.len()) * rb], &acts, out)
             }
             _ => {

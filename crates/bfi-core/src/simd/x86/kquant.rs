@@ -15,10 +15,6 @@
 //! `ggml_vec_dot_q6_K_q8_K` (AVX2, `ggml-cpu/arch/x86/quants.c`) and ik_llama.cpp's
 //! multi-row `mul_mat_qX_K_q8_K_T`.
 //!
-//! The per-block unpack and integer dots (`q45_values` / `q45_dot`, `q6_values` /
-//! `q6_dot`, the mins and scale vectors) are shared with the 8-row decode pass
-//! (`super::decode_rows_k`), so its integers are the tile's.
-//!
 //! Ported from ggml and ik_llama.cpp (MIT); the full copyright and permission notices, with
 //! the warranty disclaimer, are in `THIRD_PARTY_NOTICES` at the repository root.
 
@@ -36,7 +32,7 @@ use bfi_gguf::{BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES};
 /// 32 activation bytes of `y` from `off`. SAFETY (caller): `off + 32 <= 256`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn act32(y: &BlockQ8K, off: usize) -> __m256i {
+unsafe fn act32(y: &BlockQ8K, off: usize) -> __m256i {
     // SAFETY: the caller keeps `off + 32` within the 256 `qs`.
     unsafe { load32(y.qs.as_ptr().add(off) as *const u8) }
 }
@@ -44,7 +40,7 @@ pub(super) unsafe fn act32(y: &BlockQ8K, off: usize) -> __m256i {
 /// The 16 `bsums` of `y` as i16 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn bsums(y: &BlockQ8K) -> __m256i {
+fn bsums(y: &BlockQ8K) -> __m256i {
     // SAFETY: `bsums` is 16 × i16 = 32 bytes.
     unsafe { load32(y.bsums.as_ptr() as *const u8) }
 }
@@ -152,7 +148,7 @@ pub(super) fn q6_k_tile<const T: usize>(
 /// `bsums` pair with. SAFETY (caller): a whole `Q6_K` block at `blk`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q6_scales16(blk: *const u8) -> __m256i {
+unsafe fn q6_scales16(blk: *const u8) -> __m256i {
     // SAFETY: the block's 16 scale bytes (caller).
     _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(blk.add(192) as *const __m128i) })
 }
@@ -161,7 +157,7 @@ pub(super) unsafe fn q6_scales16(blk: *const u8) -> __m256i {
 /// `128n + 32k..+32`. SAFETY (caller): a whole `Q6_K` block at `blk`, `n < 2`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q6_values(blk: *const u8, n: usize) -> [__m256i; 4] {
+unsafe fn q6_values(blk: *const u8, n: usize) -> [__m256i; 4] {
     let (m4, m2) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(0x03));
     // SAFETY: ql reads [64n, 64n + 64) of 128, qh [32n, 32n + 32) of 64 (caller).
     let (l0, l1, h) = unsafe { (load32(blk.add(64 * n)), load32(blk.add(64 * n + 32)), load32(blk.add(128 + 32 * n))) };
@@ -178,17 +174,17 @@ pub(super) unsafe fn q6_values(blk: *const u8, n: usize) -> [__m256i; 4] {
 /// SAFETY (caller): a whole `Q6_K` block at `blk`, `n < 2`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q6_scale_pairs(blk: *const u8, n: usize) -> [__m256i; 4] {
+unsafe fn q6_scale_pairs(blk: *const u8, n: usize) -> [__m256i; 4] {
     // SAFETY: scale bytes 192 + 8n + 2k + 1 < 208 (caller).
     let sc = |j: usize| unsafe { *blk.add(192 + j) as i8 };
     core::array::from_fn(|k| scale_pair(sc(8 * n + 2 * k), sc(8 * n + 2 * k + 1)))
 }
 
 /// `Σ_k scale_k · Σ q_k·y` of half `n` ([`q6_values`], [`q6_scale_pairs`]) in 8 exact i32
-/// lanes: the 1-row tile and the decode pass (`super::decode_rows_k`) share it.
+/// lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn q6_dot(q: &[__m256i; 4], s: &[__m256i; 4], y: &BlockQ8K, n: usize) -> __m256i {
+fn q6_dot(q: &[__m256i; 4], s: &[__m256i; 4], y: &BlockQ8K, n: usize) -> __m256i {
     // SAFETY: 128n + 32k + 32 <= 256 for n < 2, k < 4.
     let p = |k: usize| dot_scaled(q[k], unsafe { act32(y, 128 * n + 32 * k) }, s[k]);
     _mm256_add_epi32(_mm256_add_epi32(p(0), p(1)), _mm256_add_epi32(p(2), p(3)))
@@ -198,7 +194,7 @@ pub(super) fn q6_dot(q: &[__m256i; 4], s: &[__m256i; 4], y: &BlockQ8K, n: usize)
 /// 32-weight sub-block `j / 2`, so each min twice.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn q45_mins(mn: [u8; 8]) -> __m256i {
+fn q45_mins(mn: [u8; 8]) -> __m256i {
     _mm256_cvtepu8_epi16(_mm_shuffle_epi8(
         _mm_cvtsi64_si128(i64::from_le_bytes(mn)),
         _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7),
@@ -211,7 +207,7 @@ pub(super) fn q45_mins(mn: [u8; 8]) -> __m256i {
 /// next group. SAFETY (caller): 32 readable bytes at `qs + 32g`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn q45_values<const HIGH: bool>(qs: *const u8, qh: &mut __m256i, g: usize) -> (__m256i, __m256i) {
+unsafe fn q45_values<const HIGH: bool>(qs: *const u8, qh: &mut __m256i, g: usize) -> (__m256i, __m256i) {
     let m4 = _mm256_set1_epi8(0x0F);
     // SAFETY: the caller guarantees the 32 bytes.
     let bits = unsafe { load32(qs.add(32 * g)) };
@@ -230,15 +226,15 @@ pub(super) unsafe fn q45_values<const HIGH: bool>(qs: *const u8, qh: &mut __m256
 /// Group `g`'s two 32-weight scales as i16 broadcasts.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn q45_scales(sc: &[u8; 8], g: usize) -> (__m256i, __m256i) {
+fn q45_scales(sc: &[u8; 8], g: usize) -> (__m256i, __m256i) {
     (_mm256_set1_epi16(sc[2 * g] as i16), _mm256_set1_epi16(sc[2 * g + 1] as i16))
 }
 
 /// Group `g`'s `a_lo·Σ lo·y + a_hi·Σ hi·y` ([`q45_values`], [`q45_scales`]) in 8 exact
-/// i32 lanes: the 1-row tile and the decode pass (`super::decode_rows_k`) share it.
+/// i32 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn q45_dot(v: (__m256i, __m256i), s: (__m256i, __m256i), y: &BlockQ8K, g: usize) -> __m256i {
+fn q45_dot(v: (__m256i, __m256i), s: (__m256i, __m256i), y: &BlockQ8K, g: usize) -> __m256i {
     // SAFETY: 64g + 64 <= 256 for g < 4.
     let (ql, qh) = unsafe { (act32(y, 64 * g), act32(y, 64 * g + 32)) };
     _mm256_add_epi32(dot_scaled(v.0, ql, s.0), dot_scaled(v.1, qh, s.1))

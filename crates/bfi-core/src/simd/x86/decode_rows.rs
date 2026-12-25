@@ -40,7 +40,6 @@ use core::marker::PhantomData;
 
 use super::load32;
 use super::q8::{pair_sums, q1_lane_bits};
-use crate::simd::act::BlockQ8_0;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
 
 /// The eight rows' i32 lane vectors (`$d!(r)` is row `r`'s) reduced to one vector, lane
@@ -80,11 +79,10 @@ pass_features!(Avx2Fma => run_avx2, "avx2,fma,f16c");
 pub(super) type Avx2<R> = On<Avx2Fma, Q8Loop<R>>;
 
 /// The eight rows' f16 scales at byte `off`, widened exactly (F16C): packed in two
-/// general registers (`decode_rows::pack_scales`) and moved over in one go. The
-/// K-quant passes (`super::decode_rows_k`) read their `d` and `dmin` through it too.
+/// general registers (`decode_rows::pack_scales`) and moved over in one go.
 /// SAFETY (caller): F16C present; 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
-pub(super) unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> __m256 {
+unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> __m256 {
     // SAFETY: the caller guarantees the scale bytes and F16C.
     unsafe {
         let (lo, hi) = dr::pack_scales(ptr, off);
@@ -97,12 +95,11 @@ pub(super) struct Q8Loop<R>(PhantomData<R>);
 
 impl<R: RowsDot> Body for Q8Loop<R> {
     const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
     /// SAFETY (caller): the calling body has AVX2 + FMA + F16C and `R`'s features on;
     /// each row is `xs.len() / subs` whole blocks of `R::FORMAT`; `ysum.len() ==
     /// xs.len()` when the format has sums.
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_, BlockQ8_0>) -> [f32; PASS_ROWS] {
+    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len() / f.subs;
         debug_assert!(
@@ -188,7 +185,7 @@ impl RowsDot for Q8 {
 
 /// Rows 0..4's (`h0`) and 4..8's (`h1`) per-128-bit-lane half sums, in row order (an
 /// `hadd` tree of each four rows' i32 lane sums), added into one vector: lane `r` is
-/// row `r`'s total. The `Q8_0` and K-quant passes share it.
+/// row `r`'s total.
 /// SAFETY (caller): AVX2 present.
 #[inline(always)]
 pub(super) unsafe fn row_lanes(h0: __m256i, h1: __m256i) -> __m256i {

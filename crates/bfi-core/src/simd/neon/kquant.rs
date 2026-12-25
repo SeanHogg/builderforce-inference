@@ -118,7 +118,7 @@ unsafe fn q45_tile<D: I8Dot, const HIGH: bool, const T: usize>(
 
 /// `Q4_K` / `Q5_K` mins (the second half of `unpack_scale_min_k4`) as i16 lanes.
 #[inline(always)]
-pub(super) fn q45_mins(mn: &[u8; 8]) -> int16x8_t {
+fn q45_mins(mn: &[u8; 8]) -> int16x8_t {
     // SAFETY: baseline NEON; `mn` is 8 bytes.
     unsafe { vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mn.as_ptr()))) }
 }
@@ -126,7 +126,7 @@ pub(super) fn q45_mins(mn: &[u8; 8]) -> int16x8_t {
 /// `Σ_j min_j · Σ y` of the 32-weight sub-blocks `j` in four exact i32 lanes: lane `j` of
 /// the pairwise `bsums` is sub-block `j`'s `Σ y`.
 #[inline(always)]
-pub(super) fn q45_min_sums(mins: int16x8_t, y: &BlockQ8K) -> int32x4_t {
+fn q45_min_sums(mins: int16x8_t, y: &BlockQ8K) -> int32x4_t {
     let (b0, b1) = bsums(y);
     // SAFETY: baseline NEON.
     mul_sum_i16(mins, unsafe { vpaddq_s16(b0, b1) })
@@ -136,7 +136,7 @@ pub(super) fn q45_min_sums(mins: int16x8_t, y: &BlockQ8K) -> int32x4_t {
 /// `64g + 32..+32`, each as two 16-byte halves. `HIGH` ORs in the fifth bits from `qh`,
 /// shifted down 2 for the next group. SAFETY (caller): 32 readable bytes at `qs + 32g`.
 #[inline(always)]
-pub(super) unsafe fn q45_values<const HIGH: bool>(
+unsafe fn q45_values<const HIGH: bool>(
     qs: *const u8,
     qh: &mut [uint8x16_t; 2],
     g: usize,
@@ -159,10 +159,10 @@ pub(super) unsafe fn q45_values<const HIGH: bool>(
     }
 }
 
-/// `acc + a_lo·Σ lo·y + a_hi·Σ hi·y` of group `g` ([`q45_values`]): the 1-row tile and
-/// the decode pass (`super::decode_rows_k`) share it. SAFETY (caller): the CPU supports `D`.
+/// `acc + a_lo·Σ lo·y + a_hi·Σ hi·y` of group `g` ([`q45_values`]).
+/// SAFETY (caller): the CPU supports `D`.
 #[inline(always)]
-pub(super) unsafe fn q45_dot<D: I8Dot>(
+unsafe fn q45_dot<D: I8Dot>(
     mut acc: int32x4_t,
     v: &([uint8x16_t; 2], [uint8x16_t; 2]),
     sc: &[u8; 8],
@@ -234,14 +234,14 @@ pub(super) unsafe fn q6_k_tile<D: I8Dot, const T: usize>(
 /// `Q6_K`'s 16 signed sub-block scales (bytes 192..208): as bytes, and widened to i16
 /// (sub-blocks 0..8, 8..16).
 #[derive(Clone, Copy)]
-pub(super) struct Q6Scales {
+struct Q6Scales {
     sc: [i8; 16],
     wide: (int16x8_t, int16x8_t),
 }
 
 /// SAFETY (caller): a whole `Q6_K` block at `blk`.
 #[inline(always)]
-pub(super) unsafe fn q6_scales(blk: *const u8) -> Q6Scales {
+unsafe fn q6_scales(blk: *const u8) -> Q6Scales {
     // SAFETY: the 16 scale bytes are inside the block (caller); baseline NEON.
     unsafe {
         let sc: [i8; 16] = core::array::from_fn(|i| *blk.add(192 + i) as i8);
@@ -251,7 +251,7 @@ pub(super) unsafe fn q6_scales(blk: *const u8) -> Q6Scales {
 
 /// `Σ_j sc_j · bsum_j` in four exact i32 lanes (the `−32` offset's `Σ y` term).
 #[inline(always)]
-pub(super) fn q6_offset_sums(sc: &Q6Scales, y: &BlockQ8K) -> int32x4_t {
+fn q6_offset_sums(sc: &Q6Scales, y: &BlockQ8K) -> int32x4_t {
     let (b0, b1) = bsums(y);
     // SAFETY: baseline NEON.
     unsafe { vaddq_s32(mul_sum_i16(sc.wide.0, b0), mul_sum_i16(sc.wide.1, b1)) }
@@ -261,7 +261,7 @@ pub(super) fn q6_offset_sums(sc: &Q6Scales, y: &BlockQ8K) -> int32x4_t {
 /// unsigned 6-bit (the `−32` is in `M`). SAFETY (caller): a whole `Q6_K` block at
 /// `blk`, `n, h < 2`.
 #[inline(always)]
-pub(super) unsafe fn q6_values(blk: *const u8, n: usize, h: usize) -> [uint8x16_t; 4] {
+unsafe fn q6_values(blk: *const u8, n: usize, h: usize) -> [uint8x16_t; 4] {
     // SAFETY: ql [64n + 16h, +16) and [64n + 32 + 16h, +16) of 128; qh
     // [128 + 32n + 16h, +16) of the block's 192 (caller); baseline NEON.
     unsafe {
@@ -276,10 +276,10 @@ pub(super) unsafe fn q6_values(blk: *const u8, n: usize, h: usize) -> [uint8x16_
     }
 }
 
-/// `acc + Σ_k sc · Σ q_k·y` of half `n`, step `h` ([`q6_values`]): the 1-row tile and
-/// the decode pass (`super::decode_rows_k`) share it. SAFETY (caller): the CPU supports `D`.
+/// `acc + Σ_k sc · Σ q_k·y` of half `n`, step `h` ([`q6_values`]).
+/// SAFETY (caller): the CPU supports `D`.
 #[inline(always)]
-pub(super) unsafe fn q6_dot<D: I8Dot>(
+unsafe fn q6_dot<D: I8Dot>(
     mut acc: int32x4_t,
     q: &[uint8x16_t; 4],
     sc: &Q6Scales,

@@ -1,6 +1,6 @@
 //! The shared "decode rows vs scalar reference and vs the 1-row tile" checks (`Q1_0`,
 //! `Q8_0`) the per-arch modules ([`super::x86`], [`super::neon`]) run on their tables;
-//! the driver's own tests are in [`driver`], the K-quant checks in [`k`].
+//! the driver's own tests are in [`driver`].
 
 use super::act::{BlockQ8_0, QK8_0};
 use super::decode_rows::{act_sums, DecodeActs, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
@@ -11,16 +11,16 @@ use bfi_gguf::synthetic_blocks;
 const SUBS: usize = Q1_0.subs;
 
 /// xorshift64: deterministic test bytes.
-struct Rng(u64);
+pub(super) struct Rng(pub u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn byte(&mut self) -> u8 {
+    pub fn byte(&mut self) -> u8 {
         (self.next() >> 24) as u8
     }
 }
@@ -171,7 +171,7 @@ fn decode_entry(k: &Kernels, type_id: u32) -> impl Fn(&[u8], &[BlockQ8_0], &[i32
         .find(|d| d.format.type_id == type_id)
         .map(|d| d.rows)
         .unwrap_or_else(|| panic!("{}: no decode kernel for type {type_id}", k.level.name()));
-    move |w, xs, ysum, out| rows(w, &DecodeActs { q8_0: xs, q8_0_sums: ysum, q8k: &[] }, out)
+    move |w, xs, ysum, out| rows(w, &DecodeActs { q8_0: xs, q8_0_sums: ysum }, out)
 }
 
 fn tile_of(k: &Kernels, fmt: &Format) -> TileFn<BlockQ8_0> {
@@ -181,7 +181,7 @@ fn tile_of(k: &Kernels, fmt: &Format) -> TileFn<BlockQ8_0> {
     }
 }
 
-fn bits_of(v: &[f32]) -> Vec<u32> {
+pub(super) fn bits_of(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
@@ -261,7 +261,3 @@ pub(super) fn assert_q8_0_decode_rows_match_reference(k: &Kernels) {
 /// The driver's own tests and the references' sanity checks.
 #[path = "decode_rows_driver_tests.rs"]
 mod driver;
-
-/// The K-quant (`Q8_K`-activation) checks, sharing this module's generator.
-#[path = "decode_rows_k_tests.rs"]
-pub(super) mod k;
