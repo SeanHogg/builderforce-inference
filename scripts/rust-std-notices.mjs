@@ -15,8 +15,9 @@ import { REPO_ROOT } from './notices.mjs';
 
 const RULE = '='.repeat(78);
 const LINE = '-'.repeat(78);
-/** The first lines of the added section; it is the last one of the file. */
-export const STD_START = `${RULE}\nRust standard library\n${RULE}\n`;
+/** The lines around the added section. Readers find it by these (Builderforce.ai's vendoring scripts do), not by its heading. */
+export const STD_BEGIN = '[[ begin: Rust standard library notices ]]';
+export const STD_END = '[[ end: Rust standard library notices ]]';
 const HEADING = 'Copyright notices for The Rust Standard Library';
 /** Rust 1.95 gives 400,000 characters of notices. Far fewer means the file lost its texts. */
 const MIN_CHARS = 100_000;
@@ -88,12 +89,14 @@ export function renderStd(toolchains, { minChars = MIN_CHARS } = {}) {
     return `${LINE}\n${version}\n${LINE}\n\n${toText(html, texts)}\n`;
   });
   const section = [
-    STD_START,
+    STD_BEGIN,
+    `${RULE}\nRust standard library\n${RULE}\n`,
     'The library of the toolchain that compiled the binary, from its share/doc/rust/COPYRIGHT-library.html. Each',
     'different licence text is printed once, after the lists that refer to it by number.',
     '',
     ...pages,
     ...texts.list.map((text, i) => `${LINE}\nlicence text ${i + 1}\n${LINE}\n\n${text}\n`),
+    `${STD_END}\n`,
   ].join('\n');
   for (const { version, html } of toolchains) {
     const missing = lost(html, section);
@@ -102,11 +105,29 @@ export function renderStd(toolchains, { minChars = MIN_CHARS } = {}) {
   return section;
 }
 
+/**
+ * `{rest, section}` of a notices file: the text around the marked section, and the section with its marker lines.
+ * `section` is null when the file has neither marker; one alone, a repeated one or a wrong order throws.
+ */
+export function splitStd(notices) {
+  const lines = notices.replaceAll('\r\n', '\n').split('\n');
+  const at = (marker) => lines.flatMap((line, i) => (line === marker ? [i] : []));
+  const [begins, ends] = [at(STD_BEGIN), at(STD_END)];
+  if (!begins.length && !ends.length) return { rest: lines.join('\n'), section: null };
+  if (begins.length !== 1 || ends.length !== 1 || ends[0] < begins[0]) {
+    throw new Error(`the Rust standard library section needs one begin marker and one end marker after it; found ${begins.length} and ${ends.length}`);
+  }
+  return {
+    rest: [...lines.slice(0, begins[0]), ...lines.slice(ends[0] + 1)].join('\n'),
+    section: lines.slice(begins[0], ends[0] + 1).join('\n'),
+  };
+}
+
 /** `notices` with `section` at its end, in place of an earlier one. */
 export function withStd(notices, section) {
-  const text = notices.replaceAll('\r\n', '\n');
-  const at = text.indexOf(STD_START);
-  return `${(at < 0 ? text : text.slice(0, at)).trimEnd()}\n\n\n${section}`;
+  const text = `${splitStd(notices).rest.trimEnd()}\n\n\n${section}`;
+  splitStd(text); // a marker inside a licence text would mislead every reader
+  return text;
 }
 
 /** The one text of the `files` ([name, text]) that the build jobs of a release uploaded. */
@@ -114,7 +135,7 @@ export function sameNotices(files) {
   if (!files.length) throw new Error('no THIRD_PARTY_NOTICES from the build jobs');
   const [[first, text]] = files;
   for (const [name, other] of files) {
-    if (!other.includes(STD_START)) throw new Error(`${name} has no Rust standard library section: its job did not run rust-std-notices.mjs add`);
+    if (!splitStd(other).section) throw new Error(`${name} has no Rust standard library section: its job did not run rust-std-notices.mjs add`);
     if (other !== text) throw new Error(`${first} and ${name} differ, so their jobs built with different toolchains: run all jobs again`);
   }
   return text;

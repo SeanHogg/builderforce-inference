@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from './notices.mjs';
-import { decode, lost, renderStd, sameNotices, STD_START, Texts, toText, withStd } from './rust-std-notices.mjs';
+import { decode, lost, renderStd, sameNotices, splitStd, STD_BEGIN, STD_END, Texts, toText, withStd } from './rust-std-notices.mjs';
 
 const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
 const page = (inner) => `<!DOCTYPE html>\n<html>\n<head><title>t</title></head>\n<body>\n<h1>Copyright notices for The Rust Standard Library</h1>\n${inner}\n</body>\n</html>\n`;
@@ -65,12 +65,25 @@ test('a page without its heading, a short page and an unknown entity fail', () =
 
 test('withStd: at the end of the file, and replaced when it is there', () => {
   const once = withStd('hand\r\n', std(PAGE));
-  assert.ok(once.startsWith(`hand\n\n\n${STD_START}`));
+  assert.ok(once.startsWith(`hand\n\n\n${STD_BEGIN}\n`));
+  assert.ok(once.endsWith(`\n${STD_END}\n`));
   assert.equal(withStd(once, std(PAGE)), once);
+  assert.throws(() => withStd('hand', std(page(`<pre>\n${STD_END}\n</pre>`))), /found 1 and 2/);
+});
+
+test('regression: splitStd finds the section by its markers, and broken markers are not "no section"', () => {
+  // regression: readers could only look for the heading, so a cut file looked like one without the section.
+  const section = `${STD_BEGIN}\nx\n${STD_END}`;
+  assert.deepEqual(splitStd(`a\n${section}\nb\n`), { rest: 'a\nb\n', section });
+  assert.deepEqual(splitStd(`a\n${section}\nb\n`.replaceAll('\n', '\r\n')), { rest: 'a\nb\n', section });
+  assert.deepEqual(splitStd('a\nRust standard library\n'), { rest: 'a\nRust standard library\n', section: null });
+  for (const bad of [STD_BEGIN, STD_END, `${STD_END}\n${STD_BEGIN}`, `${section}\n${section}`, `${section}\n${STD_END}`]) {
+    assert.throws(() => splitStd(bad), /one begin marker and one end marker/, bad);
+  }
 });
 
 test('sameNotices: the build jobs must agree, and each must have the section', () => {
-  const text = `x\n${STD_START}1\n`;
+  const text = `x\n${STD_BEGIN}\n1\n${STD_END}\n`;
   assert.equal(sameNotices([['a', text], ['b', text]]), text);
   assert.throws(() => sameNotices([['a', text], ['b', `${text}2`]]), /a and b differ/);
   assert.throws(() => sameNotices([['a', 'x']]), /a has no Rust standard library section/);
@@ -104,5 +117,5 @@ for (const [file, { build, add = 'add', collect }] of Object.entries(BUILDS)) {
 test('regression: the committed THIRD_PARTY_NOTICES says that release builds add the section', () => {
   const notices = read('THIRD_PARTY_NOTICES');
   assert.match(notices, /^Release builds add the notices of the Rust standard library at the end \(scripts\/rust-std-notices\.mjs\)\.$/m);
-  assert.ok(!notices.includes(STD_START), 'the section is added by the build, never committed');
+  assert.equal(splitStd(notices).section, null,'the section is added by the build, never committed');
 });
