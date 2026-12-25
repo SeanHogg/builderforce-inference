@@ -12,6 +12,10 @@
 //! pays.) Then the greedy sampler's full-vocab copies, so the synchronisation and logits
 //! overheads can be read against the per-token time. A matmul row's GB/s is the weight
 //! bytes it streamed over its time, to compare with the runner's memory bandwidth.
+//!
+//! `n_decode` 0 profiles the PREFILL instead: `n_prompt` tokens (512 by default) in one
+//! forward from an empty cache, [`PREFILL_REPS`] times after one untimed run, as the same
+//! table in ms per prefill.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -147,7 +151,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: decode_profile <gguf> [n_decode] [n_prompt]");
     let n_decode: usize = args.next().map_or(128, |s| s.parse().expect("n_decode"));
-    let n_prompt: usize = args.next().map_or(4, |s| s.parse().expect("n_prompt"));
+    let n_prompt: usize = args.next().map_or(if n_decode == 0 { 512 } else { 4 }, |s| s.parse().expect("n_prompt"));
     let threads = bfi_core::init_global_pool();
 
     let timed = Arc::new(Timed { inner: CpuBackend, ops: Mutex::default() });
@@ -159,6 +163,10 @@ fn main() -> anyhow::Result<()> {
 
     let prompt: Vec<u32> = [9707u32, 11, 1879, 0].into_iter().cycle().take(n_prompt.max(1)).collect();
     let pos: Vec<i32> = (0..prompt.len() as i32).collect();
+    if n_decode == 0 {
+        println!("model {path}\nthreads {threads}, simd {:?}, KV {:?}", bfi_core::simd_level(), bfi_models::kv_cache::kv_dtype());
+        return profile_prefill(&*model, &timed, &layout, &prompt, &pos);
+    }
     let mut logits = model.forward(&prompt, &pos, &mut state)?;
     timed.ops.lock().unwrap().clear();
 
@@ -176,18 +184,9 @@ fn main() -> anyhow::Result<()> {
 
     let per = |d: Duration| d.as_secs_f64() * 1e3 / n_decode as f64;
     let ops = timed.ops.lock().unwrap();
-    let in_ops: Duration = ops.values().map(|v| v.0).sum();
     println!("model {path}\nthreads {threads}, simd {:?}, {n_decode} decodes after a {}-token prompt, KV {:?}", bfi_core::simd_level(), prompt.len(), bfi_models::kv_cache::kv_dtype());
     println!("forward {:.3} ms/token ({:.2} tok/s), greedy sampler {:.3} ms/token", per(forward), n_decode as f64 / forward.as_secs_f64(), per(sampling));
-    println!("| op | calls/token | ms/token | % of forward | GB/s (weight bytes / op time) |\n|---|---|---|---|---|");
-    let mut rows: Vec<_> = ops.iter().collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
-    for (op, (d, n, bytes)) in rows {
-        let gbs = if *bytes > 0 { format!("{:.1}", *bytes as f64 / d.as_secs_f64() / 1e9) } else { "-".to_string() };
-        println!("| {op} | {:.1} | {:.3} | {:.1} | {gbs} |", *n as f64 / n_decode as f64, per(*d), 100.0 * d.as_secs_f64() / forward.as_secs_f64());
-    }
-    let outside = forward.saturating_sub(in_ops);
-    println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} | - |", per(outside), 100.0 * outside.as_secs_f64() / forward.as_secs_f64());
+    print_ops(&ops, forward, n_decode, "token");
     // `4 × threads` tasks is a GEMV's split (`par::TASKS_PER_THREAD` tasks per thread).
     let team = |n_tasks| median_region_us(|| bfi_core::empty_region(1, n_tasks));
     let (one_each, gemv_split) = (team(threads), team(4 * threads));
@@ -195,6 +194,45 @@ fn main() -> anyhow::Result<()> {
     let prefill = median_region_us(|| bfi_core::empty_region(usize::MAX, threads));
     println!("empty rayon fork-join (prefill regions only) over {threads} tasks: {prefill:.2} us");
     Ok(())
+}
+
+/// Timed prefills of a prefill profile.
+const PREFILL_REPS: usize = 3;
+
+/// The prefill table: `prompt` in one forward from an empty state, per op.
+fn profile_prefill(model: &dyn bfi_models::Model, timed: &Timed, layout: &bfi_models::StateLayout, prompt: &[u32], pos: &[i32]) -> anyhow::Result<()> {
+    let mut forward = Duration::ZERO;
+    for rep in 0..=PREFILL_REPS {
+        let mut state = bfi_models::SeqState::allocate(layout);
+        let t0 = Instant::now();
+        std::hint::black_box(model.forward(prompt, pos, &mut state)?);
+        let dt = t0.elapsed();
+        if rep == 0 {
+            timed.ops.lock().unwrap().clear();
+        } else {
+            forward += dt;
+        }
+    }
+    let secs = forward.as_secs_f64() / PREFILL_REPS as f64;
+    println!("prefill of {} tokens: {:.1} ms ({:.2} tok/s), mean of {PREFILL_REPS}", prompt.len(), secs * 1e3, prompt.len() as f64 / secs);
+    print_ops(&timed.ops.lock().unwrap(), forward, PREFILL_REPS, "prefill");
+    Ok(())
+}
+
+/// The per-op table over `n` forwards of `forward` total wall time, largest first; `per`
+/// names one forward ("token", "prefill").
+fn print_ops(ops: &BTreeMap<String, (Duration, u64, u64)>, forward: Duration, n: usize, per: &str) {
+    let ms = |d: Duration| d.as_secs_f64() * 1e3 / n as f64;
+    let share = |d: Duration| 100.0 * d.as_secs_f64() / forward.as_secs_f64();
+    println!("| op | calls/{per} | ms/{per} | % of forward | GB/s (weight bytes / op time) |\n|---|---|---|---|---|");
+    let mut rows: Vec<_> = ops.iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+    for (op, (d, calls, bytes)) in rows {
+        let gbs = if *bytes > 0 { format!("{:.1}", *bytes as f64 / d.as_secs_f64() / 1e9) } else { "-".to_string() };
+        println!("| {op} | {:.1} | {:.3} | {:.1} | {gbs} |", *calls as f64 / n as f64, ms(*d), share(*d));
+    }
+    let outside = forward.saturating_sub(ops.values().map(|v| v.0).sum());
+    println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} | - |", ms(outside), share(outside));
 }
 
 /// The runtime's greedy pick, cost-alike: two full-vocab copies, the `(id, logit)` pairs,

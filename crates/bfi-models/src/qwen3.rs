@@ -98,16 +98,27 @@ pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> 
     Ok(cfg)
 }
 
-/// [`dense_config`] of a streamed header, refusing any architecture but qwen3 — the
-/// check both streaming loaders (`qwen3_stream` on the `engine` "browser engine",
-/// `qwen3_resident` on the "WebGPU engine") start with.
+/// The `general.architecture` values the streaming loaders accept: `qwen3_stream` (the CPU)
+/// and `qwen3_resident` (WebGPU), which are `BfiEngine`'s two backends. Their check
+/// ([`streamed_dense_config`]) and `BfiEngine.support()` both read this list. The file loader
+/// ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`ArchReg`].
+///
+/// Before a family is added here, a real file of it must have run on each of those backends
+/// with the output checked. Accepting a family does not promise every file of it: a load
+/// still refuses the tensor types, RoPE scalings and adapters it cannot run.
+pub const STREAMED_ARCHITECTURES: &[&str] = &[ARCH_NAME];
+
+/// [`dense_config`] of a streamed header, refusing any architecture outside
+/// [`STREAMED_ARCHITECTURES`]: the check both streaming loaders start with. `engine` names
+/// the loader in the refusal ("CPU engine", "WebGPU engine").
 pub(crate) fn streamed_dense_config(header: &ModelHeader, engine: &str) -> anyhow::Result<Qwen3Config> {
     let arch = header
         .architecture()
         .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
     ensure!(
-        arch == ARCH_NAME,
-        "architecture '{arch}' is not supported by the {engine} (qwen3 only)"
+        STREAMED_ARCHITECTURES.contains(&arch),
+        "architecture '{arch}' is not supported by the {engine} ({} only)",
+        STREAMED_ARCHITECTURES.join(", ")
     );
     dense_config(header)
 }

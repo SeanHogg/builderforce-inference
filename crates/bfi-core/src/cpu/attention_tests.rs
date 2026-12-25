@@ -3,6 +3,9 @@
 use super::*;
 use bfi_gguf::synthetic_floats;
 
+use crate::cpu::kv;
+use crate::{Backend, CpuBackend, DType, Tensor};
+
 /// The former single-threaded copy-then-attend loop, verbatim: the reference the
 /// generic row path must equal bit for bit on F32 K/V.
 fn reference(q: &[f32], k: &[f32], v: &[f32], (tq, hq, d): (usize, usize, usize), (tk, hkv): (usize, usize)) -> Vec<f32> {
@@ -28,7 +31,7 @@ fn reference(q: &[f32], k: &[f32], v: &[f32], (tq, hq, d): (usize, usize, usize)
         let mut sum = 0.0f32;
         for sc in scores.iter_mut() {
             if sc.is_finite() {
-                *sc = (*sc - max).exp();
+                *sc = simd::expf::exp(*sc - max);
                 sum += *sc;
             } else {
                 *sc = 0.0;
@@ -270,5 +273,33 @@ fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
         let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
         let got = on_threads(8, || attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true));
         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "tk={tk}");
+    }
+}
+
+#[test]
+fn regression_a_decode_equals_its_prefill_row_for_every_cache_type_and_row_count() {
+    // regression: a decode step kept to the per-pair loop; it now runs several rows per pass.
+    // 1, 2 and 4 query heads per K/V head: a one-token step's units of as many rows, while
+    // the prefill's units hold several tokens. Whichever loop each of them takes
+    // (`attention_blocks::kernels`), a token's output bits are the same.
+    let (tk, hq, d) = (19, 8, 64);
+    let bits = |t: &Tensor| t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for hkv in [8, 4, 2] {
+        assert_eq!(Plan::new((1, hq / hkv, tk, hkv), 1, IN_PLACE_UNITS_PER_THREAD).rows, hq / hkv);
+        for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            let cache = |seed: u32| {
+                let mut c = CpuBackend.alloc(&[tk, hkv, d], dtype).unwrap();
+                kv::store(&mut c, 0, &Tensor::f32(vec![tk, hkv, d], synthetic_floats(tk * hkv * d, seed))).unwrap();
+                c
+            };
+            let (k, v) = (cache(31), cache(32));
+            let q = synthetic_floats(tk * hq * d, 33);
+            let prefill = bits(&kv::attention(&Tensor::f32(vec![tk, hq, d], q.clone()), &k, &v, tk).unwrap());
+            for (t, (q, want)) in q.chunks_exact(hq * d).zip(prefill.chunks_exact(hq * d)).enumerate() {
+                let one = Tensor::f32(vec![1, hq, d], q.to_vec());
+                let got = [kv::attention(&one, &k, &v, t + 1).unwrap(), par::with_sequential(|| kv::attention(&one, &k, &v, t + 1).unwrap())];
+                assert!(got.iter().all(|g| bits(g) == want), "{dtype:?}, {hkv} K/V heads, token {t}");
+            }
+        }
     }
 }
