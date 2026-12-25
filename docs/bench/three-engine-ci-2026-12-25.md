@@ -39,8 +39,9 @@ Do not compare numbers between architectures or between runs: the VMs differ.
 - **Qwen3-0.6B text generation:** llama.cpp is faster everywhere. Its lead is 1.11–1.56×.
 - **Qwen3-0.6B prompt processing:** on arm64 bfi beats llama.cpp but not ik_llama. On x64 both are about twice as fast
   as bfi or more. This VM has AMX, which bfi
-  has no kernels for, but AMX is not the whole gap: on an EPYC 9V74 without AMX (run 51668403945) ik_llama was still
-  1.9× faster on Q4_K_M and 2.8× on Q8_0.
+  has no kernels for. AMX was not the whole gap before this work: on an EPYC 9V74 without AMX (run 51668403945, bfi
+  `828b96e`, which predates the VNNI prefill kernels) ik_llama was 1.9× faster on Q4_K_M and 2.8× on Q8_0. The new code
+  has not been measured on that CPU.
 - **Regression:** the new code generates Q4_K_M text about 7% slower than the old code on x64.
 
 ## Decode profile (arm64)
