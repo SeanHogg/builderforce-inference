@@ -1,14 +1,19 @@
-//! The CPU backend's one `expf` ([`exp`]), so that its softmax, SwiGLU and sigmoid give the
-//! same bits whichever table runs and whatever libm the platform has: the scalar loops call
-//! it, and the vector kernels (`x86::exp512`, `neon::expf`) are the same f64 operations
+//! The CPU backend's one `expf` ([`exp`]), so that every `exp` it takes (softmax, SwiGLU,
+//! sigmoid, softplus, the gated delta net's decay) gives the same bits whichever table runs
+//! and whatever libm the platform has. Its other libm calls are still the platform's:
+//! softplus's `ln_1p` and the rotary angles' `sin_cos`. The scalar loops call [`exp`], and
+//! the vector kernels (`x86::exp512`, `neon::expf`) are the same f64 operations
 //! lane by lane.
 //!
 //! It is the published table-driven `expf` of Arm's optimized-routines: `x·32/ln 2 = k + r`,
 //! a 32-entry table of `2^(k/32)` and a cubic in `r`, all in f64, rounded once to f32.
 //! glibc's `expf` (what `f32::exp` calls on Linux) is that routine too, and [`exp`] fuses
 //! and rounds where glibc's build for the CPU does, so on glibc its bits are `f32::exp`'s.
-//! Windows, macOS and musl have another `expf`: there a result can differ from `f32::exp` in
-//! the last bit, where the true value is within 1e-10 of a rounding tie.
+//! (On x86_64 glibc fuses exactly where a CPU has FMA and AVX2, by `ifunc-fma.h` of its 2.27
+//! and 2.39 sources: its `expf` has no FMA4 build, so an FMA4 CPU without AVX2 runs the
+//! unfused one there as here. No such CPU was tested.)
+//! Windows, macOS, musl and wasm have another `expf`: there a result can differ from
+//! `f32::exp` in the last bit.
 //!
 //! The constants are from optimized-routines (MIT); see `THIRD_PARTY_NOTICES` at the
 //! repository root.

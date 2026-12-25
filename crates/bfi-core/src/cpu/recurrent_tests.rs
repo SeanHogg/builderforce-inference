@@ -62,6 +62,19 @@ fn regression_the_gated_delta_step_corrects_its_error_and_decays_by_exp() {
     assert_close(state.as_f32().unwrap(), &[2.5, 2.0, 1.0, 0.0], "state");
 }
 
+#[test]
+fn regression_the_gated_delta_decay_is_the_shared_exp_bit_for_bit() {
+    // regression: the decay called the platform's exp, so a state's bits depended on the libm.
+    // With k = 0 the step only decays the state, from 1 here.
+    for g in synthetic_floats(500, 9).iter().map(|v| -4.0 * v.abs()) {
+        let one = |x: f32| f32s(&[1, 1, 1], vec![x]);
+        let mut state = one(1.0);
+        let p = GatedDeltaParams { q: &one(1.0), k: &one(0.0), v: &one(1.0), g: &one(g), beta: &one(1.0), state: &mut state };
+        gated_delta_step(p).unwrap();
+        assert_eq!(bits(state.as_f32().unwrap()), bits(&[exp(g)]), "exp({g})");
+    }
+}
+
 /// Inputs shaped as a layer makes them: q/k near unit length, g ≤ 0, beta in `0..=1`.
 struct Net {
     t: usize,

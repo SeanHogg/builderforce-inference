@@ -1,15 +1,18 @@
-//! Timings behind the size constants of a prefill's attention, printed by the CPU kernels
-//! workflow (`cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture`):
-//! a unit's fewest rows and its key block (`attention_blocks::{MIN_ROWS, KEY_BLOCK}`). The
+//! Timings behind the size constants of a prefill's attention and KV store, printed by the
+//! CPU kernels workflow (`cargo test --release -p bfi-core time_prefill_gmacs -- --ignored
+//! --nocapture`): a unit's fewest rows and its key block (`attention_blocks::{MIN_ROWS,
+//! KEY_BLOCK}`), and the tokens a store task takes (`kv::STORE_TOKENS`). The
 //! tokens from which repacking a group pays come from `bench/group-thresholds.sh`.
 
 use std::hint::black_box;
 
 use super::attention::Piece;
 use super::attention_blocks::{accumulate, score};
+use super::kv::store_by;
 use crate::simd::gmacs_tests::seconds;
 use crate::simd::prefill::{self, AttnRows};
 use crate::simd::{axpy, dot_f32};
+use crate::{Backend, CpuBackend, DType, Tensor};
 use bfi_gguf::synthetic_floats;
 
 /// A unit of `rows` queries, each seeing all `keys` keys of one of `HKV` K/V heads.
@@ -64,5 +67,19 @@ fn time_prefill_gmacs_of_attention_units() {
             let b = [blocked::<32>(a, rows, keys), blocked::<64>(a, rows, keys), blocked::<128>(a, rows, keys), blocked::<256>(a, rows, keys), blocked::<512>(a, rows, keys)];
             println!("| {rows} | {keys} | {:.1} | {} |", per_pair(rows, keys), b.map(|v| format!("{v:.1}")).join(" | "));
         }
+    }
+}
+
+/// A 512-token prompt's K or V of one layer (`HKV` heads of `D`) into its cache, on the pool.
+#[test]
+#[ignore]
+fn time_prefill_gmacs_of_kv_stores() {
+    const TOKENS: usize = 512;
+    let rows = Tensor::f32(vec![TOKENS, HKV, D], synthetic_floats(TOKENS * HKV * D, 4));
+    println!("KV store of {TOKENS} tokens, µs by tokens a task takes\n| cache | 8 | 16 | 32 | 64 | 128 | 512 (one task) |\n|---|---|---|---|---|---|---|");
+    for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+        let mut cache = CpuBackend.alloc(&[TOKENS, HKV, D], dtype).unwrap();
+        let us = [8, 16, 32, 64, 128, TOKENS].map(|n| format!("{:.1}", 1e6 * seconds(200, || store_by(n, &mut cache, 0, black_box(&rows)).unwrap())));
+        println!("| {dtype:?} | {} |", us.join(" | "));
     }
 }

@@ -26,18 +26,25 @@ type PackRow = fn(&[f32], &mut [u8]);
 
 /// Tokens of rows one task stores: a decode step is one task, a prefill's are split over
 /// the pool (an untouched cache page is also zeroed by the thread that first writes it).
+/// `super::prefill_sizes_tests` times it against other sizes; the numbers are in
+/// `docs/bench/cpu-prefill-kernels-2026-12-25.md`.
 const STORE_TOKENS: usize = 32;
 
 /// Store F32 `rows` into `cache` at row `offset`, in the cache's dtype.
 pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
+    store_by(STORE_TOKENS, cache, offset, rows)
+}
+
+/// [`store`] in tasks of `per_task` tokens.
+pub(super) fn store_by(per_task: usize, cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow::Result<()> {
     let (t, h, d) = kv_dims(cache, offset, rows)?;
     let (pack, out_row): (PackRow, usize) = match &cache.storage {
         Storage::F32(_) => {
             let row = h * d;
             let src = &rows.as_f32()?[..t * row];
             let dst = &mut cache.as_f32_mut()?[offset * row..(offset + t) * row];
-            par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, STORE_TOKENS * row, |c, out| {
-                out.copy_from_slice(&src[c * STORE_TOKENS * row..][..out.len()]);
+            par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, per_task * row, |c, out| {
+                out.copy_from_slice(&src[c * per_task * row..][..out.len()]);
             });
             return Ok(());
         }
@@ -48,8 +55,8 @@ pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow:
     let src = rows.as_f32()?;
     let Storage::Quant { bytes, .. } = &mut cache.storage else { unreachable!("matched above") };
     let dst = &mut bytes[offset * h * out_row..(offset + t) * h * out_row];
-    par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, STORE_TOKENS * h * out_row, |c, out| {
-        for (x, out) in src[c * STORE_TOKENS * h * d..].chunks_exact(d).zip(out.chunks_exact_mut(out_row)) {
+    par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, per_task * h * out_row, |c, out| {
+        for (x, out) in src[c * per_task * h * d..].chunks_exact(d).zip(out.chunks_exact_mut(out_row)) {
             pack(x, out);
         }
     });

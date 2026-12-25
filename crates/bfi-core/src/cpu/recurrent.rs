@@ -7,6 +7,7 @@ use anyhow::bail;
 use super::elementwise::map_rows;
 use super::{parse_bth, shape_err};
 use crate::backend::GatedDeltaParams;
+use crate::simd::expf::exp;
 use crate::tensor::Tensor;
 use crate::{par, simd};
 
@@ -116,7 +117,7 @@ pub(super) fn gated_delta_step(p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor
         for (t, out) in outs.chunks_exact_mut(d).enumerate() {
             let (at, at_qk) = (t * n_heads + h, (t * n_k_heads + h % n_k_heads) * d);
             let (q, k) = (&q[at_qk..at_qk + d], &k[at_qk..at_qk + d]);
-            let (decay, b) = (g[at].exp(), beta[at]);
+            let (decay, b) = (exp(g[at]), beta[at]);
             for ((row, o), &vj) in m.chunks_exact_mut(d).zip(out).zip(&v[at * d..(at + 1) * d]) {
                 row.iter_mut().for_each(|s| *s *= decay);
                 let delta = (vj - simd::dot_f32(row, k)) * b;

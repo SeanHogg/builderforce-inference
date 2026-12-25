@@ -12,11 +12,15 @@ use crate::scratch;
 use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 
 /// Fewest query rows a unit needs to come here: a decode step's units stay on the
-/// per-pair loop.
-const MIN_ROWS: usize = 8;
+/// per-pair loop. ns per (query, key) of 128 floats over 512 keys, per pair → here (CPU
+/// kernels run 51751211509): EPYC 9V45 (AVX-512) 15.1 → 8.4 at 4 rows, 14.0 → 4.3 at 8;
+/// Neoverse N2 36.2 → 21.5, 35.2 → 21.7.
+const MIN_ROWS: usize = 4;
 /// Keys whose V rows meet every output row before the next ones are read, so a long
 /// context's V rows are fetched once per unit rather than once per [`ADD_ROWS`] rows.
-/// (`super::prefill_sizes_tests` times it and [`MIN_ROWS`] against other sizes.)
+/// From 32 to 512 the size changes little: 8 rows over 2048 keys take 4.9 / 4.6 / 4.5 / 4.4 /
+/// 4.5 ns at 32 / 64 / 128 / 256 / 512 on EPYC 9V45, 23.1 / 23.2 / 23.4 / 23.5 / 24.0 on
+/// Neoverse N2 (the same run; `super::prefill_sizes_tests` prints the table).
 pub(super) const KEY_BLOCK: usize = 128;
 
 thread_local! {
