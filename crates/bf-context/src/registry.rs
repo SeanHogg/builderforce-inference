@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The first round after the one on opening: soon, since a clean-up gives space back only
+/// when nobody wrote since the round before, and many sessions are short.
+const CLEAN_UP_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// Far under the time after which unused vectors are deleted.
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -77,8 +80,9 @@ impl Registry {
     /// keep the stored vectors of the open workspaces in use for as long as this registry is.
     pub fn start_background(self: &Arc<Self>) {
         let registry = Arc::downgrade(self);
+        let mut pause = CLEAN_UP_AGAIN;
         in_background("bf-index-clean-up", move || loop {
-            std::thread::sleep(CLEAN_UP_EVERY);
+            std::thread::sleep(std::mem::replace(&mut pause, CLEAN_UP_EVERY));
             let Some(registry) = registry.upgrade() else { return };
             let open: Vec<Arc<Index>> = registry.workspaces.lock().unwrap().values().map(|e| e.index.clone()).collect();
             open.iter().for_each(|index| clean_up(index));
