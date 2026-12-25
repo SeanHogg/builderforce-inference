@@ -153,8 +153,7 @@ fn regression_qwen3_layer_ops_call_the_backend_in_the_pre_family_order() {
 fn regression_a_family_entry_need_not_be_static() {
     // regression: `load` took `&'static Family`, so `impl Architecture for Family` (whose
     // `&self` is not `'static`) did not compile. A family built on the stack loads.
-    let local = Family { name: "llama", ..crate::family::registry::PHI3_FAMILY };
-    let local = Family { fused: Fused::None, ..local };
+    let local = Family { name: "llama", fused: Fused::None, ..crate::family::registry::PHI3_FAMILY };
     let (_d, file) = open(&toy_meta("llama", 2), &toy_tensors(2));
     assert_eq!(run(&load_as(&local, &file)), run(&load_as(&UNFUSED_PHI3, &file)));
 }

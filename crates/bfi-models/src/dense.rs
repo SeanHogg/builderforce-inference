@@ -250,6 +250,50 @@ mod tests {
     }
 
     #[test]
+    fn regression_the_q_scale_multiplies_q_after_its_norm_and_rope() {
+        // regression: gemma3 27B's Q scale was only tested as a parsed number. `attend`
+        // must apply it to Q alone, after the norm (which would cancel it) and RoPE. The
+        // stand-in RoPE adds a constant, so scaling before it gives other bits.
+        let b = bfi_core::CpuBackend;
+        let (t, n_past, s) = (2, 3, 0.5f32);
+        let qkv = || [f32s(vec![t, 4], 1), f32s(vec![t, 2], 2), f32s(vec![t, 2], 3)];
+        let (qn, kn) = (f32s(vec![2], 4), f32s(vec![2], 5));
+        let rope = |x: &mut Tensor| -> anyhow::Result<()> {
+            x.as_f32_mut()?.iter_mut().for_each(|v| *v += 0.25);
+            Ok(())
+        };
+        let bits = |x: &Tensor| tutil::as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let attended = |q_scale: Option<f32>| {
+            let mut state = SeqState::allocate(&crate::StateLayout {
+                n_layer: 1,
+                n_ctx: 8,
+                n_head_kv: 1,
+                head_dim: 2,
+                n_recurrent: 0,
+                recurrent_shape: [0; 3],
+                kv_dtype: bfi_core::DType::F32,
+            });
+            state.n = n_past;
+            let opts = Attend { norm: Some(QkNorm { q: &qn, k: &kn, eps: 1e-6 }), window: None, q_scale };
+            bits(&DIMS.attend(&b, qkv(), opts, rope, &mut state, 0).unwrap())
+        };
+
+        let [q, k, v] = qkv();
+        let mut q = b.rms_norm(&tutil::reshape(q, vec![t, 2, 2]).unwrap(), &qn, 1e-6).unwrap();
+        let mut k = b.rms_norm(&tutil::reshape(k, vec![t, 1, 2]).unwrap(), &kn, 1e-6).unwrap();
+        rope(&mut q).unwrap();
+        rope(&mut k).unwrap();
+        q.as_f32_mut().unwrap().iter_mut().for_each(|x| *x *= s);
+        let (mut kc, mut vc) = (zeros_f32(vec![8, 1, 2]), zeros_f32(vec![8, 1, 2]));
+        b.kv_store(&mut kc, n_past, &k).unwrap();
+        b.kv_store(&mut vc, n_past, &tutil::reshape(v, vec![t, 1, 2]).unwrap()).unwrap();
+        let want = b.attention_cached(&q, &kc, &vc, n_past + t).unwrap();
+
+        assert_eq!(attended(Some(s)), bits(&want));
+        assert_ne!(attended(Some(s)), attended(None), "the scale reaches the output");
+    }
+
+    #[test]
     fn new_keeps_the_argument_order() {
         let d = LayerDims::new(4, 6, 2, 1, 2);
         assert_eq!((d.n_embd, d.n_ff, d.n_head, d.n_head_kv, d.head_dim), (4, 6, 2, 1, 2));
