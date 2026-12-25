@@ -5,20 +5,25 @@
 //! ```text
 //! rss ≈ Σ GGUF tensor bytes (header)
 //!     + KV(n_ctx, n_layer_full, n_kv_heads, head_dim)
-//!     + recurrent_state(n_layer_delta, n_kv_heads, head_dim)
+//!     + recurrent_state(n_layer_delta, v_heads, state_size, conv)
 //!     + activations(n_embd, n_ctx)
 //!     + RUNTIME_OVERHEAD_BYTES
 //!
 //! KV          = full_attn_layers × 2 × n_ctx × row_bytes(kv_dtype, n_kv_heads, head_dim)
 //!               (f32: n_kv_heads × head_dim × 4; q8_0: 34 bytes per 32 values)
-//! recurrent   = delta_net_layers × n_kv_heads × head_dim × head_dim × 4
+//! recurrent   = delta_net_layers × 4 × (v_heads × state_size²       // the delta state
+//!             + (conv_kernel - 1) × (2 × k_heads + v_heads) × state_size)  // conv history
 //! activations = (4 × n_embd × 4)           // reused decode buffers
 //!             + (n_embd × n_ctx × 4)       // prefill residual of n_ctx tokens
 //! ```
 //!
-//! Layer kinds come from `{arch}.attention.layer_types` when present. `qwen35` without
-//! that key uses the 3+1 hybrid (`(il+1)%4==0` is full attention). Other archs default
-//! to all full-attention. Header-only: no weight mapping, no network.
+//! The delta layers' shape is the header's `{arch}.ssm.*`: `time_step_rank` (V heads),
+//! `group_count` (Q/K heads), `state_size` and `conv_kernel`. A header without them gets
+//! `n_kv_heads × head_dim²` values a layer.
+//!
+//! Layer kinds are `bfi_models::layer_kinds`' reading of the header, as the load uses it,
+//! over the blocks a forward runs: the MTP blocks `block_count` includes keep no state.
+//! Header-only: no weight mapping, no network.
 //!
 //! The KV row size is `bfi_models::kv_cache::row_bytes`, the one sizing the load and
 //! `kv_plan` use; the header estimate takes the cache type a native CPU load uses
@@ -94,6 +99,9 @@ pub struct FitShape {
     /// The KV cache type (`kv_cache::effective` applies: a head dim that is not whole
     /// blocks is sized as f32, as it is allocated).
     pub kv_dtype: DType,
+    /// The f32 values one delta layer keeps, state and conv history; `None` when the
+    /// header does not give the delta layers' shape: `n_kv_heads × head_dim²`.
+    pub delta_layer_values: Option<u64>,
 }
 
 impl FitShape {
@@ -101,8 +109,35 @@ impl FitShape {
     /// load uses without an explicit one. Its sizes at another context are this shape with
     /// another `n_ctx`: the header is read once, not once for each context tried.
     pub fn from_header(header: &ModelHeader, n_ctx: usize) -> Result<Self> {
-        let (layout, weights) = measure(header, kv_cache::kv_dtype())?;
-        Ok(as_shape(&layout, weights, n_ctx))
+        Self::from_header_as(header, n_ctx, kv_cache::kv_dtype())
+    }
+
+    /// [`FitShape::from_header`] with the KV cache in `kv_dtype`.
+    fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
+        let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
+        let arch = header.architecture().ok_or_else(|| anyhow!("missing architecture"))?;
+        let get = |field: &str| header.arch_u64(field).map(|v| v as usize);
+
+        let n_embd = get("embedding_length").unwrap_or(0);
+        let n_head = get("attention.head_count").unwrap_or(0);
+        let head_dim = get("attention.head_dim")
+            .or_else(|| get("attention.key_length"))
+            .unwrap_or_else(|| n_embd.checked_div(n_head).unwrap_or(0));
+        // Without a block count `trunk_layers` has no bound: no layers are counted.
+        let n_layer = get("block_count").map_or(0, |_| layer_kinds::trunk_layers(header, arch));
+        let delta_net_layers =
+            layer_kinds::recurrent_layers(header, arch, n_layer).into_iter().filter(|&delta| delta).count();
+        Ok(Self {
+            weights,
+            full_attn_layers: n_layer - delta_net_layers,
+            delta_net_layers,
+            n_kv_heads: get("attention.head_count_kv").unwrap_or(n_head),
+            head_dim,
+            n_embd,
+            n_ctx,
+            kv_dtype,
+            delta_layer_values: delta_layer_values(header),
+        })
     }
 
     pub fn kv_cache_bytes(&self) -> u64 {
@@ -113,11 +148,11 @@ impl FitShape {
     }
 
     pub fn recurrent_bytes(&self) -> u64 {
-        (self.delta_net_layers as u64)
-            .saturating_mul(self.n_kv_heads as u64)
-            .saturating_mul(self.head_dim as u64)
-            .saturating_mul(self.head_dim as u64)
-            .saturating_mul(RECURRENT_STATE_BYTES)
+        let layer = self.delta_layer_values.unwrap_or_else(|| {
+            let head_dim = self.head_dim as u64;
+            (self.n_kv_heads as u64).saturating_mul(head_dim).saturating_mul(head_dim)
+        });
+        (self.delta_net_layers as u64).saturating_mul(layer).saturating_mul(RECURRENT_STATE_BYTES)
     }
 
     pub fn activations_bytes(&self) -> u64 {
@@ -183,14 +218,14 @@ impl FitReport {
         device: &str,
         kv_dtype: DType,
     ) -> Result<Self> {
-        let (layout, weights) = measure(header, kv_dtype)?;
-        let breakdown = breakdown_at(&layout, weights, ctx);
+        let shape = FitShape::from_header_as(header, ctx, kv_dtype)?;
+        let breakdown = shape.breakdown();
         let need_bytes = breakdown.total();
         Ok(Self {
             fits: need_bytes <= budget_bytes,
             need_bytes,
             budget_bytes,
-            max_ctx_that_fits: find_max_ctx(&layout, weights, budget_bytes),
+            max_ctx_that_fits: find_max_ctx(shape, budget_bytes),
             device: device.to_string(),
             breakdown,
         })
@@ -205,104 +240,29 @@ pub fn fit(path: &Path, ctx: usize, budget_bytes: u64) -> Result<FitReport> {
     FitReport::from_header(&header, ctx, budget_bytes, "cpu")
 }
 
-/// Model layout extracted from GGUF header.
-#[derive(Debug, Clone)]
-struct ModelLayout {
-    full_attn_layers: usize,
-    delta_net_layers: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    n_embd: usize,
-    #[allow(dead_code)]
-    n_layer: usize,
-    kv_dtype: DType,
+/// [`FitShape::delta_layer_values`] from `{arch}.ssm.*`: a `state_size`² state for each V
+/// head, and the `conv_kernel - 1` input rows (Q, K and V side by side) the causal conv
+/// keeps. `None` when a key is absent.
+fn delta_layer_values(header: &ModelHeader) -> Option<u64> {
+    let get = |field: &str| header.arch_u64(&format!("ssm.{field}"));
+    let (v_heads, k_heads) = (get("time_step_rank")?, get("group_count")?);
+    let (head_dim, kernel) = (get("state_size")?, get("conv_kernel")?);
+    let state = v_heads.saturating_mul(head_dim).saturating_mul(head_dim);
+    let row = k_heads.saturating_mul(2).saturating_add(v_heads).saturating_mul(head_dim);
+    Some(state.saturating_add(kernel.saturating_sub(1).saturating_mul(row)))
 }
 
-/// What `header` says of the model whatever its context: its layout and its weights' bytes.
-fn measure(header: &ModelHeader, kv_dtype: DType) -> Result<(ModelLayout, u64)> {
-    let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
-    Ok((ModelLayout { kv_dtype, ..model_layout(header)? }, weights))
-}
-
-fn model_layout(header: &ModelHeader) -> Result<ModelLayout> {
-    let arch = header
-        .architecture()
-        .ok_or_else(|| anyhow!("missing architecture"))?;
-
-    let n_layer = header
-        .get_u64(&format!("{arch}.block_count"))
-        .unwrap_or(0) as usize;
-
-    let n_embd = header
-        .get_u64(&format!("{arch}.embedding_length"))
-        .unwrap_or(0) as usize;
-
-    let n_head = header
-        .get_u64(&format!("{arch}.attention.head_count"))
-        .unwrap_or(0) as usize;
-
-    let n_kv_heads = header
-        .get_u64(&format!("{arch}.attention.head_count_kv"))
-        .map(|v| v as usize)
-        .unwrap_or(n_head);
-
-    let head_dim = header
-        .get_u64(&format!("{arch}.attention.head_dim"))
-        .or_else(|| header.get_u64(&format!("{arch}.attention.key_length")))
-        .map(|v| v as usize)
-        .unwrap_or_else(|| n_embd.checked_div(n_head).unwrap_or(0));
-
-    let (full_attn_layers, delta_net_layers) = count_layer_kinds(header, arch, n_layer);
-
-    Ok(ModelLayout {
-        full_attn_layers,
-        delta_net_layers,
-        n_kv_heads,
-        head_dim,
-        n_embd,
-        n_layer,
-        kv_dtype: DType::F32,
-    })
-}
-
-/// `true` = recurrent / gated-delta.
-fn count_layer_kinds(header: &ModelHeader, arch: &str, n_layer: usize) -> (usize, usize) {
-    let kinds = layer_kinds::recurrent_layers(header, arch, n_layer);
-    let delta = kinds.iter().filter(|r| **r).count();
-    let full = n_layer.saturating_sub(delta);
-    (full, delta)
-}
-
-fn as_shape(layout: &ModelLayout, weights: u64, ctx: usize) -> FitShape {
-    FitShape {
-        weights,
-        full_attn_layers: layout.full_attn_layers,
-        delta_net_layers: layout.delta_net_layers,
-        n_kv_heads: layout.n_kv_heads,
-        head_dim: layout.head_dim,
-        n_embd: layout.n_embd,
-        n_ctx: ctx,
-        kv_dtype: layout.kv_dtype,
-    }
-}
-
-fn breakdown_at(layout: &ModelLayout, weights: u64, ctx: usize) -> FitBreakdown {
-    as_shape(layout, weights, ctx).breakdown()
-}
-
-fn need_at(layout: &ModelLayout, weights: u64, ctx: usize) -> u64 {
-    breakdown_at(layout, weights, ctx).total()
-}
-
-fn find_max_ctx(layout: &ModelLayout, weights: u64, budget: u64) -> usize {
-    if need_at(layout, weights, 0) > budget {
+/// The largest context at which `shape` needs at most `budget` bytes, 0 when none does.
+fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
+    let fits = |n_ctx: usize| FitShape { n_ctx, ..shape }.rss_bytes() <= budget;
+    if !fits(0) {
         return 0;
     }
     let mut low = 0usize;
     let mut high = MAX_CTX_SEARCH;
     while low < high {
         let mid = (low + high).div_ceil(2);
-        if need_at(layout, weights, mid) <= budget {
+        if fits(mid) {
             low = mid;
         } else {
             high = mid - 1;
@@ -314,3 +274,6 @@ fn find_max_ctx(layout: &ModelLayout, weights: u64, budget: u64) -> usize {
 #[cfg(test)]
 #[path = "fit/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "fit/qwen35_tests.rs"]
+mod qwen35_tests;

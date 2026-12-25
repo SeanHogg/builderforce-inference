@@ -179,6 +179,7 @@ fn synthetic_shape_1gib_kv_matches_closed_form() {
         n_embd: 1024,
         n_ctx: 4096,
         kv_dtype: DType::F32,
+        delta_layer_values: None,
     };
     assert_eq!(shape.kv_cache_bytes(), 1_073_741_824);
     let b = shape.breakdown();
@@ -206,6 +207,7 @@ fn regression_fit_sizes_a_q8_0_cache_at_34_of_128_f32_bytes() {
         n_embd: 1024,
         n_ctx: 4096,
         kv_dtype,
+        delta_layer_values: None,
     };
     let f32_kv = shape(DType::F32).kv_cache_bytes();
     assert_eq!(f32_kv, 28 * 2 * 4096 * 8 * 128 * 4);
@@ -232,6 +234,7 @@ fn synthetic_hybrid_shape_splits_kv_and_state() {
         n_embd: 16,
         n_ctx: 1024,
         kv_dtype: DType::F32,
+        delta_layer_values: None,
     };
     // KV = 1 × 2 × 2 × 8 × 1024 × 4 = 131_072
     assert_eq!(shape.kv_cache_bytes(), 131_072);
@@ -262,6 +265,7 @@ fn bonsai_27b_shape(weights: u64, n_ctx: usize) -> FitShape {
         n_embd: 5120,
         n_ctx,
         kv_dtype: DType::F32,
+        delta_layer_values: None,
     }
 }
 

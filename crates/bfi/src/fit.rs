@@ -83,17 +83,17 @@ pub fn fit_with_draft(
     let (target_shape, draft_shape) = (FitShape::from_header(target, ctx)?, FitShape::from_header(draft, 1)?);
     let draft_at = |c: usize| {
         let b = FitShape { n_ctx: c.min(trained).max(1), ..draft_shape }.breakdown();
-        b.weights + b.kv_cache
+        b.weights.saturating_add(b.kv_cache)
     };
     anyhow::ensure!(
         draft_shape.recurrent_bytes() == 0,
         "draft architecture '{}' has recurrent state and cannot roll back a rejected draft",
         draft.architecture().unwrap_or("?")
     );
-    let need_at = |c: usize| FitShape { n_ctx: c, ..target_shape }.rss_bytes() + draft_at(c);
+    let need_at = |c: usize| FitShape { n_ctx: c, ..target_shape }.rss_bytes().saturating_add(draft_at(c));
     let mut out = fit_from_header(target, ctx, budget_bytes, device)?;
     out.breakdown.draft = draft_at(ctx);
-    out.need_bytes += out.breakdown.draft;
+    out.need_bytes = out.need_bytes.saturating_add(out.breakdown.draft);
     out.fits = out.need_bytes <= budget_bytes;
     // The largest context both fit at: never past the target's own, and need grows with ctx.
     let (mut lo, mut hi) = (0usize, out.max_ctx_that_fits);

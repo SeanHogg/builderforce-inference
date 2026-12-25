@@ -159,6 +159,18 @@ fn the_draft_kv_is_counted_at_its_own_trained_context_when_that_is_smaller() {
 }
 
 #[test]
+fn regression_a_draft_beside_a_saturated_estimate_does_not_wrap() {
+    // regression: the draft was added with `+`: a panic, or in a release build a target
+    // of absurd size that "fits".
+    let mut target = qwen35_header();
+    for key in ["time_step_rank", "group_count", "state_size", "conv_kernel"] {
+        target.metadata.insert(format!("qwen35.ssm.{key}"), MetaValue::U64(u64::MAX));
+    }
+    let both = fit_with_draft(&target, &qwen3_draft_header(None), 8, 10 << 30, "cpu").unwrap();
+    assert_eq!((both.need_bytes, both.fits, both.max_ctx_that_fits), (u64::MAX, false, 0));
+}
+
+#[test]
 fn regression_a_recurrent_draft_is_refused() {
     let err = fit_with_draft(&qwen3_header(), &qwen35_header(), 1024, 10 << 30, "cpu")
         .expect_err("a recurrent draft cannot roll back");
