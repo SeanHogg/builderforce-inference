@@ -35,16 +35,23 @@ Do not compare numbers between architectures or between runs: the VMs differ.
 
 ## What this shows
 
-- **Bonsai-1.7B Q1_0:** bfi is faster than both engines on both metrics on these two CPUs. This does not hold on AMD: on an
-  EPYC 9V74 (run 51721454556, same bfi kernels for this format) tg128 is 30.6–30.9 against llama.cpp 31.40 and ik_llama 44.17.
+- **Bonsai-1.7B Q1_0:** bfi is faster than both engines on both metrics on these two CPUs. This does not hold on AMD. On an
+  EPYC 9V74 (run 51721454556, two bfi builds with the same kernels for this format) tg128 is 30.28–31.00 and 29.88–31.22,
+  against llama.cpp 31.28–31.45 and ik_llama 44.11–44.22. pp512 there is 75.29 (74.27–75.37): faster than llama.cpp at 45.46
+  (45.39–45.47), slower than ik_llama at 76.21 (75.99–76.30).
 - **Qwen3-0.6B text generation:** llama.cpp is faster everywhere. Its lead is 1.11–1.56×.
-- **Qwen3-0.6B prompt processing:** on arm64 bfi beats llama.cpp but not ik_llama. On x64 both are about twice as fast
-  as bfi or more. This VM has AMX, which bfi
+- **Qwen3-0.6B prompt processing:** on arm64 bfi beats llama.cpp but not ik_llama. On the Xeon both are about twice as
+  fast as bfi or more. This VM has AMX, which bfi
   has no kernels for. AMX was not the whole gap before this work: on an EPYC 9V74 without AMX (run 51668403945, bfi
-  `828b96e`, which predates the VNNI prefill kernels) ik_llama was 1.9× faster on Q4_K_M and 2.8× on Q8_0. The new code
-  has not been measured on that CPU.
+  `828b96e`, which predates the VNNI prefill kernels) ik_llama was 1.9× faster on Q4_K_M and 2.8× on Q8_0. With the
+  VNNI prefill kernels (bfi `04f60f6`, run 51721454556) the same CPU gives, as pp512 median (min–max):
+  - Q4_K_M: bfi 236.28 (233.29–237.89), llama.cpp 279.86 (275.09–283.20), ik_llama 422.43 (421.61–424.12).
+  - Q8_0: bfi 221.55 (219.82–222.30), llama.cpp 215.22 (212.25–215.90), ik_llama 454.76 (448.54–456.08).
+
+  So bfi is ahead of llama.cpp on Q8_0 there, and ik_llama is still 1.8× and 2.1× faster than bfi.
 - **Regression:** the new code generates Q4_K_M text about 7% slower than the old code on the Xeon. On an EPYC 9V74 the
-  multi-row K-quant decode is far worse: 26.60 (25.42–27.08) against 60.21 (59.32–60.66) with the 1-row tile (run 51721454556).
+  multi-row K-quant decode is far worse: 26.60 (25.42–27.08) with bfi `04f60f6` against 60.21 (59.32–60.66) with the 1-row
+  tile of `c014007` (run 51721454556). Fixed on main in `e6e7921`, which decodes K-quants on the 1-row tile everywhere.
 
 ## Decode profile (arm64)
 
