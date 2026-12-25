@@ -27,7 +27,18 @@
 // one step, nor raised by one run alone beyond STEP_SUPPORT. A candidate's is a multiple of the
 // largest single error of the whole run, and never below its step's limit: a step passes with all
 // of its candidates that far off. A differing choice has a limit of its own, MAX_FLIP_MARGIN.
-// Before that, runsFault rejects llama.cpp runs and a reference that cannot be judged by.
+//
+// A row is "candidate only" when one candidate over its limit is all that is wrong with it: the
+// mean, every step, every choice, the tokenizer and the chat rendering pass. That limit is the one
+// a correct engine is likeliest to cross (ERROR_FACTORS), so the row fails under its own label. It
+// is never retried or accepted by the script. Before a person may accept it as "noise, confirmed",
+// both of these must pass, at the same ERROR_FACTORS.candidate:
+//   1. the same row on another CPU type (the report names the CPU), at that same step;
+//   2. the same model and kernels, on the CPU type that failed, over the held-out prompts of
+//      parity-prompts.mjs, fixed before any such failure: --prompts "held-out-prose held-out-code".
+// If either fails, or a second row of the run fails, it is a defect until shown otherwise.
+//
+// Before all that, runsFault rejects llama.cpp runs and a reference that cannot be judged by.
 
 /**
  * llama.cpp configurations that compute the same function by other kernels or another graph:
@@ -308,10 +319,10 @@ export function runsFault(llama, controls, reference, c) {
   return null;
 }
 
-/** `{ verdict, reasons }`: the rule in this file's header. `c` is null when nothing was measured. */
+/** `{ verdict, reasons, candidateOnly }`: the rule in this file's header. `c` is null when nothing was measured. */
 export function judge(divergesAt, c) {
   const same = divergesAt === -1;
-  if (!c) return { verdict: 'unmeasured', reasons: ['log-probabilities were not measured'] };
+  if (!c) return { verdict: 'unmeasured', candidateOnly: false, reasons: ['log-probabilities were not measured'] };
   const reasons = [];
   if (c.bfi.compared === 0 || c.bfi.missing > 0) reasons.push(`bfi gave no usable log-prob for ${c.bfi.missing} candidates`);
   for (const { at, llama, bfi, margins } of c.disagreements) {
@@ -321,13 +332,15 @@ export function judge(divergesAt, c) {
     if (unmeasured.length) reasons.push(`at token ${at} bfi's choice ${bfi} could not be measured in: ${unmeasured.join(', ')} (llama.cpp lists its top ${N_PROBS})`);
   }
   if (!(c.bfi.mean <= c.meanLimit)) reasons.push(`bfi's mean error ${fmt(c.bfi.mean)} > ${ERROR_FACTORS.mean} x llama.cpp's ${fmt(c.worstMean)}`);
+  const othersPass = reasons.length === 0 && c.steps.every(({ error, limit }) => error <= limit);
+  const over = c.steps.flatMap(({ signed, candidateLimit }) => signed.filter((e) => Math.abs(e) > candidateLimit));
   for (const { at, error, limit, signed, candidateLimit } of c.steps) {
     const largest = Math.max(...signed.map(Math.abs));
     if (!(error <= limit)) reasons.push(`bfi's error at step ${at} ${fmt(error)} > ${ERROR_FACTORS.step} x llama.cpp's ${fmt(limit / ERROR_FACTORS.step)}`);
     else if (largest > candidateLimit) reasons.push(`bfi is ${fmt(largest)} off on one candidate at step ${at}, at most ${fmt(candidateLimit)} (llama.cpp's largest in the run is ${fmt(c.worstMax)})`);
   }
   const [pass, fail] = same ? ['identical', 'drift'] : ['within-noise', 'different'];
-  return { verdict: reasons.length ? fail : pass, reasons };
+  return { verdict: reasons.length ? fail : pass, reasons, candidateOnly: othersPass && over.length === 1 };
 }
 
 /** The steps where bfi is further off than ERROR_FACTORS.stepWarning allows, failing or not. */

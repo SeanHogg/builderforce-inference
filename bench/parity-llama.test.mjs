@@ -1,12 +1,13 @@
 // Run: node --test bench/parity-llama.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CANDIDATES } from './parity-verdict.mjs';
-import { checkCandidates, checkCompletion, checkConverted, checkOwn, checkValues, decodeSteps, plainToken, readPrompt, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
+import { PORT, checkCandidates, checkCompletion, checkConverted, checkOwn, checkValues, decodeSteps, plainToken, readPrompt, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave
@@ -73,6 +74,20 @@ test('the reference is F32 when that fits, else F16, else an error', () => {
 test('a chat is rendered with thinking on and off', async () => {
   const send = async (path, body) => ({ prompt: `${path} ${body.messages[0]} ${body.chat_template_kwargs.enable_thinking}` });
   assert.deepEqual(await renderBoth(['hi'], send), { 'thinking on': '/apply-template hi true', 'thinking off': '/apply-template hi false' });
+});
+
+test('regression: requests do not go through fetch, which gives up after 5 minutes', async () => {
+  const server = createServer((req, res) => req.on('data', () => {}).on('end', () => res.end(JSON.stringify({ prompt: req.url }))));
+  await new Promise((resolve, reject) => server.on('error', reject).listen(PORT, '127.0.0.1', resolve));
+  const { fetch } = globalThis;
+  globalThis.fetch = () => assert.fail('fetch was called');
+  try {
+    assert.equal((await renderBoth(['hi']))['thinking on'], '/apply-template');
+  } finally {
+    globalThis.fetch = fetch;
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 test('every quantized tensor must be the reference type, the rest may be anything', () => {

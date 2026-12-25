@@ -14,6 +14,13 @@ test('parseParityArgs takes the server, the bfi example and name=path models', (
   assert.throws(() => parseParityArgs(['stray']), /unexpected argument/);
 });
 
+test('regression_a_model_or_prompt_given_twice_is_refused', () => {
+  // regression: rows are kept by name, so the second model's rows replaced the first's failures.
+  const args = (...more) => ['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', ...more];
+  assert.throws(() => parseParityArgs(args('--model', 'llama=/m/b.gguf')), /model llama is given twice/);
+  assert.throws(() => parseParityArgs(args('--prompts', 'prose long prose')), /prompt prose is given twice/);
+});
+
 test('firstDivergence is the first differing index, a length difference included', () => {
   assert.equal(firstDivergence([1, 2, 3], [1, 2, 3]), -1);
   assert.equal(firstDivergence([1, 2, 3], [1, 9, 3]), 1);
@@ -210,14 +217,24 @@ test('regression: one wrong candidate that does not become the choice fails', ()
   // of ten hardly moves its step's mean.
   const top = Array.from({ length: CANDIDATES }, (_, id) => [id, id === 0 ? -0.1 : -12 - id]);
   const llama = { prompt: [1], generated: [0, 0, 0, 0], steps: Array.from({ length: 4 }, () => step(0, ...top)) };
-  const withError = (error, controls = []) => {
+  const withError = (error, controls = [], second = 0) => {
     const forced = llama.steps.map(() => ({ argmax: 0, argmax_logprob: -0.1, logprobs: top.map(([, lp]) => lp) }));
     forced[2].logprobs[5] += 0.5 + error; // the reference is 0.5 above llama.cpp everywhere
+    forced[1].logprobs[5] += second && 0.5 + second;
     return judged(llama, { tokenized: [1], generated: llama.generated, forced }, 0.5, controls);
   };
   // the step's own limit, 7 x 0.5, is above 3.5 x the largest single error, 0.5
   assert.deepEqual([withError(3.4).verdict, withError(3.6).verdict], ['identical', 'drift']);
   assert.deepEqual(withError(3.6).reasons, ["bfi is 3.6000 off on one candidate at step 2, at most 3.5000 (llama.cpp's largest in the run is 0.5000)"]);
+  // all that is wrong: a label of its own, and still a failure
+  const alone = withError(3.6);
+  assert.deepEqual([alone.candidateOnly, failed(alone), withError(3.4).candidateOnly], [true, true, false]);
+  assert.match(md(alone), /\| m \| DRIFT \(identical ids, log-probs off\), candidate only \|/);
+  assert.match(md(alone), /"candidate only": one candidate is all that is over a limit/);
+  // not with a second candidate, or with another fault
+  assert.equal(withError(3.6, [], 3.6).candidateOnly, false);
+  assert.equal(withError(36).candidateOnly, false, 'the step is over its limit too');
+  assert.equal(compareRun('m', llama, { ...alone.bfi, tokenized: [2] }, [], reference(llama, 0.5)).candidateOnly, false);
   // a single error of llama.cpp's own widens it by the factor, one run alone at most twofold
   const control = (extra) => {
     const steps = moved(llama, 0);

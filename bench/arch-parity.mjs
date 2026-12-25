@@ -81,6 +81,11 @@ export function parseParityArgs(argv) {
     else if (key === 'server' || key === 'bfi' || key === 'out') o[key] = v;
     else throw new Error(`unknown option ${k}`);
   }
+  // Rows are kept by name: a second one would replace the first, a failure included.
+  for (const [what, names] of [['model', o.model.map(([name]) => name)], ['prompt', o.prompts]]) {
+    const twice = names.find((name, i) => names.indexOf(name) !== i);
+    if (twice !== undefined) throw new Error(`${what} ${twice} is given twice`);
+  }
   if (!o.server || !o.bfi || o.model.length === 0) throw new Error('--server, --bfi and at least one --model are required');
   return o;
 }
@@ -99,12 +104,15 @@ export function compareRun(name, llama, bfi, controls = [], reference = null) {
   const numbers = llama.steps && bfi.forced && reference ? closeness(llama, bfi, controls, reference) : null;
   const fault = numbers && runsFault(llama, controls, reference, numbers);
   if (fault) throw new Error(fault);
+  const verdict = judge(gen, numbers);
+  const template = templateCheck(name, llama, bfi);
   return {
     name,
-    ...judge(gen, numbers),
+    ...verdict,
+    candidateOnly: verdict.candidateOnly && tok === -1 && template.ok,
     generatedEqual: gen === -1,
     tokenizerEqual: tok === -1,
-    template: templateCheck(name, llama, bfi),
+    template,
     divergesAt: gen,
     tokenizerDivergesAt: tok,
     closeness: numbers,
@@ -120,6 +128,9 @@ const VERDICT = {
   different: { label: 'DIFFERENT', passes: false },
   unmeasured: { label: 'UNMEASURED', passes: false },
 };
+
+/** What the report calls the verdict of `r`. */
+const labelOf = (r) => VERDICT[r.verdict].label + (r.candidateOnly ? ', candidate only' : '');
 
 /** A run fails without a result, on a verdict that does not pass, or another prompt: other ids, or a chat rendering that templateCheck refuses. */
 export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual || !r.template.ok;
@@ -152,9 +163,10 @@ export function toMarkdown(results, meta) {
     const c = r.closeness;
     const near = c?.steps.reduce((a, b) => (b.error / b.limit > a.error / a.limit ? b : a));
     const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), r.template.label, fmt(c?.worstMax), fmt(c?.bfi.max)];
-    lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${r.tokenizerEqual ? 'identical' : 'DIFFERENT'} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
+    lines.push(`| ${r.name} | ${labelOf(r)} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${r.tokenizerEqual ? 'identical' : 'DIFFERENT'} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
+  if (results.some((r) => r.candidateOnly)) lines.push('', '"candidate only": one candidate is all that is over a limit in that row. It fails; the header of bench/parity-verdict.mjs says what to run next.');
   const warnings = results.flatMap(warningsOf).map((w) => `- WARNING ${w}`);
   return [...lines, '', ...warnings, ...notes].join('\n') + '\n';
 }
@@ -171,7 +183,7 @@ export function describe(r) {
     const agrees = exact === null ? 'unknown' : exact === 0 ? 'neither' : exact > 0 ? 'llama.cpp' : 'bfi';
     out.push(`at token ${at} llama.cpp picks ${llama}, bfi picks ${bfi}; the reference agrees with ${agrees}. ${llama} over ${bfi} by: ${margins.map((m) => `${m.name} ${fmt(m.margin)}`).join(', ')}`);
   }
-  out.push(...r.reasons.map((why) => `${VERDICT[r.verdict].label}: ${why}`));
+  out.push(...r.reasons.map((why) => `${labelOf(r)}: ${why}`));
   if (!r.template.label.startsWith('identical') && r.llama.messages) out.push(`llama.cpp renders the chat as ${JSON.stringify(r.llama.renderings)}, bfi as ${JSON.stringify(r.bfi.rendered)}`);
   return [`${r.llama.prompt.length} prompt tokens`, ...out].map((line) => `- ${r.name}: ${line}`);
 }

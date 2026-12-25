@@ -191,7 +191,24 @@ fn assemble_then_allocate_kv_retries_without_reloading() {
 fn regression_resident_matches_cpu_on_a_yarn_model() {
     // regression: the resident engine built its own frequencies from the base alone, so a
     // fix of the CPU path would not have reached it.
-    toys_agree(bonsai_toy_yarn(), false, 2e-3, u64::MAX);
+    toys_agree(bonsai_toy_yarn(), false, YARN_TOL, u64::MAX);
+}
+
+/// How far the GPU may be from the CPU on the YaRN toy.
+const YARN_TOL: f32 = 2e-3;
+
+#[test]
+fn regression_a_gpu_that_ignores_yarn_is_outside_the_tolerance() {
+    // What the GPU loader computed before it read the scaling is the plain toy: its logits
+    // must be further from the YaRN toy's than the test above allows. Runs without a GPU.
+    let logits = |bytes: Vec<u8>| {
+        let model = crate::load_model(&GgufFile::from_bytes("toy.gguf", bytes).unwrap(), Arc::new(CpuBackend)).unwrap();
+        let mut state = SeqState::allocate(&model.state_layout());
+        model.forward(&[1, 5, 9, 3, 14], &[0, 1, 2, 3, 4], &mut state).unwrap().as_slice().to_vec()
+    };
+    let [_, yarn] = bonsai_toy_yarn();
+    let err = max_rel_err(&logits(bonsai_toy_f32(true)), &logits(yarn));
+    assert!(err > 5.0 * YARN_TOL, "without YaRN the toy is only {err} off");
 }
 
 fn resident_vs_cpu(kv_f16: bool, tol: f32, max_binding: u64) {

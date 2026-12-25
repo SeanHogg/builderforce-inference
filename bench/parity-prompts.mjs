@@ -20,7 +20,8 @@ const LOG_TEXT = Array.from({ length: 262 }, (_, i) => `Night ${i + 1}: ${WEATHE
  * `text` is the prompt, or `messages` a chat that llama-server renders with the GGUF's own
  * template (`/apply-template`). `minTokens`: with fewer the prompt would miss its purpose.
  * `context` is the tokens it needs room for. A `separate` prompt runs only when asked for by name:
- * it is too slow to share a job with the others.
+ * it is too slow to share a job with the others, or it is held out: used only to look again at a
+ * row that failed as "candidate only" (parity-verdict.mjs). Never change a held-out prompt.
  */
 export const PROMPTS = [
   { name: 'prose', text: 'The capital of France is', why: 'the shortest useful context' },
@@ -46,6 +47,8 @@ export const PROMPTS = [
     separate: true,
     why: "longer than the original context of 8192 tokens in Bonsai 1.7B's header, which scales the positions for more (YaRN)",
   },
+  { name: 'held-out-prose', text: 'Bread rises because yeast turns sugar into carbon dioxide, and the dough', separate: true, why: 'held out: prose' },
+  { name: 'held-out-code', text: 'SELECT name, COUNT(*) AS orders\nFROM customers\nJOIN orders ON orders.customer_id = customers.id\nWHERE', separate: true, why: 'held out: code' },
 ];
 
 /** The prompts called `names`, or without any the ones that are not separate. */

@@ -11,7 +11,7 @@ import { spawnCapture } from './engines-bench.mjs';
 import { postJson } from './local-server.mjs';
 import { CANDIDATES, CONTROLS, N_PROBS, candidatesOf } from './parity-verdict.mjs';
 
-const PORT = 18080;
+export const PORT = 18080;
 
 /**
  * What the reference's weights may be stored as, best first, at `bytes` each. F32 computes in f32

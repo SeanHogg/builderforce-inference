@@ -104,6 +104,7 @@ test('a separate prompt runs only when asked for, in a context that holds it', (
   const [longest] = promptsFor(['past-8k']);
   assert.ok(longest.separate && longest.minTokens > 8192 && longest.minTokens < contextFor([longest]));
   const usual = promptsFor();
-  assert.deepEqual([usual.includes(longest), usual.length, contextFor(usual)], [false, PROMPTS.length - 1, 2048]);
+  assert.deepEqual([usual.includes(longest), usual.length, contextFor(usual)], [false, PROMPTS.length - 3, 2048]);
+  assert.deepEqual(promptsFor(['held-out-prose', 'held-out-code']).map((p) => p.separate), [true, true]);
   assert.throws(() => promptsFor(['nope']), /no prompt nope; known: prose/);
 });

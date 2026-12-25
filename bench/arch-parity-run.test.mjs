@@ -14,7 +14,7 @@ const TOP = [{ id: 7, logprob: -0.1 }, { id: 8, logprob: -3 }];
 const llama = (name) => ({ name, text: 'hi', prompt: [1, 2], generated: [7], steps: [{ id: 7, top: TOP }] });
 const reference = { type: 'F32', steps: [{ id: 7, top: TOP.map((t) => ({ ...t, logprob: t.logprob + 0.1 })) }] };
 const answer = { input: [1, 2], tokenized: [1, 2], generated: [7], forced: [{ argmax: 7, argmax_logprob: -0.1, logprobs: [-0.1, -3] }] };
-const row = (name) => compareRun(name, llama(name), answer, [], reference);
+const row = (name) => ({ ...compareRun(name, llama(name), answer, [], reference), controls: [], reference });
 const options = { bfi: 'greedy_ids', n: 1 };
 
 const collect = async (rows) => {

@@ -54,7 +54,23 @@ concurrency:
 # names from bench/models.mjs, which pins each file by revision and SHA256; `prompts` names those of
 # bench/parity-prompts.mjs that run only when asked for.
 jobs:
+  # Seconds long, so a broken script costs no hours of model runs.
+  unit:
+    name: arch-parity-unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the parity script
+        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
+
   parity:
+    needs: unit
     strategy:
       fail-fast: false
       matrix:
@@ -83,9 +99,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.1
-
-      - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |
