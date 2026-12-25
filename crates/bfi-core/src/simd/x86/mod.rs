@@ -16,8 +16,7 @@
 //!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
 //!   16-row groups.
 //!
-//! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
-//! conversion).
+//! Block scales convert with F16C (f16 → f32 is exact: the scalar conversion's value).
 
 use core::arch::x86_64::*;
 

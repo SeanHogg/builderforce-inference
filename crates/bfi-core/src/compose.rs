@@ -51,7 +51,7 @@ pub(crate) fn attention_cached<B: Backend + ?Sized>(
         ensure!(s.len() == 3 && n_kv <= s[0], shape_err(format!("KV prefix {n_kv} of {s:?}")));
         let data = match &t.storage {
             Storage::F32(v) => v,
-            Storage::Quant { .. } => anyhow::bail!("attention_cached: this backend reads F32 KV caches only, got {:?}", t.dtype),
+            Storage::Quant { .. } | Storage::Interleaved(_) => anyhow::bail!("attention_cached: this backend reads F32 KV caches only, got {:?}", t.dtype),
         };
         Ok(Tensor::f32(vec![n_kv, s[1], s[2]], data[..n_kv * s[1] * s[2]].to_vec()))
     };

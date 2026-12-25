@@ -80,6 +80,7 @@ mod tests {
         let bytes = |t: &Tensor| match &t.storage {
             Storage::Quant { bytes, .. } => bytes.len() as u64,
             Storage::F32(v) => v.len() as u64 * 4,
+            Storage::Interleaved(_) => panic!("a cache is never interleaved"),
         };
         for dtype in [DType::F32, DType::F16, DType::Q8_0] {
             assert_eq!(bytes(&zeroed([4, 2, 64], dtype)), 4 * row_bytes(dtype, 2, 64), "{dtype:?}");

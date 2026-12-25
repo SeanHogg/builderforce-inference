@@ -60,7 +60,7 @@ pub(super) type Neon<R, D> = On<D, Q8Loop<R, D>>;
 /// Four f16 (the `u16` lanes of `bits`, lane 0 lowest) widened exactly: `fcvtl`, base
 /// AdvSIMD (the f16 vector type is not stable Rust, so the one instruction is asm).
 #[inline(always)]
-fn f16x4(bits: u64) -> float32x4_t {
+pub(super) fn f16x4(bits: u64) -> float32x4_t {
     let out: float32x4_t;
     // SAFETY: `fcvtl` only reads its vector operand and writes `out`; NEON is baseline.
     unsafe {

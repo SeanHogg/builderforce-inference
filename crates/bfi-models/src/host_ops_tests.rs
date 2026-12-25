@@ -53,10 +53,28 @@ fn split_rows_cuts_f32_and_packed_weights_into_their_row_blocks() {
     let parts = split_rows(&b, &q, &[2, 1]).unwrap();
     let raw = |t: &Tensor| match &t.storage {
         Storage::Quant { bytes, .. } => bytes.clone(),
-        Storage::F32(_) => panic!("stays packed"),
+        Storage::F32(_) | Storage::Interleaved(_) => panic!("stays packed"),
     };
     assert_eq!((raw(&parts[0]), raw(&parts[1])), (bytes[..68].to_vec(), bytes[68..].to_vec()));
     assert_eq!(parts[1].dtype, DType::Q8_0);
+}
+
+#[test]
+fn regression_split_rows_of_an_interleaved_weight_cuts_its_gguf_rows() {
+    // regression: a weight the CPU stores as 16-row groups has no byte range that is a row
+    // block; the cuts here fall inside groups and the last group is padded.
+    let (b, n_in) = (CpuBackend, 256);
+    for (dtype, blocks) in [(DType::Q4_K, 1), (DType::Q6_K, 1), (DType::Q8_0, 8)] {
+        let bytes = synthetic_blocks(dtype.ggml_id(), 49 * blocks, 6).unwrap();
+        let w = b.upload_quant(&[49, n_in], dtype, &bytes).unwrap();
+        let row = bytes.len() / 49;
+        let mut at = 0;
+        for (part, n) in split_rows(&b, &w, &[20, 3, 26]).unwrap().iter().zip([20, 3, 26]) {
+            assert_eq!((part.shape.clone(), part.dtype), (vec![n, n_in], dtype));
+            assert_eq!(part.packed_bytes().unwrap(), &bytes[at * row..(at + n) * row], "{dtype:?} rows {at}+{n}");
+            at += n;
+        }
+    }
 }
 
 #[test]

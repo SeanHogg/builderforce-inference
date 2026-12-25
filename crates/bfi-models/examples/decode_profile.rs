@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, KeyWindow, RopeParams, Storage, Tensor};
+use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, KeyWindow, RopeParams, Tensor};
 
 struct Timed {
     inner: CpuBackend,
@@ -31,10 +31,7 @@ struct Timed {
 
 /// Bytes of a weight tensor as stored (what one matmul streams from memory).
 fn weight_bytes(w: &Tensor) -> u64 {
-    match &w.storage {
-        Storage::F32(v) => (v.len() * 4) as u64,
-        Storage::Quant { bytes, .. } => bytes.len() as u64,
-    }
+    w.stored_bytes() as u64
 }
 
 impl Timed {

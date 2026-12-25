@@ -25,6 +25,10 @@ fn unfused(w: &Tensor, x: &[f32]) -> Vec<u32> {
     let mut out = vec![0.0f32; n_tokens * n_out];
     match &w.storage {
         Storage::F32(wf) => matmul_f32(wf, x, &mut out, n_out, n_in),
+        // From its GGUF rows, not from the groups the decode under test reads.
+        Storage::Interleaved(_) => {
+            matmul_quant(ggml_ty(w.dtype.ggml_id()).unwrap(), &w.packed_bytes().unwrap(), x, &mut out, n_tokens, n_out, n_in).unwrap()
+        }
         Storage::Quant { ggml_id, bytes, .. } => {
             matmul_quant(ggml_ty(*ggml_id).unwrap(), bytes, x, &mut out, n_tokens, n_out, n_in).unwrap()
         }

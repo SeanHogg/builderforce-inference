@@ -74,7 +74,7 @@ impl Kept {
         match &t.storage {
             Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len()) * 4),
             Storage::Quant { bytes, .. } => Self::packed_shape(t).map(|s| (n * (bytes.len() / s[0])).min(bytes.len())),
-            Storage::F32(_) => None,
+            Storage::F32(_) | Storage::Interleaved(_) => None,
         }
     }
 
@@ -132,10 +132,7 @@ fn entry_bytes(tokens: usize, logits: usize, kv: impl Iterator<Item = usize>, re
 }
 
 pub(crate) fn tensor_bytes(t: &Tensor) -> usize {
-    match &t.storage {
-        Storage::F32(v) => v.len() * 4,
-        Storage::Quant { bytes, .. } => bytes.len(),
-    }
+    t.stored_bytes()
 }
 
 pub(crate) struct Entry {

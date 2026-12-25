@@ -30,8 +30,10 @@ use std::ops::Range;
 
 use super::gemv::Epilogue;
 use super::qmatmul_wide::{run_wide, with_panels};
+use super::weight_rows::WeightRows;
 use super::swiglu_into;
 use crate::simd::act::{quantize_rows_into, ActBlock};
+use crate::simd::layout::{LayoutBlock, LAYOUT_ROWS};
 use crate::simd::prefill;
 use crate::simd::repack::GROUP_ROWS;
 use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
@@ -61,11 +63,10 @@ struct Shape {
     n_in: usize,
 }
 
-/// One packed weight of a tiled call: its kernels and `n_out` rows of `row_bytes`.
+/// One packed weight of a tiled call: its kernels and its `n_out` rows.
 pub(super) struct Weight<'a> {
     pub q: &'a QuantDot,
-    pub bytes: &'a [u8],
-    pub row_bytes: usize,
+    pub rows: WeightRows<'a>,
 }
 
 /// A weight resolved for one activation block type `B`.
@@ -76,14 +77,7 @@ struct Operand<'a, B: 'static> {
     group: Option<GroupDot<B>>,
     /// The 16-row group kernel, on a level that has one, when `group` is used.
     wide: Option<&'static WideGroup>,
-    bytes: &'a [u8],
-    row_bytes: usize,
-}
-
-impl<'a, B> Operand<'a, B> {
-    fn row(&self, o: usize) -> &'a [u8] {
-        &self.bytes[o * self.row_bytes..(o + 1) * self.row_bytes]
-    }
+    rows: WeightRows<'a>,
 }
 
 /// `out = x · Wᵀ` (`bytes`: `n_out` packed rows of `row_bytes`) through `q`'s kernels.
@@ -94,7 +88,7 @@ pub(super) fn matmul_tiled(
     out: &mut [f32],
     (n_tokens, n_out, n_in, row_bytes): (usize, usize, usize, usize),
 ) {
-    let ran = matmul_tiled_fused(&[Weight { q, bytes, row_bytes }], x, out, (n_tokens, n_out, n_in), Epilogue::Store);
+    let ran = matmul_tiled_fused(&[Weight { q, rows: WeightRows::Gguf(bytes, row_bytes) }], x, out, (n_tokens, n_out, n_in), Epilogue::Store);
     debug_assert!(ran, "one weight reads one activation format");
 }
 
@@ -130,14 +124,13 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
                 tile_max: tile_width(w.q.max_tokens),
                 group,
                 wide: group.and_then(|_| prefill::wide(w.q.type_id)),
-                bytes: w.bytes,
-                row_bytes: w.row_bytes,
+                rows: w.rows,
             })
         })
         .collect()
 }
 
-fn matmul_int<B: PanelBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
+fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
     // The second weight's products (swiglu's `up`), consumed by the epilogue: every
     // entry a task's epilogue reads, that task's tiles wrote first.
@@ -152,23 +145,31 @@ fn matmul_int<B: PanelBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &
         if any_wide {
             rows = rows.next_multiple_of(WIDE_ROWS);
         }
+        if ops.iter().any(|op| matches!(op.rows, WeightRows::Interleaved(_))) {
+            rows = rows.next_multiple_of(LAYOUT_ROWS);
+        }
         let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
         with_panels(any_wide, xs, stride, |panels| {
             let task = |c: usize| {
                 let r = c * rows..((c + 1) * rows).min(s.n_out);
                 for (op, col) in ops.iter().zip(&cols) {
-                    let mut at = r.start;
-                    if let Some(g) = op.wide {
-                        let n = r.len() / WIDE_ROWS * WIDE_ROWS;
-                        run_wide::<B>(g, &|o| op.row(o), at, n, panels, (stride, s.n_tokens), col);
-                        at += n;
+                    if op.group.is_none() && op.rows.run_groups_by_token(r.clone(), xs, stride, col) {
+                        continue;
                     }
-                    if let Some(g) = op.group {
-                        let n = (r.end - at) / GROUP_ROWS * GROUP_ROWS;
-                        run_groups(g, &|o| op.row(o), at, n, xs, s, col);
-                        at += n;
-                    }
-                    run_tiles(op.tile, op.tile_max, &|o| op.row(o), at..r.end, xs, s, col);
+                    op.rows.with(r.clone(), |row| {
+                        let mut at = r.start;
+                        if let Some(g) = op.wide {
+                            let n = r.len() / WIDE_ROWS * WIDE_ROWS;
+                            run_wide::<B>(g, row, at, n, panels, (stride, s.n_tokens), col);
+                            at += n;
+                        }
+                        if let Some(g) = op.group {
+                            let n = (r.end - at) / GROUP_ROWS * GROUP_ROWS;
+                            run_groups(g, row, at, n, xs, s, col);
+                            at += n;
+                        }
+                        run_tiles(op.tile, op.tile_max, row, at..r.end, xs, s, col);
+                    });
                 }
                 match epilogue {
                     Epilogue::Store => {}

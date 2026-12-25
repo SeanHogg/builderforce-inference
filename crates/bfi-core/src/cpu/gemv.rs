@@ -27,6 +27,7 @@ use super::elementwise::swiglu_into;
 use super::ggml_ty;
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
 use crate::simd::decode_rows as rows_decode;
+use crate::simd::layout::LAYOUT_ROWS;
 use crate::tensor::{matmul_dims, Tensor};
 use crate::{par, scratch};
 
@@ -145,7 +146,11 @@ unsafe impl Sync for Task {}
 /// each run by its index. Returns [`par::for_each_index`]'s answer.
 fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) -> bool {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
-    let rows = par::task_len(total, MIN_TASK_ROWS);
+    let mut rows = par::task_len(total, MIN_TASK_ROWS);
+    if kernels.iter().flatten().flatten().any(|k| matches!(k, Kernel::Group(_))) {
+        // Whole groups: a group split over two tasks would be computed twice.
+        rows = rows.next_multiple_of(LAYOUT_ROWS);
+    }
     let n: usize = jobs.iter().map(|j| j.out.len().div_ceil(rows)).sum();
     let clean = scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
         let mut i = 0;

@@ -4,10 +4,13 @@
 use super::decode_pick::{self, Part};
 use super::ggml_ty;
 use super::matmul::RowKernel;
+use super::weight_rows::interleaved_dots;
+use crate::interleaved::Interleaved;
 use crate::simd;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::decode_rows::DecodeActs;
 use crate::simd::decode_step::{self, StepKernel};
+use crate::simd::layout::LayoutDot;
 use crate::simd::{QuantDot, QuantTile};
 use crate::tensor::{Storage, Tensor};
 
@@ -19,8 +22,20 @@ pub(super) enum Kernel<'a> {
     /// (`simd::decode_step`: the tile, or an 8-row pass, with or without prefetch); a
     /// single row ([`Kernel::dot`]) runs the type's tile. All give the same bits.
     Tile(&'static QuantDot, StepKernel, &'a [u8], usize),
+    /// A weight stored as interleaved groups, on its layout's one kernel (16 rows at a
+    /// time; a hint ahead of its single stream measured slower). The tile's bits.
+    Group(&'a Interleaved),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
+}
+
+/// `out[i]` = row `r0 + i` of `w` · the activations its layout reads.
+#[inline]
+fn group_dots(w: &Interleaved, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
+    match w.kernel().dot {
+        LayoutDot::Q8K(_) => interleaved_dots(w, r0, a.q8k, out),
+        LayoutDot::Q8_0(_) => interleaved_dots(w, r0, a.q8_0, out),
+    }
 }
 
 /// The activation row in every format a call's kernels read.
@@ -36,12 +51,20 @@ pub(super) struct Acts<'a> {
 impl<'a> Kernel<'a> {
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
-        matches!(self, Kernel::Tile(QuantDot { tile: QuantTile::Q8_0(..), .. }, ..))
+        match self {
+            Kernel::Tile(q, ..) => matches!(q.tile, QuantTile::Q8_0(..)),
+            Kernel::Group(w) => matches!(w.kernel().dot, LayoutDot::Q8_0(_)),
+            _ => false,
+        }
     }
 
     /// Whether [`Kernel::dot`] reads the `Q8_K` activations.
     pub(super) fn reads_q8k(&self) -> bool {
-        matches!(self, Kernel::Tile(QuantDot { tile: QuantTile::Q8K(..), .. }, ..))
+        match self {
+            Kernel::Tile(q, ..) => matches!(q.tile, QuantTile::Q8K(..)),
+            Kernel::Group(w) => matches!(w.kernel().dot, LayoutDot::Q8K(_)),
+            _ => false,
+        }
     }
 
     /// Whether [`Kernel::dots`] runs a decode-rows pass that reads the `Q8_0` sums.
@@ -70,6 +93,7 @@ impl<'a> Kernel<'a> {
                     QuantTile::Q8_0(tile, _) => tile(row, a.q8_0, a.q8_0.len(), y),
                 }
             }
+            Kernel::Group(w) => group_dots(w, o, a, std::slice::from_mut(&mut y)),
             Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
             Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
         }
@@ -94,6 +118,7 @@ impl<'a> Kernel<'a> {
                     *v = self.dot(r0 + i, a);
                 }
             }
+            Kernel::Group(w) => group_dots(w, r0, a, out),
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
                     *v = self.dot(r0 + i, a);
@@ -126,6 +151,7 @@ impl<'a> Kernel<'a> {
     pub(super) fn part(&self) -> Part {
         let (type_id, bytes, row_bytes) = match *self {
             Kernel::Tile(q, _, w, rb) => (q.type_id, w.len(), rb),
+            Kernel::Group(w) => (w.kernel().layout.type_id, w.n_rows() * w.row_bytes(), w.row_bytes()),
             Kernel::Row(_, w, rb) => (0, w.len(), rb),
             Kernel::F32(w, n_in) => (0, 4 * w.len(), 4 * n_in),
         };
@@ -137,6 +163,7 @@ impl<'a> Kernel<'a> {
     pub(super) fn of(w: &Tensor, n_in: usize) -> anyhow::Result<Option<Kernel<'_>>> {
         let (ggml_id, bytes) = match &w.storage {
             Storage::F32(v) => return Ok(Some(Kernel::F32(v, n_in))),
+            Storage::Interleaved(w) => return Ok(Some(Kernel::Group(w))),
             Storage::Quant { ggml_id, bytes, .. } => (*ggml_id, bytes.as_slice()),
         };
         Kernel::packed(ggml_id, bytes, n_in)

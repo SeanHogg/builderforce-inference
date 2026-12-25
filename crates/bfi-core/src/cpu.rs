@@ -1,5 +1,6 @@
 use crate::backend::{Backend, GatedDeltaParams, KeyWindow, RopeParams};
 use crate::error::CoreError;
+use crate::interleaved::Interleaved;
 use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
@@ -23,10 +24,11 @@ mod qmatmul;
 mod qmatmul_wide;
 mod recurrent;
 mod rope;
+mod weight_rows;
 mod rope_angles;
 
 use crate::tensor::matmul_dims;
-use matmul::{matmul_f32, matmul_fused, matmul_quant};
+use matmul::{matmul_f32, matmul_fused, matmul_interleaved, matmul_quant};
 
 /// Fewest elements a `swiglu` task covers: a decode step's row stays one inline task.
 const SWIGLU_TASK_ELEMS: usize = 1 << 13;
@@ -81,6 +83,11 @@ impl Backend for CpuBackend {
                 format!("bytes {} != expected {n}", bytes.len()),
             ));
         }
+        if let &[n_out, n_in] = shape {
+            if let Some(w) = Interleaved::for_weight(dtype.ggml_id(), bytes, n_out, n_in) {
+                return Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(w) });
+            }
+        }
         // The resident copy is what decode reads: lock it when asked (`BFI_MLOCK`).
         let resident = bytes.to_vec();
         let pin = Pin::new(bfi_gguf::lock_if_requested(&resident));
@@ -98,11 +105,10 @@ impl Backend for CpuBackend {
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {
         match &t.storage {
             Storage::F32(v) => Ok(Tensor::f32(t.shape.clone(), v.clone())),
-            Storage::Quant { ggml_id, bytes, .. } => {
-                let ty = ggml_ty(*ggml_id)?;
-                let n = t.n_elems();
-                let mut out = vec![0.0f32; n];
-                dequant_tensor(ty, bytes, &mut out).map_err(|e| anyhow!("{e}"))?;
+            Storage::Quant { .. } | Storage::Interleaved(_) => {
+                let ty = ggml_ty(t.dtype.ggml_id())?;
+                let mut out = vec![0.0f32; t.n_elems()];
+                dequant_tensor(ty, &t.packed_bytes()?, &mut out).map_err(|e| anyhow!("{e}"))?;
                 Ok(Tensor::f32(t.shape.clone(), out))
             }
         }
@@ -118,6 +124,7 @@ impl Backend for CpuBackend {
         let mut out = vec![0.0f32; n_tokens * n_out];
         match &weights.storage {
             Storage::F32(w) => matmul_f32(w, x_f, &mut out, n_out, n_in),
+            Storage::Interleaved(w) => matmul_interleaved(w, x_f, &mut out, (n_tokens, n_out, n_in))?,
             Storage::Quant { ggml_id, bytes, .. } => {
                 let ty = ggml_ty(*ggml_id)?;
                 matmul_quant(ty, bytes, x_f, &mut out, n_tokens, n_out, n_in)?;
@@ -246,16 +253,13 @@ impl Backend for CpuBackend {
                         .copy_from_slice(&w[i * n_embd..(i + 1) * n_embd]);
                 }
             }
-            Storage::Quant { ggml_id, bytes, .. } => {
-                let ty = ggml_ty(*ggml_id)?;
-                let row_bytes = ty
-                    .bytes_for_elems(n_embd as u64)
-                    .ok_or_else(|| anyhow!("get_rows: n_embd {n_embd} not a multiple of block"))?
-                    as usize;
+            Storage::Quant { .. } | Storage::Interleaved(_) => {
+                let ty = ggml_ty(weight.dtype.ggml_id())?;
+                // Rows of the last dimension per id (one, for a matrix).
+                let per = n_embd / last_dim(&weight.shape)?.max(1);
                 for (r, &id) in ids.iter().enumerate() {
                     let i = row_index(id, n_vocab)?;
-                    let src = &bytes[i * row_bytes..(i + 1) * row_bytes];
-                    dequant_tensor(ty, src, &mut out[r * n_embd..(r + 1) * n_embd])
+                    dequant_tensor(ty, &weight.packed_rows(i * per..(i + 1) * per)?, &mut out[r * n_embd..(r + 1) * n_embd])
                         .map_err(|e| anyhow!("{e}"))?;
                 }
             }
