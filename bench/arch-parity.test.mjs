@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, N_TOKENS } from './arch-parity.mjs';
-import { CANDIDATES, CONTROLS, ERROR_FACTORS, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
+import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
   const o = parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', '--model', 'phi3=/m/b=c.gguf', '--threads', '2']);
@@ -29,14 +29,6 @@ test('compareRun keeps the model and the tokenizer verdicts apart', () => {
   assert.deepEqual([bad.generatedEqual, bad.divergesAt, bad.tokenizerEqual], [false, 1, true]);
 });
 
-test('toMarkdown lists every model, errors included', () => {
-  const ok = compareRun('llama', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [3] });
-  const md = toMarkdown([ok, { name: 'phi3', error: 'a|b' }], { prompt: 'hi', n: 32, llamaTag: 'b13628' });
-  assert.match(md, /\| llama \| identical \| - \| identical \|/);
-  assert.match(md, /\| phi3 \| ERROR: a\/b \|/);
-  assert.match(md, /llama\.cpp b13628/);
-});
-
 // Two steps; llama.cpp then prefers token 3 over 4 by `gap` at step 1.
 const step = (id, ...top) => ({ id, top: top.map(([t, logprob]) => ({ id: t, logprob })) });
 const base = (gap) => ({ prompt: [1], generated: [7, 3], steps: [step(7, [7, -0.1], [8, -3]), step(3, [3, -1], [4, -1 - gap], [5, -4])] });
@@ -60,17 +52,32 @@ const sameIds = (shift) => {
 const moved = (llama, d) => llama.steps.map((s) => ({ ...s, top: s.top.map((t) => ({ ...t, logprob: t.logprob + d })) }));
 const reference = (llama, d) => ({ type: 'F32', steps: moved(llama, d) });
 const judged = (llama, bfi, d, controls = []) => compareRun('m', llama, bfi, controls, reference(llama, d));
+// Ten steps of two candidates; llama.cpp is 0.1 off the reference everywhere, bfi too but for
+// `error` at step 4.
+const tenSteps = { prompt: [1], generated: Array(10).fill(3), steps: Array.from({ length: 10 }, () => step(3, [3, -1], [4, -2])) };
+const oneStepOff = (error) => {
+  const forced = Array.from({ length: 10 }, (_, i) => (i === 4 ? error : 0.1)).map((e) => ({ argmax: 3, argmax_logprob: -0.9 - e, logprobs: [-0.9 - e, -1.9 - e] }));
+  return { tokenized: [1], generated: tenSteps.generated, forced };
+};
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
 const md = (r) => toMarkdown([r], { prompt: 'hi', n: 2 });
+
+test('toMarkdown lists every model, errors included', () => {
+  const ok = compareRun('llama', base(0.02), sameIds(0.05), [], reference(base(0.02), 0.05));
+  const md = toMarkdown([ok, { name: 'phi3', error: 'a|b' }], { prompt: 'hi', n: 32, llamaTag: 'b13628' });
+  assert.match(md, /\| llama \| identical \| - \| identical \|/);
+  assert.match(md, /\| phi3 \| ERROR: a\/b \|/);
+  assert.match(md, /llama\.cpp b13628/);
+});
 
 test('differing ids pass as within noise when bfi is as close to the reference as llama.cpp, never as identical', () => {
   // errors: llama.cpp 0.05 everywhere; bfi 0.02 (0.03 - 0.05), 0.06 and 0.03
   const r = judged(base(0.02), bfiOf(0.01, 0.03), 0.05);
   assert.deepEqual([r.verdict, r.reasons, r.generatedEqual, failed(r)], ['within-noise', [], false, false]);
-  near(r.closeness.limits.max, ERROR_FACTORS.max * 0.05);
-  near(r.closeness.limits.mean, ERROR_FACTORS.mean * 0.05);
+  near(r.closeness.meanLimit, ERROR_FACTORS.mean * 0.05);
+  near(r.closeness.steps[0].limit, ERROR_FACTORS.step * 0.05);
   near(r.closeness.bfi.max, 0.06);
-  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0600 \| 0\.0500 \| 0\.1000 \|/);
+  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0300 \| 0\.0500 \| 0\.0750 \| 1 \| 0\.0367 \| 0\.2000 \|/);
 });
 
 test('bfi may be far from llama.cpp when it is near the reference, and not the reverse', () => {
@@ -80,30 +87,58 @@ test('bfi may be far from llama.cpp when it is near the reference, and not the r
 });
 
 test('regression: identical ids with log-probs off the reference are a drift and fail', () => {
-  const bfi = sameIds(0);
-  bfi.forced[1].logprobs[2] = -4.2;
-  const r = judged(base(0.02), bfi, 0.05);
+  const r = judged(base(0.02), sameIds(-0.05), 0.05);
   assert.deepEqual([r.verdict, failed(r), r.closeness.disagreements], ['drift', true, []]);
-  assert.match(md(r), /\| m \| DRIFT \(identical ids, log-probs off\) \| - \| identical \| F32 \| 0\.2500 \|/);
-  assert.match(r.reasons[0], /^bfi's max error 0\.2500 > 2 x llama\.cpp's 0\.0500$/);
+  assert.match(md(r), /\| m \| DRIFT \(identical ids, log-probs off\) \| - \| identical \| F32 \| 0\.1000 \|/);
+  assert.deepEqual(r.reasons, ["bfi's mean error 0.1000 > 1.5 x llama.cpp's 0.0500"]);
+});
+
+test('regression: one wrong step fails, though the mean over the run hides it', () => {
+  const wrong = judged(tenSteps, oneStepOff(0.5), 0.1);
+  assert.deepEqual([wrong.verdict, failed(wrong)], ['drift', true]);
+  assert.deepEqual(wrong.reasons, ["bfi's error at step 4 0.5000 > 4 x llama.cpp's 0.1000"]);
+  assert.equal(judged(tenSteps, oneStepOff(0.3), 0.1).verdict, 'identical');
+  const fragile = { name: 'fa-off', steps: moved(tenSteps, 0) };
+  fragile.steps[4] = moved(tenSteps, -0.1)[4]; // 0.2 off the reference there
+  assert.equal(judged(tenSteps, oneStepOff(0.5), 0.1, [fragile]).verdict, 'identical', 'llama.cpp is off there too');
+  assert.match(judged(tenSteps, oneStepOff(0.9), 0.1, [fragile]).reasons.join('; '), /at step 4 0\.9000 > 4 x llama\.cpp's 0\.2000/);
+});
+
+test('regression: a reference that cannot be judged by is an error, not a verdict', () => {
+  const [llama, bfi] = [base(0.02), sameIds(0.05)];
+  assert.throws(() => judged(llama, bfi, 0), /no error against the reference/);
+  assert.throws(() => judged(llama, bfi, MAX_REFERENCE_DISTANCE + 0.1), /mean error against the reference is 1\.1000 > 1: it is not the same model/);
+});
+
+test('regression: a control bit-identical to the plain run is reported as not exercised', () => {
+  const llama = base(0.02);
+  const r = judged(llama, sameIds(0.05), 0.05, [{ name: 'no-repack', steps: moved(llama, 0) }, { name: 'fa-off', steps: moved(llama, 0.01) }]);
+  assert.match(md(r), /llama\.cpp no-repack \(not exercised: bit-identical to the plain run\) vs reference/);
+  assert.match(md(r), /llama\.cpp fa-off vs reference/);
+});
+
+test('regression: equal ids without log-probs are unmeasured, never identical', () => {
+  const r = compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [3] });
+  assert.deepEqual([r.verdict, failed(r), r.reasons], ['unmeasured', true, ['log-probabilities were not measured']]);
+  assert.match(md(r), /\| m \| UNMEASURED \| - \|/);
 });
 
 test('regression: one outlier of llama.cpp does not excuse an error everywhere', () => {
   const llama = base(0.02);
-  const outlier = { name: 'fa-off', steps: moved(llama, 0) };
-  outlier.steps[0].top[1].logprob += 0.5; // max 0.5, mean 0.1
-  const r = judged(llama, sameIds(0.3), 0, [outlier]);
+  const outlier = { name: 'fa-off', steps: moved(llama, 0.01) };
+  outlier.steps[0].top[1].logprob += 0.5; // mean 0.1
+  const r = judged(llama, sameIds(0.31), 0.01, [outlier]);
   assert.equal(r.verdict, 'drift');
   assert.match(r.reasons.join('; '), /^bfi's mean error 0\.3000 > 1\.5 x llama\.cpp's 0\.1000$/);
 });
 
 test('the limit comes from the worst llama.cpp run, and every run is reported', () => {
   const llama = base(0.02);
-  const r = judged(llama, sameIds(0.25), 0, [{ name: 'fa-off', steps: moved(llama, 0.2) }]);
+  const r = judged(llama, sameIds(0.25), 0.01, [{ name: 'fa-off', steps: moved(llama, 0.21) }]);
   assert.equal(r.verdict, 'identical');
-  assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.0000/);
+  assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.0100/);
   assert.match(md(r), /m: llama\.cpp fa-off vs reference: max error 0\.2000/);
-  assert.match(md(r), /m: bfi vs reference: max error 0\.2500/);
+  assert.match(md(r), /m: bfi vs reference: max error 0\.2400/);
 });
 
 test('regression: every differing step is reported with the margin of every run and the side the reference takes', () => {
@@ -145,7 +180,8 @@ test('missing numbers never pass', () => {
 });
 
 test('a tokenizer difference fails whatever the model verdict', () => {
-  assert.equal(failed(compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [2], generated: [3] })), true);
+  const r = judged(base(0.02), { ...sameIds(0.05), tokenized: [2] }, 0.05);
+  assert.deepEqual([r.verdict, failed(r)], ['identical', true]);
 });
 
 test('bfi passes that disagree in the same context are an error, not a verdict', () => {

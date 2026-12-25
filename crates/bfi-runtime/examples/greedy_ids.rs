@@ -13,12 +13,14 @@
 //! same context. `forced` then holds one entry per forced id, all read BEFORE that id is
 //! fed: `argmax`, `argmax_logprob`, and `logprobs`, the log-softmax over the whole
 //! vocabulary of that step's `--candidates` (steps separated by `;`, ids by `,`).
+//!
+//! `greedy_ids <gguf> --tensor-types` prints `{ tensor name: type name }` from the header instead.
 
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
 use bfi_core::CpuBackend;
-use bfi_gguf::GgufFile;
+use bfi_gguf::{lookup_type, GgufFile, ModelHeader};
 use bfi_models::{load_model, Logits, Model, SeqState};
 use bfi_runtime::Tokenizer;
 
@@ -114,7 +116,19 @@ fn decode(
     Ok(())
 }
 
+/// Every tensor's type by name; an id this build has no type for is `type <id>`.
+fn tensor_types(header: &ModelHeader) -> serde_json::Value {
+    let name = |id: u32| lookup_type(id).map_or_else(|| format!("type {id}"), |t| t.name.to_ascii_uppercase());
+    header.tensors.iter().map(|t| (t.name.clone(), serde_json::Value::from(name(t.ggml_type)))).collect()
+}
+
 fn main() -> anyhow::Result<()> {
+    if let [gguf, flag] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if flag == "--tensor-types" {
+            println!("{}", tensor_types(&ModelHeader::open(gguf).with_context(|| format!("open {gguf}"))?));
+            return Ok(());
+        }
+    }
     let args = parse_args()?;
     let file = GgufFile::open(std::path::Path::new(&args.gguf)).with_context(|| format!("open {}", args.gguf))?;
     let tokenizer = Tokenizer::from_header(file.header())?;
@@ -155,6 +169,10 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use bfi_gguf::writer::{write_gguf, TensorWrite};
+    use bfi_gguf::{BLOCK_Q8_0_BYTES, TYPE_F32, TYPE_Q8_0};
 
     #[test]
     fn log_probs_are_the_log_softmax_over_every_logit() {
@@ -171,6 +189,21 @@ mod tests {
     #[test]
     fn argmax_takes_the_lowest_id_on_a_tie() {
         assert_eq!(argmax(&[1.0, 3.0, 3.0]), 1);
+    }
+
+    #[test]
+    fn tensor_types_are_named_by_tensor() {
+        let write = |name: &str, id: u32, bytes: usize| TensorWrite {
+            name: name.into(),
+            dims: vec![32],
+            ty: lookup_type(id).unwrap(),
+            data: vec![0; bytes],
+        };
+        let tensors = [write("a.weight", TYPE_Q8_0, BLOCK_Q8_0_BYTES), write("b.weight", TYPE_F32, 128)];
+        let mut header = ModelHeader::from_bytes(&write_gguf(&BTreeMap::new(), &tensors).unwrap()).unwrap();
+        assert_eq!(tensor_types(&header), serde_json::json!({ "a.weight": "Q8_0", "b.weight": "F32" }));
+        header.tensors[0].ggml_type = 9999;
+        assert_eq!(tensor_types(&header)["a.weight"], "type 9999");
     }
 
     #[test]

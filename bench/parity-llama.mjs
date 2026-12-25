@@ -22,6 +22,9 @@ export const REFERENCE_TYPES = [
   { type: 'F16', growth: 4 },
 ];
 
+/** The types greedy_ids names that hold a weight as a float. */
+const FLOAT_TYPES = ['F32', 'F16', 'BF16'];
+
 /** The best reference type of a GGUF of `bytes` that fits in `room` bytes. */
 export function referenceType(bytes, room) {
   const fit = REFERENCE_TYPES.find((t) => bytes * t.growth <= room);
@@ -144,19 +147,38 @@ export async function controlRuns(o, gguf, llama) {
   return runs;
 }
 
+/** `{ tensor name: type name }` of a GGUF, read from its header by greedy_ids. */
+async function tensorTypes(o, gguf, run) {
+  const r = await run(o.bfi, [gguf, '--tensor-types']);
+  if (r.code !== 0) throw new Error(`greedy_ids --tensor-types exited ${r.code}: ${r.err.trim().slice(-400)}`);
+  return JSON.parse(r.out.trim().split('\n').pop());
+}
+
+/** Throw unless every quantized tensor of `source` is stored as `type` in `converted`. */
+export function checkConverted(source, converted, type) {
+  const quantized = Object.keys(source).filter((name) => !FLOAT_TYPES.includes(source[name]));
+  if (!quantized.length) throw new Error('the model has no quantized tensor: a float reference would be the model itself');
+  const wrong = quantized.filter((name) => converted[name] !== type);
+  if (wrong.length) throw new Error(`${wrong.length} of ${quantized.length} quantized tensors are not ${type} in the reference: ${wrong[0]} is ${converted[wrong[0]] ?? 'missing'}`);
+}
+
+/** llama.cpp on the float file at `file`, KV cache in f32 too, teacher-forced on the plain run's ids. */
+const floatSteps = (o, file, llama) =>
+  withServer(o.server, file, o.threads, ['-ctk', 'f32', '-ctv', 'f32'], () => decodeSteps(llama, o.n, llama.generated));
+
 /**
- * The reference, teacher-forced on the plain run's ids: `gguf` converted to float by the
- * release's llama-quantize into `dir` (deleted afterwards), with the KV cache in f32 too.
+ * The reference: `gguf` converted to float by the release's llama-quantize into `dir` (deleted
+ * afterwards), checked, and run by llama.cpp. `run` and `decode` are what executes the tools.
  */
-export async function referenceRun(o, gguf, llama, dir) {
+export async function referenceRun(o, gguf, llama, dir, { run = spawnCapture, decode = floatSteps } = {}) {
   const { bavail, bsize } = statfsSync(dir);
   const type = referenceType(statSync(gguf).size, Math.min(freemem(), bavail * bsize));
   const file = join(dir, 'reference.gguf');
   try {
-    const r = await spawnCapture(join(dirname(o.server), 'llama-quantize'), ['--allow-requantize', gguf, file, type, String(o.threads)]);
+    const r = await run(join(dirname(o.server), 'llama-quantize'), ['--allow-requantize', gguf, file, type, String(o.threads)]);
     if (r.code !== 0) throw new Error(`llama-quantize to ${type} exited ${r.code}: ${r.err.trim().slice(-400)}`);
-    const steps = await withServer(o.server, file, o.threads, ['-ctk', 'f32', '-ctv', 'f32'], () => decodeSteps(llama, o.n, llama.generated));
-    return { type, steps };
+    checkConverted(await tensorTypes(o, gguf, run), await tensorTypes(o, file, run), type);
+    return { type, steps: await decode(o, file, llama) };
   } finally {
     rmSync(file, { force: true });
   }

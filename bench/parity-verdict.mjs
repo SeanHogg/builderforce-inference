@@ -12,14 +12,18 @@
 // step from there is 1/127 of its block's largest value. So the engines are not asked to agree
 // with each other but to be equally close to the reference.
 //
-// The verdict rule (judge). Error = |log-prob - the reference's| over every step's candidates.
+// The verdict rule (judge). Error = |log-prob - the reference's|, averaged over candidates.
 //   identical     the greedy ids are the same and bfi's errors are within the limits.
 //   drift         the ids are the same, but an error is over its limit: a mistake that keeps
 //                 the order of the tokens (a missing final soft cap) shows only here.
 //   within-noise  the ids differ, and bfi's errors are within the limits.
-//   different     anything else, missing numbers included.
-// The limits are ERROR_FACTORS x the largest error among llama.cpp's own runs (the plain one
-// and the CONTROLS), measured per model and per run.
+//   different     the ids differ and an error is over its limit, or a number is missing.
+//   unmeasured    there were no log-probs to judge by, whatever the ids. Does not pass.
+// Two errors have a limit: the mean over the whole run, and the mean over each single step. A
+// limit is ERROR_FACTORS x the largest such error among llama.cpp's own runs (the plain one and
+// the CONTROLS), measured per model and per run; a step's is never below the run's mean, since
+// all of llama.cpp's runs can be lucky at one step. Before that, referenceFault rejects a
+// reference that cannot be judged by.
 
 /**
  * llama.cpp configurations that compute the same function by other kernels or another graph:
@@ -31,19 +35,33 @@ export const CONTROLS = [
   { name: 'fa-off', args: ['-fa', 'off'], why: 'separate K·Q, softmax and V products in place of the fused flash-attention op' },
 ];
 
-// How much larger than llama.cpp's an error of bfi may be. Set by this argument, before any
-// run was compared with a reference:
-//   Both engines round the activations to the same 8-bit formats, so a correct bfi's errors are
-//   another draw from llama.cpp's distribution, and the ratio of the two is 1 up to sampling.
-//   mean: the 10 candidates of a step share its hidden state, so 32 steps give about 32
-//     independent errors, not 320. |e| of a normal e has a standard deviation of 0.76 of its
-//     mean, so a mean over 32 varies by 0.76 / sqrt(32) = 13% and the ratio of two by 19%.
-//     1.5 is 2.6 of those. An extra error of bfi's own passes only up to sqrt(1.5^2 - 1) = 1.1
-//     times the rounding noise that is there anyway.
-//   max: one value, the most fragile step's. The largest of 32 normal draws varies by about 20%
-//     and steps differ in how much they amplify, so it gets 2. It is there to catch a single
-//     wrong step, which a mean hides.
-export const ERROR_FACTORS = { max: 2, mean: 1.5 };
+// How much larger than llama.cpp's an error of bfi may be. Both engines round the activations to
+// the same 8-bit formats, so a correct bfi's errors come from llama.cpp's distribution and the
+// ratio of the two is 1 up to sampling. How far sampling takes it is read off llama.cpp alone:
+// each distinct run of four CI runs judged against its other runs on that model and machine.
+//   mean: that ratio was at most 1.25. By argument: a step's 10 candidates share its hidden
+//     state, so 32 steps give about 32 errors; were the two engines independent, the ratio of
+//     two such means would vary by 19%, and 1.5 is 2.6 of those. They are not: their signed
+//     errors correlate by 0.3 to 0.8, as part of the rounding is common, which only brings the
+//     ratio closer to 1. An error of bfi's own passes while it is below about
+//     sqrt(1.5^2 - 1) = 1.1 times the rounding noise.
+//   step: one step is one draw, so it varies far more. Of 1248 steps the ratio was above 1.5 at
+//     40, above 2 at 6 and never above 2.8. That falls at least as fast as ratio^-6.6, which
+//     puts 0.06 of 1248 steps above 4, a false alarm in under 1% of CI runs (160 steps); 3 would
+//     give one in 20 or so.
+// A max over single candidates has no limit. It is one draw of a heavy tail (llama.cpp's own
+// ranged from 0.95 to 2.65 on gemma3 between CI runs), so it is wide where a step is fragile and
+// flaky elsewhere. It is reported only. What that leaves out: one wrong candidate in a step is
+// diluted by the other nine, and is seen when it is wrong by ten times the step's limit or often;
+// and a step where llama.cpp itself is far off has a limit as wide (7 nats at phi3's worst step).
+export const ERROR_FACTORS = { mean: 1.5, step: 4 };
+
+/**
+ * The largest mean error, in nats, of a llama.cpp run that still leaves a reference to judge by.
+ * At 1 its probabilities are off by a factor e on average: that is another model, not rounding,
+ * and a limit scaled from it would pass anything. Activation rounding gives below 0.5.
+ */
+export const MAX_REFERENCE_DISTANCE = 1;
 
 /** Tokens asked of llama.cpp per step: enough to find the other engine's choice among them. */
 export const N_PROBS = 64;
@@ -119,12 +137,16 @@ function judgedIds(asked, bfi, base) {
   });
 }
 
+/** Per step, the mean error of `lookup` over its candidates. */
+const stepErrors = (exact, lookup) => exact.map((step, i) => logprobDiff([step], (_, id) => lookup(i, id)).mean);
+
 /**
  * Every number the verdict and the report read. `llama.steps` is the plain run, `bfi.forced`
  * greedy_ids' teacher-forced pass over its ids, `controls` `[{ name, steps }]` and `reference`
- * `{ type, steps }` over the same ids. A disagreement is a step where bfi's teacher-forced
- * argmax is not llama.cpp's token; its `margins` say, per run, how far that run puts
- * llama.cpp's token above bfi's (negative: it prefers bfi's; null: not measured).
+ * `{ type, steps }` over the same ids. `steps` has bfi's error and limit at every step. A
+ * disagreement is a step where bfi's teacher-forced argmax is not llama.cpp's token; its
+ * `margins` say, per run, how far that run puts llama.cpp's token above bfi's (negative: it
+ * prefers bfi's; null: not measured).
  */
 export function closeness(llama, bfi, controls, reference) {
   const asked = candidatesOf(llama.steps);
@@ -133,16 +155,18 @@ export function closeness(llama, bfi, controls, reference) {
   const exact = ids.map((step, i) => step.map((id) => ({ id, logprob: ref(i, id) })).filter((t) => measured(t.logprob)));
   const count = (steps) => steps.reduce((n, s) => n + s.length, 0);
   const runs = [{ name: 'llama.cpp', lookup: base }, ...controls.map((c) => ({ name: `llama.cpp ${c.name}`, lookup: stepLookup(c.steps) }))];
-  const errors = runs.map(({ name, lookup }) => ({ name, ...logprobDiff(exact, lookup) }));
-  const worst = (k) => Math.max(...errors.map((e) => e[k]));
+  const errors = runs.map(({ name, lookup }) => ({ name, exercised: lookup === base || logprobDiff(asked, lookup).max > 0, ...logprobDiff(exact, lookup) }));
+  const worstMean = Math.max(...errors.map((e) => e.mean));
+  const perStep = runs.map(({ lookup }) => stepErrors(exact, lookup));
   const everyRun = [...runs, { name: 'bfi', lookup: own }, { name: 'reference', lookup: ref }];
   return {
     referenceType: reference.type,
     unreferenced: count(ids) - count(exact),
     bfi: logprobDiff(exact, own),
     llama: errors,
-    worst: { max: worst('max'), mean: worst('mean') },
-    limits: { max: ERROR_FACTORS.max * worst('max'), mean: ERROR_FACTORS.mean * worst('mean') },
+    worstMean,
+    meanLimit: ERROR_FACTORS.mean * worstMean,
+    steps: stepErrors(exact, own).map((error, at) => ({ at, error, limit: ERROR_FACTORS.step * Math.max(worstMean, ...perStep.map((e) => e[at])) })),
     disagreements: bfi.forced.flatMap(({ argmax }, at) => {
       const theirs = llama.generated[at];
       if (argmax === theirs) return [];
@@ -151,10 +175,18 @@ export function closeness(llama, bfi, controls, reference) {
   };
 }
 
+/** Why nothing can be judged by this reference, or null. */
+export function referenceFault(c) {
+  const [plain] = c.llama;
+  if (!(plain.mean > 0)) return 'llama.cpp has no error against the reference: it ran the same weights, or none';
+  if (!(c.worstMean <= MAX_REFERENCE_DISTANCE)) return `llama.cpp's mean error against the reference is ${fmt(c.worstMean)} > ${MAX_REFERENCE_DISTANCE}: it is not the same model`;
+  return null;
+}
+
 /** `{ verdict, reasons }`: the rule in this file's header. `c` is null when nothing was measured. */
 export function judge(divergesAt, c) {
   const same = divergesAt === -1;
-  if (!c) return same ? { verdict: 'identical', reasons: [] } : { verdict: 'different', reasons: ['log-probabilities were not measured'] };
+  if (!c) return { verdict: 'unmeasured', reasons: ['log-probabilities were not measured'] };
   const reasons = [];
   if (c.unreferenced > 0) reasons.push(`the reference gave no usable log-prob for ${c.unreferenced} candidates`);
   if (c.bfi.compared === 0 || c.bfi.missing > 0) reasons.push(`bfi gave no usable log-prob for ${c.bfi.missing} candidates`);
@@ -162,8 +194,9 @@ export function judge(divergesAt, c) {
     const unmeasured = ['llama.cpp', 'bfi', 'reference'].filter((run) => margins.find((m) => m.name === run).margin === null);
     if (unmeasured.length) reasons.push(`at token ${at} bfi's choice ${bfi} could not be measured in: ${unmeasured.join(', ')} (llama.cpp lists its top ${N_PROBS})`);
   }
-  for (const k of ['max', 'mean']) {
-    if (!(c.bfi[k] <= c.limits[k])) reasons.push(`bfi's ${k} error ${fmt(c.bfi[k])} > ${ERROR_FACTORS[k]} x llama.cpp's ${fmt(c.worst[k])}`);
+  if (!(c.bfi.mean <= c.meanLimit)) reasons.push(`bfi's mean error ${fmt(c.bfi.mean)} > ${ERROR_FACTORS.mean} x llama.cpp's ${fmt(c.worstMean)}`);
+  for (const { at, error, limit } of c.steps) {
+    if (!(error <= limit)) reasons.push(`bfi's error at step ${at} ${fmt(error)} > ${ERROR_FACTORS.step} x llama.cpp's ${fmt(limit / ERROR_FACTORS.step)}`);
   }
   const [pass, fail] = same ? ['identical', 'drift'] : ['within-noise', 'different'];
   return { verdict: reasons.length ? fail : pass, reasons };

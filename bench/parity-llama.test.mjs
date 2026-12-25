@@ -1,8 +1,11 @@
 // Run: node --test bench/parity-llama.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { plainToken, referenceType, stepRequest } from './parity-llama.mjs';
+import { checkConverted, plainToken, referenceRun, referenceType, stepRequest } from './parity-llama.mjs';
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave
@@ -26,4 +29,58 @@ test('the reference is F32 when that fits, else F16, else an error', () => {
   assert.equal(referenceType(100, 799), 'F16');
   assert.equal(referenceType(100, 400), 'F16');
   assert.throws(() => referenceType(100, 399), /no float reference fits: up to 400 bytes needed, 399 free/);
+});
+
+test('every quantized tensor must be the reference type, the rest may be anything', () => {
+  const source = { 'a.weight': 'Q4_K', 'b.weight': 'Q6_K', 'norm.weight': 'F32' };
+  checkConverted(source, { 'a.weight': 'F16', 'b.weight': 'F16', 'norm.weight': 'F32' }, 'F16');
+  assert.throws(() => checkConverted(source, { 'a.weight': 'F32', 'b.weight': 'Q6_K' }, 'F32'), /1 of 2 quantized tensors are not F32 in the reference: b\.weight is Q6_K/);
+  assert.throws(() => checkConverted(source, { 'a.weight': 'F32' }, 'F32'), /b\.weight is missing/);
+  assert.throws(() => checkConverted({ 'norm.weight': 'F32' }, {}, 'F32'), /no quantized tensor/);
+});
+
+/** referenceRun on a tiny file with stand-in tools; `converted` is what the reference holds. */
+async function referenceWith({ quantizeCode = 0, converted = 'F32', decode = async () => ['steps'] }) {
+  const dir = mkdtempSync(join(tmpdir(), 'parity-llama-test-'));
+  const [gguf, file] = [join(dir, 'model.gguf'), join(dir, 'reference.gguf')];
+  writeFileSync(gguf, 'quantized');
+  const calls = [];
+  const run = async (exe, args) => {
+    calls.push([exe, ...args]);
+    if (args.includes('--tensor-types')) return { code: 0, err: '', out: JSON.stringify({ 'a.weight': args[0] === file ? converted : 'Q8_0' }) };
+    writeFileSync(file, 'partly written');
+    return { code: quantizeCode, err: 'disk full', out: '' };
+  };
+  try {
+    const result = await referenceRun({ server: join('rel', 'llama-server'), bfi: 'greedy_ids', threads: 2, n: 1 }, gguf, {}, dir, { run, decode }).then((value) => ({ value }), (error) => ({ error }));
+    return { ...result, calls, file, left: existsSync(file) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('referenceRun converts, checks and decodes the float file, then deletes it', async () => {
+  let existed = false;
+  const decode = async (_, path) => {
+    existed = existsSync(path);
+    return ['steps'];
+  };
+  const r = await referenceWith({ decode });
+  assert.deepEqual(r.value, { type: 'F32', steps: ['steps'] });
+  assert.deepEqual(r.calls[0].slice(0, 2), [join('rel', 'llama-quantize'), '--allow-requantize']);
+  assert.deepEqual(r.calls[0].slice(3), [r.file, 'F32', '2']);
+  assert.deepEqual([existed, r.left], [true, false]);
+});
+
+test('regression: referenceRun leaves no file behind when a step of it fails', async () => {
+  const failures = [
+    [{ quantizeCode: 1 }, /llama-quantize to F32 exited 1: disk full/],
+    [{ converted: 'Q8_0' }, /1 of 1 quantized tensors are not F32/],
+    [{ decode: async () => { throw new Error('server died'); } }, /server died/],
+  ];
+  for (const [how, message] of failures) {
+    const r = await referenceWith(how);
+    assert.match(r.error.message, message);
+    assert.equal(r.left, false, message.source);
+  }
 });

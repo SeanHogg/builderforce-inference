@@ -23,7 +23,7 @@ import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
 import { controlRuns, llamaRun, referenceRun, topOf } from './parity-llama.mjs';
-import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge } from './parity-verdict.mjs';
+import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, referenceFault } from './parity-verdict.mjs';
 
 export { firstDivergence, topOf };
 
@@ -49,7 +49,7 @@ export function parseParityArgs(argv) {
 
 /**
  * One model's verdicts. With `llama.steps`, `bfi.forced` and `reference` the log-probs are
- * judged too; without them a differing id is `different` (nothing shows it is noise).
+ * judged; without them the verdict is `unmeasured`. A reference that cannot be judged by throws.
  */
 export function compareRun(name, llama, bfi, controls = [], reference = null) {
   const gen = firstDivergence(llama.generated, bfi.generated);
@@ -59,6 +59,8 @@ export function compareRun(name, llama, bfi, controls = [], reference = null) {
   const unstable = (bfi.forced ?? []).slice(0, upTo).findIndex((f, i) => f.argmax !== bfi.generated[i]);
   if (unstable !== -1) throw new Error(`bfi's two passes disagree at token ${unstable}: ${bfi.generated[unstable]} vs ${bfi.forced[unstable].argmax}`);
   const numbers = llama.steps && bfi.forced && reference ? closeness(llama, bfi, controls, reference) : null;
+  const fault = numbers && referenceFault(numbers);
+  if (fault) throw new Error(fault);
   return {
     name,
     ...judge(gen, numbers),
@@ -77,6 +79,7 @@ const VERDICT = {
   drift: { label: 'DRIFT (identical ids, log-probs off)', passes: false },
   'within-noise': { label: 'WITHIN NOISE (ids differ)', passes: true },
   different: { label: 'DIFFERENT', passes: false },
+  unmeasured: { label: 'UNMEASURED', passes: false },
 };
 
 /** A run fails on an error, a verdict that does not pass, or a tokenization difference. */
@@ -89,9 +92,9 @@ export function toMarkdown(results, meta) {
     '',
     `prompt ${JSON.stringify(meta.prompt)}, ${meta.n} greedy tokens, llama.cpp ${meta.llamaTag ?? '?'}`,
     '',
-    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. bfi may have at most ${ERROR_FACTORS.max} × the max and ${ERROR_FACTORS.mean} × the mean error of llama.cpp's worst run.`,
+    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, and ${ERROR_FACTORS.step} × at any step. The step shown is bfi's nearest to its limit.`,
     '',
-    '| model | generated ids | first diverging token | prompt tokenization | reference | bfi max error | llama.cpp max error | limit | bfi mean error | llama.cpp mean error | limit |',
+    '| model | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit |',
     '|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   const notes = [];
@@ -101,7 +104,8 @@ export function toMarkdown(results, meta) {
       continue;
     }
     const c = r.closeness;
-    const cells = ['max', 'mean'].flatMap((k) => [c?.bfi[k], c?.worst[k], c?.limits[k]]).map(fmt);
+    const near = c?.steps.reduce((a, b) => (b.error / b.limit > a.error / a.limit ? b : a));
+    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit)];
     lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${yes(r.tokenizerEqual)} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
@@ -112,8 +116,8 @@ export function toMarkdown(results, meta) {
 export function describe(r) {
   const c = r.closeness;
   if (!c) return [];
-  const out = [...c.llama, { name: 'bfi', ...c.bfi }].map(
-    (e) => `${e.name} vs reference: max error ${fmt(e.max)} at step ${e.maxStep}, token ${e.maxId}, mean error ${fmt(e.mean)} (${e.compared} compared, ${e.missing} missing)`,
+  const out = [...c.llama, { name: 'bfi', exercised: true, ...c.bfi }].map(
+    (e) => `${e.name}${e.exercised ? '' : ' (not exercised: bit-identical to the plain run)'} vs reference: max error ${fmt(e.max)} at step ${e.maxStep}, token ${e.maxId}, mean error ${fmt(e.mean)} (${e.compared} compared, ${e.missing} missing)`,
   );
   for (const { at, llama, bfi, margins } of c.disagreements) {
     const exact = margins.find((m) => m.name === 'reference').margin;

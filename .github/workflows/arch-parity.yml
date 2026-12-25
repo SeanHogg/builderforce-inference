@@ -19,12 +19,15 @@ on:
   push:
     branches: [main]
     paths:
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
       - 'crates/bfi-runtime/examples/greedy_ids.rs'
       - 'bench/arch-parity*.mjs'
       - 'bench/parity-*.mjs'
+      - 'bench/engines-bench.mjs'
       - '.github/workflows/arch-parity.yml'
 
 permissions:
