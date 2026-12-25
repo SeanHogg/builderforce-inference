@@ -1,0 +1,123 @@
+//! A prefill unit of [`super::attention`] over F32 K/V, several query rows per kernel call
+//! (`simd::prefill::AttnRows`): each key row is dotted with all the unit's queries at
+//! once, and the output rows are summed [`ADD_ROWS`] at a time in registers. The kernels
+//! give the per-pair loop's bits (`dot_f32`, and `axpy` in key order, zero weights
+//! skipped), so a row is the same whether its unit came here or not.
+
+use std::cell::Cell;
+
+use super::attention::key_runs;
+use super::attention_prefetch::prefetch_ahead;
+use crate::scratch;
+use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
+
+/// Fewest query rows a unit needs to come here: a decode step's units stay on the
+/// per-pair loop.
+const MIN_ROWS: usize = 8;
+/// Keys whose V rows meet every output row before the next ones are read, so a long
+/// context's V rows are fetched once per unit rather than once per [`ADD_ROWS`] rows.
+const KEY_BLOCK: usize = 128;
+
+thread_local! {
+    /// One unit's query rows, back to back.
+    static QUERIES: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+    /// One key's dots with them.
+    static DOTS: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+}
+
+/// The level's kernels for a unit of `n_rows` query rows, if it has them and the unit is
+/// large enough.
+pub(super) fn kernels(n_rows: usize) -> Option<AttnRows> {
+    prefill::active().attn.filter(|_| n_rows >= MIN_ROWS)
+}
+
+/// `put(r, s, dot_f32(key s, query r))` for every key `s` that row `r` sees. `rows` are
+/// `attention::attend_unit`'s `(first query value, keys seen, first key in its window)`;
+/// key `s` of K/V head `h` of `hkv` is row `s · hkv + h` of `keys`.
+pub(super) fn score(
+    a: AttnRows,
+    q: &[f32],
+    rows: &[(usize, usize, usize)],
+    (keys, h, hkv, d): (&[f32], usize, usize, usize),
+    prefetch: bool,
+    mut put: impl FnMut(usize, usize, f32),
+) {
+    let n = rows.len();
+    scratch::with(&QUERIES, n * d, 0.0, |queries| {
+        for (dst, row) in queries.chunks_exact_mut(d).zip(rows) {
+            dst.copy_from_slice(&q[row.0..row.0 + d]);
+        }
+        scratch::with(&DOTS, n, 0.0, |dots| {
+            for (seen, r0) in key_runs(rows) {
+                let end = seen.end;
+                for s in seen {
+                    if prefetch {
+                        prefetch_ahead(keys, (s, end, hkv, h), d);
+                    }
+                    let at = (s * hkv + h) * d;
+                    (a.dots)(&keys[at..at + d], &queries[r0 * d..], &mut dots[r0..]);
+                    for (r, &dot) in dots.iter().enumerate().skip(r0) {
+                        put(r, s, dot);
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// `outs[r] += Σ_s weights(r)[s] · value s` over the keys from `first` on (no row's window
+/// starts before it), in key order, zero weights skipped; the V rows are laid out as
+/// [`score`]'s keys.
+pub(super) fn accumulate<'w>(a: AttnRows, mut outs: Vec<&mut [f32]>, first: usize, weights: impl Fn(usize) -> &'w [f32], (values, h, hkv, d): (&[f32], usize, usize, usize)) {
+    let n_keys = (0..outs.len()).map(|r| weights(r).len()).max().unwrap_or(0);
+    for s0 in (first..n_keys).step_by(KEY_BLOCK) {
+        for (c, block) in outs.chunks_mut(ADD_ROWS).enumerate() {
+            let mut ws: [&[f32]; ADD_ROWS] = [&[]; ADD_ROWS];
+            for (i, w) in ws[..block.len()].iter_mut().enumerate() {
+                let row = weights(c * ADD_ROWS + i);
+                *w = &row[s0.min(row.len())..(s0 + KEY_BLOCK).min(row.len())];
+            }
+            (a.add_rows)(block, &ws[..block.len()], &values[(s0 * hkv + h) * d..], hkv * d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::attention::{attention_rows, MAX_UNIT_TOKENS};
+    use super::*;
+    use bfi_gguf::synthetic_floats;
+
+    #[test]
+    fn regression_a_prefills_blocked_attention_equals_one_token_at_a_time_bit_for_bit() {
+        // regression: a prefill unit over F32 K/V ran one dot and one axpy per (query,
+        // key); it now runs several query rows per pass. Every token must keep the bits of
+        // its own one-token (decode) attention: whole and odd head widths, more keys than
+        // one key block, units of every fill, and scores spread far enough that some
+        // softmax weights underflow to 0 and are skipped.
+        for (tq, hq, hkv, d, spread) in [
+            (3 * MAX_UNIT_TOKENS + 5, 4, 2, 128, 1.0),
+            (KEY_BLOCK + 9, 4, 2, 64, 6.0),
+            (MAX_UNIT_TOKENS + 3, 6, 2, 40, 1.0),
+            (33, 3, 3, 100, 1.0),
+            (20, 4, 1, 7, 1.0),
+        ] {
+            let q: Vec<f32> = synthetic_floats(tq * hq * d, 41).iter().map(|x| x * spread).collect();
+            let k: Vec<f32> = synthetic_floats(tq * hkv * d, 42).iter().map(|x| x * spread).collect();
+            let v = synthetic_floats(tq * hkv * d, 43);
+            let all = attention_rows(&q, &k, &v, (tq, hq, d), (tq, hkv), true);
+            for t in 0..tq {
+                let seen = (t + 1) * hkv * d;
+                let one = attention_rows(&q[t * hq * d..(t + 1) * hq * d], &k[..seen], &v[..seen], (1, hq, d), (t + 1, hkv), true);
+                let same = all[t * hq * d..(t + 1) * hq * d].iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "tq={tq} d={d}: token {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_decode_unit_keeps_the_per_pair_loop() {
+        assert!(kernels(MIN_ROWS - 1).is_none());
+        assert_eq!(kernels(MIN_ROWS).is_some(), prefill::active().attn.is_some());
+    }
+}

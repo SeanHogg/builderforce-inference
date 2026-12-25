@@ -23,7 +23,8 @@ use anyhow::{bail, ensure};
 use super::decode_pick::{self, Part, Shape};
 pub(super) use super::gemv_kernel::{Acts, Kernel};
 use super::matmul::RowKernel;
-use super::{ggml_ty, silu_f};
+use super::elementwise::swiglu_into;
+use super::ggml_ty;
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
 use crate::simd::decode_rows as rows_decode;
 use crate::tensor::{matmul_dims, Tensor};
@@ -197,9 +198,7 @@ fn run_task(acts: &Acts<'_>, [k0, k1]: &[Option<Kernel<'_>>; 2], r0: usize, epil
                 let (r, up) = (r0 + c * SWIGLU_CHUNK, &mut up[..out.len()]);
                 k0.dots(r, end, acts, out);
                 k1.dots(r, end, acts, up);
-                for (v, &u) in out.iter_mut().zip(up.iter()) {
-                    *v = silu_f(*v) * u;
-                }
+                swiglu_into(out, up);
             }
         }
     }
