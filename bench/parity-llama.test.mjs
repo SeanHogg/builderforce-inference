@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CANDIDATES } from './parity-verdict.mjs';
-import { checkCandidates, checkConverted, checkValues, decodeSteps, plainToken, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
+import { checkCandidates, checkCompletion, checkConverted, checkOwn, checkValues, decodeSteps, plainToken, readPrompt, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave
@@ -30,13 +30,35 @@ test('regression: forced decoding feeds the forced ids, free decoding the most l
     const prompts = [];
     const send = async (_, body) => {
       prompts.push(body.prompt);
-      return { completion_probabilities: [{ top_logprobs: [{ id: 50 + prompts.length, logprob: -0.1 }, { id: 9, logprob: -3 }] }] };
+      return { truncated: false, tokens_evaluated: body.prompt.length, tokens_predicted: 1, completion_probabilities: [{ top_logprobs: [{ id: 50 + prompts.length, logprob: -0.1 }, { id: 9, logprob: -3 }] }] };
     };
     const steps = await decodeSteps({ prompt: [1, 2], sampled: 5 }, 3, forced, send);
     return { prompts, ids: steps.map((s) => s.id) };
   };
   assert.deepEqual(await decode([7, 8, 9]), { prompts: [[1, 2], [1, 2, 7], [1, 2, 7, 8]], ids: [7, 8, 9] });
   assert.deepEqual(await decode(), { prompts: [[1, 2], [1, 2, 51], [1, 2, 51, 52]], ids: [51, 52, 53] });
+});
+
+test('regression: a step on a cut prompt, or on fewer tokens than sent, is an error', async () => {
+  const whole = { truncated: false, tokens_evaluated: 9, tokens_predicted: 1 };
+  checkCompletion(whole, 9, 0);
+  for (const change of [{ truncated: true }, { truncated: undefined }, { tokens_evaluated: 8 }, { tokens_predicted: 0 }]) {
+    assert.throws(() => checkCompletion({ ...whole, ...change }, 9, 3), /\/completion at step 3 read \d of 9 tokens and made \d/);
+  }
+  const cut = async () => ({ ...whole, truncated: true, completion_probabilities: [{ top_logprobs: [{ id: 1, logprob: -1 }] }] });
+  await assert.rejects(decodeSteps({ prompt: Array(9).fill(1), sampled: 5 }, 1, undefined, cut), /truncated: true/);
+});
+
+test('regression: a server on the port that was not started for this run is an error', () => {
+  checkOwn({ model_alias: 'parity-1' }, 'parity-1');
+  assert.throws(() => checkOwn({ model_alias: 'llama.gguf' }, 'parity-1'), /port \d+ is another server's \(model llama\.gguf\)/);
+  assert.throws(() => checkOwn({}, 'parity-1'), /model unknown/);
+});
+
+test('a prompt shorter in this model than its purpose needs is an error', async () => {
+  const send = async (path, { content }) => ({ tokens: content.split(' ').map((_, id) => ({ id })) });
+  assert.deepEqual((await readPrompt({ name: 'long', text: 'a b c', minTokens: 3 }, send)).prompt, [0, 1, 2]);
+  await assert.rejects(readPrompt({ name: 'long', text: 'a b', minTokens: 3 }, send), /prompt long has 2 tokens in this model, 3 needed/);
 });
 
 test('the reference is F32 when that fits, else F16, else an error', () => {

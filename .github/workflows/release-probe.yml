@@ -1,7 +1,8 @@
 # Runs the bfi builds that people have on the public models of bench/models.mjs and reports, per
 # model, the exit code and the text or error (bench/release-probe.mjs): the released Linux CLI,
 # and the bfi-node and bfi-web builds vendored in the app's repository, on the CPU backend. The
-# checks of main say nothing about those. A job fails when a `required` model does not run.
+# checks of main say nothing about those. A job fails when a `required` model does not run;
+# what it says is not checked.
 name: Release probe (shipped bfi builds on public models)
 
 on:

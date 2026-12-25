@@ -30,6 +30,8 @@ on:
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/Cargo.toml'
+      - 'crates/bfi-runtime/src/chat.rs'
+      - 'crates/bfi-runtime/src/jinja_compat.rs'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
       - 'crates/bfi-runtime/examples/greedy_ids.rs'
@@ -83,7 +85,7 @@ jobs:
           toolchain: 1.100.1
 
       - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
+        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |
@@ -119,7 +121,10 @@ jobs:
           echo "MODEL_ARGS=$(sed 's/^/--model /' models.txt | tr '\n' ' ')" >> "$GITHUB_ENV"
           ls -l models
 
-      - name: Greedy equivalence (32 tokens, fixed prompt)
+      # Its own limits add up to more than the job may take. Stopped here, the steps below still
+      # report the rows that were done and name the others.
+      - name: Greedy equivalence (32 tokens per prompt)
+        timeout-minutes: 150
         run: |
           set -euo pipefail
           THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)

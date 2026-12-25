@@ -257,8 +257,8 @@ export function closeness(llama, bfi, controls, reference) {
   const listed = withExact(asked.map((step) => step.map((t) => t.id)), ref);
   const count = (steps) => steps.reduce((n, s) => n + s.length, 0);
   const runs = [{ name: 'llama.cpp', lookup: base }, ...controls.map((c) => ({ name: `llama.cpp ${c.name}`, lookup: stepLookup(c.steps) }))];
-  const errors = runs.map(({ name, lookup }) => ({ name, exercised: lookup === base || logprobDiff(asked, lookup).max > 0, ...logprobDiff(exact, lookup) }));
-  const scale = scaleOf(runs.map(({ lookup }) => errorsOf(exact, lookup)));
+  const errors = runs.map(({ name, lookup }) => ({ name, exercised: lookup === base || logprobDiff(asked, lookup).max > 0, ...logprobDiff(listed, lookup) }));
+  const scale = scaleOf(runs.map(({ lookup }) => errorsOf(listed, lookup))); // bfi's own choice adds nothing to its limits
   const everyRun = [...runs, { name: 'bfi', lookup: own }, { name: 'reference', lookup: ref }];
   return {
     referenceType: reference.type,

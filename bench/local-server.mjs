@@ -1,4 +1,4 @@
-// JSON requests to an engine's server on this machine (parity-llama.mjs, embed-parity.mjs).
+// JSON requests to an engine's server on this machine, for the scripts that compare bfi with it.
 // Node's fetch gives up when a response has no headers after 5 minutes; llama-server sends them
 // after it has read the prompt, which takes longer for thousands of tokens on float weights.
 import { request } from 'node:http';

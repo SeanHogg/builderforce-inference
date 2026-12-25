@@ -1,6 +1,7 @@
 // Which public models a bfi build that people have runs (.github/workflows/release-probe.yml):
 // the released CLI, or the bfi-node / bfi-web builds vendored in the app. Per model, one prompt,
-// with its exit code, first text and error. The builds are run as they are, never rebuilt.
+// with its exit code, first text and error. The builds are run as they are, never rebuilt. Only
+// that a model ran is checked, not what it said: whether the numbers are right is arch-parity's.
 //
 // Run: node bench/release-probe.mjs --kind cli --bin <bfi> --label <release tag>
 //        --models "qwen3 qwen35" --required "qwen3" [--dir models] [--out probe-out]
@@ -72,12 +73,12 @@ const cell = (text) => text.trim().replace(/\s+/g, ' ').replace(/\|/g, '/').slic
 export function toMarkdown(results, { label, kind, hash, commit, required }) {
   const rows = results.map((r) => {
     const failure = r.stderr.split('\n').filter((l) => /error/i.test(l)).join(' ');
-    return `| ${r.name} | ${r.file} | ${required.includes(r.name) ? 'yes' : 'no'} | ${r.ran ? 'runs' : 'DOES NOT RUN'} | ${r.code ?? 'killed'} | ${cell(r.stdout)} | ${r.ran ? '-' : cell(failure || r.stderr)} |`;
+    return `| ${r.name} | ${r.file} | ${required.includes(r.name) ? 'yes' : 'no'} | ${r.ran ? 'ran' : 'DID NOT RUN'} | ${r.code ?? 'killed'} | ${cell(r.stdout)} | ${r.ran ? '-' : cell(failure || r.stderr)} |`;
   });
   return [
     `## ${label} (${kind})`,
     '',
-    `sha256 ${hash}${commit ? `, built from ${commit}` : ''}. Prompt: "${PROMPT}"`,
+    `sha256 ${hash}${commit ? `, built from ${commit}` : ''}. Prompt: "${PROMPT}". "ran" is exit code 0 with some text; the text is not checked.`,
     '',
     '| model | file | required | result | exit code | text | error |',
     '|---|---|---|---|---|---|---|',
@@ -100,7 +101,7 @@ if (process.argv[1]?.endsWith('release-probe.mjs')) {
   writeFileSync(join(o.out, 'probe.json'), JSON.stringify({ ...build, prompt: PROMPT, results }, null, 2));
   const failed = results.filter((r) => !r.ran && o.required.includes(r.name));
   if (failed.length) {
-    console.error(`${o.label} does not run: ${failed.map((r) => r.name).join(', ')}`);
+    console.error(`${o.label} did not run: ${failed.map((r) => r.name).join(', ')}`);
     process.exit(1);
   }
 }
