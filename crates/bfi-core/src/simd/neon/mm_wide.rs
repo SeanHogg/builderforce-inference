@@ -2,7 +2,8 @@
 //! rows × a token panel, two rows and two tokens per instruction.
 //!
 //! A group is two 8-row halves, one after the other, each in the mm layout
-//! (`simd::repack::put_mm`: per 8-byte chunk, four row pairs of 16 bytes). A half meets
+//! (`simd::repack::put_mm`: per 8-byte chunk, four row pairs of 16 bytes; after
+//! ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`). A half meets
 //! [`TOKENS`] tokens at a time, so its sums (one register per row pair and token pair)
 //! stay in registers. Lanes are `[r·t, r·t', r'·t, r'·t']` from the first multiply to the
 //! last fold; only the final store regroups them by token. An odd last token is

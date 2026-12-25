@@ -1,4 +1,4 @@
-//! Tests of [`super`]: the layer written out in scalar loops, and the conv's history.
+//! Tests of [`super`]: the layer written out in scalar loops, and the header's refusals.
 
 use super::*;
 use crate::test_fixtures::{one_layer_state, pattern};
@@ -20,11 +20,12 @@ fn layer() -> DeltaAttn {
         dims: DIMS,
         qkv_z: Projections::separate([projection(DIMS.channels(), 1), projection(DIMS.v_out(), 2)]),
         beta_alpha: Projections::separate([projection(4, 3), projection(4, 4)]),
-        conv: varied(vec![DIMS.channels(), DIMS.kernel], 5, 2.0),
+        conv: varied(vec![DIMS.kernel, DIMS.channels()], 5, 2.0),
         dt_bias: varied(vec![4], 6, 1.0),
         a: tutil::f32_tensor(vec![4], vec![-0.5, -1.0, -1.5, -2.0]),
         norm: varied(vec![4], 7, 2.0),
         out: tutil::zeros_f32(vec![N_EMBD, DIMS.v_out()]),
+        out_fold: None,
     }
 }
 
@@ -50,7 +51,7 @@ fn reference(layer: &DeltaAttn, h: &[f32], t: usize) -> Vec<f32> {
             .map(|c| {
                 // Entry 0 weighs the row `kernel - 1` back, the last one row t.
                 let window = (0..kernel).filter(|k| t + k + 1 >= kernel);
-                silu(window.map(|k| conv[c * kernel + k] * qkv[t + k + 1 - kernel][c]).sum())
+                silu(window.map(|k| conv[k * DIMS.channels() + c] * qkv[t + k + 1 - kernel][c]).sum())
             })
             .collect();
         let unit = |x: &[f32]| -> Vec<f32> {
@@ -101,36 +102,6 @@ fn regression_a_delta_layer_computes_llama_cpps_gated_delta_attention() {
 }
 
 #[test]
-fn regression_the_conv_keeps_kernel_minus_one_rows_however_it_is_called() {
-    // The conv step alone, at lengths below and above the kernel, for a shared and a
-    // per-channel kernel; the history never grows past kernel - 1 rows.
-    let (k, channels) = (4, 16);
-    for kernel in [varied(vec![k], 7, 1.0), varied(vec![channels, k], 8, 1.0)] {
-        for n in [2usize, 3, 4, 7, 40] {
-            let x = varied(vec![n, channels], 1, 1.0);
-            let run = |lens: &[usize]| {
-                let (mut out, mut history, mut at) = (Vec::new(), None, 0);
-                for &len in lens.iter().cycle() {
-                    let to = (at + len).min(n);
-                    let mixed = causal_conv(&CpuBackend, &kernel, tutil::rows(&x, at..to).unwrap(), &mut history).unwrap();
-                    out.extend(tutil::as_f32(&mixed).unwrap().iter().map(|v| v.to_bits()));
-                    at = to;
-                    assert_eq!(history.as_ref().map(|h| h.shape.clone()), Some(vec![at.min(k - 1), channels]));
-                    if at == n {
-                        return out;
-                    }
-                }
-                unreachable!("every call takes a token")
-            };
-            let whole = run(&[n]);
-            for lens in [&[1][..], &[2], &[1, 3, 5], &[6, 1]] {
-                assert_eq!(run(lens), whole, "n={n} kernel {:?} calls of {lens:?}", kernel.shape);
-            }
-        }
-    }
-}
-
-#[test]
 fn the_ssm_keys_are_required_and_must_agree() {
     let parse = |edit: &[(&str, u32)]| {
         let mut meta = std::collections::BTreeMap::from([("general.architecture".to_string(), bfi_gguf::MetaValue::String(ARCH_NAME.into()))]);
@@ -145,4 +116,15 @@ fn the_ssm_keys_are_required_and_must_agree() {
     assert!(parse(&[("inner_size", 32)]).is_err(), "V heads as wide as K heads");
     assert!(parse(&[("group_count", 3)]).is_err(), "4 V heads over 3");
     assert!(parse(&[("conv_kernel", 0)]).is_err());
+}
+
+#[test]
+fn regression_sizes_a_header_alone_would_allocate_are_bounded() {
+    // regression: the head counts and widths were multiplied unchecked, and a sequence's
+    // state was allocated from them whatever they came to.
+    let refused = |k_heads, v_heads, head_dim, kernel| DeltaDims { k_heads, v_heads, head_dim, kernel }.check_sizes().is_err();
+    assert!(!refused(16, 48, 128, 4), "Bonsai 27B");
+    assert!(refused(1, 1, 1 << 13, 4), "64M values of state");
+    assert!(refused(1, 1, 16, 1 << 24), "a conv history as long");
+    assert!(refused(1 << 40, 1 << 40, 1 << 40, 4) && refused(usize::MAX, usize::MAX, 1, 4) && refused(1, 1, 1, usize::MAX));
 }

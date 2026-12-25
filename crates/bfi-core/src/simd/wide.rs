@@ -1,6 +1,7 @@
 //! The 16-row group kernel's shape, and the activation panels it reads.
 //!
-//! On x86_64 a 16-row group is a [`super::repack`] step layout at twice the rows: 4 weights
+//! On x86_64 a 16-row group is a [`super::repack`] step layout at twice the rows
+//! (after ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`): 4 weights
 //! of each of 16 rows fill one 512-bit vector, one row per 32-bit lane, so one 4-byte
 //! activation broadcast feeds all of it. On aarch64 it is two 8-row groups in the mm
 //! layout, one after the other (`neon::mm_wide`). Activations are laid out for that: a [`panel`] holds up to

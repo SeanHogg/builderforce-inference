@@ -14,16 +14,14 @@ export function copyNotices(to, from = REPO_ROOT) {
   for (const name of BFI_NOTICES) copyFileSync(join(from, name), join(to, name));
 }
 
-/** The leading comment block of a source file: every line before the first line of code. */
-export function headerOf(source) {
-  const lines = source.split(/\r?\n/);
-  const end = lines.findIndex((line) => !/^\s*(\/\/.*)?$/.test(line));
-  return (end < 0 ? lines : lines.slice(0, end)).join('\n');
+/** Every `//` comment of a source file, one per line: a port is often named beside one function, not in the header. */
+export function commentsOf(source) {
+  return [...source.matchAll(/\/\/.*/g)].map(([comment]) => comment).join('\n');
 }
 
 /** Whether text names an upstream project. GGUF's own metadata keys (`tokenizer.ggml.model`) do not count. */
 export function citesUpstream(text) {
-  return /\bggml|llama\.cpp/.test(text.replaceAll('tokenizer.ggml.', ''));
+  return /\bggml|llama\.cpp|PrismML/.test(text.replaceAll('tokenizer.ggml.', ''));
 }
 
 /** The `crates/`-relative paths in THIRD_PARTY_NOTICES' file list (`- <path>  <what>`). */

@@ -78,9 +78,6 @@ macro_rules! forwarded_ops {
         fn rope(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
             self.rec("rope", |b| b.rope(x, pos, p))
         }
-        fn rope_multi(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
-            self.rec("rope_multi", |b| b.rope_multi(x, pos, p))
-        }
         fn softmax_inplace(&self, x: &mut Tensor) -> R<()> {
             self.rec("softmax_inplace", |b| b.softmax_inplace(x))
         }
@@ -99,8 +96,11 @@ macro_rules! forwarded_ops {
         fn l2_norm(&self, x: &Tensor, eps: f32) -> R<Tensor> {
             self.rec("l2_norm", |b| b.l2_norm(x, eps))
         }
-        fn conv1d_causal(&self, x: &Tensor, k: &Tensor) -> R<Tensor> {
-            self.rec("conv1d_causal", |b| b.conv1d_causal(x, k))
+        fn conv1d_causal(&self, x: Tensor, k: &Tensor, h: &mut Option<Tensor>) -> R<Tensor> {
+            self.rec("conv1d_causal", |b| b.conv1d_causal(x, k, h))
+        }
+        fn hadamard(&self, x: &mut Tensor, block: usize, signs: Option<&[f32]>, inverse: bool) -> R<()> {
+            self.rec("hadamard", |b| b.hadamard(x, block, signs, inverse))
         }
         fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> R<Tensor> {
             self.rec("gated_delta_step", |b| b.gated_delta_step(p))

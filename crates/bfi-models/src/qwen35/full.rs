@@ -6,6 +6,7 @@ use bfi_core::{Backend, RopeParams, Tensor};
 
 use super::projections::{LayerSource, Projections};
 use crate::dense::{LayerDims, QkNorm};
+use crate::hadamard::{fold_owned, Fold};
 use crate::state::SeqState;
 use crate::tutil;
 
@@ -15,6 +16,7 @@ pub(super) struct FullAttn {
     q_norm: Tensor,
     k_norm: Tensor,
     pub(super) out: Tensor,
+    out_fold: Option<Fold>,
 }
 
 impl FullAttn {
@@ -30,6 +32,7 @@ impl FullAttn {
             q_norm: at.vector("attn_q_norm.weight", dims.head_dim)?,
             k_norm: at.vector("attn_k_norm.weight", dims.head_dim)?,
             out: at.matrix("attn_output.weight", dims.q_out(), dims.n_embd)?,
+            out_fold: at.fold(&["attn_output.weight"], dims.q_out())?,
         })
     }
 
@@ -46,12 +49,11 @@ impl FullAttn {
         state: &mut SeqState,
         i: usize,
     ) -> anyhow::Result<Tensor> {
-        let weights: Vec<&Tensor> = self.qkv.weights().collect();
-        let [q, k, v] = self.qkv.outputs(&mut b.matmul_many(&weights, h)?.into_iter())?;
+        let [q, k, v] = self.qkv.project(b, h)?;
         let [q, gate] = split_query_gate(q, dims)?;
         let norm = QkNorm { q: &self.q_norm, k: &self.k_norm, eps };
         let y = dims.full_attention(b, [q, k, v], norm, |x| b.rope(x, pos, rope), state, i)?;
-        b.mul(&y, &b.sigmoid(&gate)?)
+        fold_owned(&self.out_fold, b, b.mul(&y, &b.sigmoid(&gate)?)?)
     }
 }
 
@@ -96,6 +98,7 @@ mod tests {
             q_norm: ones(),
             k_norm: ones(),
             out: tutil::zeros_f32(vec![2, 4]),
+            out_fold: None,
         };
         let mut state = crate::test_fixtures::one_layer_state(1, 2, [0; 3]);
         let rope = RopeParams {
@@ -108,7 +111,6 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             n_rot: 2,
-            sections: None,
             neox: true,
         };
         let x = tutil::f32_tensor(vec![1, 2], vec![1.0, 3.0]);

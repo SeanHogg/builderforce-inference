@@ -112,8 +112,8 @@ its quantized size (a Q8_0 tensor grows about 3.8×, a Q4_K one about 7×); unto
 stay quantized, and an all-zero adapter leaves the weights bit-identical. DoRA, `fan_in_fan_out`,
 bias training, rank or alpha patterns, `modules_to_save` and `lm_head` / embedding targets are
 refused with a typed error, as are an architecture mismatch, a missing target tensor and a
-rank or shape mismatch. An architecture refusal reads `adapter_architecture_mismatch: …`
-(including a qwen35 query+gate `q_proj`, which bfi does not merge) and a store adapter whose
+rank or shape mismatch. A qwen35 `q_proj` (the query and its gate) is merged like any other. An
+architecture refusal reads `adapter_architecture_mismatch: …` and a store adapter whose
 base is not installed `adapter_base_missing: <base>` — the codes the BuilderForce hosts use;
 `bfi serve` answers a refused adapter with 422 `adapter_refused: …`. `@seanhogg/bfi-node` and `@seanhogg/bfi-web` take the same adapter as
 the `loraAdapter` load option (beside `draftModel`). On WebGPU each target is merged on
@@ -231,4 +231,4 @@ MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or subs
 keep the copyright notice and permission notice in [LICENSE](./LICENSE).
 
 Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
-[THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES).
+the notices in [THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES), which cover the Rust crates in the shipped binaries too.
