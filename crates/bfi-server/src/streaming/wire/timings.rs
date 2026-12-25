@@ -46,7 +46,7 @@ mod tests {
     /// (all 3 forwards inside the window: 30 t/s, the rate Ollama's eval fields give too).
     fn timed_usage() -> Usage {
         let run = GenerationTiming { prompt_tokens: 11, generated: 3, first_token_ms: Some(40.0), decode_secs: 0.1, total_secs: 0.14, cache_hit: true, unforwarded: 0 };
-        Usage { prompt_tokens: 11, completion_tokens: 3, timings: Some(Timings { load_ms: 2.5, run }) }
+        Usage { timings: Some(Timings { load_ms: 2.5, run }), ..Usage::counts(11, 3) }
     }
 
     fn assert_timings(v: &Value, at: &str) {

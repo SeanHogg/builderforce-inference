@@ -12,26 +12,26 @@ fn prompt(n: usize) -> String {
 fn over_context(e: &anyhow::Error) -> Option<(usize, usize)> {
     match e.downcast_ref::<PromptError>()? {
         PromptError::OverContext { tokens, n_ctx } => Some((*tokens, *n_ctx)),
-        PromptError::Tokenize(_) => None,
+        PromptError::Unsatisfiable | PromptError::Tokenize(_) => None,
     }
 }
 
 #[test]
-fn regression_a_prompt_over_the_context_is_refused_by_type_and_one_that_fills_it_runs() {
+fn regression_a_prompt_without_room_for_an_answer_is_refused_by_type() {
     for recurrent in [false, true] {
         let mut e = engine(recurrent, None);
         // `max_tokens` 0 generates to the end of the context.
-        assert_eq!(e.generate(&prompt(CTX - 1), greedy(0)).unwrap().len(), 1);
-        assert_eq!(e.generate(&prompt(CTX), greedy(0)).unwrap(), "");
-        assert_eq!(e.last_prompt_tokens(), CTX);
-
         let before = e.forwarded_tokens();
-        let err = e.generate(&prompt(CTX + 1), greedy(0)).unwrap_err();
-        assert_eq!(over_context(&err), Some((CTX + 1, CTX)));
-        assert_eq!(err.to_string(), format!("context_exceeded: prompt is {} tokens; the loaded context is {CTX}", CTX + 1));
+        for tokens in [CTX, CTX + 1] {
+            let err = e.generate(&prompt(tokens), greedy(0)).unwrap_err();
+            assert_eq!(over_context(&err), Some((tokens, CTX)));
+            assert_eq!(err.to_string(), format!("context_exceeded: prompt is {tokens} tokens; the loaded context is {CTX}"));
+            let err = e.generate_batch(&[&prompt(tokens)], greedy(1)).unwrap_err();
+            assert_eq!(over_context(&err), Some((tokens, CTX)));
+        }
         assert_eq!(e.forwarded_tokens(), before, "refused before any forward");
-        let err = e.generate_batch(&[&prompt(CTX + 1)], greedy(1)).unwrap_err();
-        assert_eq!(over_context(&err), Some((CTX + 1, CTX)));
+        assert_eq!(e.generate(&prompt(CTX - 1), greedy(0)).unwrap().len(), 1);
+        assert_eq!(e.last_prompt_tokens(), CTX - 1);
     }
 }
 

@@ -50,7 +50,7 @@ pub async fn v1_completions(
     let prompt = Prompt::Raw(content_text(&req.prompt));
     let params = sample_params(req.max_tokens, req.temperature);
     answer(&state, &req.model, prompt, params, req.stream, Wire::OpenAiCompletion, |g| {
-        Json(completion_envelope(&g.name, &g.text, Some("stop"), Some(g.usage))).into_response()
+        Json(completion_envelope(&g.name, &g.text, Some(g.usage.finish.as_str()), Some(g.usage))).into_response()
     })
     .await
 }
@@ -79,7 +79,7 @@ fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
     let (id, created) = chat_id_created();
     usage.with_timings(match tool_calls(text, tools_on) {
         Some(calls) => completion_value(id, created, model, None, Some(&calls), "tool_calls", usage.openai()),
-        None => completion_value(id, created, model, Some(text), None, "stop", usage.openai()),
+        None => completion_value(id, created, model, Some(text), None, usage.finish.as_str(), usage.openai()),
     })
 }
 

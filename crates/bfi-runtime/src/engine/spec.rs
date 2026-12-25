@@ -124,7 +124,7 @@ impl Engine {
         }
         let t0 = match slot.pending.take() {
             Some(t) => t,
-            None => self.pick(&slot.logits.values, slot, params),
+            None => self.pick(&slot.logits.values, slot, params)?,
         };
         if self.push_token(slot, t0) != Pushed::Continue {
             return Ok(());
@@ -159,7 +159,7 @@ impl Engine {
         let mut accepted = 0usize;
         let mut correction = None;
         for (i, &d) in drafted.iter().enumerate() {
-            let masked = self.masked(&rows[i].values, slot, params);
+            let masked = self.masked(&rows[i].values, slot, params)?;
             let verdict = judge(&target(&masked, &slot.all_ids, params), d, slot.rng.f32(), slot.rng.f32());
             match verdict {
                 Verdict::Reject(t) => {

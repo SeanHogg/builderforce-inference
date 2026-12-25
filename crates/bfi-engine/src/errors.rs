@@ -135,11 +135,8 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
         return error(Kind::AdapterRefused, refusal);
     }
     for cause in e.chain() {
-        // A prompt only its sender can change: what `bfi serve` answers with a 400.
-        match cause.downcast_ref() {
-            Some(PromptError::OverContext { .. }) => return error(Kind::ContextExceeded, cause),
-            Some(PromptError::Tokenize(_)) => return error(Kind::InvalidRequest, cause),
-            None => {}
+        if let Some(refused) = cause.downcast_ref() {
+            return prompt_error(refused);
         }
         #[cfg(feature = "webgpu")]
         if let Some(r) = cause.downcast_ref::<ResidentError>() {
@@ -156,6 +153,16 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
         return error(Kind::ContextExceeded, msg);
     }
     error(default, msg)
+}
+
+/// A request only its sender can change: what `bfi serve` answers with a 400.
+pub fn prompt_error(refused: impl std::borrow::Borrow<PromptError>) -> EngineError {
+    let refused = refused.borrow();
+    let kind = match refused {
+        PromptError::OverContext { .. } => Kind::ContextExceeded,
+        PromptError::Unsatisfiable | PromptError::Tokenize(_) => Kind::InvalidRequest,
+    };
+    error(kind, refused)
 }
 
 #[cfg(feature = "webgpu")]

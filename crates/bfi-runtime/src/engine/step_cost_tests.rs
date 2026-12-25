@@ -65,6 +65,8 @@ fn the_vocabulary_is_decoded_once_per_engine_not_once_per_token() {
     let json = |n| SampleParams { json_object: true, ..greedy(n) };
     for n in [10u32, 50, 100] {
         let mut e = engine(false, None);
+        // An object this vocabulary can open and not close.
+        e.tokenizer = byte_tokenizer(&["{", "b", "c", "d", "e", "f"].map(|s| s.as_bytes().to_vec()));
         let (out, decoded) = count(Work::Decoded, || run(&mut e, &PROMPT, &json(n)));
         assert_eq!(out.len(), n as usize);
         println!("COUNT M3 pieces decoded, V=6, {n} tokens: before {} after {decoded}", (0..n).map(|h| h + 6).sum::<u32>());

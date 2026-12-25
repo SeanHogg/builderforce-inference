@@ -1,6 +1,7 @@
 //! Token sampler: greedy, temperature, top-k/p, min-p, repetition penalty,
 //! and a small constrained-decode mask (GBNF subset / JSON object).
 
+use crate::prompt_error::PromptError;
 use crate::tools::ToolChoice;
 
 mod constraint;
@@ -8,8 +9,11 @@ mod filter;
 mod prefix;
 
 pub use constraint::{apply_constraint, token_pieces};
-pub(crate) use constraint::{constrains, masked};
+pub(crate) use constraint::{constrains, masked_next};
 use constraint::parse_id_union;
+#[cfg(test)]
+use constraint::masked;
+pub(crate) use prefix::ReplyPrefix;
 
 /// Sampling parameters for token generation.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +38,22 @@ pub struct SampleParams {
     pub tool_choice: ToolChoice,
     /// Allowed function names from the request `tools` array.
     pub tool_names: Vec<String>,
+}
+
+impl SampleParams {
+    /// How many tokens the answer to a prompt of `prompt_len` may have in a context of
+    /// `n_ctx`: `max_tokens`, at most the room the prompt left. A prompt that leaves none
+    /// is refused.
+    pub(crate) fn token_budget(&self, prompt_len: usize, n_ctx: usize) -> Result<usize, PromptError> {
+        if prompt_len >= n_ctx {
+            return Err(PromptError::OverContext { tokens: prompt_len, n_ctx });
+        }
+        let room = n_ctx - prompt_len;
+        Ok(match self.max_tokens as usize {
+            0 => room,
+            n => n.min(room),
+        })
+    }
 }
 
 impl Default for SampleParams {

@@ -6,7 +6,7 @@ use bfi_runtime::openai::{ChatTurn, Step};
 use bfi_runtime::Tokenizer;
 
 use super::speculative::{Decode, Report, Round, Speculator};
-use crate::errors::{error, EngineError, Kind};
+use crate::errors::{error, prompt_error, EngineError, Kind};
 use crate::host::Host;
 use crate::runner::Runner;
 
@@ -65,7 +65,7 @@ pub(super) async fn decode<H: Host>(
                 Round::Skipped => {}
             }
         }
-        let (step, chunks) = turn.step(&logits, tok, pieces);
+        let (step, chunks) = turn.step(&logits, tok, pieces).map_err(prompt_error)?;
         for c in chunks {
             on_chunk(&c)?;
         }

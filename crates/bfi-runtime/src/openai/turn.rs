@@ -12,7 +12,7 @@ use super::{
 };
 use crate::engine::{judge, slot_rng, Verdict};
 use crate::prompt_error::PromptError;
-use crate::sample::{constrains, masked, sample, target, Rng, SampleParams};
+use crate::sample::{constrains, masked_next, sample, target, ReplyPrefix, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{ParsedToolCall, ToolCallWatch};
 
@@ -45,6 +45,8 @@ pub struct ChatTurn {
     text: StreamText,
     /// Finds the token of `text` that completes a tool call.
     watch: ToolCallWatch,
+    /// Follows the reply to where its constraint is complete (`None` = its text has none).
+    constraint: Option<ReplyPrefix>,
     holdback: Holdback,
     /// Longest stop string (bytes): how far back a new token can complete one.
     max_stop_len: usize,
@@ -61,14 +63,7 @@ impl ChatTurn {
     /// KV capacity. Errors with a `context_exceeded:` message when the prompt
     /// leaves no room to generate.
     pub fn new(plan: &ChatPlan, prompt_ids: &[u32], n_ctx: usize, id: String, created: u64) -> Result<Self, String> {
-        if prompt_ids.len() >= n_ctx {
-            return Err(PromptError::OverContext { tokens: prompt_ids.len(), n_ctx }.to_string());
-        }
-        let room = n_ctx - prompt_ids.len();
-        let max_tokens = match plan.params.max_tokens {
-            0 => room,
-            n => (n as usize).min(room),
-        };
+        let max_tokens = plan.params.token_budget(prompt_ids.len(), n_ctx).map_err(|e| e.to_string())?;
         Ok(Self {
             id,
             created,
@@ -86,6 +81,7 @@ impl ChatTurn {
             generated: Vec::new(),
             text: StreamText::default(),
             watch: ToolCallWatch::default(),
+            constraint: ReplyPrefix::new(&plan.params),
             holdback: Holdback::default(),
             emitted: 0,
             sent_role: false,
@@ -115,19 +111,29 @@ impl ChatTurn {
 
     /// Decide the next token from the logits of the last fed token. Returns the
     /// next action and the chunk JSON strings to emit (empty unless streaming).
-    /// `pieces` is [`crate::token_pieces`], required when [`Self::needs_pieces`].
-    pub fn step(&mut self, logits: &[f32], tok: &Tokenizer, pieces: &[String]) -> (Step, Vec<String>) {
+    /// `pieces` is [`crate::token_pieces`], required when [`Self::needs_pieces`]. Fails when
+    /// the request's constraint allows no token.
+    pub fn step(&mut self, logits: &[f32], tok: &Tokenizer, pieces: &[String]) -> Result<(Step, Vec<String>), PromptError> {
         if self.finish.is_some() {
-            return (Step::Done, Vec::new());
+            return Ok((Step::Done, Vec::new()));
         }
-        let masked = self.masked(logits, pieces);
+        // An empty literal is said before any token is.
+        if self.complete() {
+            return Ok((Step::Done, self.stop_now()));
+        }
+        let masked = self.masked(logits, tok, pieces)?;
         let next = sample(&masked, &self.history, &self.params);
-        self.accept_token(next, tok)
+        Ok(self.accept_token(next, tok))
+    }
+
+    /// Whether the reply is all its constraint asks for.
+    fn complete(&self) -> bool {
+        self.constraint.as_ref().is_some_and(ReplyPrefix::complete)
     }
 
     /// `logits` with the output constraint (grammar / JSON / tool call) applied.
-    fn masked<'a>(&self, logits: &'a [f32], pieces: &[String]) -> Cow<'a, [f32]> {
-        masked(logits, &self.generated, &self.params, || pieces)
+    fn masked<'a>(&self, logits: &'a [f32], tok: &Tokenizer, pieces: &[String]) -> Result<Cow<'a, [f32]>, PromptError> {
+        masked_next(logits, &self.generated, &self.params, tok, || pieces)
     }
 
     /// Speculative decoding: judge the draft model's token `draft` against the distribution
@@ -137,14 +143,15 @@ impl ChatTurn {
     /// p(draft), else the replacement is drawn from p with `draft` removed — so the emitted
     /// token is distributed exactly as the target's own sample. Feed the token to
     /// [`Self::accept_token`] (`draft` on `Accept`, the replacement on `Reject`).
-    pub fn judge_draft(&mut self, logits: &[f32], pieces: &[String], draft: u32) -> Verdict {
-        let masked = self.masked(logits, pieces);
+    pub fn judge_draft(&mut self, logits: &[f32], tok: &Tokenizer, pieces: &[String], draft: u32) -> Result<Verdict, PromptError> {
+        let masked = self.masked(logits, tok, pieces)?;
         let (u, u2) = (self.accept_rng.f32(), self.accept_rng.f32());
-        judge(&target(&masked, &self.history, &self.params), draft, u, u2)
+        Ok(judge(&target(&masked, &self.history, &self.params), draft, u, u2))
     }
 
     /// Take `next` as this turn's next token — what [`Self::step`] does once it has sampled
-    /// one: end-of-turn, stop strings, tool calls, the length cap and the chunks to emit.
+    /// one: end-of-turn, tool calls, stop strings, a complete constrained reply, the length
+    /// cap and the chunks to emit.
     pub fn accept_token(&mut self, next: u32, tok: &Tokenizer) -> (Step, Vec<String>) {
         if self.finish.is_some() {
             return (Step::Done, Vec::new());
@@ -156,6 +163,9 @@ impl ChatTurn {
             self.generated.push(next);
             self.history.push(next);
             let changed_from = self.text.push(tok, next);
+            if let Some(constraint) = &mut self.constraint {
+                constraint.push(&tok.decode(&[next]).unwrap_or_default());
+            }
             if self.tools_on {
                 if let Some(calls) = self.watch.poll(&self.text, changed_from) {
                     self.tool_calls = Some(calls);
@@ -165,6 +175,8 @@ impl ChatTurn {
             if self.finish.is_none() {
                 if let Some(at) = self.first_stop(changed_from) {
                     self.text.truncate(at);
+                    self.finish = Some(Finish::Stop);
+                } else if self.complete() {
                     self.finish = Some(Finish::Stop);
                 } else if self.generated.len() >= self.max_tokens {
                     self.finish = Some(Finish::Length);

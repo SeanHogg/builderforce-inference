@@ -30,7 +30,7 @@ fn run(turn: &mut ChatTurn, ids: &[usize]) -> Vec<Value> {
     let t = tok();
     let mut chunks = Vec::new();
     for &id in ids {
-        let (step, c) = turn.step(&one_hot(id, 8), &t, &[]);
+        let (step, c) = turn.step(&one_hot(id, 8), &t, &[]).unwrap();
         chunks.extend(c.iter().map(|s| serde_json::from_str::<Value>(s).unwrap()));
         if step == Step::Done {
             break;
@@ -181,11 +181,11 @@ fn regression_greedy_draft_is_accepted_iff_it_is_the_targets_token() {
     let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0}"#);
     let t = tok();
     let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
-    assert_eq!(turn.judge_draft(&one_hot(2, 8), &[], 2), Verdict::Accept);
-    assert_eq!(turn.judge_draft(&one_hot(2, 8), &[], 3), Verdict::Reject(2), "the replacement is the target's token");
+    assert_eq!(turn.judge_draft(&one_hot(2, 8), &t, &[], 2).unwrap(), Verdict::Accept);
+    assert_eq!(turn.judge_draft(&one_hot(2, 8), &t, &[], 3).unwrap(), Verdict::Reject(2), "the replacement is the target's token");
     // Accepting a token is exactly what `step` does after sampling it.
     let mut plain = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
-    let (a, _) = plain.step(&one_hot(2, 8), &t, &[]);
+    let (a, _) = plain.step(&one_hot(2, 8), &t, &[]).unwrap();
     let (b, _) = turn.accept_token(2, &t);
     assert_eq!((a, b), (Step::Feed(2), Step::Feed(2)));
     assert_eq!(plain.generated(), turn.generated());
@@ -196,6 +196,6 @@ fn regression_sampled_draft_outside_the_support_is_replaced_from_the_target() {
     let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":1,"top_k":1}"#);
     let mut turn = ChatTurn::new(&p, &[1], 100, "c".into(), 0).unwrap();
     for _ in 0..20 {
-        assert_eq!(turn.judge_draft(&one_hot(4, 8), &[], 6), Verdict::Reject(4));
+        assert_eq!(turn.judge_draft(&one_hot(4, 8), &tok(), &[], 6).unwrap(), Verdict::Reject(4));
     }
 }

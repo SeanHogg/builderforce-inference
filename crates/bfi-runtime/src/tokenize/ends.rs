@@ -43,4 +43,8 @@ impl EndTokens {
     pub(crate) fn contains(&self, id: u32) -> bool {
         self.0.contains(&id)
     }
+
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.0
+    }
 }

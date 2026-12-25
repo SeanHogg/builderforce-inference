@@ -44,7 +44,7 @@ fn anthropic_message(model: &str, text: &str, tools_on: bool, usage: Usage) -> V
             let content: Vec<Value> = calls.iter().map(|c| c.anthropic_json()).collect();
             anthropic_envelope(model, json!(content), Some("tool_use"), usage)
         }
-        None => anthropic_envelope(model, json!([{ "type": "text", "text": text }]), Some("end_turn"), usage),
+        None => anthropic_envelope(model, json!([{ "type": "text", "text": text }]), Some(usage.stop_reason()), usage),
     }
 }
 

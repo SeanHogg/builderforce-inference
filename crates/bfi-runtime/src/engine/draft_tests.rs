@@ -198,11 +198,12 @@ fn generate_with_first_reports_the_first_token_once_and_keeps_the_output() {
 
 #[test]
 fn generate_with_first_is_not_called_when_nothing_is_generated() {
-    // `max_tokens: 0` decodes to the context; a prompt that fills it leaves no room at all.
+    // `max_tokens: 0` decodes to the context; a prompt that fills it leaves no room at all,
+    // which is an error, as it is for a `ChatTurn`.
     let mut e = engine(false, None);
     let mut called = false;
-    let out = e.generate_with_first(&"b".repeat(CTX), greedy(0), |_| called = true).unwrap();
-    assert_eq!(out, "");
+    let err = e.generate_with_first(&"b".repeat(CTX), greedy(0), |_| called = true).unwrap_err();
+    assert!(err.to_string().starts_with("context_exceeded:"), "{err}");
     assert!(!called);
 }
 
@@ -231,11 +232,34 @@ fn generate_stream_reports_every_token_in_order() {
     }
 }
 
+/// The KV toy behind a context twice what it can hold: its forward fails mid-decode.
+struct Overstated(Toy);
+
+#[rustfmt::skip]
+impl bfi_models::Model for Overstated {
+    fn n_ctx(&self) -> usize { 2 * CTX }
+    fn architecture(&self) -> &'static str { self.0.architecture() }
+    fn n_layer(&self) -> usize { self.0.n_layer() }
+    fn n_embd(&self) -> usize { self.0.n_embd() }
+    fn n_vocab(&self) -> usize { self.0.n_vocab() }
+    fn n_head(&self) -> usize { self.0.n_head() }
+    fn n_head_kv(&self) -> usize { self.0.n_head_kv() }
+    fn head_dim(&self) -> usize { self.0.head_dim() }
+    fn state_layout(&self) -> bfi_models::StateLayout { self.0.state_layout() }
+    // Not `n_ctx` tokens long: what it states is more than it holds.
+    fn new_state(&self, _n_ctx: usize) -> Result<bfi_models::SeqState> { self.0.new_state(CTX) }
+    fn forward(&self, tokens: &[u32], pos: &[i32], state: &mut bfi_models::SeqState) -> Result<bfi_models::Logits> {
+        self.0.forward(tokens, pos, state)
+    }
+}
+
 #[test]
 fn regression_a_failed_generation_still_caches_its_prompt() {
-    // The toy refuses to forward past its context; asking for more tokens than fit fails
-    // mid-decode. The prompt state must still be cached for the retry.
+    // The toy refuses to forward past its context, which a request cannot ask for; a model
+    // that states a larger one fails mid-decode. The prompt state must still be cached for
+    // the retry.
     let mut e = with_draft(false, 3, 4);
+    e.model = Box::new(Overstated(Toy { recurrent: false, noise: 0 }));
     let ids = e.tokenizer().encode("bcdebcdeb", true).unwrap();
     assert!(e.generate("bcdebcdeb", greedy(10 * CTX as u32)).is_err());
     let hit = e.prefix_cache.lookup(&ids).expect("prompt cached on the error path");

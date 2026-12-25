@@ -18,7 +18,7 @@ use bfi_runtime::{resync_keep, sample, SampleParams, Tokenizer, Verdict};
 use serde_json::{json, Value};
 
 use super::prefill;
-use crate::errors::{error, EngineError, Kind};
+use crate::errors::{error, prompt_error, EngineError, Kind};
 use crate::host::Host;
 use crate::runner::Runner;
 
@@ -197,7 +197,7 @@ impl<'a> Speculator<'a> {
 
         let (mut fed, mut replacement, mut done) = (0, None, false);
         for (i, &d) in drafted.iter().enumerate() {
-            let (token, accepted) = match turn.judge_draft(&scores[i], pieces, d) {
+            let (token, accepted) = match turn.judge_draft(&scores[i], tok, pieces, d).map_err(prompt_error)? {
                 Verdict::Accept => (d, true),
                 Verdict::Reject(t) => (t, false),
             };

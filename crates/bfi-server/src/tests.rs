@@ -5,6 +5,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 use bfi_runtime::SpecLookup;
 
+mod answer_ends;
 mod chat;
 mod refused_prompts;
 mod timings;

@@ -4,7 +4,8 @@
 use anyhow::Result;
 
 use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
-use crate::sample::SampleParams;
+use crate::openai::Finish;
+use crate::sample::{ReplyPrefix, SampleParams};
 
 impl Engine {
     /// Say on stderr what had no memory where the request goes on, and what follows from it.
@@ -23,17 +24,9 @@ impl Engine {
 
     pub(super) fn prefill_ids(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool) -> Result<GenSlot> {
         let prompt_len = ids.len();
-        let n_ctx = self.model.n_ctx();
-        if prompt_len > n_ctx {
-            return Err(crate::PromptError::OverContext { tokens: prompt_len, n_ctx }.into());
-        }
+        let max_tokens = params.token_budget(prompt_len, self.model.n_ctx())?;
         let all_ids = ids.clone();
-
-        let max_tokens = if params.max_tokens == 0 {
-            self.model.n_ctx().saturating_sub(prompt_len)
-        } else {
-            params.max_tokens as usize
-        };
+        let constraint = ReplyPrefix::new(params);
 
         let hit = self.prefix_cache.lookup(&ids);
         let restored = hit.and_then(|h| self.prefix_cache.restore(h).map(|r| (h, r)));
@@ -82,7 +75,10 @@ impl Engine {
             prompt_len,
             state,
             logits,
-            done: max_tokens == 0,
+            // An empty literal is said before any token is.
+            done: constraint.as_ref().is_some_and(ReplyPrefix::complete),
+            finish: Finish::Stop,
+            constraint,
             max_tokens,
             pending: None,
             prompt_logits,

@@ -272,8 +272,9 @@ fn parse_stop(v: Option<&Value>) -> Result<Vec<String>, String> {
 }
 
 /// Why generation ended (`finish_reason`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Finish {
+    #[default]
     Stop,
     Length,
     ToolCalls,
@@ -354,6 +355,8 @@ pub fn completion_value(
     })
 }
 
+#[cfg(test)]
+mod complete_tests;
 #[cfg(test)]
 mod end_tests;
 #[cfg(test)]

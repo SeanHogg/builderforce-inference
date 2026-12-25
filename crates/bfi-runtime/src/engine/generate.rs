@@ -47,7 +47,7 @@ impl Engine {
     /// [`Self::generate`], calling `on_first` with the first generated token as soon as it
     /// is chosen — after the prompt is processed, before that token is forwarded. This is
     /// the time-to-first-token a streaming client sees. Not called when nothing is
-    /// generated (the prompt fills the context, or the first token is EOS).
+    /// generated (the first token is EOS).
     pub fn generate_with_first(
         &mut self,
         prompt: &str,
@@ -200,6 +200,7 @@ impl Engine {
             *out = slot.logits.values.clone();
         }
         let unforwarded = Self::unforwarded(&slot);
+        self.last_finish = slot.finish;
         let generated = self.finish_after(slot, decoded)?;
         self.last_generated = generated.len();
         self.last_unforwarded = unforwarded;
@@ -211,7 +212,7 @@ impl Engine {
     fn decode_reporting(&mut self, slot: &mut GenSlot, params: &SampleParams, on_token: &mut Report<'_>) -> Result<()> {
         let mut reported = 0;
         if !slot.done {
-            let first = self.pick(&slot.logits.values, slot, params);
+            let first = self.pick(&slot.logits.values, slot, params)?;
             slot.pending = Some(first);
             if !self.tokenizer.is_end(first) {
                 reported = 1;

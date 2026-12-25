@@ -26,7 +26,8 @@ pub(crate) trait ServeEngine: Send {
     ) -> Result<String>;
     /// [`Engine::embed_counted`].
     fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)>;
-    /// The token counts of the last generation (no timings: [`crate::Loaded::timed`] adds them).
+    /// The token counts of the last generation and how it ended (no timings:
+    /// [`crate::Loaded::timed`] adds them).
     fn usage(&self) -> Usage;
     /// [`Engine::forwarded_tokens`]: prompt tokens run through the model so far, so a
     /// generation that forwards fewer than its prompt has was a prefix-cache hit.
@@ -82,7 +83,7 @@ impl ServeEngine for Engine {
     }
 
     fn usage(&self) -> Usage {
-        Usage::counts(self.last_prompt_tokens(), self.last_generated_tokens())
+        Usage { finish: self.last_finish(), ..Usage::counts(self.last_prompt_tokens(), self.last_generated_tokens()) }
     }
 
     fn forwarded_tokens(&self) -> u64 {

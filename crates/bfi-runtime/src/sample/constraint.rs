@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use super::prefix::ReplyPrefix;
 use super::SampleParams;
+use crate::prompt_error::PromptError;
 use crate::tokenize::Tokenizer;
 
 /// Whether `p` has an output constraint for [`apply_constraint`] to apply. Without one
@@ -42,6 +43,35 @@ pub(crate) fn masked<'a, 'p>(
     let mut masked = logits.to_vec();
     constrain(&mut masked, generated, p, |id| pieces.get(id as usize).map_or("", String::as_str));
     Cow::Owned(masked)
+}
+
+/// [`masked`] for the next token of a decode loop. A reply whose text is constrained ends by
+/// itself where it is complete ([`ReplyPrefix::complete`]), so before that no token may end
+/// the turn. A constraint that leaves nothing to say is an error, not a token.
+pub(crate) fn masked_next<'a, 'p>(
+    logits: &'a [f32],
+    generated: &[u32],
+    p: &SampleParams,
+    tok: &Tokenizer,
+    pieces: impl FnOnce() -> &'p [String],
+) -> Result<Cow<'a, [f32]>, PromptError> {
+    let mut masked = masked(logits, generated, p, pieces);
+    let Cow::Owned(values) = &mut masked else {
+        return Ok(masked);
+    };
+    let possible = |values: &[f32]| values.iter().any(|&l| l > f32::NEG_INFINITY);
+    if ReplyPrefix::new(p).is_some() {
+        for &id in tok.ends().ids() {
+            // The metadata may name an id outside the vocabulary.
+            if let Some(l) = values.get_mut(id as usize) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+    }
+    if !possible(values) && possible(logits) {
+        return Err(PromptError::Unsatisfiable);
+    }
+    Ok(masked)
 }
 
 /// Constrained decoding (M4).
