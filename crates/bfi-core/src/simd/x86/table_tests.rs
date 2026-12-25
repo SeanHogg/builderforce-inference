@@ -136,3 +136,67 @@ fn f16c_scale_conversion_is_exact() {
         );
     }
 }
+
+#[test]
+#[ignore = "bench"]
+fn time_avx2_rows_by_size() {
+    use crate::simd::act::{quantize_rows, BlockQ8K, BlockQ8_0};
+    use crate::simd::QuantTile;
+    use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
+    fn read(w: &[u8]) -> u64 {
+        w.chunks_exact(64).fold([0u64; 8], |mut a, c| {
+            for (a, c) in a.iter_mut().zip(c.chunks_exact(8)) {
+                *a ^= u64::from_le_bytes(c.try_into().unwrap());
+            }
+            a
+        })[0]
+    }
+    let n_in = 2560;
+    let x = synthetic_floats(n_in, 3);
+    let (xk, x8): (Vec<BlockQ8K>, Vec<BlockQ8_0>) = (quantize_rows(&x, 1, n_in), quantize_rows(&x, 1, n_in));
+    for id in [TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0] {
+        let ty = lookup_type(id).unwrap();
+        let rb = n_in / ty.block_elems * ty.block_bytes;
+        let big = synthetic_blocks(id, (384 << 20) / (8 * rb) * 8 * (n_in / ty.block_elems), 5).unwrap();
+        let tile = &crate::simd::quant_dot(id).unwrap().tile;
+        for threads in [1usize, 2] {
+            for size in [64usize << 10, 256 << 10, 4 << 20, 384 << 20] {
+                let part = size.min(big.len() / threads) / (8 * rb) * (8 * rb);
+                if part == 0 {
+                    continue;
+                }
+                let reps = ((1usize << 30) / part).max(1);
+                let mut t = [const { Vec::new() }; 2];
+                for _ in 0..5 {
+                    for (v, t) in t.iter_mut().enumerate() {
+                        let t0 = std::time::Instant::now();
+                        std::thread::scope(|s| {
+                            for n in 0..threads {
+                                let (w, xk, x8) = (&big[n * part..(n + 1) * part], &xk, &x8);
+                                s.spawn(move || {
+                                    for _ in 0..reps {
+                                        if v == 0 {
+                                            std::hint::black_box(read(w));
+                                            continue;
+                                        }
+                                        for row in w.chunks_exact(rb) {
+                                            let mut y = [0.0f32];
+                                            match tile {
+                                                QuantTile::Q8K(f, _) => f(row, xk, xk.len(), &mut y),
+                                                QuantTile::Q8_0(f, _) => f(row, x8, x8.len(), &mut y),
+                                            }
+                                            std::hint::black_box(y);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        t.push((threads * reps * part) as f64 / t0.elapsed().as_nanos() as f64);
+                    }
+                }
+                let m: Vec<String> = t.iter_mut().map(|t| { t.sort_by(f64::total_cmp); format!("{:.1} ({:.1}-{:.1})", t[2], t[0], t[4]) }).collect();
+                println!("SIZE | {id} | {threads} threads | {} KB each | read {} | tile {} GB/s", part >> 10, m[0], m[1]);
+            }
+        }
+    }
+}
