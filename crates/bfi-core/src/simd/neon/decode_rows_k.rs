@@ -22,7 +22,7 @@ use bfi_gguf::unpack_scale_min_k4;
 use super::decode_rows::{row_scales, row_totals};
 use super::group::{wide_f32, wide_i32};
 use super::idot::I8Dot;
-use super::kquant::{q45_dot, q45_min_sums, q45_mins, q45_values, q6_dot, q6_offset_sums, q6_scales, q6_values};
+use super::kquant::{q45_dot, q45_min_sums, q45_mins, q45_scales, q45_values, q6_dot, q6_offset_sums, q6_scales, q6_values};
 use crate::simd::act::{BlockQ8K, QK_K};
 use crate::simd::decode_rows::{self as dr, Body, Format, On, PassArgs, PASS_ROWS};
 
@@ -134,9 +134,9 @@ impl<const HIGH: bool> KRowSums for Q45K<HIGH> {
                 [vdupq_n_u8(0); 2]
             };
             let mut s = vdupq_n_s32(0);
-            for g in 0..4 {
-                let v = q45_values::<HIGH>(qs, &mut qh, g);
-                s = q45_dot::<D>(s, &v, &sc, y, g);
+            for (p, sc) in q45_scales(&sc).into_iter().enumerate() {
+                let v = [q45_values::<HIGH>(qs, &mut qh, 2 * p), q45_values::<HIGH>(qs, &mut qh, 2 * p + 1)];
+                s = q45_dot::<D>(s, &v, sc, y, p);
             }
             (s, q45_min_sums(q45_mins(&mn), y))
         }
@@ -155,9 +155,7 @@ impl KRowSums for Q6K {
             let sc = q6_scales(blk);
             let mut s = vdupq_n_s32(0);
             for n in 0..2 {
-                for h in 0..2 {
-                    s = q6_dot::<D>(s, &q6_values(blk, n, h), &sc, y, n, h);
-                }
+                s = q6_dot::<D>(s, &[q6_values(blk, n, 0), q6_values(blk, n, 1)], &sc, y, n);
             }
             (vsubq_s32(s, vshlq_n_s32::<5>(q6_offset_sums(&sc, y))), vdupq_n_s32(0))
         }
