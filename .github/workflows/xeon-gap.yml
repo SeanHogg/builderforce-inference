@@ -1,0 +1,90 @@
+# Throwaway (branch bench/ai15-prefill-xeon only): what llama.cpp and ik_llama.cpp run on a Xeon
+# with AMX, where a bfi prefill's time goes there, and whether the slow F16 / Q8_0 attention
+# cells follow the build.
+name: Xeon gap
+on:
+  push:
+    branches: [bench/ai15-prefill-xeon]
+env:
+  CARGO_TERM_COLOR: never
+  FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
+  LAND: 78f55920520213f59816a4e7a0a9e3f0c99c7066
+  F16: aef785af1eb5b0b4d9d4f395329cba63cd1a9612
+  AMX: f190a8b
+  AMX_BASE: aa87a39
+jobs:
+  xeon:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix: { n: [1, 2, 3, 4, 5] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - id: cpu
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | $(lscpu | grep -oE 'amx_int8|avx512_vnni' | sort -u | tr '\n' ' ')"
+          lscpu | grep -q amx_int8 && echo "amx=1" >> "$GITHUB_OUTPUT" || true
+      - name: Engines
+        if: steps.cpu.outputs.amx
+        run: |
+          gcc -march=native -dM -E - < /dev/null | grep -E 'AMX' | sed 's/^/RES macro /' || true
+          git clone -q --depth 1 --branch b13628 https://github.com/ggml-org/llama.cpp ../llama
+          git init -q ../ik; git -C ../ik fetch -q --depth 1 https://github.com/ikawrakow/ik_llama.cpp 4b410dc16a0a1a2857d2744f7e29f3e4a2145273; git -C ../ik checkout -q FETCH_HEAD
+          no="-mno-amx-tile -mno-amx-int8 -mno-amx-bf16"
+          b() { cmake -S "$1" -B "$2" $FLAGS "${@:3}" > /dev/null; cmake --build "$2" --target llama-bench -j"$(nproc)" > /dev/null; echo "RES amx-products $2 $(objdump -d "$2/bin/llama-bench" | grep -cE '\btdp[bf]' || true)"; }
+          b ../llama llama-amx; b ../llama llama-noamx -DCMAKE_C_FLAGS="$no" -DCMAKE_CXX_FLAGS="$no"; b ../ik ik
+      - name: bfi
+        if: steps.cpu.outputs.amx
+        run: |
+          for x in land:$LAND amx:$AMX amxbase:$AMX_BASE; do git worktree add -q "../${x%%:*}" "${x#*:}"
+            (cd "../${x%%:*}" && cargo build -q --release -p bfi && cargo build -q --release -p bfi-models --example decode_profile); cp "../${x%%:*}/target/release/bfi" "bfi-${x%%:*}"; cp "../${x%%:*}/target/release/examples/decode_profile" "prof-${x%%:*}"; done
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+          ./llama-amx/bin/llama-bench -m Q4_K_M.gguf -p 16 -n 0 -t 2 -r 1 -v 2>&1 | grep -iE "amx|repack|buffer size" | sed 's/^/RES log /' | head -12 || true
+      - name: pp512, order rotated
+        if: steps.cpu.outputs.amx
+        run: |
+          export RAYON_NUM_THREADS=2 BFI_THREADS=2; vs=(land amxbase amx llama-amx llama-noamx ik)
+          for r in 1 2 3 4 5 6 7; do for q in Q4_K_M Q8_0; do for i in 0 1 2 3 4 5; do v=${vs[$(((i + r) % 6))]}
+            case $v in
+              llama*|ik) ./$v/bin/llama-bench -m $q.gguf -p 512 -n 0 -t 2 -r 3 -o json 2>/dev/null | grep avg_ts | tail -1 | grep -oE '[0-9.]+' | sed "s/^/AB $v $q /";;
+              *) ./bfi-$v bench $q.gguf --pp 512 --tg 16 2>&1 | grep -E '\| pp[0-9]' | awk -F'|' -v k="AB $v $q" '{print k, $(NF-1)}';;
+            esac; done; done; done > ab.txt
+          python3 - <<'PY'
+          import collections,statistics as s
+          d=collections.defaultdict(list)
+          for l in open('ab.txt'):
+              p=l.split(); d[(p[2],p[1])].append(float(p[3]))
+          for k,x in sorted(d.items()): print(f"RES pp512 {k[0]} {k[1]} | {s.median(x):.1f} ({min(x):.1f}-{max(x):.1f}) n={len(x)}")
+          PY
+      - name: Prefill profile
+        if: steps.cpu.outputs.amx
+        run: |
+          export RAYON_NUM_THREADS=2 BFI_THREADS=2
+          for r in 1 2; do for v in land amx; do for q in Q4_K_M Q8_0; do echo "RES prof $v $q round $r"; ./prof-$v $q.gguf 0 512 | grep -E '^\||tok/s' | sed 's/^/RES prof /'; done; done; done
+      - name: Attention cells, order rotated
+        if: steps.cpu.outputs.amx
+        run: |
+          build() { (cd "$1" && cargo test --release -p bfi-core --lib --no-run --message-format=json 2>/dev/null) > log; cp "$(grep -oE '"executable":"[^"]+"' log | tail -1 | cut -d'"' -f4)" "t-$2"; }
+          git worktree add -q ../f16 $F16
+          build ../land land; build ../f16 f16
+          # The same sources with the several-rows kernels never taken: only the F32 cells may change.
+          sed -i 's/n_rows >= a.min_rows/n_rows >= a.min_rows \&\& n_rows > 99/' ../land/crates/bfi-core/src/cpu/attention_blocks.rs; build ../land land-pair
+          sed -i 's/n_rows >= MIN_ROWS/n_rows >= MIN_ROWS \&\& n_rows > 99/' ../f16/crates/bfi-core/src/cpu/attention_blocks.rs; build ../f16 f16-pair
+          sha256sum t-*
+          vs=(land land-pair f16 f16-pair)
+          # "alone": the cell in a process of its own. "after": F32 and F16 cells ran before it in the process.
+          for r in 1 2 3 4 5 6 7 8; do for i in 0 1 2 3; do v=${vs[$(((i + r) % 4))]}; for c in "2 8 F16 1 4096 alone" "2 8 F16 1 512 alone" "4 16 Q8_0 2 512 alone" "4 8 Q8_0 2 512 alone" "4 16 F32,F16,Q8_0 1,2 512 after" "4 8 F32,F16,Q8_0 1,2 512 after"; do set -- $c
+            RAYON_NUM_THREADS=$1 BFI_THREADS=$1 BFI_ATT_HKV=$2 BFI_ATT_DT=$3 BFI_ATT_TQ=$4 BFI_ATT_N=$5 ./t-$v time_decode_attention --ignored --nocapture --test-threads=1 2>&1 | grep -oE 'n=[0-9]+ hkv.*us' | sed "s/^/AT $v $1 $6 /"
+          done; done; done > at.txt
+          python3 - <<'PY'
+          import collections,re,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('at.txt'):
+              m=re.match(r'AT (\S+) (\S+) (\S+) (.*): median ([\d.]+) us',l)
+              if m: d[(m.group(3),'threads='+m.group(2),m.group(4))][m.group(1)].append(float(m.group(5)))
+          for k in sorted(d): print('RES att',*k,*(f"| {v} {s.median(x):.0f} ({min(x):.0f}-{max(x):.0f})" for v,x in sorted(d[k].items())))
+          PY
