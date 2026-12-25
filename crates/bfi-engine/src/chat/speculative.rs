@@ -30,6 +30,12 @@ pub const MAX_DRAFT_LEN: usize = 16;
 pub const NO_DRAFT_MODEL: &str = "no_draft_model";
 pub const RECURRENT_STATE: &str = "recurrent_state";
 
+#[cfg(test)]
+thread_local! {
+    /// Sequence tokens [`Speculator::propose`] compared or copied to follow the target.
+    pub(crate) static FOLLOWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `speculative: { draftLen }` from a chat request: `Some(k)` for a positive integer `k`
 /// (capped at [`MAX_DRAFT_LEN`]); absent, `0`, negative or not a number is today's path.
 pub fn draft_len(request: Option<&Value>) -> Option<usize> {
@@ -95,6 +101,9 @@ pub struct Speculator<'a> {
     /// Every token the draft holds (`draft.n_past() == held.len()`); `draft_logits` follow
     /// its last.
     held: Vec<u32>,
+    /// How many of `held`'s first tokens were the target's at the last sync. The target's
+    /// sequence only grows during a request, so they still are.
+    synced: usize,
     draft_logits: Vec<f32>,
     greedy: SampleParams,
     proposed: usize,
@@ -116,6 +125,7 @@ impl<'a> Speculator<'a> {
             draft,
             k,
             held: Vec::new(),
+            synced: 0,
             draft_logits: Vec::new(),
             greedy: SampleParams { temperature: 0.0, ..SampleParams::default() },
             proposed: 0,
@@ -128,7 +138,8 @@ impl<'a> Speculator<'a> {
     }
 
     /// Bring the draft to exactly `held` (rewinding past where they diverge, feeding the
-    /// rest) and propose `k` greedy tokens after it.
+    /// rest) and propose `k` greedy tokens after it. `held` extends the last call's, so only
+    /// what follows that is compared and copied: O(k) a round, not O(sequence).
     async fn propose(
         &mut self,
         held: &[u32],
@@ -136,15 +147,22 @@ impl<'a> Speculator<'a> {
         host: &impl Host,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<u32>, EngineError> {
-        let keep = resync_keep(&self.held, held);
+        // From the last synced token, which stands for the prefix `resync_keep` may cut into.
+        let base = self.synced.saturating_sub(1);
+        debug_assert!(held.len() >= self.synced && self.held[..base] == held[..base], "the target's sequence only grows");
+        let keep = base + resync_keep(&self.held[base..], &held[base..]);
+        #[cfg(test)]
+        FOLLOWED.with(|c| c.set(c.get() + 2 * held.len() - base - keep));
+        self.synced = self.synced.min(keep);
         if keep < self.held.len() {
             self.draft.rewind(keep);
             self.held.truncate(keep);
         }
         if keep < held.len() {
             self.draft_logits = prefill(self.draft, &held[keep..], host, stop).await?;
-            self.held = held.to_vec();
+            self.held.extend_from_slice(&held[keep..]);
         }
+        self.synced = held.len();
         let mut out = Vec::with_capacity(k);
         for i in 0..k {
             let token = sample(&self.draft_logits, &[], &self.greedy);

@@ -9,7 +9,7 @@ use super::*;
 use crate::draft::DraftStatus;
 use crate::errors::Kind;
 use crate::loader::Loaded;
-use crate::chat::speculative::{draft_len, Report, NO_DRAFT_MODEL, RECURRENT_STATE};
+use crate::chat::speculative::{draft_len, Report, FOLLOWED, NO_DRAFT_MODEL, RECURRENT_STATE};
 
 /// Token `i` is the piece `t{i}`.
 fn tokenizer(n: usize) -> Tokenizer {
@@ -249,4 +249,27 @@ fn regression_chat_request_speculative_field_parses_into_a_draft_length() {
     assert_eq!(parse(r#"{"messages":[],"speculative":{"draftLen":4}}"#), Some(4));
     assert_eq!(parse(r#"{"messages":[],"speculative":{"draftLen":0}}"#), None);
     assert_eq!(parse(r#"{"messages":[]}"#), None);
+}
+
+#[test]
+fn regression_a_round_follows_the_target_without_rereading_the_sequence() {
+    // regression: every round compared the whole sequence with the draft's and copied it,
+    // so a reply of n tokens cost O(n²). A round now touches the few tokens since the last
+    // one, whatever the reply's length and the draft's quality.
+    let k = 4;
+    for skew in [None, Some(1), Some(3)] {
+        for tokens in [8, 32, 96] {
+            let req = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"temperature":0,"max_tokens":{tokens}}}"#);
+            let before = FOLLOWED.with(|c| c.get());
+            let out = speculate(skew, k, &req);
+            let followed = FOLLOWED.with(|c| c.get()) - before;
+            assert_same_output(&plain(&req), &out);
+            assert_eq!(out.turn.generated().len(), tokens);
+            let Some(Report::Used { proposed, .. }) = out.generated.speculative else { panic!("speculation ran") };
+            // The first round reads the 12-token prompt; a later one at most the last synced
+            // token, the k accepted and the replacement, and copies at most two of them.
+            let rounds = proposed / k;
+            assert!(followed <= 2 * 12 + rounds * (k + 4), "skew {skew:?}, {tokens} tokens: {followed} in {rounds} rounds");
+        }
+    }
 }
