@@ -10,6 +10,11 @@
 //! A chunk's id is reused after the chunk is gone, so every vector carries the hash of
 //! the text it was made from and is only valid for a chunk with that text. The trigger
 //! that deletes a chunk's vectors with it is a clean-up, not the guard.
+//!
+//! `chunks.hash` keeps the hash of the chunk's own text, so that reading the vectors
+//! compares two stored values. An old release leaves none in the rows it writes, which are
+//! then hashed when they are read, and it never changes a text in place; a trigger empties
+//! the hash should anything do so. A search hashes the texts of its candidates again.
 
 use super::{chunk_row, ChunkRow, Store};
 use crate::embed;
@@ -40,14 +45,24 @@ impl ChunkRow {
     }
 
     pub fn embedding_hash(&self) -> TextHash {
-        *blake3::hash(self.embedding_text().as_bytes()).as_bytes()
+        text_hash(&self.path, self.symbol.as_deref(), &self.text)
     }
 }
 
+/// The hash of what a chunk with this path, symbol and text is embedded as.
+pub(super) fn text_hash(path: &str, symbol: Option<&str>, text: &str) -> TextHash {
+    *blake3::hash(embed::chunk_embedding_text(path, symbol, text).as_bytes()).as_bytes()
+}
+
 impl Store {
-    /// Runs on every open: a build that drops `chunks` drops the trigger with it.
+    /// Runs on every open: a build that drops `chunks` drops the triggers and the hashes.
     pub(super) fn create_vectors(&self) -> Result<()> {
-        self.conn.execute_batch(
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let hashed = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name = 'hash')";
+        if !tx.query_row(hashed, [], |r| r.get::<_, bool>(0))? {
+            tx.execute_batch("ALTER TABLE chunks ADD COLUMN hash BLOB")?;
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS recipes(
                 id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, used_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS vectors(
@@ -56,8 +71,12 @@ impl Store {
              CREATE INDEX IF NOT EXISTS vectors_chunk ON vectors(chunk);
              CREATE TRIGGER IF NOT EXISTS chunks_delete_vectors AFTER DELETE ON chunks BEGIN
                 DELETE FROM vectors WHERE chunk = old.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS chunks_change_hash AFTER UPDATE OF path, symbol, text ON chunks BEGIN
+                UPDATE chunks SET hash = NULL WHERE id = new.id;
              END;",
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -118,47 +137,59 @@ impl Store {
     /// Every vector under `fingerprint` that was made from its chunk's present text.
     pub fn vectors(&self, fingerprint: &str) -> Result<Vec<Vector>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.id, c.path, c.start_line, c.end_line, c.symbol, c.kind, c.text, v.hash, v.embedding
+            "SELECT c.id, c.path, c.hash, v.hash, v.embedding,
+                CASE WHEN c.hash IS NULL THEN c.symbol END, CASE WHEN c.hash IS NULL THEN c.text END
              FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
              WHERE r.fingerprint = ?1",
         )?;
         let mut rows = stmt.query([fingerprint])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let chunk = chunk_row(r)?;
-            let hash = chunk.embedding_hash();
-            if r.get_ref(7)?.as_blob()? == hash {
-                let values = embed::from_blob(r.get_ref(8)?.as_blob()?);
-                out.push(Vector { chunk: chunk.id, path: chunk.path, hash, values });
+            let path: String = r.get(1)?;
+            let hash = match r.get::<_, Option<TextHash>>(2)? {
+                Some(hash) => hash,
+                None => text_hash(&path, r.get::<_, Option<String>>(5)?.as_deref(), &r.get::<_, String>(6)?),
+            };
+            if r.get_ref(3)?.as_blob()? == hash {
+                let values = embed::from_blob(r.get_ref(4)?.as_blob()?);
+                out.push(Vector { chunk: r.get(0)?, path, hash, values });
             }
         }
         Ok(out)
     }
 
-    /// Delete the vectors under `fingerprint` that were made from another text than their
-    /// chunk's, so that [`Store::unembedded`] lists those chunks. Returns how many.
-    pub fn delete_stale_vectors(&mut self, fingerprint: &str) -> Result<usize> {
+    /// Bring up to `limit` chunks with an id over `after` in order: hash those that an old
+    /// release wrote, and delete their vectors under `fingerprint` that were made from
+    /// another text, so that [`Store::unembedded`] lists them. Returns the last id; `None`
+    /// when there was no chunk left.
+    pub fn check_vectors(&mut self, fingerprint: &str, after: i64, limit: usize) -> Result<Option<i64>> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut stale: Vec<i64> = Vec::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT c.id, c.path, c.start_line, c.end_line, c.symbol, c.kind, c.text, v.hash, v.rowid
-                 FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
-                 WHERE r.fingerprint = ?1",
+        let last: Option<i64> = tx.query_row(
+            "SELECT MAX(id) FROM (SELECT id FROM chunks WHERE id > ?1 ORDER BY id LIMIT ?2)",
+            params![after, limit as i64],
+            |r| r.get(0),
+        )?;
+        if let Some(last) = last {
+            let unhashed: Vec<ChunkRow> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, path, start_line, end_line, symbol, kind, text FROM chunks
+                     WHERE id > ?1 AND id <= ?2 AND hash IS NULL",
+                )?;
+                let rows = stmt.query_map([after, last], chunk_row)?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for c in unhashed {
+                tx.execute("UPDATE chunks SET hash = ?2 WHERE id = ?1", params![c.id, c.embedding_hash()])?;
+            }
+            tx.execute(
+                "DELETE FROM vectors WHERE rowid IN
+                    (SELECT v.rowid FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
+                     WHERE r.fingerprint = ?1 AND v.chunk > ?2 AND v.chunk <= ?3 AND v.hash <> c.hash)",
+                params![fingerprint, after, last],
             )?;
-            let mut rows = stmt.query([fingerprint])?;
-            while let Some(r) = rows.next()? {
-                if r.get_ref(7)?.as_blob()? != chunk_row(r)?.embedding_hash() {
-                    stale.push(r.get(8)?);
-                }
-            }
-            let mut delete = tx.prepare("DELETE FROM vectors WHERE rowid = ?1")?;
-            for row in &stale {
-                delete.execute([row])?;
-            }
         }
         tx.commit()?;
-        Ok(stale.len())
+        Ok(last)
     }
 
     /// Whether no recorded date lies after `now`. One that does means that the clock was or
