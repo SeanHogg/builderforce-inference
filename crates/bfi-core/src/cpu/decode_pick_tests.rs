@@ -87,8 +87,49 @@ fn regression_a_step_that_loses_its_lead_gives_way_to_the_default() {
     let mut p = Picker::new(2);
     drive(&mut p, 2 * WINDOW, |c, _| [1000, 900][c]);
     assert_eq!(p.best, 1);
-    drive(&mut p, WINDOW * (RECHECK as usize + 2), |c, _| [1000, 990][c]);
+    drive(&mut p, WINDOW * (RECHECK as usize + 2), |c, _| [1000, 995][c]);
     assert_eq!(p.best, 0);
+}
+
+#[test]
+fn regression_two_stalled_samples_do_not_drop_the_default() {
+    // regression: the default's first two samples stalled, it was dropped on them, and the
+    // slower step (1150 against a true 1000) ran until the next recheck.
+    let (mut p, mut seen) = (Picker::new(2), 0);
+    drive(&mut p, 2 * WINDOW, |c, _| {
+        if c == 1 {
+            return 1150;
+        }
+        seen += 1;
+        if seen <= DROP_AFTER { 1500 } else { 1000 }
+    });
+    assert_eq!((p.best, p.tracks[0].seen), (0, WINDOW));
+}
+
+#[test]
+fn regression_a_lead_near_the_winning_margin_does_not_come_and_go() {
+    // regression: one margin to win and to stay, so a step 3.5% faster flipped with the noise
+    // of the rechecks. Here its lead swings between 1.5% and 4%.
+    let mut p = Picker::new(2);
+    drive(&mut p, 2 * WINDOW, |c, _| [1000, 960][c]);
+    assert_eq!(p.best, 1);
+    for round in 0..20 {
+        let ns = if (round / WINDOW) % 2 == 0 { 985 } else { 960 };
+        drive(&mut p, RECHECK as usize + 2, |c, _| [1000, ns][c]);
+        assert_eq!(p.best, 1, "recheck {round}");
+    }
+}
+
+#[test]
+fn regression_when_the_choice_loses_its_lead_the_best_other_step_takes_over() {
+    // regression: the default came back even where a third step was faster than it. Step 2 is
+    // within the margin of step 1's old time, so only step 1's loss lets it in.
+    let mut p = Picker::new(3);
+    drive(&mut p, 3 * WINDOW, |c, _| [1000, 900, 920][c]);
+    assert_eq!(p.best, 1);
+    // The third recheck moves step 1's median: the round that ends its lead already picks step 2.
+    drive(&mut p, 3 * (RECHECK as usize + 3), |c, _| [1000, 1000, 920][c]);
+    assert_eq!(p.best, 2);
 }
 
 #[test]
