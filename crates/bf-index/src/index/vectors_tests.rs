@@ -182,6 +182,22 @@ fn regression_a_stale_check_that_failed_is_done_again() {
 }
 
 #[test]
+fn the_space_waits_while_another_process_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = three_sets(dir.path(), 100);
+    let start = now();
+    let other = sql(dir.path());
+    let round = |day: i64| index.clean_up_at(start + day * DAY).unwrap().vacuumed;
+    for day in 0..=20 {
+        other.execute("UPDATE meta SET value = ?1 WHERE key = 'last_indexed_at'", [day]).unwrap();
+        assert!(!round(day), "day {day}");
+    }
+    assert!(round(21), "a round without a write of another");
+    assert!(!round(22) && !round(23), "there is nothing left to give back");
+    assert_eq!(left(dir.path()), [100, 0, 0]);
+}
+
+#[test]
 fn regression_a_clean_up_gives_the_space_back() {
     // regression: the pages stayed in the file, which never shrank.
     let dir = tempfile::tempdir().unwrap();
@@ -191,7 +207,7 @@ fn regression_a_clean_up_gives_the_space_back() {
     assert!(!index.clean_up_at(start).unwrap().vacuumed);
     sql(dir.path()).query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
     let before = size();
-    let done: Vec<_> = (1..=15).map(|day| index.clean_up_at(start + day * DAY).unwrap()).collect();
+    let done: Vec<_> = (1..=17).map(|day| index.clean_up_at(start + day * DAY).unwrap()).collect();
     assert_eq!(done.iter().map(|d| d.deleted).sum::<usize>(), 300);
     assert_eq!(done.iter().filter(|d| d.vacuumed).count(), 1);
     assert!(size() * 4 < before, "{before} bytes became {}", size());

@@ -95,6 +95,9 @@ pub struct Index {
     recipe: OnceLock<String>,
     /// Whether the stored vectors were compared with their chunks since this index opened.
     checked_vectors: AtomicBool,
+    /// The store's `data_version` when the watcher last looked, and at the last clean-up.
+    followed_version: AtomicI64,
+    cleaned_version: Mutex<Option<i64>>,
     /// The last error `embed_or_report` printed.
     embed_error: Mutex<Option<String>>,
     phase: RwLock<Phase>,
@@ -112,6 +115,7 @@ impl Index {
 
     fn with_store(root: &Path, db: &Path, store: Store, embedder: Option<Arc<dyn Embedder>>) -> Result<Self> {
         let last = store.meta("last_indexed_at")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let followed_version = AtomicI64::new(store.data_version()?);
         let index = Self {
             root: root.to_path_buf(),
             db: db.to_path_buf(),
@@ -120,6 +124,8 @@ impl Index {
             embedder,
             recipe: OnceLock::new(),
             checked_vectors: AtomicBool::new(false),
+            followed_version,
+            cleaned_version: Mutex::new(None),
             embed_error: Mutex::new(None),
             phase: RwLock::new(Phase::Scanning { done: 0, total: 0 }),
             vectors: RwLock::new(None),
@@ -192,10 +198,10 @@ impl Index {
         if let Err(e) = self.reindex_paths(paths) {
             eprintln!("bf-index: indexing changes of {} failed: {e:#}", self.root.display());
         }
-        let others = self.store.lock().unwrap().changed_by_others();
-        match others {
-            Ok(false) => {}
-            Ok(true) => self.changed(),
+        let version = self.store.lock().unwrap().data_version();
+        match version {
+            Ok(v) if self.followed_version.swap(v, Ordering::SeqCst) == v => {}
+            Ok(_) => self.changed(),
             Err(e) => eprintln!("bf-index: {} cannot tell whether its index changed: {e:#}", self.root.display()),
         }
         self.embed_or_report();

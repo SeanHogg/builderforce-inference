@@ -7,6 +7,7 @@ use crate::chunk::FileChunks;
 use crate::terms;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+#[cfg(test)]
 use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
@@ -25,8 +26,6 @@ const BUSY_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Store {
     conn: Connection,
-    /// SQLite's count of the changes that other connections made, when last asked for.
-    data_version: Cell<i64>,
     #[cfg(test)]
     steps: Cell<i64>,
 }
@@ -96,12 +95,10 @@ impl Store {
         conn.busy_timeout(BUSY_WAIT)?;
         let store = Self {
             conn,
-            data_version: Cell::new(0),
             #[cfg(test)]
             steps: Cell::new(0),
         };
         store.migrate()?;
-        store.changed_by_others()?;
         Ok(store)
     }
 
