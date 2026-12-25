@@ -5,6 +5,7 @@ use super::{now, Index, Phase};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Vectors deleted in one transaction (2 MB of Bonsai 4B's), and the pause after it, in
@@ -44,6 +45,9 @@ impl Index {
 
     fn clean_up_with(&self, now: i64, free_disk_space: impl Fn(&Path) -> Result<u64>) -> Result<CleanUp> {
         let mut done = CleanUp::default();
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(done);
+        }
         let Some(recipe) = self.find_recipe()? else { return Ok(done) };
         let round = {
             let store = self.store.lock().unwrap();

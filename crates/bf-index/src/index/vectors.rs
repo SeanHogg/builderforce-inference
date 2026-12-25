@@ -43,7 +43,8 @@ impl Index {
         self.embedding.wait_and_run(|| self.embed_all()).inspect_err(|_| self.embedding_unavailable())
     }
 
-    /// Embed no more than the batch that is running: whoever holds this index lets go soon.
+    /// End a scan, and embed no more than the batch that is running: whoever holds this index
+    /// lets go soon.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }

@@ -12,6 +12,9 @@ use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+/// How long a client waits for the answer of the service.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
+
 pub struct Client {
     /// How this caller appears in the service's activity log (`mcp`, `cli`).
     label: &'static str,
@@ -59,7 +62,7 @@ fn call_remote(d: &Discovery, label: &str, op: &str, body: &Value) -> Result<Val
     let res = ureq::post(&format!("http://127.0.0.1:{}/v1/{op}", d.port))
         .set("Authorization", &format!("Bearer {}", d.token))
         .set(server::CLIENT_HEADER, label)
-        .timeout(Duration::from_secs(30))
+        .timeout(ANSWER_WAIT)
         .send_json(body.clone());
     match res {
         Ok(r) => r.into_json::<Value>().map_err(|_| RemoteError::Transport),

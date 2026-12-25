@@ -2,6 +2,7 @@
 //!
 //!   bf-context serve                  run the loopback service (Synapse discovers it via ~/.builderforce/desktop.json)
 //!   bf-context index <dir>            index a workspace once and print its status
+//!   bf-context remove <dir>           stop indexing a workspace and delete its index
 //!   bf-context search <dir> <query>   search a workspace and print the hits as JSON
 //!   bf-context repo-map --root <dir> [--max-tokens N] [--focus <path>…] [--query <task>…]
 //!                                     print the reference-ranked repo map (the query's
@@ -24,6 +25,14 @@ fn main() -> Result<()> {
             let root = PathBuf::from(args.get(1).ok_or_else(|| anyhow!("usage: bf-context index <dir>"))?);
             index_once(root)
         }
+        Some("remove") => {
+            let root = args.get(1).ok_or_else(|| anyhow!("usage: bf-context remove <dir>"))?;
+            // Absolute: the service has another working directory.
+            let root = std::path::absolute(root)?;
+            let out = Client::connect("cli").call(ops::REMOVE, json!({ "root": root }))?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
         Some("search") => {
             let root = args.get(1).ok_or_else(|| anyhow!("usage: bf-context search <dir> <query>"))?;
             let query = args[2..].join(" ");
@@ -35,7 +44,7 @@ fn main() -> Result<()> {
         Some("compress") => compress(&args[1..]),
         _ => {
             eprintln!(
-                "usage: bf-context <serve | index <dir> | search <dir> <query> | repo-map --root <dir> [--max-tokens N] [--focus <path>…] | compress [--rate R] < file>"
+                "usage: bf-context <serve | index <dir> | remove <dir> | search <dir> <query> | repo-map --root <dir> [--max-tokens N] [--focus <path>…] | compress [--rate R] < file>"
             );
             std::process::exit(2);
         }

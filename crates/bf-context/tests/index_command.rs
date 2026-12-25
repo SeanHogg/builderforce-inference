@@ -1,29 +1,41 @@
-//! `bf-context index <dir>`, as a user runs it.
+//! `bf-context index <dir>` and `remove <dir>`, as a user runs them.
 
+use std::path::Path;
 use std::process::{Command, Output};
 
-/// Index a folder of one file, with the embedding model `model`.
-fn index(model: Option<&str>) -> Output {
-    let dir = tempfile::tempdir().unwrap();
-    let code = dir.path().join("code");
-    std::fs::create_dir(&code).unwrap();
-    std::fs::write(code.join("a.ts"), "export function alpha() {}\n").unwrap();
+#[cfg(feature = "embeddings")]
+#[path = "../../bfi-engine/tests/toy/mod.rs"]
+mod toy;
+
+/// A folder with code of one file, and room for the service's own files beside it.
+fn home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("code")).unwrap();
+    std::fs::write(home.path().join("code/a.ts"), "export function alpha() {}\n").unwrap();
+    home
+}
+
+/// Run `bf-context <what> <the code>` with the embedding model `model`, and no service.
+fn run(home: &Path, what: &str, model: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bf-context"));
-    command.arg("index").arg(&code).env("BUILDERFORCE_DESKTOP_HOME", dir.path().join("data"));
-    for name in ["BF_CONTEXT_EMBED_GGUF", "BF_CONTEXT_EMBED_MODEL"] {
-        match model {
-            Some(model) => command.env(name, model),
-            None => command.env_remove(name),
-        };
+    command.arg(what).arg(home.join("code"));
+    command.env("BUILDERFORCE_DESKTOP_HOME", home.join("data")).env("BUILDERFORCE_DESKTOP_DISCOVERY", home.join("none.json"));
+    command.env_remove("BF_CONTEXT_EMBED_GGUF").env("BF_CONTEXT_EMBED_MODEL", "a-model");
+    if let Some(model) = model {
+        command.env("BF_CONTEXT_EMBED_GGUF", model);
     }
     command.output().unwrap()
 }
 
+fn json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
 #[test]
 fn it_prints_the_status_of_an_index_that_is_done() {
-    let out = index(None);
+    let out = run(home().path(), "index", None);
     assert!(out.status.success(), "{out:?}");
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let status = json(&out);
     assert_eq!((&status["chunks"], &status["embeddingsEnabled"]), (&1.into(), &false.into()));
 }
 
@@ -31,9 +43,36 @@ fn it_prints_the_status_of_an_index_that_is_done() {
 #[test]
 fn regression_a_model_that_cannot_be_read_ends_it_with_an_error() {
     // regression: the exit code was 0.
-    let out = index(Some("no-such-model.gguf"));
+    let out = run(home().path(), "index", Some(Path::new("no-such-model.gguf")));
     assert!(!out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("indexed without embeddings"), "{out:?}");
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let status = json(&out);
     assert_eq!((&status["chunks"], &status["embedded"]), (&1.into(), &0.into()));
+}
+
+#[cfg(feature = "embeddings")]
+#[test]
+fn a_model_that_works_has_embedded_everything_when_it_ends() {
+    let home = home();
+    let model = home.path().join("toy.gguf");
+    std::fs::write(&model, toy::gguf()).unwrap();
+    let out = run(home.path(), "index", Some(&model));
+    assert!(out.status.success(), "{out:?}");
+    let status = json(&out);
+    assert_eq!((&status["chunks"], &status["embedded"]), (&1.into(), &1.into()));
+}
+
+#[test]
+fn removing_a_workspace_deletes_its_index() {
+    let home = home();
+    assert!(run(home.path(), "index", None).status.success());
+    let indexes = || std::fs::read_dir(home.path().join("data/indexes")).unwrap().count();
+    assert!(indexes() > 0);
+    let removed = || {
+        let out = run(home.path(), "remove", None);
+        assert!(out.status.success(), "{out:?}");
+        json(&out)["removed"].clone()
+    };
+    assert_eq!((removed(), indexes()), (true.into(), 0));
+    assert_eq!(removed(), false);
 }

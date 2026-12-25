@@ -33,6 +33,21 @@ fn index(dir: &Path, embed: bool) -> Index {
 }
 
 #[test]
+fn a_closed_index_ends_its_scan_and_forgets_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str| std::fs::write(dir.path().join(file), "export function alpha() {}\n").unwrap();
+    let open = || Index::open(dir.path(), &dir.path().join("i.db"), None).unwrap();
+    write("a.ts");
+    write("b.ts");
+    open().scan().unwrap();
+    write("c.ts");
+    let index = open();
+    index.close();
+    index.scan().unwrap();
+    assert_eq!(index.status().files, 2);
+}
+
+#[test]
 fn keyword_search_finds_split_identifier_and_skips_node_modules() {
     let dir = workspace();
     let idx = index(dir.path(), false);
