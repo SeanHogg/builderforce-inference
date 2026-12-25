@@ -37,7 +37,7 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models
+      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)
@@ -112,7 +112,7 @@ jobs:
         run: |
           lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
           grep -m1 -i '^features' /proc/cpuinfo
-      - run: cargo test -p bfi-core -p bfi-gguf
+      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)

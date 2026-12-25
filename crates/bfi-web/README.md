@@ -45,6 +45,8 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures }
 // architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
 // refuse any other file before downloading it.
+// s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
+// It names the recipe; it does not say embed() is available: only a CPU engine embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"
@@ -170,7 +172,8 @@ OpenAI `embeddings` list (`BfiEmbeddingsResult`). The vector is the model's own 
 state: the input's tokens plus the model's end token, the LAST token's state after the
 output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the GGUF).
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
-store's fingerprint from what the engine says. Inputs are cut at 1024 tokens (tail first,
+store's fingerprint from what the engine says; `support().embedding` has the same recipe
+before the first `embed`. Inputs are cut at 1024 tokens (tail first,
 end token kept). It needs the CPU backend — create the engine with `{ backend: 'cpu' }`;
 a WebGPU engine rejects `engine_error:` because its kernels read back logits only. It
 claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the

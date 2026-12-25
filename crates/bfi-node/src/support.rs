@@ -13,8 +13,6 @@
 
 use std::sync::OnceLock;
 
-#[cfg(feature = "webgpu")]
-use bfi_engine::{error, Kind};
 use bfi_engine::{AdapterInfo, BackendChoice, CpuInfo, Device, EngineError, HostProfile, Support};
 use bfi_models::kv_plan::{ASSUMED_DESKTOP_MEMORY_BYTES, DEVICE_MEMORY_SHARE_DIVISOR};
 
@@ -69,32 +67,30 @@ fn probe_adapter() -> AdapterInfo {
 
 #[cfg(not(feature = "webgpu"))]
 fn probe_adapter() -> AdapterInfo {
-    AdapterInfo::unsupported("this bfi-node build is CPU-only")
+    AdapterInfo::unsupported(CPU_ONLY)
 }
+
+#[cfg(not(feature = "webgpu"))]
+const CPU_ONLY: &str = "this bfi-node build is CPU-only";
 
 /// Open the backend `choice` names: the GPU when an adapter exists (and CubeCL opens it),
 /// else the CPU for `auto`.
 pub fn open(choice: BackendChoice) -> Result<Device, EngineError> {
-    if choice == BackendChoice::Cpu {
-        return Ok(Device::Cpu);
+    choice.open(open_gpu)
+}
+
+#[cfg(feature = "webgpu")]
+fn open_gpu() -> Result<Device, String> {
+    use bfi_core::resident::{native_limits, open_native, probe_native};
+    probe_native()?;
+    // The opened device's own limits: the probe may have read its adapter's.
+    match open_native().zip(native_limits()) {
+        Some((gpu, limits)) => Ok(Device::Gpu { gpu, adapter: adapter_info(limits) }),
+        None => Err(probe_native().err().unwrap_or_else(|| "the GPU device would not open".into())),
     }
-    let adapter = probe_adapter();
-    if !choice.wants_gpu(adapter.supported, adapter.reason.as_deref())? {
-        return Ok(Device::Cpu);
-    }
-    #[cfg(feature = "webgpu")]
-    {
-        // The opened device's own limits, which the probe above may have read off its
-        // adapter before it opened.
-        match bfi_core::resident::open_native().zip(bfi_core::resident::native_limits()) {
-            Some((gpu, limits)) => Ok(Device::Gpu { gpu, adapter: adapter_info(limits) }),
-            None if choice == BackendChoice::Auto => Ok(Device::Cpu),
-            None => Err(error(
-                Kind::WebgpuUnavailable,
-                bfi_core::resident::probe_native().err().unwrap_or_else(|| "the GPU device would not open".into()),
-            )),
-        }
-    }
-    #[cfg(not(feature = "webgpu"))]
-    unreachable!("probe_adapter reports unsupported in a CPU-only build")
+}
+
+#[cfg(not(feature = "webgpu"))]
+fn open_gpu() -> Result<Device, String> {
+    Err(CPU_ONLY.into())
 }

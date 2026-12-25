@@ -5,7 +5,8 @@
 //! The record keeps its version-2 top level (the WebGPU adapter's fields) and adds
 //! `backends`: `webgpu` (the same adapter facts) and `cpu` (always supported; SIMD and
 //! thread count, the KV budget and memory ceiling the CPU backend loads under, and the
-//! device's RAM when the host can read it).
+//! device's RAM when the host can read it). `embedding` is the recipe `embed` makes its
+//! vectors by: compile-time facts, the same on every backend.
 //!
 //! Each backend also lists `architectures`: the `general.architecture` values its
 //! `BfiEngine` loader accepts, so a host can refuse another GGUF before downloading it. The
@@ -107,6 +108,7 @@ impl Support {
             "requestedPowerPreference": "high-performance",
             "f16": w.f16,
             "backends": { "webgpu": w.backend_json(), "cpu": self.cpu.backend_json() },
+            "embedding": crate::embed::recipe_json(),
         });
         if let Some(r) = &w.reason {
             v["reason"] = json!(r);

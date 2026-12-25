@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::js::{self, js_error, StreamSource, WebHost};
+use crate::recheck::Rechecked;
 use crate::support;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -102,13 +103,15 @@ export interface BfiChatResultExtras {
    *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
   speculativeDisabled?: "no_draft_model" | "recurrent_state"
 }
+/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one `revision`. */
+export interface BfiEmbeddingRecipe { revision: string; pooling: "last-token"; normalised: boolean }
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {
   object: "list";
   data: Array<{ object: "embedding"; index: number; embedding: number[] }>;
   usage: { prompt_tokens: number; total_tokens: number };
   /** What a host builds the store's fingerprint from — read, never assumed. */
-  bfi: { dimensions: number; pooling: "last-token"; normalised: boolean; revision: string }
+  bfi: BfiEmbeddingRecipe & { dimensions: number }
 }
 export interface BfiContextShape {
   layers: number; kvHeads: number; headDim: number; trainedContext: number;
@@ -152,7 +155,12 @@ export interface BfiSupport {
   maxBufferSizeBytes: number; maxStorageBufferBindingSizeBytes: number;
   /** @deprecated Use maxBufferSizeBytes. */
   maxBufferBytes: number; requestedPowerPreference: string; f16: boolean;
-  backends: { webgpu: BfiWebGpuSupport; cpu: BfiCpuSupport }
+  backends: { webgpu: BfiWebGpuSupport; cpu: BfiCpuSupport };
+  /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
+   *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
+   *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
+   *  WebGPU engine rejects it. Absent in engines older than the field. */
+  embedding?: BfiEmbeddingRecipe
 }
 "#;
 
@@ -172,8 +180,8 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     }
     #[cfg(feature = "webgpu")]
     {
-        let gpu = open_webgpu().await;
-        Ok(Device::Gpu { gpu, adapter })
+        let opened = open_webgpu().await;
+        choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
     }
     #[cfg(not(feature = "webgpu"))]
     unreachable!("probe_webgpu reports unsupported in a build without WebGPU")
@@ -286,7 +294,8 @@ impl BfiEngine {
                 Ok(s)
             }) {
                 Ok(mut source) => {
-                    let r = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts).await;
+                    let load = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts);
+                    let r = Rechecked::new(load).await;
                     source.release();
                     r
                 }
@@ -319,7 +328,7 @@ impl BfiEngine {
             };
             // Stop at the next step on the signal, an unload, or a lost device.
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop).await;
+            let result = Rechecked::new(EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)
@@ -342,7 +351,7 @@ impl BfiEngine {
         future_to_promise(async move {
             let mut loaded = state.borrow_mut().begin_chat().map_err(js_error)?;
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::embed(&mut loaded, &request_json, &WebHost, &stop).await;
+            let result = Rechecked::new(EngineState::embed(&mut loaded, &request_json, &WebHost, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)

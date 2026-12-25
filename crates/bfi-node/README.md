@@ -29,6 +29,8 @@ const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
 support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
+support.embedding;                              // embed()'s recipe: { revision, pooling, normalised }, before any load.
+                                                // It does not say embed() is available: only a CPU engine embeds
 const engine = await BfiEngine.create({ backend: 'auto' }); // 'webgpu' = the GPU via wgpu
 const info = await engine.load(readableStream, totalBytes, onProgress, { kvBudgetBytes });
 const completion = await engine.chat(JSON.stringify(request), (chunkJson) => {}, signal);
