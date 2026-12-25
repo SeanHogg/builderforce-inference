@@ -17,6 +17,7 @@ use bfi_gguf::f16_to_f32;
 
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
+use super::decode_step::DECODE_STEPS;
 use super::repack::GROUP_ROWS;
 use super::{Kernels, SimdLevel};
 
@@ -50,6 +51,14 @@ pub(super) fn best() -> &'static Kernels {
     }
 }
 
+/// The tables this CPU can run.
+#[cfg(test)]
+pub(super) fn detected() -> Vec<&'static Kernels> {
+    let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+    let tables = [(true, &KERNELS), (dotprod, &KERNELS_DOTPROD), (has_i8mm(), &KERNELS_I8MM)];
+    tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
+}
+
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
 /// Measured on the ARM runner (`.github/workflows/cpu-kernels.yml`, sdot table, pp512
 /// medians in `docs/bench/cpu-kernels-phase3-2026-12-23.md`): 4 is the fastest group
@@ -80,6 +89,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
     ],
+    decode_steps: DECODE_STEPS,
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -98,6 +108,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
     ],
+    decode_steps: DECODE_STEPS,
 };
 
 /// The `dotprod` table with the q8 prefill groups (`Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0`) on
@@ -125,6 +136,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
     ],
+    decode_steps: DECODE_STEPS,
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the

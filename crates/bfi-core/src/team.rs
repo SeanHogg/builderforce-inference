@@ -305,6 +305,11 @@ fn run_tasks(s: &Shared) -> usize {
     }
 }
 
+/// Whether [`run`] takes a region of `n_tasks` when the team is idle.
+pub(crate) fn serves(n_tasks: usize) -> bool {
+    team().is_some() && n_tasks <= MAX_TASKS
+}
+
 /// Run `job(i)` for every `i < n_tasks` on the team (the caller works too) and return
 /// once all are done: `true`. `false`, running nothing, when there is no team (one
 /// thread), it is busy with another region, or the region exceeds [`MAX_TASKS`].

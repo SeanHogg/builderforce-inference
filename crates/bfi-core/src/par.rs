@@ -34,6 +34,11 @@ fn parallel() -> bool {
     cfg!(any(not(target_arch = "wasm32"), target_feature = "atomics")) && !SEQUENTIAL.with(|s| s.get())
 }
 
+/// Threads a region started here is split over: 1 under [`with_sequential`].
+pub(crate) fn region_threads() -> usize {
+    if parallel() { current_threads() } else { 1 }
+}
+
 /// Threads the helpers below spread work over (1 in the default wasm32 build).
 pub fn current_threads() -> usize {
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
@@ -138,18 +143,27 @@ pub fn for_each_task<T: Send>(pool: Pool, tasks: Vec<T>, f: impl Fn(T) + Sync + 
 /// caller's region, or nested inside a team task) — rayon, else a plain loop. Each index
 /// runs exactly once, so a caller that keeps its work list in a reused buffer and splits
 /// it by index allocates nothing per region. Team tasks must not call rayon.
+///
+/// `false` when the region ran on rayon only because the team was busy: such a region's
+/// time says nothing about the next one's (`cpu::decode_pick`).
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-pub fn for_each_index(pool: Pool, n: usize, f: &(dyn Fn(usize) + Sync)) {
+pub fn for_each_index(pool: Pool, n: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if parallel() && n > 1 && pool.is_team() && crate::team::run(n, f) {
-        return;
+    let team = parallel() && n > 1 && pool.is_team();
+    #[cfg(not(target_arch = "wasm32"))]
+    if team && crate::team::run(n, f) {
+        return true;
     }
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     if parallel() && n > 1 {
         (0..n).into_par_iter().with_max_len(1).for_each(f);
-        return;
+        #[cfg(not(target_arch = "wasm32"))]
+        return !(team && crate::team::serves(n));
+        #[cfg(target_arch = "wasm32")]
+        return true;
     }
     (0..n).for_each(f);
+    true
 }
 
 /// One [`for_each_task`] region of `n_tasks` empty tasks on the pool of an `n_tokens`-token

@@ -40,6 +40,7 @@ use core::marker::PhantomData;
 
 use super::load32;
 use super::q8::{pair_sums, q1_lane_bits};
+use crate::simd::ahead::Hint;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
 
 /// The eight rows' i32 lane vectors (`$d!(r)` is row `r`'s) reduced to one vector, lane
@@ -99,7 +100,7 @@ impl<R: RowsDot> Body for Q8Loop<R> {
     /// each row is `xs.len() / subs` whole blocks of `R::FORMAT`; `ysum.len() ==
     /// xs.len()` when the format has sums.
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_>) -> [f32; PASS_ROWS] {
+    unsafe fn body<H: Hint>(PassArgs { rows, ysum, xs, hint }: PassArgs<'_, H>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len() / f.subs;
         debug_assert!(
@@ -112,6 +113,7 @@ impl<R: RowsDot> Body for Q8Loop<R> {
         unsafe {
             let mut acc = _mm256_setzero_ps();
             for b in 0..nb {
+                hint.fetch(b * f.pass_step(), f.pass_step());
                 let dw = row_scales(&ptr, b * f.block_bytes + f.scale);
                 for s in 0..f.subs {
                     let i = f.subs * b + s;

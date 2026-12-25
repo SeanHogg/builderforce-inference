@@ -91,11 +91,14 @@ export function parseBenchOutput(text) {
   const short = text.match(new RegExp(`tg${TG}: generated (\\d+) of ${TG} requested`));
   // bfi's second tg row, timed the way llama-bench times tg (see docs/bench/tg-llama-bench-method.md).
   const lb = text.match(new RegExp(`\\|\\s*tg${TG} \\(llama-bench method\\)\\s*\\|\\s*([\\d.]+)`));
+  // bfi's lines on which decode kernel each region shape runs (bfi_core::decode_step_report), for results.json.
+  const steps = text.split(/\r?\n/).filter((l) => l.startsWith('decode step'));
   return {
     pp: pp ? Number(pp[1]) : null,
     tg: tg ? Number(tg[1]) : null,
     ...(short ? { tg_generated: Number(short[1]) } : {}),
     ...(lb ? { tg_lb: Number(lb[1]) } : {}),
+    ...(steps.length ? { decode_steps: steps } : {}),
   };
 }
 
