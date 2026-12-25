@@ -26,12 +26,17 @@ test('a question has enough words and not the name of its function', () => {
 
 test('files and questions are picked by hash, and each question has one answer', () => {
   const chunks = ['a', 'b', 'c'].flatMap((path) => [1, 11].map((startLine) => ({ path, startLine, endLine: startLine + 5 })));
-  const picked = pickFiles(chunks, 3);
-  assert.equal(picked.length, 2);
-  assert.deepEqual(pickFiles(chunks.toReversed(), 3), picked);
   const q = (query, path, line) => ({ query, path, line, name: 'zz' });
   const found = [q('one two three four five', 'a', 2), q('one two three four five', 'b', 2), q('six seven eight nine ten', 'c', 12), q('in no chunk of the file', 'c', 8)];
   assert.deepEqual(pickQueries(found, chunks, 10), [found[2]]);
+  assert.deepEqual(pickFiles(found, chunks, { chunks: 5, queries: 1 }), ['c'], 'the others hold no question');
+
+  // regression: files were drawn until there were chunks enough, whatever questions they held.
+  const each = ['a', 'b', 'c'].map((path) => q(`what does the function in ${path}`, path, 2));
+  const picked = pickFiles(each, chunks, { chunks: 1, queries: 2 });
+  assert.equal(picked.length, 2);
+  assert.deepEqual(pickFiles(each.toReversed(), chunks.toReversed(), { chunks: 1, queries: 2 }), picked);
+  assert.equal(pickFiles(each, chunks, { chunks: 5, queries: 1 }).length, 3);
 });
 
 test('the metrics, their intervals and what chance gives', () => {

@@ -59,24 +59,28 @@ const key = (text) => createHash('sha256').update(text).digest('hex');
 /** `items` in an order that nobody chose and that is the same every time. */
 export const shuffled = (items, text) => items.map((item) => [key(text(item)), item]).sort(([a], [b]) => (a < b ? -1 : 1)).map(([, item]) => item);
 
-/** Paths of whole files, in `shuffled` order, until they hold `count` chunks. */
-export function pickFiles(chunks, count) {
+/** The questions whose answer is in a chunk; none that is asked of two functions. */
+function answerable(found, chunks) {
+  const asked = Map.groupBy(found, (q) => q.query.toLowerCase());
+  const byPath = Map.groupBy(chunks, (c) => c.path);
+  const held = (q) => byPath.get(q.path)?.some((c) => c.startLine <= q.line && q.line <= c.endLine);
+  return found.filter((q) => usable(q) && asked.get(q.query.toLowerCase()).length === 1 && held(q));
+}
+
+/** Paths of whole files with a question each, in `shuffled` order, until they hold `least.chunks` chunks and `least.queries` questions. */
+export function pickFiles(found, chunks, least) {
+  const asked = Map.groupBy(answerable(found, chunks), (q) => q.path);
   const sizes = Map.groupBy(chunks, (c) => c.path);
   const picked = [];
-  let held = 0;
-  for (const path of shuffled([...sizes.keys()], (p) => p)) {
-    if (held >= count) break;
+  const held = { chunks: 0, queries: 0 };
+  for (const path of shuffled([...asked.keys()], (p) => p)) {
+    if (held.chunks >= least.chunks && held.queries >= least.queries) break;
     picked.push(path);
-    held += sizes.get(path).length;
+    held.chunks += sizes.get(path).length;
+    held.queries += asked.get(path).length;
   }
   return picked;
 }
 
-/** Up to `count` of the questions whose answer is in a chunk; none that is asked of two functions. */
-export function pickQueries(found, chunks, count) {
-  const asked = Map.groupBy(found, (q) => q.query.toLowerCase());
-  const byPath = Map.groupBy(chunks, (c) => c.path);
-  const held = (q) => byPath.get(q.path)?.some((c) => c.startLine <= q.line && q.line <= c.endLine);
-  const good = found.filter((q) => usable(q) && asked.get(q.query.toLowerCase()).length === 1 && held(q));
-  return shuffled(good, (q) => `${q.path}:${q.line}`).slice(0, count);
-}
+/** Up to `count` of the questions that can be answered. */
+export const pickQueries = (found, chunks, count) => shuffled(answerable(found, chunks), (q) => `${q.path}:${q.line}`).slice(0, count);

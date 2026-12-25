@@ -17,8 +17,7 @@ import { report } from './embed-quality-report.mjs';
 import { spawnCapture } from './engines-bench.mjs';
 import { postJson } from './local-server.mjs';
 
-const CHUNKS_PER_CODE = 550;
-const QUERIES_PER_CODE = 150;
+const PER_CODE = { chunks: 550, queries: 150 };
 const LEAST = { chunks: 1000, queries: 200 };
 const PORT = 18091;
 const CONTEXT = 4096;
@@ -57,11 +56,12 @@ async function prepare(o) {
   }
   const langs = o.code.map((c) => c.split('=')[0]);
   const every = await tool(o.tool, ['chunks', all, join(o.out, 'all.db')], join(o.out, 'all.json'));
-  const files = langs.flatMap((lang) => pickFiles(every.filter((c) => c.path.startsWith(`${lang}/`)), CHUNKS_PER_CODE));
+  const of = (lang, items) => items.filter((item) => item.path.startsWith(`${lang}/`));
+  const files = langs.flatMap((lang) => pickFiles(of(lang, found), of(lang, every), PER_CODE));
   for (const file of files) cpSync(join(all, file), join(o.out, 'src', file), { recursive: true });
   rmSync(all, { recursive: true });
   const chunks = await tool(o.tool, ['chunks', join(o.out, 'src'), join(o.out, 'src.db')], join(o.out, 'chunks.json'));
-  const queries = langs.flatMap((lang) => pickQueries(found.filter((q) => q.path.startsWith(`${lang}/`)), chunks, QUERIES_PER_CODE));
+  const queries = langs.flatMap((lang) => pickQueries(of(lang, found), chunks, PER_CODE.queries));
   console.log(`${files.length} files, ${chunks.length} chunks, ${queries.length} questions of ${found.length} documented functions in ${every.length} chunks`);
   if (chunks.length < LEAST.chunks || queries.length < LEAST.queries) throw new Error('too few chunks or questions');
   writeFileSync(join(o.out, 'set.json'), JSON.stringify({ queries, chunks }));
