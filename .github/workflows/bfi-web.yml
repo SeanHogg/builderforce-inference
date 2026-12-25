@@ -34,7 +34,7 @@ jobs:
       id-token: write   # npm --provenance
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
         with:
           targets: wasm32-unknown-unknown
       # The threaded artifact is built with the nightly pinned in build-threads.mjs
@@ -44,14 +44,14 @@ jobs:
           tc=$(sed -n "s/.*THREADS_TOOLCHAIN = '\(.*\)'.*/\1/p" crates/bfi-web/build-threads.mjs)
           [ -n "$tc" ] || { echo "::error::THREADS_TOOLCHAIN not found in build-threads.mjs"; exit 1; }
           rustup toolchain install "$tc" --profile minimal --component rust-src --target wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: bfi-web
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack
       - name: Build (default + threads)
@@ -59,6 +59,11 @@ jobs:
         run: |
           npm run build
           npm run build:threads
+      # Proves the threaded artifact in headless Chrome (ubuntu-22.04 ships /usr/bin/google-chrome,
+      # which thread-check/run.mjs looks for; CHROME overrides).
+      - name: Check the threaded artifact
+        working-directory: crates/bfi-web
+        run: npm run check:threads
       - name: Test the publish script
         run: node --test scripts/npm-publish.test.mjs
       # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry

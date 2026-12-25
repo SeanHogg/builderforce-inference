@@ -47,7 +47,7 @@ export function missingFromPack(expected, packedPaths) {
 }
 
 /** wasm-pack writes `<out>/.gitignore` = `*`, which npm honours and so packs nothing. */
-export function stray_gitignores(files) {
+export function strayGitignores(files) {
   return [...new Set(files.filter((f) => f.includes('/')).map((f) => `${f.split('/')[0]}/.gitignore`))];
 }
 
@@ -72,8 +72,18 @@ function runCaptured(cmd, args, opts = {}) {
   return r;
 }
 
-function npmView(spec) {
-  const r = runCaptured('npm', ['view', spec, 'version']);
+/**
+ * Which commit the release tag points at: the one being published now, or — when the version was
+ * already on npm — the commit it was published from (`gitHead`). null ⇒ do not tag.
+ */
+export function tagTarget({ alreadyPublished, gitHead, sha }) {
+  if (!alreadyPublished) return sha || 'HEAD';
+  return String(gitHead ?? '').trim() || null;
+}
+
+/** `npm view <spec> <field>`: '' when the version does not exist, throws on any other failure. */
+export function npmView(spec, field = 'version', exec = runCaptured) {
+  const r = exec('npm', ['view', spec, field]);
   if (r.status === 0) return r.stdout;
   if (isNotFound(`${r.stderr}${r.stdout}`)) return '';
   throw new Error(`npm view ${spec} failed (exit ${r.status}): ${r.stderr}`);
@@ -105,15 +115,19 @@ function main() {
   const { name, version } = pkg;
 
   const expected = expectedFiles(dir, pkg);
-  for (const g of stray_gitignores(expected)) rmSync(join(dir, g), { force: true });
+  for (const g of strayGitignores(expected)) rmSync(join(dir, g), { force: true });
   const missing = missingFiles(expected, (f) => existsSync(join(dir, f)));
   if (missing.length) throw new Error(`${name} publish aborted — missing files: ${missing.join(', ')}`);
 
-  const pack = JSON.parse(runCaptured('npm', ['pack', '--dry-run', '--json'], { cwd: dir }).stdout);
+  const packRun = runCaptured('npm', ['pack', '--dry-run', '--json'], { cwd: dir });
+  if (packRun.status !== 0) throw new Error(`${name} publish aborted — npm pack failed (exit ${packRun.status}): ${packRun.stderr}`);
+  const pack = JSON.parse(packRun.stdout);
   const notPacked = missingFromPack(expected, (pack[0]?.files ?? []).map((f) => f.path));
   if (notPacked.length) throw new Error(`${name} publish aborted — npm pack would omit: ${notPacked.join(', ')}`);
 
-  if (isPublished(npmView(`${name}@${version}`), version)) {
+  const spec = `${name}@${version}`;
+  const alreadyPublished = isPublished(npmView(spec), version);
+  if (alreadyPublished) {
     console.log(`::warning::${name} version ${version} already published; bump the version to publish`);
   } else {
     run('npm', publishArgs(process.env), { cwd: dir, stdio: 'inherit' });
@@ -126,9 +140,18 @@ function main() {
     console.log(`${tag} already exists on origin — skipping tag`);
     return;
   }
+  const target = tagTarget({
+    alreadyPublished,
+    gitHead: alreadyPublished ? npmView(spec, 'gitHead') : '',
+    sha: process.env.GITHUB_SHA,
+  });
+  if (!target) {
+    console.log(`::warning::${spec} is on npm but has no gitHead, so ${tag} cannot be placed on the published commit — not tagging`);
+    return;
+  }
   run('git', ['config', 'user.name', 'github-actions[bot]']);
   run('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com']);
-  run('git', ['tag', '-a', tag, '-m', tag, process.env.GITHUB_SHA ?? 'HEAD']);
+  run('git', ['tag', '-a', tag, '-m', tag, target]);
   run('git', ['push', 'origin', `refs/tags/${tag}`]);
   console.log(`tagged ${tag}`);
 }

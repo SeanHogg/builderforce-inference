@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   isPublished, isNotFound, tagName, missingFiles, expandPlatformGlobs,
-  missingFromPack, stray_gitignores, publishArgs,
+  missingFromPack, strayGitignores, publishArgs, npmView, tagTarget,
 } from './npm-publish.mjs';
 
 test('isPublished: exact version match only', () => {
@@ -47,8 +47,8 @@ test('missingFromPack: exact files and directory entries', () => {
   assert.deepEqual(missingFromPack(['pkg-threads/snippets'], ['pkg-threads/snippetsX/a.js']), ['pkg-threads/snippets']);
 });
 
-test('stray_gitignores: one per output directory', () => {
-  assert.deepEqual(stray_gitignores(['pkg/a.js', 'pkg/b.js', 'pkg-threads/c.js', 'README.md']), [
+test('strayGitignores: one per output directory', () => {
+  assert.deepEqual(strayGitignores(['pkg/a.js', 'pkg/b.js', 'pkg-threads/c.js', 'README.md']), [
     'pkg/.gitignore', 'pkg-threads/.gitignore',
   ]);
 });
@@ -56,6 +56,21 @@ test('stray_gitignores: one per output directory', () => {
 test('publishArgs: provenance unless NPM_PROVENANCE=false', () => {
   assert.ok(publishArgs({}).includes('--provenance'));
   assert.ok(!publishArgs({ NPM_PROVENANCE: 'false' }).includes('--provenance'));
+});
+
+test('regression: npmView returns "" on E404, throws on other failures, returns stdout on success', () => {
+  const fake = (r) => () => r;
+  assert.equal(npmView('@s/x@1', 'version', fake({ status: 1, stdout: '', stderr: 'npm error code E404' })), '');
+  assert.throws(() => npmView('@s/x@1', 'version', fake({ status: 1, stdout: '', stderr: 'npm error code E401' })), /E401/);
+  assert.throws(() => npmView('@s/x@1', 'version', fake({ status: 1, stdout: '', stderr: 'npm error code ECONNRESET' })), /ECONNRESET/);
+  assert.equal(npmView('@s/x@1', 'version', fake({ status: 0, stdout: '1\n', stderr: '' })), '1\n');
+});
+
+test('tagTarget: new publish tags this commit; already-published tags its gitHead or nothing', () => {
+  assert.equal(tagTarget({ alreadyPublished: false, gitHead: '', sha: 'abc' }), 'abc');
+  assert.equal(tagTarget({ alreadyPublished: true, gitHead: 'def\n', sha: 'abc' }), 'def');
+  assert.equal(tagTarget({ alreadyPublished: true, gitHead: '', sha: 'abc' }), null);
+  assert.equal(tagTarget({ alreadyPublished: true, gitHead: undefined, sha: 'abc' }), null);
 });
 
 test('regression: platforms.json matches the bfi-node.yml build matrix', () => {
