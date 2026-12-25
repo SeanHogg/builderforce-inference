@@ -146,6 +146,38 @@ fn with_sequential_turns_parallelism_off_and_restores_it() {
 }
 
 #[test]
+fn for_each_index_runs_every_index_exactly_once_on_either_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    for pool in [Pool::for_tokens(1), Pool::for_tokens(DECODE_MAX_TOKENS + 1)] {
+        for n in [0, 1, 2, 7, current_threads(), 4 * current_threads() + 3] {
+            let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            for_each_index(pool, n, &|i| {
+                hits[i].fetch_add(1, Relaxed);
+            });
+            assert!(hits.iter().all(|h| h.load(Relaxed) == 1), "n {n}");
+            let seq: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            with_sequential(|| for_each_index(pool, n, &|i| {
+                seq[i].fetch_add(1, Relaxed);
+            }));
+            assert!(seq.iter().all(|h| h.load(Relaxed) == 1), "sequential n {n}");
+        }
+    }
+}
+
+#[test]
+fn regression_for_each_task_gives_each_task_to_exactly_one_call() {
+    // regression: for_each_task now runs through for_each_index (its tasks in slots taken
+    // by index); every task must still reach `f` once, on either pool.
+    for pool in [Pool::for_tokens(1), Pool::for_tokens(DECODE_MAX_TOKENS + 1)] {
+        let n = 4 * current_threads() + 1;
+        let mut out = vec![0usize; n];
+        let tasks: Vec<(usize, &mut usize)> = out.iter_mut().enumerate().collect();
+        for_each_task(pool, tasks, |(i, o)| *o += i + 1);
+        assert_eq!(out, (1..=n).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn empty_region_runs_on_either_pool_and_any_task_count() {
     // `decode_profile` times these: the team (a decode step) and rayon (a prefill).
     for n_tokens in [1, DECODE_MAX_TOKENS + 1] {

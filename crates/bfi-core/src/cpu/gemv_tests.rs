@@ -268,6 +268,38 @@ fn assert_multi_row_decode_equals_the_multi_token_path_at(dtype: DType, shapes: 
 }
 
 #[test]
+fn regression_reused_task_descriptors_leave_every_gemv_output_unchanged() {
+    // regression: run_tasks built a Vec of tasks per region; it now keeps (job, row,
+    // rows) descriptors in a reused per-thread buffer and runs them by index. Every
+    // shape and format must give the multi-token path's bits, call after call (the
+    // buffer reused, a larger region then a smaller one) and single-threaded too.
+    for dtype in DTYPES {
+        for _round in 0..2 {
+            for &(n_in, n_out) in K_SHAPES.iter().rev() {
+                let xs = synthetic_floats(n_in, 40);
+                let x = Tensor::f32(vec![1, n_in], xs.clone());
+                let ws = [weight(dtype, n_out, n_in, 41), weight(dtype, n_out + 3, n_in, 42), weight(dtype, 5, n_in, 43)];
+                let refs: Vec<&Tensor> = ws.iter().collect();
+                let case = format!("{dtype:?} {n_out}x{n_in}");
+                for got in [CpuBackend.matmul_many(&refs, &x).unwrap(), crate::with_sequential(|| CpuBackend.matmul_many(&refs, &x).unwrap())] {
+                    for (g, w) in got.iter().zip(&ws) {
+                        assert_eq!(bits(g), unfused(w, &xs), "{case} {:?}", w.shape);
+                    }
+                }
+                let (g, u) = (unfused(&ws[0], &xs), unfused(&weight(dtype, n_out, n_in, 44), &xs));
+                let swiglu = CpuBackend.matmul_swiglu(&ws[0], &weight(dtype, n_out, n_in, 44), &x).unwrap();
+                let want: Vec<u32> = f(&g).zip(f(&u)).map(|(g, u)| (silu_f(g) * u).to_bits()).collect();
+                assert_eq!(bits(&swiglu), want, "{case} swiglu");
+                let rs = synthetic_floats(n_out, 45);
+                let added = CpuBackend.matmul_add(&ws[0], &x, &Tensor::f32(vec![1, n_out], rs.clone())).unwrap();
+                let sum: Vec<u32> = rs.iter().zip(f(&g)).map(|(r, y)| (r + y).to_bits()).collect();
+                assert_eq!(bits(&added), sum, "{case} add");
+            }
+        }
+    }
+}
+
+#[test]
 fn single_thread_and_parallel_fused_calls_agree_bit_for_bit() {
     let n_in = 1024;
     let x = Tensor::f32(vec![1, n_in], synthetic_floats(n_in, 16));

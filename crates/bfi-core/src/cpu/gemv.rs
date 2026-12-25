@@ -16,6 +16,8 @@
 //! results equal `matmul_q` + `add` / `swiglu` bit for bit — and so a decode still
 //! equals the same token's prefill row.
 
+use std::cell::Cell;
+
 use anyhow::{bail, ensure};
 
 use super::matmul::RowKernel;
@@ -203,42 +205,103 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
     Ok(true)
 }
 
-/// Split every job's rows into tasks and run them all in one parallel region.
-fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: Vec<Job<'_>>) {
+thread_local! {
+    /// One region's task descriptors, reused across calls (no per-region allocation).
+    static TASKS: Cell<Vec<Task>> = const { Cell::new(Vec::new()) };
+}
+
+/// One task of a [`run_tasks`] region: `len` output rows of job `job` from row `r0`,
+/// written at `out`, and the job's epilogue. Raw pointers so the descriptor is `'static`
+/// (it lives in [`TASKS`]); they point into the call's `jobs`, alive for the region.
+#[derive(Clone, Copy)]
+struct Task {
+    job: usize,
+    r0: usize,
+    out: *mut f32,
+    len: usize,
+    tail: Tail,
+}
+
+/// [`Epilogue`] with the residual as a raw `(ptr, len)`.
+#[derive(Clone, Copy)]
+enum Tail {
+    Store,
+    Add(*const f32, usize),
+    SwiGlu,
+}
+
+impl Task {
+    const EMPTY: Task = Task { job: 0, r0: 0, out: std::ptr::null_mut(), len: 0, tail: Tail::Store };
+}
+
+// SAFETY: a region's tasks write disjoint output ranges (`chunks_mut` of distinct jobs'
+// outputs), each task index runs exactly once (`par::for_each_index`), and the
+// residuals are only read; every pointer outlives the region (`jobs` is dropped after).
+unsafe impl Sync for Task {}
+unsafe impl Send for Task {}
+
+/// Split every job's rows into tasks and run them all in one parallel region. The tasks
+/// (the same split and order as before) are descriptors in a reused per-thread buffer,
+/// each run by its index.
+fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
     let rows = par::task_len(total, MIN_TASK_ROWS);
-    let mut tasks = Vec::with_capacity(total.div_ceil(rows) + jobs.len());
-    for (j, job) in jobs.into_iter().enumerate() {
-        for (c, out) in job.out.chunks_mut(rows).enumerate() {
-            tasks.push((j, c * rows, job.epilogue, out));
+    let n: usize = jobs.iter().map(|j| j.out.len().div_ceil(rows)).sum();
+    scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
+        let mut i = 0;
+        for (j, job) in jobs.iter_mut().enumerate() {
+            let tail = match job.epilogue {
+                Epilogue::Store => Tail::Store,
+                Epilogue::Add(r) => Tail::Add(r.as_ptr(), r.len()),
+                Epilogue::SwiGlu => Tail::SwiGlu,
+            };
+            for (c, out) in job.out.chunks_mut(rows).enumerate() {
+                tasks[i] = Task { job: j, r0: c * rows, out: out.as_mut_ptr(), len: out.len(), tail };
+                i += 1;
+            }
+        }
+        let tasks = &*tasks;
+        par::for_each_index(par::Pool::for_tokens(1), n, &|i| {
+            let t = tasks[i];
+            // SAFETY: see `Task`: task `i` alone writes these rows, while `jobs` lives.
+            let out = unsafe { std::slice::from_raw_parts_mut(t.out, t.len) };
+            let epilogue = match t.tail {
+                Tail::Store => Epilogue::Store,
+                // SAFETY: the job's residual slice, unchanged and alive for the region.
+                Tail::Add(p, len) => Epilogue::Add(unsafe { std::slice::from_raw_parts(p, len) }),
+                Tail::SwiGlu => Epilogue::SwiGlu,
+            };
+            run_task(acts, &kernels[t.job], t.r0, epilogue, out);
+        });
+    });
+    drop(jobs);
+}
+
+/// One task: rows `r0..r0 + out.len()` of a job's dots, through its epilogue, into `out`.
+fn run_task(acts: &Acts<'_>, [k0, k1]: &[Option<Kernel<'_>>; 2], r0: usize, epilogue: Epilogue<'_>, out: &mut [f32]) {
+    let k0 = k0.as_ref().expect("a job has a first weight");
+    match epilogue {
+        Epilogue::Store => k0.dots(r0, acts, out),
+        Epilogue::Add(residual) => {
+            k0.dots(r0, acts, out);
+            // `residual + y` (IEEE addition commutes: the same bits as before).
+            for (v, &r) in out.iter_mut().zip(&residual[r0..]) {
+                *v += r;
+            }
+        }
+        Epilogue::SwiGlu => {
+            let k1 = k1.as_ref().expect("swiglu takes two weights");
+            let mut up = [0.0f32; SWIGLU_CHUNK];
+            for (c, out) in out.chunks_mut(SWIGLU_CHUNK).enumerate() {
+                let (r, up) = (r0 + c * SWIGLU_CHUNK, &mut up[..out.len()]);
+                k0.dots(r, acts, out);
+                k1.dots(r, acts, up);
+                for (v, &u) in out.iter_mut().zip(up.iter()) {
+                    *v = silu_f(*v) * u;
+                }
+            }
         }
     }
-    par::for_each_task(par::Pool::for_tokens(1), tasks, |(j, r0, epilogue, out)| {
-        let [k0, k1] = &kernels[j];
-        let k0 = k0.as_ref().expect("a job has a first weight");
-        match epilogue {
-            Epilogue::Store => k0.dots(r0, acts, out),
-            Epilogue::Add(residual) => {
-                k0.dots(r0, acts, out);
-                // `residual + y` (IEEE addition commutes: the same bits as before).
-                for (v, &r) in out.iter_mut().zip(&residual[r0..]) {
-                    *v += r;
-                }
-            }
-            Epilogue::SwiGlu => {
-                let k1 = k1.as_ref().expect("swiglu takes two weights");
-                let mut up = [0.0f32; SWIGLU_CHUNK];
-                for (c, out) in out.chunks_mut(SWIGLU_CHUNK).enumerate() {
-                    let (r, up) = (r0 + c * SWIGLU_CHUNK, &mut up[..out.len()]);
-                    k0.dots(r, acts, out);
-                    k1.dots(r, acts, up);
-                    for (v, &u) in out.iter_mut().zip(up.iter()) {
-                        *v = silu_f(*v) * u;
-                    }
-                }
-            }
-        }
-    });
 }
 
 /// The activation row of a one-token `x` and its length, checked against every weight;
