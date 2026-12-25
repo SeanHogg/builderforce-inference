@@ -85,7 +85,7 @@ struct Operand<'a, B: 'static> {
 /// A stored group is a wide group's rows.
 const _: () = assert!(LAYOUT_ROWS == WIDE_ROWS);
 
-impl<'a, B> Operand<'a, B> {
+impl<'a, B: 'static> Operand<'a, B> {
     /// An interleaved weight whose stored groups the wide kernel's `expand` takes as they
     /// are, the last one with its zero rows.
     fn stored_groups(&self) -> Option<(&'static WideGroup, ExpandFn, &'a Interleaved)> {
