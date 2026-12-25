@@ -54,6 +54,9 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     }
     println!("{RATE_DEFINITION}");
     println!("{LB_RATE_DEFINITION}");
+    for line in bfi_core::decode_step_report() {
+        println!("{line}");
+    }
     if let Some(line) = r.shortfall {
         println!("{line}");
     }

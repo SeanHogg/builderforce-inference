@@ -33,7 +33,22 @@ Do not compare numbers between architectures or between runs: the VMs differ.
 | Bonsai-1.7B Q1_0 | pp512 | 77.50 (76.97–77.71) | 79.93 (79.49–80.53) | 46.10 (45.70–46.34) | 68.47 (68.28–68.51) | faster | faster | faster |
 | Bonsai-1.7B Q1_0 | tg128 | 29.28 (28.78–29.33) | 35.05 (34.58–35.72) | 17.57 (17.43–17.69) | 17.59 (17.16–17.79) | faster | faster | faster |
 
-## What this shows
+## Decode kernels compared: K-quant tile, arm64 Q8_0 on `sdot`
+
+Run: `bench-engines.yml` run 51721454556, five rounds, tg128 only. Both candidates are one commit on `fe96117`:
+`04f60f6` decodes arm64 Q8_0 on `sdot` (K-quants on the 8-row pass), `c014007` decodes K-quants on their 1-row tile
+(arm64 Q8_0 on `smmla`). So each row compares one change, and the faster side of each is what `6a9fa08` ships.
+
+| CPU | Model | `04f60f6` | `c014007` | llama.cpp | ik_llama | Verdict |
+|---|---|---|---|---|---|---|
+| Neoverse-N2, 4 threads | Qwen3-0.6B Q4_K_M | 60.90 (60.56–61.36), pass | 64.39 (63.99–64.73), tile | 83.90 (82.87–85.22) | 63.76 (63.66–64.44) | tile faster |
+| Neoverse-N2, 4 threads | Qwen3-0.6B Q8_0 | 71.76 (70.76–72.02), `sdot` | 68.87 (68.77–69.33), `smmla` | 87.38 (86.85–88.94) | 82.24 (79.58–82.88) | `sdot` faster |
+| Neoverse-N2, 4 threads | Bonsai-1.7B Q1_0 | 42.21 (41.68–42.30) | 42.34 (42.00–42.39) | 35.46 (35.21–35.73) | 31.81 (31.71–32.12) | within spread |
+| EPYC 9V74, 2 threads | Qwen3-0.6B Q4_K_M | 26.60 (25.42–27.08), pass | 60.21 (59.32–60.66), tile | 71.55 (70.40–72.92) | 70.99 (69.87–72.13) | tile faster |
+| EPYC 9V74, 2 threads | Qwen3-0.6B Q8_0 | 30.89 (30.57–31.23) | 30.95 (30.43–31.05) | 46.85 (44.66–47.04) | 48.70 (48.57–50.80) | within spread |
+| EPYC 9V74, 2 threads | Bonsai-1.7B Q1_0 | 30.60 (30.28–31.00) | 30.89 (29.88–31.22) | 31.40 (31.28–31.45) | 44.17 (44.11–44.22) | within spread |
+
+## What this shows (run 51712101893)
 
 - **Bonsai-1.7B Q1_0:** bfi is faster than both engines on both metrics on these two CPUs. This does not hold on AMD. On an
   EPYC 9V74 (run 51721454556, two bfi builds with the same kernels for this format) tg128 is 30.28–31.00 and 29.88–31.22,

@@ -6,8 +6,8 @@
 //! `smmla Vd.4s, Vn.16b, Vm.16b` adds the 2×2 int32 product `d[2i + j] += Σ_k n[8i + k]
 //! · m[8j + k]` (see `super::i8mm`). With `Vn` a row pair's chunk and `Vm` = `[token t
 //! chunk c, token t+1 chunk c]`, every one of `smmla`'s 32 multiply-adds is useful (one
-//! token alone would waste half on a duplicated column, so decode stays on `sdot`): a block takes 16
-//! `smmla` per token pair where the `sdot` group kernel takes 32 `sdot`.
+//! token alone would waste half on a duplicated column, so decode stays on `sdot`): a block
+//! takes 16 `smmla` per token pair where the `sdot` group kernel takes 32 `sdot`.
 //!
 //! Bits: after the four chunks, lane `2i + j` of pair `p` is row `2p + i`'s exact `Σ w·y`
 //! with token `t + j` (integers, no rounding), the same i32 the `sdot` / `vmull` group

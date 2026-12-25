@@ -14,6 +14,7 @@ const read = (file) => readFileSync(join(CRATES, file), 'utf8');
 const MENTIONS_ONLY = {
   'bfi-core/src/backend.rs': 'the Backend trait; its docs name the llama.cpp conventions callers use',
   'bfi-core/src/cpu/gemv.rs': 'takes the GGUF type id as `ggml_id`',
+  'bfi-core/src/cpu/gemv_kernel.rs': 'takes the GGUF type id as `ggml_id`',
   'bfi-core/src/cpu/rope_angles.rs': 'the RoPE formula; names which of its two pairings llama.cpp calls NEOX',
   'bfi-core/src/dtype.rs': 'names the GGUF type ids',
   'bfi-core/src/gpu_kernels.rs': 'takes the GGUF type id as `ggml_type`',
