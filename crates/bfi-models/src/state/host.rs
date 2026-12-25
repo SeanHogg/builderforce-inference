@@ -4,7 +4,8 @@
 use std::any::Any;
 use std::ops::Range;
 
-use bfi_core::Tensor;
+use anyhow::Context;
+use bfi_core::{Backend, CpuBackend, DType, Tensor};
 
 use super::kept::{tensor_bytes, Kept};
 use super::store::{Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
@@ -33,21 +34,32 @@ fn recurrent_bytes(recurrent: &[Option<Tensor>]) -> usize {
 
 impl HostState {
     /// `recurrent` as in [`SeqState::allocate_by_kind`].
-    pub(super) fn allocate(layout: &StateLayout, recurrent: Option<&[bool]>) -> Self {
+    pub(super) fn allocate(layout: &StateLayout, recurrent: Option<&[bool]>) -> anyhow::Result<Self> {
         let is = |layer: usize, kind: bool| recurrent.is_none_or(|kinds| kinds[layer] == kind);
         let cache = |layer: usize| {
             let rows = if is(layer, false) { layout.n_ctx } else { 0 };
-            crate::kv_cache::zeroed([rows, layout.n_head_kv, layout.head_dim], layout.kv_dtype)
+            crate::kv_cache::try_zeroed([rows, layout.n_head_kv, layout.head_dim], layout.kv_dtype)
         };
         let shape = layout.recurrent_shape;
         let has_memory = layout.n_recurrent > 0 && shape.iter().all(|&d| d > 0);
-        let memory = |layer: usize| (has_memory && is(layer, true)).then(|| tutil::zeros_f32(shape.to_vec()));
-        let layers = 0..layout.n_layer;
-        Self {
-            k: layers.clone().map(cache).collect(),
-            v: layers.clone().map(cache).collect(),
-            recurrent: layers.map(memory).collect(),
-        }
+        let memory = |layer: usize| (has_memory && is(layer, true)).then(|| CpuBackend.alloc(&shape, DType::F32)).transpose();
+        let layers = || 0..layout.n_layer;
+        let allocate = || -> anyhow::Result<Self> {
+            Ok(Self {
+                k: layers().map(cache).collect::<anyhow::Result<_>>()?,
+                v: layers().map(cache).collect::<anyhow::Result<_>>()?,
+                recurrent: layers().map(memory).collect::<anyhow::Result<_>>()?,
+            })
+        };
+        allocate().with_context(|| {
+            let caches = layers().filter(|&l| is(l, false)).count();
+            let memories = if has_memory { layers().filter(|&l| is(l, true)).count() } else { 0 };
+            let bytes = layout.bytes(caches, memories).map_or("over 2^64".into(), |b| b.to_string());
+            format!(
+                "a context of {} tokens needs {bytes} bytes of sequence state, which cannot be allocated: use a smaller context",
+                layout.n_ctx
+            )
+        })
     }
 
     /// `layer`'s causal-conv history: its last `min(n, kernel - 1)` input rows, `None`

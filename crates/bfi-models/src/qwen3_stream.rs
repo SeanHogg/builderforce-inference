@@ -72,7 +72,7 @@ impl Qwen3StreamLoader {
         let mut model = assemble(cfg, backend, |_, name| Ok(tensors.remove(name)))?;
         model.cap_context(n_ctx);
         model.set_kv_dtype(kv_dtype);
-        Ok(Session::new(Box::new(model), params))
+        Session::try_new(Box::new(model), params)
     }
 }
 

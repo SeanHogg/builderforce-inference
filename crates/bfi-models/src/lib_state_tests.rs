@@ -29,7 +29,7 @@ fn regression_a_state_holds_the_sum_of_its_layers_by_kind() {
     for (model, delta) in models() {
         for kv_dtype in [DType::F32, DType::F16, DType::Q8_0] {
             let layout = StateLayout { kv_dtype, ..model.state_layout() };
-            let state = SeqState::allocate_by_kind(&layout, model.recurrent_layers());
+            let state = SeqState::allocate_by_kind(&layout, model.recurrent_layers()).unwrap();
             let kv = 2 * layout.n_ctx * kv_cache::row_bytes(kv_dtype, layout.n_head_kv, layout.head_dim) as usize;
             let memory = 4 * layout.recurrent_shape.iter().product::<usize>();
             let want = (layout.n_layer - delta) * kv + delta * memory;
@@ -45,7 +45,7 @@ fn regression_a_state_holds_the_sum_of_its_layers_by_kind() {
 fn new_state_and_a_session_allocate_by_kind() {
     for (model, _) in models() {
         let n_ctx = model.n_ctx();
-        let by_kind = SeqState::allocate_by_kind(&model.state_layout(), model.recurrent_layers()).snapshot_bytes(n_ctx);
+        let by_kind = SeqState::allocate_by_kind(&model.state_layout(), model.recurrent_layers()).unwrap().snapshot_bytes(n_ctx);
         assert_eq!(model.new_state(n_ctx).unwrap().snapshot_bytes(n_ctx), by_kind);
         assert_eq!(Session::new(model, 0).state().snapshot_bytes(n_ctx), by_kind);
     }
@@ -71,5 +71,20 @@ fn a_state_by_kind_decodes_snapshots_and_clears_to_the_same_bits() {
         assert_eq!(decode(m, &mut again, &TOKENS), whole, "started over");
         let moved = copied.restore(3).into_snapshot().unwrap();
         assert_eq!(decode(m, &mut moved.restore(3), &TOKENS[3..]), whole[3..], "moved");
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn regression_a_context_whose_state_cannot_be_allocated_is_an_error() {
+    // regression: the allocation ended the process for a long context.
+    for (model, _) in models() {
+        // Over 2^50 bytes a tensor, which no system maps; past 64 bits.
+        for (n_ctx, size) in [(1usize << 48, "bytes of sequence state"), (usize::MAX, "over 2^64 bytes")] {
+            let err = model.new_state(n_ctx).err().expect("refused").to_string();
+            assert!(err.contains(&format!("a context of {n_ctx} tokens")), "{err}");
+            assert!(err.contains(size) && err.contains("use a smaller context"), "{err}");
+        }
+        assert!(model.new_state(4).is_ok(), "and the process goes on");
     }
 }

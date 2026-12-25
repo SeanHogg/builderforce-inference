@@ -21,6 +21,7 @@ mod simd;
 #[cfg(feature = "webgpu")]
 pub mod resident;
 mod tensor;
+mod zeroed;
 
 pub use backend::{
     backend_from_env, device_available, open_backend, select_backend, select_backend_from, Backend, DeviceKind,
