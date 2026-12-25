@@ -5,8 +5,8 @@ on:
     branches: [bench/ai15-prefill-tg]
 env:
   CARGO_TERM_COLOR: never
-  REVS: "step1:1324441 pick:8331929 merged:d207a157cf052d6a0efa97cc56ba24a462bd4c98"
-  SIZES: "512/128"
+  REVS: "step1:1324441 main:ba650e0 merged:9c64bbe784e5f53192d0e9c9a1afc5ce92f34365"
+  SIZES: "512-128"
   ROUNDS: "10"
 jobs:
   ab:
@@ -34,7 +34,7 @@ jobs:
           names=($(for x in $REVS; do echo ${x%%:*}; done)); k=${#names[@]}
           for r in $(seq 1 $ROUNDS); do for q in Q4_K_M Q8_0; do for s in $SIZES; do for i in $(seq 0 $((k-1))); do
             e=${names[$(( (i + r) % k ))]}
-            ./bfi-$e bench $q.gguf --pp ${s%/*} --tg ${s#*/} 2>&1 | grep -E '\| (pp|tg)[0-9]|generated [0-9]' | sed "s/^/AB $e $q $s /"
+            ./bfi-$e bench $q.gguf --pp ${s%-*} --tg ${s#*-} 2>&1 | grep -E '\| (pp|tg)[0-9]|generated [0-9]' | sed "s/^/AB $e $q $s /"
           done; done; done; done > ab.txt
           head -4 ab.txt
           python3 - <<'PY'
