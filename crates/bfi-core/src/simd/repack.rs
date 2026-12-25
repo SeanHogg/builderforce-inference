@@ -103,7 +103,7 @@ pub const MM_CHUNK: usize = 8;
 /// at `(4c + p) · 16` — one `smmla` weight operand each. Same size as the step layout.
 #[inline]
 #[allow(dead_code)]
-fn put_mm(dst: &mut [u8], r: usize, v: &[u8]) {
+pub(super) fn put_mm(dst: &mut [u8], r: usize, v: &[u8]) {
     let pairs = GROUP_ROWS / 2;
     for (c, q) in v.chunks_exact(MM_CHUNK).enumerate() {
         let o = (c * pairs + r / 2) * 2 * MM_CHUNK + (r % 2) * MM_CHUNK;

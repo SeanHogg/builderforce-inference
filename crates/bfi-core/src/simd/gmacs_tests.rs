@@ -22,7 +22,7 @@ use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_
 const L1_IN: usize = 256;
 
 /// Median GMAC/s of 9 samples of `calls` calls of `f`, each `macs` multiply-adds.
-fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
+pub(super) fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
     macs as f64 / seconds(calls, f) / 1e9
 }
 

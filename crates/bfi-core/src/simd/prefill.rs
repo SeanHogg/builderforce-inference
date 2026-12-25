@@ -9,7 +9,7 @@
 //! - `softmax`, `swiglu` and `quantize` are the scalar loops' float operations per
 //!   element, with `exp` computed as glibc's `expf` computes it (`x86::exp512`);
 //! - a [`WideGroup`] is the type's 1-row tile per (row, token).
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#![cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 
 use std::sync::OnceLock;
 
@@ -63,7 +63,12 @@ fn best() -> &'static Prefill {
     super::x86::prefill()
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn best() -> &'static Prefill {
+    super::neon::prefill()
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn best() -> &'static Prefill {
     &NONE
 }

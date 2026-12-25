@@ -8,6 +8,8 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
+//! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
+//!   activation quantizer.
 //! - [`idot`]: the two byte dots; [`i8mm`]: `smmla` and its `Q8_0` decode pass;
 //!   [`i8mm_group`]: the q8 prefill group on `smmla`.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
@@ -18,6 +20,7 @@ use bfi_gguf::f16_to_f32;
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
 use super::repack::GROUP_ROWS;
+use super::prefill::{self, Prefill};
 use super::{Kernels, SimdLevel};
 
 mod decode_rows;
@@ -28,9 +31,11 @@ mod i8mm;
 mod i8mm_group;
 mod idot;
 mod kquant;
+mod mm_wide;
 #[cfg(test)]
 pub(super) mod port_tests;
 mod q8;
+mod quantize;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
 use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
@@ -53,6 +58,13 @@ pub(super) fn best() -> &'static Kernels {
     } else {
         &KERNELS
     }
+}
+
+/// The level's multi-token kernels (`simd::prefill`).
+pub(super) fn prefill() -> &'static Prefill {
+    static NEON: Prefill = Prefill { quantize: Some(quantize::quantize), ..prefill::NONE };
+    static I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..NEON };
+    if has_i8mm() { &I8MM } else { &NEON }
 }
 
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
