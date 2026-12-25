@@ -28,6 +28,8 @@ mod i8mm;
 mod i8mm_group;
 mod idot;
 mod kquant;
+#[cfg(test)]
+pub(super) mod port_tests;
 mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};

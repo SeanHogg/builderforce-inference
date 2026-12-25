@@ -36,6 +36,8 @@ jobs:
           lscpu | grep 'Model name'
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
       - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models
+      - name: Prefill kernels against the port limit (GMAC/s, one thread)
+        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture
 
   test-aarch64:
     runs-on: ubuntu-24.04-arm
@@ -48,6 +50,8 @@ jobs:
       - name: CPU features (asimddp = dotprod, the sdot table)
         run: grep -m1 -i '^features' /proc/cpuinfo
       - run: cargo test -p bfi-core -p bfi-gguf
+      - name: Prefill kernels against the port limit (GMAC/s, one thread)
+        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture
       # Group-threshold data for the NEON tables (AI-15): tile-only (BFI_GROUP_MIN_TOKENS huge)
       # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4 to 64 tokens, synthetic 3072x1024
       # weights (no model download). Five interleaved rounds; the median of each is printed

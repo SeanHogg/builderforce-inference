@@ -51,6 +51,8 @@ pub(crate) mod prefill;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) mod wide;
 #[cfg(test)]
+mod gmacs_tests;
+#[cfg(test)]
 mod prefill_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
