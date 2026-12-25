@@ -26,7 +26,7 @@ fn regression_support_lists_the_architectures_of_each_backend() {
         backends["webgpu"],
         json!({
             "supported": true, "maxBufferBytes": 8.0, "maxStorageBufferBindingSizeBytes": 4.0, "f16": true,
-            "architectures": ["qwen3"],
+            "architectures": ["qwen3"], "weightTypes": ["F32", "F16", "Q8_0", "Q1_0"],
         })
     );
     assert_eq!(
@@ -34,10 +34,12 @@ fn regression_support_lists_the_architectures_of_each_backend() {
         json!({
             "supported": true, "simd": true, "threads": 4, "kvBudgetBytes": 1, "maxMemoryBytes": 2,
             "architectures": ["qwen3"],
+            "weightTypes": ["F32", "F16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0", "Q1_0"],
         })
     );
     let none = support(AdapterInfo::unsupported("no adapter"));
     assert_eq!(none["backends"]["webgpu"]["architectures"], json!([]));
+    assert_eq!(none["backends"]["webgpu"]["weightTypes"], json!([]));
     assert_eq!(none["backends"]["cpu"]["architectures"], json!(["qwen3"]));
 }
 

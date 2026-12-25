@@ -41,10 +41,10 @@ await init();
 
 const s = await BfiEngine.support();        // adapter probe, no device
 // Top level = the WebGPU adapter (contract v2, unchanged). Per backend:
-// s.backends.webgpu = { supported, reason?, maxBufferBytes, maxStorageBufferBindingSizeBytes, f16, architectures }
-// s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures }
+// s.backends.webgpu = { supported, reason?, maxBufferBytes, maxStorageBufferBindingSizeBytes, f16, architectures, weightTypes }
+// s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures, weightTypes }
 // architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
-// refuse any other file before downloading it.
+// refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"

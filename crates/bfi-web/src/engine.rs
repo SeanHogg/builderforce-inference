@@ -129,12 +129,18 @@ export interface BfiWebGpuSupport {
    *  before downloading it. Empty only when the backend is not supported here. It covers
    *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
    *  have files `load` refuses, with its own error. */
-  architectures: string[]
+  architectures: string[];
+  /** The GGML types `load` accepts for a file's weight matrices (every tensor of two or more
+   *  dimensions, the embedding and the output head included), by name: `Q4_K`, not the
+   *  file-level `Q4_K_M`. A norm may have any type. Empty as `architectures` is. */
+  weightTypes: string[]
 }
 export interface BfiCpuSupport {
   supported: true;
   /** As in {@link BfiWebGpuSupport}. */
   architectures: string[];
+  /** As in {@link BfiWebGpuSupport}. */
+  weightTypes: string[];
   /** Built with WebAssembly SIMD128. */
   simd: boolean;
   /** Threads the kernels run on (1: single-threaded build). */

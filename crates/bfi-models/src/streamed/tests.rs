@@ -7,6 +7,8 @@ use bfi_gguf::MetaValue;
 
 use super::*;
 use crate::arch::{architecture_for, ArchReg};
+use crate::test_fixtures::{streamed_whole, typed_toy};
+use crate::StreamLoader;
 
 const BACKENDS: [StreamBackend; 2] = [StreamBackend::Cpu, StreamBackend::WebGpu];
 
@@ -49,4 +51,28 @@ fn a_header_without_an_architecture_is_refused() {
     let nameless = ModelHeader::from_bytes(&write_gguf(&BTreeMap::new(), &[]).unwrap()).unwrap();
     let error = accepted(&nameless, StreamBackend::Cpu, "CPU engine").err().expect("refused").to_string();
     assert_eq!(error, "GGUF missing metadata key general.architecture");
+}
+
+/// The CPU loader's logits for a toy whose every matrix has type `ty`.
+fn cpu_logits(ty: &'static bfi_gguf::GgmlType) -> anyhow::Result<Vec<f32>> {
+    let (stream, tensors) = streamed_whole(&typed_toy(ty));
+    let mut loader = StreamLoader::new(Arc::new(bfi_core::CpuBackend), stream.header().unwrap())?;
+    for t in tensors {
+        loader.accept(t)?;
+    }
+    Ok(loader.finish(8, DType::F32)?.forward(&[1, 5, 3])?.as_slice().to_vec())
+}
+
+#[test]
+fn regression_the_cpu_loads_and_runs_exactly_the_types_it_lists() {
+    // regression: a host had to keep its own list of the types each backend takes.
+    let listed = streamed_weight_types(StreamBackend::Cpu);
+    assert!(listed.contains(&"Q4_K"), "{listed:?}");
+    for ty in TYPES {
+        let ran = cpu_logits(ty);
+        assert_eq!(ran.is_ok(), listed.contains(&ty.name), "{}: {:?}", ty.name, ran.as_ref().err());
+        if let Ok(logits) = ran {
+            assert!(logits.len() == 8 && logits.iter().all(|v| v.is_finite()), "{}: {logits:?}", ty.name);
+        }
+    }
 }

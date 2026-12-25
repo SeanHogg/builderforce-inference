@@ -29,6 +29,7 @@ const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
 support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
+support.backends.cpu.weightTypes;               // the GGML types its weight matrices may have: ['F32', …, 'Q4_K', …]
 const engine = await BfiEngine.create({ backend: 'auto' }); // 'webgpu' = the GPU via wgpu
 const info = await engine.load(readableStream, totalBytes, onProgress, { kvBudgetBytes });
 const completion = await engine.chat(JSON.stringify(request), (chunkJson) => {}, signal);
