@@ -115,8 +115,8 @@ jobs:
         shell: bash
       # The models on those kernels, and the embedding recipe's readers.
       - run: cargo test -p bfi-models -p bfi-engine
-      - run: cargo test -p bf-context --lib embedder
-      - run: cargo test -p bf-index --lib embed
+      - run: cargo test -p bf-context
+      - run: cargo test -p bf-index
 
   # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
   test-wasm:

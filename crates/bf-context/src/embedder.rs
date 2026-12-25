@@ -59,7 +59,10 @@ impl EmbedModel {
 pub struct LazyEmbedder {
     model: Option<EmbedModel>,
     cell: OnceLock<Result<Loaded, String>>,
-    dimension: OnceLock<Result<usize, String>>,
+    /// The model's width, once its header could be read; a failure is tried again.
+    dimension: OnceLock<usize>,
+    /// Why the header could not be read when the model was last wanted.
+    header_error: Mutex<Option<String>>,
 }
 
 #[cfg(feature = "embeddings")]
@@ -69,7 +72,7 @@ struct Loaded(Mutex<()>);
 
 impl LazyEmbedder {
     pub fn new(model: Option<EmbedModel>) -> Arc<Self> {
-        Arc::new(Self { model, cell: OnceLock::new(), dimension: OnceLock::new() })
+        Arc::new(Self { model, cell: OnceLock::new(), dimension: OnceLock::new(), header_error: Mutex::new(None) })
     }
 
     /// Whether an embedding model is configured and this build can run it.
@@ -89,6 +92,7 @@ impl LazyEmbedder {
             return EmbedderState::Disabled;
         }
         match self.cell.get() {
+            None if self.error().is_some() => EmbedderState::Unavailable,
             None => EmbedderState::Loading,
             Some(Ok(_)) => EmbedderState::Ready,
             Some(Err(_)) => EmbedderState::Unavailable,
@@ -96,21 +100,29 @@ impl LazyEmbedder {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.cell.get().and_then(|r| r.as_ref().err().cloned())
+        match self.cell.get() {
+            Some(loaded) => loaded.as_ref().err().cloned(),
+            None => self.header_error.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        }
     }
 
-    fn resolve(&self) -> &Result<Loaded, String> {
-        self.cell.get_or_init(|| load(self.model.as_ref()))
+    /// The model, loaded on first use. Loading is tried once, and not before the header can
+    /// be read: a file that is missing or half written now may be there the next time.
+    fn resolve(&self) -> Result<&Loaded, String> {
+        let header = self.dimension();
+        *self.header_error.lock().unwrap_or_else(|p| p.into_inner()) = header.clone().err();
+        header?;
+        self.cell.get_or_init(|| load(self.model.as_ref())).as_ref().map_err(Clone::clone)
     }
 
     /// The model's width, read from the GGUF header (no weights loaded).
     fn dimension(&self) -> Result<usize, String> {
-        self.dimension
-            .get_or_init(|| match &self.model {
-                Some(m) => read_dimension(m),
-                None => Err("no embedding model configured".into()),
-            })
-            .clone()
+        if let Some(dimension) = self.dimension.get() {
+            return Ok(*dimension);
+        }
+        let model = self.model.as_ref().ok_or_else(|| "no embedding model configured".to_string())?;
+        let dimension = read_dimension(model)?;
+        Ok(*self.dimension.get_or_init(|| dimension))
     }
 }
 
@@ -162,7 +174,7 @@ fn fingerprint_of(_: &str, _: usize) -> String {
 
 impl Embedder for LazyEmbedder {
     /// Empty while the model's width is unknown (nothing configured, or its file unreadable):
-    /// the index then holds no vectors under any fingerprint.
+    /// the index then neither reads nor writes vectors.
     fn fingerprint(&self) -> String {
         match (&self.model, self.dimension()) {
             (Some(m), Ok(dim)) => fingerprint_of(&m.model_id, dim),
