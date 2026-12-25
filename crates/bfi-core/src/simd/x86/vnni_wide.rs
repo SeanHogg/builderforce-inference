@@ -33,9 +33,9 @@ use bfi_gguf::{
 };
 
 /// Fewest tokens for which packing a stored group beats its one-token kernel per token, with
-/// separate ranges on 3072x1024 or 9728x2560 or both (Xeon 8573C, run 51780109656, the only
-/// AVX-512 VNNI CPU timed so far). One token less, `Q8_0` and `Q4_K` ranges overlap.
-const Q8_EXPAND_MIN_TOKENS: usize = 5;
+/// separate ranges in at least one cell and slower in none (Xeon 8573C and 6975P-C, run
+/// 51780109656, 3072x1024 and 9728x2560; no AMD CPU with AVX-512 VNNI was timed).
+const Q8_EXPAND_MIN_TOKENS: usize = 4;
 const Q4_K_EXPAND_MIN_TOKENS: usize = 6;
 const Q6_K_EXPAND_MIN_TOKENS: usize = 2;
 
