@@ -19,7 +19,7 @@ use bfi_core::Tensor;
 
 use crate::qwen3::{Qwen3Config, ARCH_NAME};
 use crate::session::CONTEXT_EXCEEDED;
-use crate::state::SeqState;
+use crate::state::{Rewind, SeqState, Snapshot, StateCaps};
 
 pub use loader::Qwen3ResidentLoader;
 
@@ -135,6 +135,11 @@ impl Qwen3Resident {
         self.n_past = self.n_past.min(n);
     }
 
+    /// What the live sequence can do: its KV rows stay on the device.
+    pub fn state_caps(&self) -> StateCaps {
+        StateCaps { rewind: Rewind::InPlace, snapshot: Snapshot::Device }
+    }
+
     /// Storage words of `n` KV rows per layer (an f16 cache packs two halves per word).
     fn kv_words(&self, n: usize) -> Result<usize> {
         let row = self.cfg.n_head_kv * self.cfg.head_dim;
@@ -169,12 +174,12 @@ impl Qwen3Resident {
             v.push(Tensor::f32(shape.clone(), vw));
         }
         let recurrent = vec![None; self.k.len()];
-        Ok(SeqState { n, k, v, recurrent })
+        Ok(SeqState::from_host(n, k, v, recurrent))
     }
 
     /// Replace the sequence with the first `state.n` rows of an [`Self::export_kv`] state.
     pub fn import_kv(&mut self, state: &SeqState) -> Result<()> {
-        let n = state.n;
+        let (n, state) = (state.n, state.host()?);
         ensure!(n <= self.n_ctx, "import_kv: {n} rows > {} context", self.n_ctx);
         ensure!(
             state.k.len() == self.k.len() && state.v.len() == self.v.len(),
