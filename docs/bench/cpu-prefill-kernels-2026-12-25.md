@@ -120,8 +120,27 @@ ns per (query, key) of 128 floats, scoring and accumulating, one thread, run 517
 | | 8 | 2048 | 38.1 | 23.1 | 23.2 | 23.6 | 23.9 | 23.9 |
 | | 32 | 2048 | 35.2 | 22.8 | 22.6 | 22.5 | 22.5 | 22.8 |
 
-A unit takes this path from 4 rows. Two rows were faster here too; they stay on the per-pair loop
-because a batch that short was not timed in a model.
+A unit takes this path from 2 rows, a one-token step's too (its rows are the query heads per K/V
+head). One-token attention with 32 query heads of 128 on an F32 cache, µs, median (min-max) of 7
+interleaved rounds, 4 threads, run 51759116307; one attention call, not a model:
+
+| CPU | rows | keys | per pair | here |
+|---|---|---|---|---|
+| Xeon 6975P-C | 4 | 512 | 273 (271-276) | 164 (162-165) |
+| | 4 | 4096 | 1964 (1892-1986) | 1099 (1085-1456) |
+| | 2 | 512 | 399 (394-406) | 254 (252-257) |
+| | 2 | 4096 | 2614 (2578-2664) | 1734 (1681-1804) |
+| | 1 | 512 | 468 (465-474) | 398 (394-402) |
+| | 1 | 4096 | 4612 (4525-4799) | 3787 (3691-4173) |
+| Neoverse N2 | 4 | 512 | 239 (235-252) | 126 (124-130) |
+| | 4 | 4096 | 2086 (1928-2184) | 1048 (1033-1099) |
+| | 2 | 512 | 300 (296-304) | 259 (251-268) |
+| | 2 | 4096 | 2726 (2523-2911) | 2397 (2253-2788) |
+| | 1 | 512 | 417 (402-435) | 335 (323-347) |
+| | 1 | 4096 | 3913 (3433-4155) | 4078 (3914-4708) |
+
+One row stays on the per-pair loop: at 4096 keys its ranges overlap on N2, and on the Xeon with 2
+threads. Prefetching the V rows here as well changed nothing (run 51757400655).
 
 ## KV store tasks (`kv::STORE_TOKENS`)
 
@@ -136,6 +155,10 @@ run 51753927464:
 | Neoverse N2 | F32 | 21.3 | 21.1 | 20.4 | 20.2 | 17.7 | 37.9 |
 | | F16 | 70.3 | 68.8 | 67.1 | 66.3 | 65.0 | 226.7 |
 | | Q8_0 | 45.3 | 44.5 | 43.0 | 43.2 | 41.7 | 134.9 |
+
+A task copies F32 rows one at a time. Run 51760037397 timed the former single copy of a task's
+rows in two builds of the same source on EPYC 7763: 25 µs in one, 208 µs in the other, while the
+one-task store took 28 µs in both.
 
 For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
 on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.

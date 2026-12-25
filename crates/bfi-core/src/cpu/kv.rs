@@ -44,7 +44,12 @@ pub(super) fn store_by(per_task: usize, cache: &mut Tensor, offset: usize, rows:
             let src = &rows.as_f32()?[..t * row];
             let dst = &mut cache.as_f32_mut()?[offset * row..(offset + t) * row];
             par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, per_task * row, |c, out| {
-                out.copy_from_slice(&src[c * per_task * row..][..out.len()]);
+                // A row at a time: one copy of a whole task's rows took 8 times as long (208
+                // against 25 µs a prompt) in one of two builds of the same loop on EPYC 7763
+                // (run 51760037397).
+                for (x, out) in src[c * per_task * row..].chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+                    out.copy_from_slice(x);
+                }
             });
             return Ok(());
         }
