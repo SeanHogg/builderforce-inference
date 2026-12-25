@@ -70,8 +70,8 @@ jobs:
               done
             done
             echo
-            echo '| clean-up | chunks | vectors left | seconds | longest search ms | file MB | file MB after |'
-            echo '|---|---|---|---|---|---|---|'
+            echo '| clean-up | chunks | vectors left | seconds | longest search ms | seconds of a later round (vacuum) | file MB | file MB deleted | file MB after |'
+            echo '|---|---|---|---|---|---|---|---|---|'
             for n in 500 5000 30000; do
               echo "| ${second:0:7} $(bin/clean-old work/old $n)"
               echo "| this $(bin/clean-this work/this $n)"

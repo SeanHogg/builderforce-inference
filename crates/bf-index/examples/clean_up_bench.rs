@@ -68,7 +68,13 @@ fn main() -> Result<()> {
         cleaned?;
         Ok((seconds, searches.join().expect("the searching thread")))
     })?;
+    let deleted = size()?;
+    // The free space is given back in a round of its own, once nobody else has written.
+    index.clean_up()?;
+    let start = Instant::now();
+    index.clean_up()?;
+    let vacuum = start.elapsed().as_secs_f64();
     let left: i64 = sql.query_row("SELECT COUNT(*) FROM vectors", [], |r| r.get(0))?;
-    println!("| {chunks} | {left} | {seconds:.2} | {longest:.0} | {before:.1} | {:.1} |", size()?);
+    println!("| {chunks} | {left} | {seconds:.2} | {longest:.0} | {vacuum:.2} | {before:.1} | {deleted:.1} | {:.1} |", size()?);
     Ok(())
 }
