@@ -185,20 +185,29 @@ fn regression_a_model_without_the_token_gives_the_template_an_empty_one() {
 }
 
 #[test]
-fn regression_a_failing_template_is_reported_and_no_template_is_not() {
+fn regression_a_failing_template_gives_a_warning_and_no_template_does_not() {
+    // regression: it was written to stderr, which a browser does not have.
     let msgs = conversation(&[("user", "hi")]);
-    let attempt = |source: &str| {
-        let mut reported = Vec::new();
-        let model = ChatTemplate::from(source);
-        let rendered = model.render_or_report(|| Value::from_serialize(&msgs), None, |line| reported.push(line)).unwrap();
-        (rendered, reported)
-    };
-    let (rendered, reported) = attempt("<|im_start|>{{ raise_exception('roles must alternate') }}");
-    assert_eq!(rendered, None);
-    assert_eq!(reported.len(), 1);
-    assert!(reported[0].contains("ChatML") && reported[0].contains("roles must alternate"), "{reported:?}");
-    assert!(attempt("{{ broken( }}").1[0].contains("`role: content` lines"));
+    let warning = |source: &str| chat_prompt(source, &msgs).unwrap().warning;
+    let refused = "<|im_start|>{{ raise_exception('roles must alternate') }}";
+    let given = chat_prompt(refused, &msgs).unwrap();
+    assert_eq!(given.text, chatml_prompt(&msgs));
+    let why = given.warning.unwrap();
+    assert!(why.contains("ChatML") && why.contains("roles must alternate"), "{why}");
+    assert!(warning("{{ broken( }}").unwrap().contains("`role: content` lines"));
+    assert_eq!((warning(" \n"), warning("ok")), (None, None));
 
-    assert_eq!(attempt(" \n"), (None, vec![]));
-    assert_eq!(attempt("ok"), (Some("ok".to_string()), vec![]));
+    let request = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let plan = ChatRequest::from_json(request).unwrap().plan(refused).unwrap();
+    assert_eq!((plan.prompt, plan.template_warning), (given.text, Some(why)));
+}
+
+#[test]
+fn regression_a_warning_is_reported_once() {
+    // regression: one failing template wrote a line at every request.
+    let (mut once, mut lines) = (OnceReport::default(), Vec::new());
+    for warning in [None, Some("a"), None, Some("a"), Some("b")] {
+        once.report(warning.map(String::from), |line| lines.push(line.to_string()));
+    }
+    assert_eq!(lines, ["a"]);
 }

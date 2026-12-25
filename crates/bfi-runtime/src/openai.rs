@@ -9,7 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::chat::{builtin_prompt, ChatMessage, ChatTemplate};
+use crate::chat::{builtin_prompt, ChatMessage, ChatPrompt, ChatTemplate};
 use crate::prompt_error::PromptError;
 use crate::sample::{RequestSeed, SampleParams};
 use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
@@ -183,6 +183,8 @@ pub struct ChatRequest {
 pub struct ChatPlan {
     pub model: String,
     pub prompt: String,
+    /// [`ChatPrompt::warning`].
+    pub template_warning: Option<String>,
     pub params: SampleParams,
     pub tools_on: bool,
     pub stop: Vec<String>,
@@ -220,7 +222,7 @@ impl ChatRequest {
         }
         let (tools, tools_on) = apply_tools(&mut params, self.tools.as_ref(), self.tool_choice.as_ref())?;
         let stop = parse_stop(self.stop.as_ref())?;
-        let prompt = self.render(template.into(), &tools, tools_on, &params).map_err(|e| e.to_string())?;
+        let ChatPrompt { text: prompt, warning: template_warning } = self.render(template.into(), &tools, tools_on, &params).map_err(|e| e.to_string())?;
         let include_usage = self
             .stream_options
             .as_ref()
@@ -230,6 +232,7 @@ impl ChatRequest {
         Ok(ChatPlan {
             model: self.model.clone(),
             prompt,
+            template_warning,
             params,
             tools_on,
             stop,
@@ -238,20 +241,19 @@ impl ChatRequest {
         })
     }
 
-    fn render(&self, template: ChatTemplate, tools: &[ToolSpec], tools_on: bool, params: &SampleParams) -> Result<String, PromptError> {
+    fn render(&self, template: ChatTemplate, tools: &[ToolSpec], tools_on: bool, params: &SampleParams) -> Result<ChatPrompt, PromptError> {
         let template_messages = || {
             let msgs: Vec<Value> = self.messages.iter().map(IncomingMessage::template_value).collect();
             minijinja::Value::from_serialize(&msgs)
         };
         let tools_val = if tools_on { self.tools.as_ref() } else { None };
-        if let Some(p) = template.render_or_report(template_messages, tools_val, |line| eprintln!("{line}"))? {
-            return Ok(p);
-        }
-        let mut messages = to_chat_messages(&self.messages);
-        if tools_on {
-            prepend_tools_block(&mut messages, tools, &params.tool_choice);
-        }
-        Ok(builtin_prompt(template, &messages))
+        template.prompt(template_messages, tools_val, || {
+            let mut messages = to_chat_messages(&self.messages);
+            if tools_on {
+                prepend_tools_block(&mut messages, tools, &params.tool_choice);
+            }
+            builtin_prompt(template, &messages)
+        })
     }
 }
 

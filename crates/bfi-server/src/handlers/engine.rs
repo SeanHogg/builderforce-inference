@@ -15,7 +15,7 @@ mod spans;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
+    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, OnceReport, PromptError, SampleParams, StoreRefusal,
     StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
@@ -170,7 +170,7 @@ pub(super) async fn generate(
     params: SampleParams,
 ) -> Result<Generated, ApiError> {
     run_loaded(state, model, move |loaded, gone| {
-        let prompt = prompt.render(loaded.engine.chat_template()).map_err(anyhow::Error::from)?;
+        let prompt = loaded.render(&prompt)?;
         let (text, usage) = loaded.timed(|engine, clock| {
             engine.generate_events(&prompt, params, &mut |ev| {
                 if matches!(ev, TokenEvent::Token(_)) {
@@ -249,7 +249,7 @@ fn ensure_loaded_by(
             } else {
                 model.to_string()
             };
-            inner.install(slot, Loaded { trace_id, name, engine, unreported_load_ms: load_ms, source });
+            inner.install(slot, Loaded { trace_id, name, engine, unreported_load_ms: load_ms, source, template_warning: OnceReport::default() });
             Ok(())
         }
         Err(e) => {

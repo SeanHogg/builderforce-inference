@@ -224,7 +224,7 @@ fn regression_the_serve_level_adapter_never_reaches_a_model_a_request_names() {
 
 #[test]
 fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
-    let mut loaded = Loaded { trace_id: None, name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5, source: None };
+    let mut loaded = Loaded { trace_id: None, name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5, source: None, template_warning: Default::default() };
     let failed = loaded.timed(|_, _| -> anyhow::Result<()> { anyhow::bail!("boom") });
     assert!(matches!(failed, Err(ApiError::Generate(m)) if m == "boom"));
     assert_eq!(loaded.unreported_load_ms, 12.5, "not reported, so not dropped");

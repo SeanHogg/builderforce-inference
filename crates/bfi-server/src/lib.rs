@@ -29,7 +29,7 @@ pub use discovery::{
 pub use net::bind_next_free;
 
 use auth::require_api_key;
-use bfi_runtime::EngineOptions;
+use bfi_runtime::{EngineOptions, OnceReport};
 use engine_port::ServeEngine;
 use handlers::{
     api_chat, api_delete, api_generate, api_ps, api_pull, api_show, api_tags, api_version, health,
@@ -45,6 +45,8 @@ pub(crate) struct Loaded {
     pub unreported_load_ms: f64,
     /// What it was loaded from; `None` is never shared with another name.
     pub source: Option<handlers::Source>,
+    /// Its chat template's failure goes to the server log once.
+    pub template_warning: OnceReport,
 }
 
 /// What the loaded model reports without its engine.

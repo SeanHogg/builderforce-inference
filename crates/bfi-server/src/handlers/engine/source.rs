@@ -163,6 +163,7 @@ mod tests {
             engine: Box::new(Scripted::default()),
             unreported_load_ms: 0.0,
             source: source(name),
+            template_warning: Default::default(),
         };
         assert!(loaded("q").keep_for("Q4", source("Q4").as_ref()), "two store names do");
         assert!(!loaded("tenant/a1").keep_for("Q4", source("Q4").as_ref()));

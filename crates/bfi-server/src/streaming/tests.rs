@@ -257,7 +257,7 @@ async fn a_stream_that_cannot_start_gets_its_error_status() {
 
 #[test]
 fn a_raw_prompt_is_sent_as_is_and_chat_uses_the_template() {
-    assert_eq!(Prompt::Raw("x <y>".into()).render(Some("ignored")).unwrap(), "x <y>");
+    assert_eq!(Prompt::Raw("x <y>".into()).render(Some("ignored")).unwrap().text, "x <y>");
     let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into() }];
-    assert_eq!(Prompt::Chat(msgs.clone()).render(None).unwrap(), render_prompt(None, &msgs));
+    assert_eq!(Prompt::Chat(msgs.clone()).render(None).unwrap().text, render_prompt(None, &msgs));
 }

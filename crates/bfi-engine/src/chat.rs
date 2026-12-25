@@ -37,6 +37,7 @@ pub async fn chat(
     let plan = req
         .plan(loaded.tokenizer.model_chat_template())
         .map_err(|e| error(Kind::InvalidRequest, e))?;
+    loaded.template_warning.report(plan.template_warning.clone(), |why| host.warn(why));
     let ids = loaded
         .tokenizer
         .encode(&plan.prompt, true)

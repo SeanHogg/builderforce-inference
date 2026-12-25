@@ -11,6 +11,10 @@ pub trait Host {
     /// `AbortSignal` fired by a click is seen; a native engine thread has nothing to
     /// yield to (its host's event loop runs on another thread) and returns at once.
     async fn yield_now(&self);
+    /// Tell whoever runs the host of a problem that no request fails for.
+    fn warn(&self, problem: &str) {
+        eprintln!("bfi: {problem}");
+    }
 }
 
 /// The CPU backend's memory rules in this realm.

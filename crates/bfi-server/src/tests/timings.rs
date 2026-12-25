@@ -19,7 +19,7 @@ fn serving_timed(cached: usize, load_ms: f64) -> AppState {
     let state = AppState::new(ServerConfig::default());
     let engine = Scripted { cached_prompt_tokens: cached, ..Scripted::saying(&["Hel", "lo"], 7) };
     let mut slot = state.inner.engine.lock();
-    state.inner.install(&mut slot, Loaded { trace_id: None, name: "m".into(), engine: Box::new(engine), unreported_load_ms: load_ms, source: None });
+    state.inner.install(&mut slot, Loaded { trace_id: None, name: "m".into(), engine: Box::new(engine), unreported_load_ms: load_ms, source: None, template_warning: Default::default() });
     drop(slot);
     state
 }

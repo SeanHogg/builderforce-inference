@@ -73,6 +73,12 @@ impl Host for WebHost {
         (js_sys::Date::now() / 1000.0) as u64
     }
 
+    /// A browser has no stderr.
+    fn warn(&self, problem: &str) {
+        let console = get(&js_sys::global(), "console");
+        let _ = call(&console, "warn", &[format!("bfi: {problem}").into()]);
+    }
+
     /// Resolve on the next macrotask (`setTimeout(…, 0)`), so the host's event loop runs
     /// — an `AbortSignal` fired by a click is seen, the page paints. Resolves at once
     /// where there is no `setTimeout`.

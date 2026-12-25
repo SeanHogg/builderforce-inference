@@ -32,7 +32,8 @@ mod tokenize;
 mod tools;
 
 pub use chat::{
-    apply_chat_template, chat_prompt, chatml_prompt, render_prompt, render_template, ChatMessage, ChatTemplate, TemplateLimits,
+    apply_chat_template, chat_prompt, chatml_prompt, render_prompt, render_template, ChatMessage, ChatPrompt, ChatTemplate,
+    OnceReport, TemplateLimits,
 };
 pub use draft_sync::{check_draft_vocab, resync_keep};
 pub use engine::{

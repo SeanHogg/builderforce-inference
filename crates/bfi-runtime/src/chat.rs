@@ -66,28 +66,51 @@ impl ChatTemplate<'_> {
         rendered
     }
 
-    /// The prompt for `messages`, or `None` for no template or one that fails to render.
-    /// The caller then uses [`builtin_prompt`], and `report` is told of the failure. A
-    /// render over [`LIMITS`] is an error: another try would cost as much.
-    pub(crate) fn render_or_report(
+    /// The prompt for `messages`. Where there is no template, or it fails to render,
+    /// `builtin` makes it then, and the prompt says why it did. A render over [`LIMITS`] is an
+    /// error: another try would cost as much.
+    pub(crate) fn prompt(
         self,
         messages: impl FnOnce() -> Value,
         tools: Option<&serde_json::Value>,
-        report: impl FnOnce(String),
-    ) -> Result<Option<String>, PromptError> {
+        builtin: impl FnOnce() -> String,
+    ) -> Result<ChatPrompt, PromptError> {
         if self.is_empty() {
-            return Ok(None);
+            return Ok(ChatPrompt { text: builtin(), warning: None });
         }
         let failure = match render_template(self, messages(), tools, true) {
-            Ok(prompt) => return Ok(Some(prompt)),
+            Ok(text) => return Ok(ChatPrompt { text, warning: None }),
             Err(e) => match e.downcast::<PromptError>() {
                 Ok(limit) => return Err(limit),
                 Err(failure) => failure,
             },
         };
-        let builtin = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
-        report(format!("bfi: the model's chat template failed, so the prompt is {builtin}: {failure:#}"));
-        Ok(None)
+        let format = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
+        let warning = format!("the model's chat template failed, so the prompt is {format}: {failure:#}");
+        Ok(ChatPrompt { text: builtin(), warning: Some(warning) })
+    }
+}
+
+/// What a model is given for a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPrompt {
+    pub text: String,
+    /// Why it is not the model's own template's, for the host to report ([`OnceReport`]):
+    /// this crate has no log that every host reads.
+    pub warning: Option<String>,
+}
+
+/// Lets the first warning of a loaded model through. A template that fails does so at every
+/// request.
+#[derive(Debug, Default)]
+pub struct OnceReport(bool);
+
+impl OnceReport {
+    pub fn report(&mut self, warning: Option<String>, to: impl FnOnce(&str)) {
+        if let Some(warning) = warning.filter(|_| !self.0) {
+            self.0 = true;
+            to(&warning);
+        }
     }
 }
 
@@ -148,21 +171,22 @@ fn render_within(
 }
 
 /// The prompt a model sees for `messages`: the GGUF template when it renders, else
-/// [`builtin_prompt`] (a template that fails is reported on stderr).
-pub fn chat_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> Result<String, PromptError> {
+/// [`builtin_prompt`] and a warning.
+pub fn chat_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> Result<ChatPrompt, PromptError> {
     let template = template.into();
-    let rendered = template.render_or_report(|| Value::from_serialize(messages), None, |line| eprintln!("{line}"))?;
-    Ok(rendered.unwrap_or_else(|| builtin_prompt(template, messages)))
+    template.prompt(|| Value::from_serialize(messages), None, || builtin_prompt(template, messages))
 }
 
-/// [`chat_prompt`] for a command-line tool, which goes on with [`builtin_prompt`] where a
-/// server refuses.
+/// [`chat_prompt`] for a command-line tool: what went wrong is on stderr, and where a server
+/// refuses, it goes on with [`builtin_prompt`].
 pub fn render_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> String {
     let template = template.into();
-    chat_prompt(template, messages).unwrap_or_else(|e| {
-        eprintln!("bfi: {e}");
-        builtin_prompt(template, messages)
-    })
+    let prompt = chat_prompt(template, messages)
+        .unwrap_or_else(|e| ChatPrompt { text: builtin_prompt(template, messages), warning: Some(e.to_string()) });
+    if let Some(warning) = prompt.warning {
+        eprintln!("bfi: {warning}");
+    }
+    prompt.text
 }
 
 /// The prompt without the template's help: ChatML for a ChatML-shaped template, else

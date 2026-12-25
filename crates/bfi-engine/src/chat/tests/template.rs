@@ -32,3 +32,32 @@ fn regression_the_end_of_turn_text_of_a_template_reaches_the_prompt() {
     assert_eq!(reply["usage"]["prompt_tokens"], 3, "{reply}");
     assert_eq!(loaded.prefix.lookup(&[1, 2, 0]).map(|hit| hit.matched), Some(3), "h, i, </s>");
 }
+
+#[derive(Default)]
+struct Listening(std::cell::RefCell<Vec<String>>);
+
+impl Host for Listening {
+    fn now_secs(&self) -> u64 {
+        0
+    }
+    async fn yield_now(&self) {}
+    fn warn(&self, problem: &str) {
+        self.0.borrow_mut().push(problem.to_string());
+    }
+}
+
+#[test]
+fn regression_a_failing_template_is_told_to_the_host_once_per_model() {
+    // regression: every request wrote it to stderr, which a browser does not have.
+    let host = Listening::default();
+    for models in 1..3 {
+        let tok = tokenizer("{{ raise_exception('roles must alternate') }}");
+        let mut loaded = Loaded::new(runner(false).0, tok, PrefixCache::new(1 << 20));
+        for _ in 0..3 {
+            // The prompt made instead may be more than the toy can tokenize.
+            let _ = block_on(chat(&mut loaded, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}"#, &host, &mut |_| Ok(()), &|| false));
+        }
+        assert_eq!(host.0.borrow().len(), models, "{:?}", host.0.borrow());
+        assert!(host.0.borrow()[0].contains("roles must alternate"));
+    }
+}

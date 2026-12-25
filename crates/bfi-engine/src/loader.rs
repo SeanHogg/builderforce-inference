@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
 use bfi_prefix::PrefixCache;
-use bfi_runtime::{token_pieces, Tokenizer};
+use bfi_runtime::{token_pieces, OnceReport, Tokenizer};
 use serde_json::{json, Value};
 
 use bfi_models::LoraAdapter;
@@ -215,6 +215,8 @@ pub struct Loaded {
     pub lora: Option<LoraSummary>,
     /// Why `auto` took the CPU for this file.
     pub fallback: Option<Fallback>,
+    /// Its chat template's failure goes to the host once.
+    pub(crate) template_warning: OnceReport,
     pieces: Option<Arc<Vec<String>>>,
 }
 
@@ -232,6 +234,7 @@ impl Loaded {
             draft_status: None,
             lora: None,
             fallback: None,
+            template_warning: OnceReport::default(),
             pieces: None,
         }
     }

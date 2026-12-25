@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::{chat_prompt, ChatMessage, ChatTemplate, PromptError, SampleParams, TextEvent};
+use bfi_runtime::{chat_prompt, ChatMessage, ChatPrompt, ChatTemplate, PromptError, SampleParams, TextEvent};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -35,7 +35,7 @@ pub(crate) use self::wire::{
 };
 use crate::engine_port::stop_if;
 use crate::handlers::{with_loaded, ApiError};
-use crate::AppState;
+use crate::{AppState, Loaded};
 
 /// Frames buffered between the generation and a slow client before the generation waits.
 const BUFFERED_FRAMES: usize = 32;
@@ -51,11 +51,20 @@ pub(crate) enum Prompt {
 }
 
 impl Prompt {
-    pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> Result<String, PromptError> {
+    pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> Result<ChatPrompt, PromptError> {
         match self {
             Prompt::Chat(messages) => chat_prompt(template, messages),
-            Prompt::Raw(p) => Ok(p.clone()),
+            Prompt::Raw(p) => Ok(ChatPrompt { text: p.clone(), warning: None }),
         }
+    }
+}
+
+impl Loaded {
+    /// The text its engine is given for `prompt`.
+    pub(crate) fn render(&mut self, prompt: &Prompt) -> Result<String, ApiError> {
+        let ChatPrompt { text, warning } = prompt.render(self.engine.chat_template()).map_err(anyhow::Error::from)?;
+        self.template_warning.report(warning, |why| eprintln!("bfi serve: {}: {why}", self.name));
+        Ok(text)
     }
 }
 
@@ -72,7 +81,7 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
         let probe = emit.probe();
         with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
             emit.model(&loaded.name);
-            let text = prompt.render(loaded.engine.chat_template()).map_err(anyhow::Error::from)?;
+            let text = loaded.render(&prompt)?;
             // The clock is marked at every TOKEN, as on the non-streamed route: one decode
             // window, even while text is held back for an incomplete UTF-8 sequence.
             let (_, usage) = loaded.timed(|engine, clock| {
