@@ -161,7 +161,8 @@ impl<T: Borrow<Tensor>> Ffn<T> {
             Act::SwiGlu => b.matmul_swiglu(gate, up, &h)?,
             Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(gate, &h)?, &b.matmul_q(up, &h)?)?,
         };
-        residual(b, self.down.borrow(), &folded(&self.folds[1], b, &hidden)?, x, post, eps)
+        let hidden = folded(&self.folds[1], b, &hidden)?;
+        residual(b, self.down.borrow(), &hidden, x, post, eps)
     }
 }
 

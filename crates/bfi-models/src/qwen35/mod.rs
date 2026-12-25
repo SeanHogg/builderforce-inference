@@ -177,7 +177,8 @@ impl Decoder for Qwen35Model {
         let (b, cfg) = (self.backend.as_ref(), &self.cfg.base);
         let x = b.rms_norm(x, &self.output_norm, cfg.rms_eps)?;
         let lm_head = decoder::lm_head(&self.output, &self.tok_embd);
-        decoder::logit_head(b, &folded(&self.head_fold, b, &x)?, lm_head, cfg.n_vocab)
+        let x = folded(&self.head_fold, b, &x)?;
+        decoder::logit_head(b, &x, lm_head, cfg.n_vocab)
     }
 }
 
