@@ -37,13 +37,8 @@ jobs:
       - run: cargo test -p bfi-core -p bfi-gguf
       # The models on those kernels, and the embedding recipe's readers.
       - run: cargo test -p bfi-models -p bfi-engine
-<<<<<<< HEAD
-      - run: cargo test -p bf-context --lib embedder
-      - run: cargo test -p bf-index --lib embed
-=======
       - run: cargo test -p bf-context
       - run: cargo test -p bf-index
->>>>>>> bench/yarn-land
 
   # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
   test-wasm:
