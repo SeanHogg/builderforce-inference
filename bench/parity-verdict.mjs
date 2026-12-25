@@ -50,12 +50,14 @@ export const CONTROLS = [
 //     at 6 and 0.0095 at 7. It errs high: at 3 it expects four of the sample's ratios, not one.
 // More models or prompts are more tests: with qwen35 (960) the fit gives 0.012 at 7, kept because
 // it errs high. Calibrate again when adding any.
+//   stepWarning: a step over it is reported and does not fail. 4 is as sharp as a limit can be
+//     while a correct engine crosses it in no more than about one CI run in five by that fit.
 // A max over single candidates has no limit. It is one draw of a heavy tail (llama.cpp's own
 // ranged from 0.95 to 2.65 on gemma3 between CI runs), so it is wide where a step is fragile and
 // flaky elsewhere. It is reported only. What that leaves out: one wrong candidate in a step is
 // diluted by the other nine, and is seen when it is wrong by ten times the step's limit or often;
 // and a step where llama.cpp itself is far off has a limit as wide.
-export const ERROR_FACTORS = { mean: 1.5, step: 7 };
+export const ERROR_FACTORS = { mean: 1.5, step: 7, stepWarning: 4 };
 
 /**
  * The largest mean error, in nats, of a llama.cpp run that still leaves a reference to judge by.
@@ -179,8 +181,8 @@ export function selfRatios({ llama, controls, reference }) {
 /**
  * Every number the verdict and the report read. `llama.steps` is the plain run, `bfi.forced`
  * greedy_ids' teacher-forced pass over its ids, `controls` `[{ name, steps }]` and `reference`
- * `{ type, steps }` over the same ids. `steps` has bfi's error and limit at every step. A
- * disagreement is a step where bfi's teacher-forced argmax is not llama.cpp's token; its
+ * `{ type, steps }` over the same ids. `steps` has bfi's error at every step, its limit, and its
+ * ratio to llama.cpp's (what the step factors are compared with). A disagreement is a step where bfi's teacher-forced argmax is not llama.cpp's token; its
  * `margins` say, per run, how far that run puts llama.cpp's token above bfi's (negative: it
  * prefers bfi's; null: not measured).
  */
@@ -203,7 +205,7 @@ export function closeness(llama, bfi, controls, reference) {
     llama: errors,
     worstMean: scale.mean,
     meanLimit: ERROR_FACTORS.mean * scale.mean,
-    steps: stepErrors(exact, own).map((error, at) => ({ at, error, limit: ERROR_FACTORS.step * scale.steps[at] })),
+    steps: stepErrors(exact, own).map((error, at) => ({ at, error, limit: ERROR_FACTORS.step * scale.steps[at], ratio: error / scale.steps[at] })),
     disagreements: bfi.forced.flatMap(({ argmax }, at) => {
       const theirs = llama.generated[at];
       if (argmax === theirs) return [];
@@ -248,6 +250,18 @@ export function judge(divergesAt, c) {
   }
   const [pass, fail] = same ? ['identical', 'drift'] : ['within-noise', 'different'];
   return { verdict: reasons.length ? fail : pass, reasons };
+}
+
+/** The steps where bfi is further off than ERROR_FACTORS.stepWarning allows, failing or not. */
+export const stepWarnings = (c) => c.steps.filter(({ ratio }) => ratio > ERROR_FACTORS.stepWarning);
+
+/**
+ * One judged result without its log-probs: what parity-calibrate.mjs needs of llama.cpp (`self`,
+ * its own ratios, over `n` steps), and bfi's ratios apart from them.
+ */
+export function ratiosOf(r) {
+  const { bfi, worstMean, steps } = r.closeness;
+  return { name: r.name, n: steps.length, self: selfRatios(r), bfi: { mean: bfi.mean / worstMean, steps: steps.map((s) => s.ratio) } };
 }
 
 /** A report number: 4 decimals, or 2 significant digits when it would round to zero. */

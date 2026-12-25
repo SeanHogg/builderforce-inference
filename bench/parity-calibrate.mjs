@@ -1,12 +1,13 @@
 // Where the ERROR_FACTORS of bench/parity-verdict.mjs come from, and what they catch
-// (COM-G042). Reads the results.json of arch-parity runs, the more CPUs among them the better.
+// (COM-G042). Reads the ratios.json (or results.json) of arch-parity runs, the artifact
+// parity-ratios of every CI run: the more CPUs among them the better.
 //
 // Without --detect it uses llama.cpp's numbers only: each of its runs judged against its other
 // runs (selfRatios), the tail of those ratios, and per limit how many failures of a correct
 // engine that predicts for one CI run. With --detect it adds errors to bfi's log-probs until
-// the verdict fails, and prints the smallest size that always does.
+// the verdict fails, and prints the smallest size that always does; that needs results.json.
 //
-// Run: node bench/parity-calibrate.mjs [--detect] <results.json> [<results.json> ...]
+// Run: node bench/parity-calibrate.mjs [--detect] <ratios.json> [<ratios.json> ...]
 import { readFileSync } from 'node:fs';
 
 import { compareRun } from './arch-parity.mjs';
@@ -26,12 +27,12 @@ export function tailProbability(sample, limit) {
   return spread === 0 ? 0 : (k / sorted.length) * (limit / from) ** (-1 / spread);
 }
 
-/** The self ratios of many results, runs that repeat another's (the same CPU) left out. */
+/** The self ratios of many results or `ratiosOf` them, runs that repeat another's (the same CPU) left out. */
 export function pooledRatios(results) {
   const seen = new Set();
   const pool = { mean: [], step: [] };
   for (const r of results) {
-    for (const { run, mean, steps } of selfRatios(r)) {
+    for (const { run, mean, steps } of r.self ?? selfRatios(r)) {
       const key = JSON.stringify([r.name, run, mean, steps]);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -63,7 +64,7 @@ export function detectable(r, add) {
 function printFactors(files) {
   const pool = pooledRatios(files.flat());
   const [results] = files;
-  const tests = { mean: results.length, step: results.reduce((n, r) => n + r.llama.steps.length, 0) };
+  const tests = { mean: results.length, step: results.reduce((n, r) => n + (r.n ?? r.llama.steps.length), 0) };
   for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 7, 8] })) {
     const sample = pool[kind].sort((a, b) => b - a);
     console.log(`${kind}: ${sample.length} llama.cpp ratios, largest ${sample.slice(0, 6).map((x) => x.toFixed(2)).join(' ')}; ${tests[kind]} tests per CI run`);
@@ -83,8 +84,10 @@ function printDetection(results) {
 
 if (process.argv[1]?.endsWith('parity-calibrate.mjs')) {
   const args = process.argv.slice(2);
-  const files = args.filter((a) => a !== '--detect').map((f) => JSON.parse(readFileSync(f, 'utf8')).results.filter((r) => !r.error));
-  if (!files.length) throw new Error('usage: parity-calibrate.mjs [--detect] <results.json> ...');
+  const runs = args.filter((a) => a !== '--detect').map((f) => JSON.parse(readFileSync(f, 'utf8')));
+  const files = runs.map((r) => r.ratios ?? r.results.filter((x) => !x.error));
+  if (!files.length) throw new Error('usage: parity-calibrate.mjs [--detect] <ratios.json> ...');
+  console.log(`CPUs: ${[...new Set(runs.map((r) => r.meta.cpu ?? 'not recorded'))].join(', ')}`);
   printFactors(files);
-  if (args.includes('--detect')) printDetection(files.flat());
+  if (args.includes('--detect')) printDetection(runs.flatMap((r) => (r.results ?? []).filter((x) => !x.error)));
 }

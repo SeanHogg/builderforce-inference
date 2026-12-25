@@ -134,3 +134,12 @@ jobs:
           path: |
             parity-out/
             models.sha256
+
+      # The runner's CPU model and every error ratio, small enough to collect over many runs: a run
+      # on a CPU not seen before adds to the calibration (bench/parity-calibrate.mjs).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity-ratios
+          path: parity-out/ratios.json
+          retention-days: 90
