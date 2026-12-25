@@ -67,6 +67,24 @@ fn a_chunk_takes_its_vectors_with_it_and_a_changed_one_gets_none() {
     assert_eq!(left, 0);
 }
 
+#[test]
+fn a_row_an_old_release_wrote_is_hashed_when_read_and_then_for_good() {
+    let mut store = used_at([(MINE, NOW), (OTHER, NOW)]);
+    let hashes = |store: &Store| -> i64 {
+        store.conn.query_row("SELECT COUNT(hash) FROM chunks", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(hashes(&store), 0, "its INSERT does not know the column");
+    assert_eq!(store.vectors(MINE).unwrap().len(), 1);
+    let id = store.check_vectors(MINE, i64::MIN, 10).unwrap().unwrap();
+    assert_eq!(store.check_vectors(MINE, id, 10).unwrap(), None);
+    assert_eq!((hashes(&store), store.vectors(MINE).unwrap().len()), (1, 1));
+
+    store.conn.execute("UPDATE chunks SET text = 'another'", []).unwrap();
+    assert_eq!((hashes(&store), store.vectors(MINE).unwrap().len()), (0, 0), "a changed text has no hash");
+    store.check_vectors(MINE, i64::MIN, 10).unwrap();
+    assert_eq!(kept(&store), [0, 1], "each recipe checks its own");
+}
+
 /// An index of one file, with a vector of its own, one of another recipe last used at
 /// `other_at`, and one in the column of the old releases.
 fn index(dir: &Path, other_at: i64) -> Index {
