@@ -106,7 +106,7 @@ impl<R: RowsDot, D: I8Dot> Body for Q8Loop<R, D> {
     /// `xs.len() / subs` whole blocks of `R::FORMAT`; `ysum.len() == xs.len()` when the
     /// format has sums.
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_, BlockQ8_0>) -> [f32; PASS_ROWS] {
+    unsafe fn body(PassArgs { rows, ysum, xs, ahead }: PassArgs<'_, BlockQ8_0>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len() / f.subs;
         debug_assert!(
@@ -119,6 +119,7 @@ impl<R: RowsDot, D: I8Dot> Body for Q8Loop<R, D> {
             let c = R::consts();
             let mut acc = [vdupq_n_f32(0.0); 2];
             for b in 0..nb {
+                ahead.fetch(b * f.pass_step(), f.pass_step());
                 let dw = row_scales(&ptr, b * f.block_bytes + f.scale);
                 for s in 0..f.subs {
                     let i = f.subs * b + s;

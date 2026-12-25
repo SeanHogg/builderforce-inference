@@ -63,7 +63,7 @@ impl<R: KRowSums, D: I8Dot> Body for KLoop<R, D> {
     /// SAFETY (caller): the calling body has `D`'s features on; each row is `xs.len()`
     /// whole blocks of `R::FORMAT` (one `Q8_K` block per weight block).
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, xs, .. }: PassArgs<'_, BlockQ8K>) -> [f32; PASS_ROWS] {
+    unsafe fn body(PassArgs { rows, xs, ahead, .. }: PassArgs<'_, BlockQ8K>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len();
         debug_assert!(f.subs == 1 && rows.iter().all(|r| r.len() == nb * f.block_bytes));
@@ -73,6 +73,7 @@ impl<R: KRowSums, D: I8Dot> Body for KLoop<R, D> {
         unsafe {
             let mut acc = [vdupq_n_f64(0.0); 4];
             for b in 0..nb {
+                ahead.fetch(b * f.pass_step(), f.pass_step());
                 let off = b * f.block_bytes;
                 let y = xs.get_unchecked(b);
                 // Row r's lane sums. A macro, not a closure: `sdot` must inline with

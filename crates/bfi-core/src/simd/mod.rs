@@ -39,6 +39,9 @@ pub(crate) mod act;
 pub(crate) mod tile;
 pub(crate) use tile::tile_width;
 mod lanes;
+// Read by the decode-rows passes (and on x86_64 the attention's own key prefetch).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) mod ahead;
 // The driver is called where a decode-rows table exists (x86_64, aarch64).
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) mod decode_rows;

@@ -103,7 +103,7 @@ impl<R: KRowSums> Body for KLoop<R> {
     /// each row is `xs.len()` whole blocks of `R::FORMAT` (one `Q8_K` block per weight
     /// block).
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, xs, .. }: PassArgs<'_, BlockQ8K>) -> [f32; PASS_ROWS] {
+    unsafe fn body(PassArgs { rows, xs, ahead, .. }: PassArgs<'_, BlockQ8K>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len();
         debug_assert!(f.subs == 1 && rows.iter().all(|r| r.len() == nb * f.block_bytes));
@@ -115,6 +115,7 @@ impl<R: KRowSums> Body for KLoop<R> {
             let sign = _mm256_set1_ps(-0.0);
             let mut acc = [_mm256_setzero_pd(); 2];
             for b in 0..nb {
+                ahead.fetch(b * f.pass_step(), f.pass_step());
                 let off = b * f.block_bytes;
                 let y = xs.get_unchecked(b);
                 // Row r's lane sums. A macro, not a closure: the helpers inline into this body.

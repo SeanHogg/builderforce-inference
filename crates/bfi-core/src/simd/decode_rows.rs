@@ -33,6 +33,7 @@
 use core::marker::PhantomData;
 
 use super::act::{ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
+use super::ahead::Ahead;
 
 /// Rows of one pass (one f32 vector lane per row on AVX2, two vectors on NEON).
 pub(crate) const PASS_ROWS: usize = 8;
@@ -69,6 +70,12 @@ impl Format {
     #[inline(always)]
     pub(crate) const fn codes_at(&self, b: usize, s: usize) -> usize {
         b * self.block_bytes + self.codes + s * self.sub_bytes
+    }
+
+    /// Bytes one block step of a pass reads: one block of every row.
+    #[inline(always)]
+    pub(crate) const fn pass_step(&self) -> usize {
+        PASS_ROWS * self.block_bytes
     }
 }
 
@@ -192,9 +199,19 @@ pub(crate) trait Pass {
     type Act: DecodeAct;
     /// Rows `rows[r]` (each `xs.len() / subs` whole blocks of [`Pass::FORMAT`]) · `xs`,
     /// whose per-block activation sums are `ysum` (`xs.len()` of them for a
-    /// [`Format::sums`] format, else empty). Returns each row's dot.
+    /// [`Format::sums`] format, else empty), prefetching along `ahead` ([`ahead_of`]).
+    /// Returns each row's dot.
     /// SAFETY (caller): the CPU has the features the implementing table requires.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act]) -> [f32; PASS_ROWS];
+    unsafe fn pass_ahead(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act], ahead: Ahead) -> [f32; PASS_ROWS];
+
+    /// [`Pass::pass_ahead`] with nothing after this pass's rows.
+    /// SAFETY (caller): as [`Pass::pass_ahead`].
+    #[cfg(test)]
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act]) -> [f32; PASS_ROWS] {
+        let ahead = ahead_of(Self::FORMAT, rows, rows[PASS_ROWS - 1].as_ptr_range().end);
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::pass_ahead(rows, ysum, xs, ahead) }
+    }
 }
 
 /// One ISA's pass loop of one format, with no target features of its own: an
@@ -204,24 +221,26 @@ pub(crate) trait Body {
     const FORMAT: &'static Format;
     /// The activation block the loop reads (`FORMAT.act_elems` weights each).
     type Act: DecodeAct;
-    /// [`Pass::pass`]'s computation over its operands.
+    /// [`Pass::pass_ahead`]'s computation over its operands.
     /// SAFETY (caller): the calling function has the features the loop's instructions
-    /// need, plus [`Pass::pass`]'s shape.
+    /// need, plus [`Pass::pass_ahead`]'s shape.
     unsafe fn body(args: PassArgs<'_, Self::Act>) -> [f32; PASS_ROWS];
 }
 
-/// One pass's operands ([`Pass::pass`]'s), as a [`Features`] set hands them to the loop.
+/// One pass's operands ([`Pass::pass_ahead`]'s), as a [`Features`] set hands them to the loop.
 pub(crate) struct PassArgs<'a, A> {
     pub rows: &'a [&'a [u8]; PASS_ROWS],
     pub ysum: &'a [i32],
     pub xs: &'a [A],
+    /// What the pass prefetches: one [`Format::pass_step`] per block.
+    pub ahead: Ahead,
 }
 
 /// A target-feature set a [`Body`] is compiled under (declared by [`pass_features!`]).
 pub(crate) trait Features {
     /// `B::body` inside a function with this set's features enabled.
-    /// SAFETY (caller): the CPU has the features, plus [`Pass::pass`]'s shape.
-    unsafe fn run<B: Body>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS];
+    /// SAFETY (caller): the CPU has the features, plus [`Pass::pass_ahead`]'s shape.
+    unsafe fn run<B: Body>(args: PassArgs<'_, B::Act>) -> [f32; PASS_ROWS];
 }
 
 /// The pass of loop `B` compiled under feature set `F`: every table's [`Pass`].
@@ -231,10 +250,10 @@ impl<F: Features, B: Body> Pass for On<F, B> {
     const FORMAT: &'static Format = B::FORMAT;
     type Act = B::Act;
     /// SAFETY (caller): the CPU has `F`'s features (the table holding the entry is
-    /// installed only after they were detected), plus [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS] {
+    /// installed only after they were detected), plus [`Pass::pass_ahead`]'s shape.
+    unsafe fn pass_ahead(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act], ahead: Ahead) -> [f32; PASS_ROWS] {
         // SAFETY: forwarded from the caller.
-        unsafe { F::run::<B>(rows, ysum, xs) }
+        unsafe { F::run::<B>(PassArgs { rows, ysum, xs, ahead }) }
     }
 }
 
@@ -259,12 +278,10 @@ macro_rules! pass_features {
         impl $crate::simd::decode_rows::Features for $set {
             #[inline(always)]
             unsafe fn run<B: $crate::simd::decode_rows::Body>(
-                rows: &[&[u8]; $crate::simd::decode_rows::PASS_ROWS],
-                ysum: &[i32],
-                xs: &[B::Act],
+                args: $crate::simd::decode_rows::PassArgs<'_, B::Act>,
             ) -> [f32; $crate::simd::decode_rows::PASS_ROWS] {
                 // SAFETY: forwarded from the caller.
-                unsafe { $run::<B>($crate::simd::decode_rows::PassArgs { rows, ysum, xs }) }
+                unsafe { $run::<B>(args) }
             }
         }
     };
@@ -276,7 +293,7 @@ pub(crate) use pass_features;
 ///
 /// # Safety
 ///
-/// The entry calls [`Pass::pass`] with no further check: install it only in a table
+/// The entry calls [`Pass::pass_ahead`] with no further check: install it only in a table
 /// that is selected after the CPU features `P` requires were detected.
 pub(crate) const unsafe fn entry<P: Pass>() -> DecodeRows {
     assert!(P::FORMAT.act_elems == <P::Act as ActBlock>::ELEMS, "a pass reads its format's activation blocks");
@@ -284,9 +301,19 @@ pub(crate) const unsafe fn entry<P: Pass>() -> DecodeRows {
 }
 
 fn run<P: Pass>(rows: &[u8], acts: &DecodeActs<'_>, out: &mut [f32]) {
-    // SAFETY: an entry sits only in a table that is installed after its features were
-    // detected; `drive` hands the pass the shape [`Pass::pass`] takes.
-    drive(P::FORMAT, rows, P::Act::of(acts), acts.q8_0_sums, out, &|r, ysum, xs| unsafe { P::pass(r, ysum, xs) })
+    let end = rows.as_ptr_range().end;
+    drive(P::FORMAT, rows, P::Act::of(acts), acts.q8_0_sums, out, &|r, ysum, xs| {
+        // SAFETY: an entry sits only in a table that is installed after its features were
+        // detected; `drive` hands the pass the shape [`Pass::pass_ahead`] takes.
+        unsafe { P::pass_ahead(r, ysum, xs, ahead_of(P::FORMAT, r, end)) }
+    })
+}
+
+/// The prefetch run of the pass over `rows` (back to back from `rows[0]`), of a call
+/// whose rows end at `end`.
+#[inline(always)]
+fn ahead_of(fmt: &Format, rows: &[&[u8]; PASS_ROWS], end: *const u8) -> Ahead {
+    Ahead::new(rows[0].as_ptr(), PASS_ROWS * rows[0].len(), fmt.pass_step(), end)
 }
 
 /// The eight rows' little-endian f16 scale bits at byte `off`, four per `u64` (rows
