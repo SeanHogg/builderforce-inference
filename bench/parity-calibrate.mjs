@@ -4,14 +4,15 @@
 //
 // Without --detect it uses llama.cpp's numbers only: each of its runs judged against its other
 // runs (selfRatios), the tail of those ratios, and per limit how many failures of a correct
-// engine that predicts for one CI run. With --detect it adds errors to bfi's log-probs until
-// the verdict fails, and prints the smallest size that always does; that needs results.json.
+// engine that predicts for one measurement (a CPU type or a change of code not run before); then
+// what STEP_SUPPORT and MAX_FLIP_MARGIN are read off. With --detect it adds errors to bfi's
+// log-probs until the verdict fails, and prints the smallest size that always does; that needs
+// results.json.
 //
 // Run: node bench/parity-calibrate.mjs [--detect] <ratios.json> [<ratios.json> ...]
 import { readFileSync } from 'node:fs';
 
-import { compareRun } from './arch-parity.mjs';
-import { ERROR_FACTORS, selfRatios } from './parity-verdict.mjs';
+import { ERROR_FACTORS, MAX_FLIP_MARGIN, STEP_SUPPORT, closeness, selfFlips, selfRatios } from './parity-verdict.mjs';
 
 /**
  * P(ratio > limit) from the largest 5% of `sample` (at least 10) by a power-law tail (Hill's
@@ -30,30 +31,34 @@ export function tailProbability(sample, limit) {
 /** The self ratios of many results or `ratiosOf` them, runs that repeat another's (the same CPU) left out. */
 export function pooledRatios(results) {
   const seen = new Set();
-  const pool = { mean: [], step: [] };
+  const pool = { mean: [], step: [], candidate: [], flips: [] };
+  const isNew = (...parts) => {
+    const key = JSON.stringify(parts);
+    return !seen.has(key) && seen.add(key);
+  };
   for (const r of results) {
-    for (const { run, mean, steps } of r.self ?? selfRatios(r)) {
-      const key = JSON.stringify([r.name, run, mean, steps]);
-      if (seen.has(key)) continue;
-      seen.add(key);
+    for (const { run, mean, max, steps } of r.self ?? selfRatios(r)) {
+      if (!isNew(r.name, run, mean, steps)) continue;
       pool.mean.push(mean);
       pool.step.push(...steps);
+      if (max !== undefined) pool.candidate.push(max); // absent from the files of older runs
     }
+    const flips = r.self ? r.flips ?? [] : selfFlips(r);
+    if (isNew(r.name, flips)) pool.flips.push(...flips);
   }
   return pool;
 }
 
-/** `bfi` with `add(step)` nats added to every log-prob of a step. */
-const shifted = (bfi, add) => ({
-  ...bfi,
-  forced: bfi.forced.map((f, i) => ({ ...f, argmax_logprob: f.argmax_logprob + add(i), logprobs: f.logprobs.map((x) => x + add(i)) })),
-});
-
-/** The smallest size, in nats, at which `add(step, size)` fails the verdict with either sign. */
-export function detectable(r, add) {
-  const fails = (size) => compareRun(r.name, r.llama, shifted(r.bfi, (i) => add(i, size)), r.controls, r.reference).reasons.length > 0;
+/** The smallest size, in nats, at which bfi's log-probs plus `add(step, size)` are over a limit with either sign. */
+export function detectable(r, add, c = closeness(r.llama, r.bfi, r.controls, r.reference)) {
+  const fails = (size) => {
+    const sums = c.steps.map(({ signed }, at) => signed.reduce((sum, e) => sum + Math.abs(e + add(at, size)), 0));
+    const compared = c.steps.reduce((n, { signed }) => n + signed.length, 0);
+    const overAt = ({ signed, limit, candidateLimit }, at) => sums[at] / signed.length > limit || signed.some((e) => Math.abs(e + add(at, size)) > candidateLimit);
+    return sums.reduce((a, b) => a + b, 0) / compared > c.meanLimit || c.steps.some(overAt);
+  };
   let [low, high] = [0, 64];
-  for (let i = 0; i < 14; i++) {
+  for (let i = 0; i < 20; i++) {
     const size = (low + high) / 2;
     if (fails(size) && fails(-size)) high = size;
     else low = size;
@@ -61,25 +66,47 @@ export function detectable(r, add) {
   return high;
 }
 
+/** A Markdown table of what `results` could have caught, a row per `keyOf(result)`. */
+export function detectionTable(results, keyOf = (r) => r.name) {
+  const rows = [...Map.groupBy(results, keyOf)].map(([name, runs]) => {
+    const one = runs.flatMap((r) => {
+      const c = closeness(r.llama, r.bfi, r.controls, r.reference);
+      return c.steps.map((_, at) => detectable(r, (i, size) => (i === at ? size : 0), c));
+    });
+    one.sort((a, b) => a - b);
+    const all = runs.map((r) => detectable(r, (_, size) => size));
+    return `| ${name} | ${[one[0], one[one.length >> 1], one.at(-1), Math.max(...all)].map((x) => x.toFixed(2)).join(' | ')} |`;
+  });
+  return [
+    'Smallest error of bfi that fails, in nats, added to all of a step\'s log-probs:',
+    '',
+    '| | one step: easiest | median | hardest | every step |',
+    '|---|---|---|---|---|',
+    ...rows,
+  ].join('\n');
+}
+
+/** What the two limits that are no ERROR_FACTORS rest on, a line each. */
+export function supportLines({ step, flips }) {
+  const above = step.filter((x) => x > STEP_SUPPORT).length;
+  const largest = [...flips].sort((a, b) => b - a).slice(0, 5).map((x) => x.toFixed(2));
+  return [
+    `STEP_SUPPORT ${STEP_SUPPORT}: ${above} of ${step.length} step ratios are above it (${((100 * above) / step.length).toFixed(1)}%)`,
+    `MAX_FLIP_MARGIN ${MAX_FLIP_MARGIN}: ${flips.length} choices of a control differ from the plain run's, overturning at most ${largest.join(' ') || '-'} nats`,
+  ];
+}
+
 function printFactors(files) {
   const pool = pooledRatios(files.flat());
   const [results] = files;
-  const tests = { mean: results.length, step: results.reduce((n, r) => n + (r.n ?? r.llama.steps.length), 0) };
-  for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 7, 8] })) {
+  const tests = { mean: results.length, candidate: results.length, step: results.reduce((n, r) => n + (r.n ?? r.llama.steps.length), 0) };
+  for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 7, 8], candidate: [2, 2.5, 3, 3.5, 4] })) {
+    if (!pool[kind].length) continue;
     const sample = pool[kind].sort((a, b) => b - a);
-    console.log(`${kind}: ${sample.length} llama.cpp ratios, largest ${sample.slice(0, 6).map((x) => x.toFixed(2)).join(' ')}; ${tests[kind]} tests per CI run`);
-    for (const limit of limits) console.log(`  limit ${limit}: ${(tests[kind] * tailProbability(sample, limit)).toFixed(4)} false failures per CI run, ${sample.filter((x) => x > limit).length} in the sample`);
+    console.log(`${kind}: ${sample.length} llama.cpp ratios, largest ${sample.slice(0, 6).map((x) => x.toFixed(2)).join(' ')}; ${tests[kind]} tests per run`);
+    for (const limit of limits) console.log(`  limit ${limit}: ${(tests[kind] * tailProbability(sample, limit)).toFixed(4)} false failures per new CPU or code change, ${sample.filter((x) => x > limit).length} in the sample`);
   }
-}
-
-function printDetection(results) {
-  const of = Map.groupBy(results, (r) => r.name);
-  console.log(`\nSmallest error found, in nats, at factors ${JSON.stringify(ERROR_FACTORS)}\n\n| model/prompt | one step: easiest | median | hardest | every step |\n|---|---|---|---|---|`);
-  for (const [name, runs] of of) {
-    const one = runs.flatMap((r) => r.llama.steps.map((_, at) => detectable(r, (i, size) => (i === at ? size : 0)))).sort((a, b) => a - b);
-    const all = runs.map((r) => detectable(r, (_, size) => size));
-    console.log(`| ${name} | ${[one[0], one[one.length >> 1], one.at(-1), Math.max(...all)].map((x) => x.toFixed(2)).join(' | ')} |`);
-  }
+  console.log(supportLines(pool).join('\n'));
 }
 
 if (process.argv[1]?.endsWith('parity-calibrate.mjs')) {
@@ -89,5 +116,5 @@ if (process.argv[1]?.endsWith('parity-calibrate.mjs')) {
   if (!files.length) throw new Error('usage: parity-calibrate.mjs [--detect] <ratios.json> ...');
   console.log(`CPUs: ${[...new Set(runs.map((r) => r.meta.cpu ?? 'not recorded'))].join(', ')}`);
   printFactors(files);
-  if (args.includes('--detect')) printDetection(runs.flatMap((r) => (r.results ?? []).filter((x) => !x.error)));
+  if (args.includes('--detect')) console.log(`\nAt factors ${JSON.stringify(ERROR_FACTORS)}. ${detectionTable(runs.flatMap((r) => (r.results ?? []).filter((x) => !x.error)))}`);
 }
