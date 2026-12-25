@@ -249,12 +249,17 @@ jobs:
         if: inputs.engines
         run: |
           set -euo pipefail
+          # Control: the llama.cpp source build without its extra buffer types (weight repack, AMX),
+          # so what those are worth on this CPU is read from the same job.
+          printf '#!/bin/sh\nexec "%s" "$@" --repack 0\n' "$PWD/llama-src/build/bin/llama-bench" > llama-norepack
+          chmod +x llama-norepack
           node repo/bench/engines-bench.mjs \
             --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
             --engine "llamacpp_prebuilt=$LLAMA_PREBUILT" \
             --engine "bfi_b=$PWD/target-b/release/bfi" \
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
+            --engine "llamacpp_norepack=$PWD/llama-norepack" \
             --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
@@ -262,7 +267,7 @@ jobs:
             --pair bfi_b:bfi_a \
             --pair bfi_a:llamacpp_prebuilt --pair bfi_a:llamacpp_source --pair bfi_a:ik_llama \
             --pair bfi_b:llamacpp_prebuilt --pair bfi_b:llamacpp_source --pair bfi_b:ik_llama \
-            --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source \
+            --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source --pair llamacpp_norepack:llamacpp_source \
             --meta "runner=${{ matrix.runner }} (${{ matrix.arch }})" \
             --meta "image=${ImageOS:-unknown} ${ImageVersion:-unknown}" \
             --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" \
