@@ -55,22 +55,24 @@ pub(super) struct Acts<'a> {
 }
 
 impl<'a> Kernel<'a> {
+    /// Whether the quantized activations [`Kernel::dot`] reads are `Q8_K` (else `Q8_0`);
+    /// `None` for a kernel over the f32 ones.
+    fn quantized_as_q8k(&self) -> Option<bool> {
+        match self {
+            Kernel::Tile(q, ..) => Some(matches!(q.tile, QuantTile::Q8K(..))),
+            Kernel::Group(w) => Some(matches!(w.kernel().dot, LayoutDot::Q8K(_))),
+            Kernel::Row(..) | Kernel::F32(..) => None,
+        }
+    }
+
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
-        match self {
-            Kernel::Tile(q, ..) => matches!(q.tile, QuantTile::Q8_0(..)),
-            Kernel::Group(w) => matches!(w.kernel().dot, LayoutDot::Q8_0(_)),
-            _ => false,
-        }
+        self.quantized_as_q8k() == Some(false)
     }
 
     /// Whether [`Kernel::dot`] reads the `Q8_K` activations.
     pub(super) fn reads_q8k(&self) -> bool {
-        match self {
-            Kernel::Tile(q, ..) => matches!(q.tile, QuantTile::Q8K(..)),
-            Kernel::Group(w) => matches!(w.kernel().dot, LayoutDot::Q8K(_)),
-            _ => false,
-        }
+        self.quantized_as_q8k() == Some(true)
     }
 
     /// Whether [`Kernel::dots`] runs a decode-rows pass that reads the `Q8_0` sums.
