@@ -8,10 +8,11 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::js;
+use crate::recheck::opened;
 
 pub async fn probe() -> Support {
     Support {
-        webgpu: probe_webgpu().await,
+        webgpu: opened(probe_webgpu()).await.unwrap_or_else(AdapterInfo::unsupported),
         cpu: probe_cpu(),
     }
 }

@@ -235,7 +235,7 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
 
 | Prefix | When |
 |---|---|
-| `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the device was lost (create a new engine) |
+| `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the browser did not open the GPU within about 25 s, or the device was lost (create a new engine) |
 | `cpu_memory_exceeded:` | CPU backend: packed weights + KV cache + working set exceed wasm32's 4 GiB (lower `kvBudgetBytes`) |
 | `unsupported_type:` | a tensor type the WebGPU engine cannot run (names the tensor); WebGPU runs `Q1_0`, `Q8_0`, `F16`, `F32` matrices |
 | `context_exceeded:` | the prompt does not fit the loaded context |
