@@ -256,7 +256,7 @@ mod tests {
         let (state, logits) = c.restore(hit).unwrap();
         assert!(logits.is_none(), "pages carry no logits");
         assert_eq!(state.n, 8);
-        let k = state.k[0].as_f32().unwrap();
+        let k = state.host().unwrap().k[0].as_f32().unwrap();
         assert_eq!(k.len(), 1024, "restored at full capacity");
         assert_eq!(&k[..4], &[1.0, 1.5, 2.0, 2.5]);
         assert_eq!(&k[14..18], &[8.0, 8.5, 0.0, 0.0], "page 2 ends at row 8, nothing after");
@@ -313,7 +313,7 @@ mod tests {
         let mut c = PrefixCache::with_page_tokens(1 << 20, P);
         let a = ids(0..10);
         let mut s = kv_state(&a);
-        s.recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
+        s.host_mut().unwrap().recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
         c.insert_owned(a.clone(), s, logits());
         assert_eq!((c.page_count(), c.len()), (0, 1));
         let hit = c.lookup(&a).unwrap();

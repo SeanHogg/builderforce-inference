@@ -47,6 +47,6 @@ fn regression_a_q8_0_entry_is_counted_by_its_used_rows() {
     let (restored, back) = c.restore(hit).expect("restores");
     assert_eq!(back.map(|l| l.values), Some(logits.values));
     assert_eq!(restored.n, n);
-    assert_eq!(bytes(&restored.k[0]), bytes(&state.k[0]));
-    assert_eq!(bytes(&restored.v[0]), bytes(&state.v[0]));
+    assert_eq!(bytes(&restored.host().unwrap().k[0]), bytes(&state.host().unwrap().k[0]));
+    assert_eq!(bytes(&restored.host().unwrap().v[0]), bytes(&state.host().unwrap().v[0]));
 }

@@ -44,7 +44,7 @@ fn qwen35_forward_prompt_then_decode() {
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
     let model = load_model(&file, backend).unwrap();
     let mut state = SeqState::allocate(&model.state_layout());
-    assert!(state.recurrent.iter().any(|r| r.is_some()));
+    assert!(state.host().unwrap().recurrent.iter().any(|r| r.is_some()));
 
     let logits1 = model
         .forward(&[1, 2], &[0, 1], &mut state)
@@ -145,7 +145,7 @@ fn regression_every_split_of_a_qwen35_prompt_gives_the_prefills_bits() {
         }
         // The toy does depend on it: without the history a cut changes the logits.
         let n_layer = model.n_layer();
-        let forgetful = logits_in_calls(model.as_ref(), &tokens, &[3, 4], |s| s.recurrent.truncate(n_layer));
+        let forgetful = logits_in_calls(model.as_ref(), &tokens, &[3, 4], |s| s.host_mut().unwrap().recurrent.truncate(n_layer));
         assert_ne!(forgetful, whole, "kernel {kernel}");
     }
 }
@@ -162,9 +162,10 @@ fn regression_restoring_the_recurrent_list_restores_the_conv_history() {
         let mut state = SeqState::allocate(&model.state_layout());
         let pos: Vec<i32> = (0..8).collect();
         model.forward(&tokens[..at], &pos[..at], &mut state).unwrap();
-        let kept = state.recurrent.clone();
+        let kept = state.host().unwrap().recurrent.clone();
         model.forward(&[3, 3], &pos[at..at + 2], &mut state).unwrap();
-        (state.recurrent, state.n) = (kept, at);
+        state.host_mut().unwrap().recurrent = kept;
+        state.n = at;
         let rows = model.forward_each(&tokens[at..], &pos[at..7], &mut state).unwrap();
         assert_eq!(rows.iter().map(row_bits).collect::<Vec<_>>(), whole[at..], "resumed at {at}");
     }

@@ -106,8 +106,8 @@ fn regression_a_recurrent_entry_keeps_and_counts_every_tensor_of_its_state() {
     assert_eq!(c.used_bytes() - cached(layers).used_bytes(), 48 * 4);
     let hit = c.lookup(&[1, 2, 3, 4, 5, 6]).unwrap();
     let (state, _) = c.restore(hit).unwrap();
-    assert_eq!((state.n, state.recurrent.len()), (5, 3));
-    let kept = state.recurrent[2].as_ref().unwrap();
+    assert_eq!((state.n, state.host().unwrap().recurrent.len()), (5, 3));
+    let kept = state.host().unwrap().recurrent[2].as_ref().unwrap();
     assert_eq!(kept.shape, [3, 16]);
     assert_eq!(kept.as_f32().unwrap(), history[0].as_ref().unwrap().as_f32().unwrap());
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
-use bfi_models::{Model, SeqState};
+use bfi_models::{Model, Rewind, SeqState};
 
 use crate::draft_sync::{check_draft_vocab, resync_keep};
 use crate::sample::{sample, SampleParams};
@@ -55,15 +55,13 @@ impl DraftModel {
     pub(crate) fn new(model: Box<dyn Model>, tokenizer: &Tokenizer, k: usize, target: DraftTarget<'_>) -> Result<Self> {
         check_draft_vocab(target.tokenizer, target.n_vocab, tokenizer, model.n_vocab())
             .map_err(|m| anyhow::anyhow!("vocabulary mismatch: {m}"))?;
-        let mut layout = model.state_layout();
         ensure!(
-            layout.n_recurrent == 0,
+            model.state_caps().rewind == Rewind::InPlace,
             "draft architecture '{}' has recurrent state and cannot roll back a rejected draft",
             model.architecture()
         );
         let n_ctx = model.n_ctx().min(target.n_ctx).max(1);
-        layout.n_ctx = n_ctx;
-        let state = SeqState::allocate(&layout);
+        let state = model.new_state(n_ctx)?;
         Ok(Self { model, state, n_ctx, held: Vec::new(), logits: Vec::new(), eos: tokenizer.eos(), k })
     }
 
@@ -81,7 +79,7 @@ impl DraftModel {
     /// Token rows the draft's KV cache was allocated for (tests).
     #[cfg(test)]
     pub(crate) fn kv_rows(&self) -> usize {
-        self.state.k.first().map_or(0, |k| k.shape[0])
+        self.state.host().unwrap().k.first().map_or(0, |k| k.shape[0])
     }
 
     /// Bring the draft to exactly `ctx`, then propose up to `k` greedy tokens after it

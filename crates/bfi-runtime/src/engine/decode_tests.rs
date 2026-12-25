@@ -66,19 +66,19 @@ impl Model for Toy {
         let mut acc = 0.0;
         for &t in tokens {
             let n = state.n;
-            match &mut state.k[0].storage {
+            match &mut state.host_mut()?.k[0].storage {
                 bfi_core::Storage::F32(rows) => rows[n] = t as f32,
                 _ => unreachable!(),
             }
             state.n += 1;
             if self.recurrent {
-                if let Some(Tensor { storage: bfi_core::Storage::F32(r), .. }) = state.recurrent[0].as_mut() {
+                if let Some(Tensor { storage: bfi_core::Storage::F32(r), .. }) = state.host_mut()?.recurrent[0].as_mut() {
                     r[0] += t as f32;
                     acc = r[0];
                 }
             }
         }
-        let history: Vec<u32> = state.k[0].as_f32()?[..state.n].iter().map(|&x| x as u32).collect();
+        let history: Vec<u32> = state.host()?.k[0].as_f32()?[..state.n].iter().map(|&x| x as u32).collect();
         let mut next = rule(&history, acc) as usize;
         if self.noise > 0 && history.len().is_multiple_of(self.noise) {
             next = (next + 3) % V;
@@ -89,7 +89,7 @@ impl Model for Toy {
     }
     /// A stand-in pool: (tokens fed, last token), so a test sees exactly what reached the model.
     fn embed_last(&self, tokens: &[u32], _pos: &[i32], state: &mut SeqState) -> Result<Vec<f32>> {
-        anyhow::ensure!(state.n + tokens.len() <= state.k[0].shape[0], "toy embed: state smaller than the input");
+        anyhow::ensure!(state.n + tokens.len() <= state.host()?.k[0].shape[0], "toy embed: state smaller than the input");
         state.n += tokens.len();
         Ok(vec![tokens.len() as f32, *tokens.last().unwrap() as f32])
     }

@@ -279,7 +279,7 @@ mod tests {
         let out = DIMS.full_attention(&b, [q, k, v], norm, rope, &mut state, 0).unwrap();
         assert_eq!(tutil::shape_of(&out), [2, 4], "[t, n_head × head_dim]");
         assert_eq!(ropes.load(Ordering::Relaxed), 2, "RoPE on Q, then on K");
-        assert_eq!(&tutil::as_f32(&state.v[0]).unwrap()[6..10], &want_v[..], "V lands at rows n..n+t");
+        assert_eq!(&tutil::as_f32(&state.host().unwrap().v[0]).unwrap()[6..10], &want_v[..], "V lands at rows n..n+t");
         assert_eq!(state.n, 3, "the caller advances n after every layer");
     }
 
