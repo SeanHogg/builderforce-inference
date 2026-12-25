@@ -7,7 +7,7 @@ use std::ops::Range;
 use super::qmatmul::Columns;
 use crate::interleaved::Interleaved;
 use crate::scratch;
-use crate::simd::layout::{LayoutBlock, LAYOUT_ROWS};
+use crate::simd::layout::{LayoutBlock, LayoutFn, LAYOUT_ROWS};
 
 thread_local! {
     /// One task's rows of an interleaved weight, back in GGUF order.
@@ -44,9 +44,10 @@ impl WeightRows<'_> {
     /// (nothing written) for GGUF rows.
     pub(super) fn run_groups_by_token<B: LayoutBlock>(self, rows: Range<usize>, xs: &[B], stride: usize, cols: &Columns<'_>) -> bool {
         let WeightRows::Interleaved(w) = self else { return false };
+        let dot = B::dot_of(w.kernel().dot).expect("the layout and its type's tile read one activation format");
         for g in rows.start / LAYOUT_ROWS..rows.end.div_ceil(LAYOUT_ROWS) {
             for (t, x) in xs.chunks_exact(stride).enumerate() {
-                let (at, y) = group_dot(w, g, x, &rows);
+                let (at, y) = group_dot(w, dot, g, x, &rows);
                 cols.write(t, at.start, &y[at.start - g * LAYOUT_ROWS..at.end - g * LAYOUT_ROWS]);
             }
         }
@@ -54,21 +55,20 @@ impl WeightRows<'_> {
     }
 }
 
-/// Group `g` of `w` · `x`, and which of its rows lie in `rows`.
+/// Group `g` of `w` · `x` on `dot`, and which of its rows lie in `rows`.
 #[inline]
-fn group_dot<B: LayoutBlock>(w: &Interleaved, g: usize, x: &[B], rows: &Range<usize>) -> (Range<usize>, [f32; LAYOUT_ROWS]) {
-    let dot = B::dot_of(w.kernel().dot).expect("the layout and its type's tile read one activation format");
+fn group_dot<B>(w: &Interleaved, dot: LayoutFn<B>, g: usize, x: &[B], rows: &Range<usize>) -> (Range<usize>, [f32; LAYOUT_ROWS]) {
     let mut y = [0.0f32; LAYOUT_ROWS];
     dot(w.group(g), x, &mut y);
     ((g * LAYOUT_ROWS).max(rows.start)..((g + 1) * LAYOUT_ROWS).min(rows.end), y)
 }
 
-/// `out[i]` = row `r0 + i` of `w` · the one activation row `x`.
+/// `out[i]` = row `r0 + i` of `w` · the one activation row `x`, on `dot`.
 #[inline]
-pub(super) fn interleaved_dots<B: LayoutBlock>(w: &Interleaved, r0: usize, x: &[B], out: &mut [f32]) {
+pub(super) fn interleaved_dots<B>(w: &Interleaved, dot: LayoutFn<B>, r0: usize, x: &[B], out: &mut [f32]) {
     let rows = r0..r0 + out.len();
     for g in rows.start / LAYOUT_ROWS..rows.end.div_ceil(LAYOUT_ROWS) {
-        let (at, y) = group_dot(w, g, x, &rows);
+        let (at, y) = group_dot(w, dot, g, x, &rows);
         out[at.start - r0..at.end - r0].copy_from_slice(&y[at.start - g * LAYOUT_ROWS..at.end - g * LAYOUT_ROWS]);
     }
 }

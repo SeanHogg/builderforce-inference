@@ -35,6 +35,56 @@ pub(crate) fn prefetch_line(p: *const u8) {
     let _ = p;
 }
 
+/// [`prefetch_line`] into L2.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn prefetch_line_l2(p: *const u8) {
+    // SAFETY: as in `prefetch_line`.
+    unsafe { core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nomem, nostack, preserves_flags)) };
+}
+
+/// What a one-token kernel over interleaved groups (`super::layout`) hints at each block. It
+/// reads ONE stream front to back, so the bytes to hint are the ones a fixed distance on (at a
+/// task's end, the first ones of the next task or past the weight: a hint of any address is
+/// harmless). A type parameter of the kernel, like [`Hint`].
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) trait StreamHint {
+    /// The block of `len` bytes at `block` is about to be read.
+    fn hint(block: *const u8, len: usize);
+}
+
+impl StreamHint for Off {
+    #[inline(always)]
+    fn hint(_block: *const u8, _len: usize) {}
+}
+
+/// 1 KiB on, into L1.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) struct Near;
+
+impl StreamHint for Near {
+    #[inline(always)]
+    fn hint(block: *const u8, len: usize) {
+        for l in (0..len).step_by(LINE) {
+            prefetch_line(block.wrapping_add(1024 + l));
+        }
+    }
+}
+
+/// 16 KiB on, into L2.
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct Far;
+
+#[cfg(target_arch = "aarch64")]
+impl StreamHint for Far {
+    #[inline(always)]
+    fn hint(block: *const u8, len: usize) {
+        for l in (0..len).step_by(LINE) {
+            prefetch_line_l2(block.wrapping_add((16 << 10) + l));
+        }
+    }
+}
+
 /// What a pass does at each block step about the bytes after it: hint them ([`Ahead`]) or
 /// nothing ([`Off`]). A type parameter of the pass loop, so neither form tests a flag.
 pub(crate) trait Hint: Copy {

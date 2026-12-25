@@ -9,10 +9,11 @@
 use core::arch::aarch64::*;
 
 use super::i8mm_group::PAIRS;
-use super::layout::{scales4, six, six_bit_codes};
+use super::layout::{scales4, six};
 use super::mm_wide::KBytes;
-use crate::simd::layout::{self as fmt, Layout, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP2, Q8_0_CODES};
+use crate::simd::layout::{self as fmt, Layout, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP, Q8_0_CODES};
 use crate::simd::repack::{GROUP_BLOCK_BYTES, GROUP_ROWS, MM_CHUNK};
+use crate::simd::wide::expand_blocks;
 use bfi_gguf::{QK8_0, QK_K};
 
 /// Vectors of one 32-bit lane per row.
@@ -22,13 +23,7 @@ const LANES: usize = LAYOUT_ROWS / 4;
 /// block `half_block` bytes. Panics unless `out` is exactly the two halves.
 #[inline(always)]
 fn each_block(layout: &Layout, group: &[u8], half_block: usize, out: &mut [u8], f: impl Fn(*const u8, [*mut u8; 2])) {
-    let blocks = group.len() / layout.group_bytes();
-    assert!(
-        group.len() == blocks * layout.group_bytes() && out.len() == 2 * blocks * half_block,
-        "expand: a group of {} B into {} B",
-        group.len(),
-        out.len()
-    );
+    let blocks = expand_blocks(layout, group, 2 * half_block, out);
     let (a, b) = out.split_at_mut(blocks * half_block);
     for ((g, a), b) in group.chunks_exact(layout.group_bytes()).zip(a.chunks_exact_mut(half_block)).zip(b.chunks_exact_mut(half_block)) {
         f(g.as_ptr(), [a.as_mut_ptr(), b.as_mut_ptr()]);
@@ -151,12 +146,11 @@ pub(super) fn q6_k(group: &[u8], out: &mut [u8]) {
             // The kernel reads the codes as `u − 32`.
             let zero = vdupq_n_u8(32);
             for c in 0..QK_K / MM_CHUNK {
-                for i in 0..LANES / 2 {
-                    let part = |p: usize| vld1q_u8(g.add(Q6_K_CODES + Q6_K_STEP2 * c + 32 * p + 16 * i));
-                    let [e0, e1, o0, o1] = six_bit_codes(part(0), part(1), part(2)).map(|u| vsubq_u8(u, zero));
-                    let at = KBytes::codes(SUBS) + (c * PAIRS + 2 * i) * 16;
-                    store2(out[0].add(at), chunks(e0, o0));
-                    store2(out[1].add(at), chunks(e1, o1));
+                let step = |s: usize| six(g.add(Q6_K_CODES + Q6_K_STEP * s)).map(|u| vsubq_u8(u, zero));
+                let (even, odd) = (step(2 * c), step(2 * c + 1));
+                for i in 0..LANES {
+                    let at = KBytes::codes(SUBS) + (c * PAIRS + 2 * (i % 2)) * 16;
+                    store2(out[i / 2].add(at), chunks(even[i], odd[i]));
                 }
             }
         }

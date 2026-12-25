@@ -153,6 +153,10 @@ impl Backend for GpuBackend {
         self.cpu.upload_quant(shape, dtype, bytes)
     }
 
+    fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        self.cpu.upload_table(shape, dtype, bytes)
+    }
+
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {
         // CubeCL dequant kernel is not in the M1 GEMV drop; CPU reference.
         self.cpu.dequant(t)

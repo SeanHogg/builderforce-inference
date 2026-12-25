@@ -256,3 +256,27 @@ fn the_activation_and_norm_variants_change_the_logits() {
     let llama = load_model(&l, Arc::new(CpuBackend)).unwrap();
     assert_ne!(run(gemma.as_ref()), run(llama.as_ref()));
 }
+
+#[test]
+fn regression_a_matrix_read_only_by_row_is_not_reordered_for_matmuls() {
+    // regression: an untied token embedding, and a fused tensor about to be split, were
+    // uploaded in the CPU's matmul layout: rewritten for a kernel that never reads them.
+    use bfi_core::{Backend, DType, Storage};
+    use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
+    let data = synthetic_blocks(TYPE_Q8_0, 48, 5).unwrap();
+    let matrix = |name: &str| TensorWrite { name: name.into(), dims: vec![32, 48], ty: bfi_gguf::lookup_type(TYPE_Q8_0).unwrap(), data: data.clone() };
+    let in_groups = |t: &bfi_core::Tensor| matches!(t.storage, Storage::Interleaved(_));
+    let layout = in_groups(&CpuBackend.upload_quant(&[48, 32], DType::Q8_0, &data).unwrap());
+    let embedding = |tensors: &[TensorWrite]| {
+        let (_d, file) = open(&toy_meta("llama", 1), tensors);
+        crate::weights::WeightSource::new(&file, None).load(&CpuBackend, "token_embd.weight").unwrap()
+    };
+    let tied = embedding(&[matrix("token_embd.weight")]);
+    let untied = embedding(&[matrix("token_embd.weight"), matrix("output.weight")]);
+    assert_eq!((in_groups(&tied), in_groups(&untied)), (layout, false));
+    assert_eq!(tied.packed_bytes().unwrap(), untied.packed_bytes().unwrap());
+
+    let (split, one) = (Fused::QkvAndGateUp, Fused::None);
+    assert!(split.splits("blk.3.attn_qkv.weight") && split.splits("blk.3.ffn_up.weight"));
+    assert!(!split.splits("blk.3.ffn_down.weight") && !one.splits("blk.3.ffn_up.weight"));
+}

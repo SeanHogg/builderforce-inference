@@ -26,6 +26,7 @@ pub(crate) fn load(
     let cfg = family.parse(h)?;
     let src = WeightSource::new(file, adapter);
     assemble(family, cfg, backend, |b, name| match h.tensor(name) {
+        Ok(_) if family.fused.splits(name) => src.load_table(b, name).map(Some),
         Ok(_) => src.load(b, name).map(Some),
         Err(_) => Ok(None),
     })

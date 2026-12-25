@@ -76,6 +76,19 @@ impl Backend for CpuBackend {
     }
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        match *shape {
+            [n_out, n_in] if dtype != DType::F32 && nbytes(shape, dtype)? == bytes.len() => {
+                match Interleaved::for_weight(dtype.ggml_id(), bytes, n_out, n_in) {
+                    Some(w) => Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(w) }),
+                    None => self.upload_table(shape, dtype, bytes),
+                }
+            }
+            _ => self.upload_table(shape, dtype, bytes),
+        }
+    }
+
+    /// GGUF rows as they are; also where every refused [`Backend::upload_quant`] ends.
+    fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         if dtype == DType::F32 {
             bail!("upload_quant: use upload_f32 for F32");
         }
@@ -85,11 +98,6 @@ impl Backend for CpuBackend {
                 "upload_quant",
                 format!("bytes {} != expected {n}", bytes.len()),
             ));
-        }
-        if let &[n_out, n_in] = shape {
-            if let Some(w) = Interleaved::for_weight(dtype.ggml_id(), bytes, n_out, n_in) {
-                return Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(w) });
-            }
         }
         // The resident copy is what decode reads: lock it when asked (`BFI_MLOCK`).
         let resident = bytes.to_vec();

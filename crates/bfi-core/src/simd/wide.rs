@@ -10,6 +10,7 @@
 //! matmul and read by every group.
 
 use super::act::{ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
+use super::layout::Layout;
 use super::repack::RepackFn;
 
 /// Rows per wide group.
@@ -25,8 +26,22 @@ pub(crate) type WideFn = fn(packed: &[u8], panel: &[u32], out: &mut [[f32; WIDE_
 /// [`WideGroup::repack`] makes of its rows, without the rows in between.
 pub(crate) type ExpandFn = fn(group: &[u8], out: &mut [u8]);
 
+/// The stored blocks in `group`, checked: whole ones, and `out` exactly `out_block` bytes
+/// for each.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) fn expand_blocks(layout: &Layout, group: &[u8], out_block: usize, out: &[u8]) -> usize {
+    let blocks = group.len() / layout.group_bytes();
+    assert!(
+        group.len() == blocks * layout.group_bytes() && out.len() == blocks * out_block,
+        "expand: a group of {} B into {} B",
+        group.len(),
+        out.len()
+    );
+    blocks
+}
+
 /// How a weight stored in groups reaches the wide kernel.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // No other level has one yet.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) struct Expand {
     pub expand: ExpandFn,
     /// Fewest tokens for which that beats the stored group's one-token kernel per token.

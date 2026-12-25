@@ -30,6 +30,7 @@ use bfi_gguf::TYPE_Q8_0;
 mod attn512;
 mod decode_rows;
 mod exp512;
+mod expand512;
 mod float;
 mod group;
 mod k_row;
@@ -75,7 +76,7 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
-/// The multi-token kernels of this CPU: the AVX-512 ones where [`best`] is the AVX-512
+/// The `simd::prefill` table of this CPU: the AVX-512 ones where [`best`] is the AVX-512
 /// VNNI table, else none.
 pub(super) fn prefill() -> &'static Prefill {
     if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &NONE }
@@ -87,6 +88,7 @@ static PREFILL_AVX512: Prefill = Prefill {
     attn: Some(AttnRows {
         dots: |k, q, out| unsafe { attn_rows::dots::<attn512::Avx512Rows>(k, q, out) },
         add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn512::Avx512Rows>(outs, w, v, stride) },
+        min_rows: 2,
     }),
     softmax: Some(|row| unsafe { exp512::softmax(row) }),
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),

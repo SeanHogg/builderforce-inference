@@ -1,5 +1,7 @@
-//! The kernels only a multi-token step gains from, one [`Prefill`] table per SIMD level,
-//! chosen ONCE per process beside [`super::Kernels`] ([`active`]).
+//! The kernels a prefill added, one [`Prefill`] table per SIMD level, chosen ONCE per
+//! process beside [`super::Kernels`] ([`active`]). A decode step uses them too where it has
+//! the rows for them: `softmax` and `swiglu` always, [`AttnRows`] from its `min_rows`; only
+//! the 16-row groups need several tokens.
 //!
 //! Every entry is optional: `None` (or a type missing from [`Prefill::wide`]) means the
 //! caller's own loop, which is the scalar reference or the level's per-row kernel. An
@@ -29,9 +31,12 @@ pub(crate) type AddRowsFn = fn(outs: &mut [&mut [f32]], weights: &[&[f32]], valu
 pub(crate) struct AttnRows {
     pub dots: DotsFn,
     pub add_rows: AddRowsFn,
+    /// Fewest query rows of a unit for which this beats `dot_f32` and `axpy` per pair, as
+    /// timed on a CPU of the level (`cpu::attention_blocks`); `usize::MAX` where none was.
+    pub min_rows: usize,
 }
 
-/// One level's multi-token kernels.
+/// One level's table.
 pub(crate) struct Prefill {
     pub attn: Option<AttnRows>,
     /// `row = softmax(row)` (`cpu::elementwise::softmax_row`'s contract).

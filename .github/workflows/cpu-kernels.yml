@@ -57,6 +57,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cpu-kernels-${{ matrix.os }}
+      - name: CPU model and the features that pick the table
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string; exit; fi
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi))$' | tr '\n' ' '
       - run: cargo test -p bfi-core -p bfi-gguf
 
   test-aarch64:

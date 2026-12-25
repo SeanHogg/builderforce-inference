@@ -1,7 +1,7 @@
 //! Timings behind the size constants of a prefill's attention and KV store, printed by the
 //! CPU kernels workflow (`cargo test --release -p bfi-core time_prefill_gmacs -- --ignored
-//! --nocapture`): a unit's fewest rows and its key block (`attention_blocks::{MIN_ROWS,
-//! KEY_BLOCK}`), and the tokens a store task takes (`kv::STORE_TOKENS`). The
+//! --nocapture`): a unit's fewest rows (`simd::prefill::AttnRows::min_rows`) and its key
+//! block (`attention_blocks::KEY_BLOCK`), and the tokens a store task takes (`kv::STORE_TOKENS`). The
 //! tokens from which repacking a group pays come from `bench/group-thresholds.sh`.
 
 use std::hint::black_box;

@@ -55,34 +55,43 @@ fn the_steps_hold_the_columns_where_the_kernels_read_them() {
         for w in 0..256 {
             let (s, c) = (w / 4, w % 4);
             assert_eq!(g4[Q4_K_CODES + 32 * s + at + c] >> (4 * second) & 15, k4.u[w], "Q4_K row {r} weight {w}");
-            let two = &g6[Q6_K_CODES + Q6_K_STEP2 * (s / 2)..];
-            let low = two[32 * (s % 2) + at + c] >> (4 * second) & 15;
-            let high = two[64 + at + c] >> (4 * (s % 2) + 2 * second) & 3;
-            assert_eq!(low | high << 4, k6.u[w], "Q6_K row {r} weight {w}");
+            let code = six(&g6[Q6_K_CODES + Q6_K_STEP * s..], r / 4, 4 * (r % 4) + c);
+            assert_eq!(code, k6.u[w], "Q6_K row {r} weight {w}");
         }
     }
 }
 
 #[test]
 fn only_the_word_gguf_keeps_gguf_rows() {
-    assert!(keeps_gguf(Some("gguf")) && keeps_gguf(Some(" GGUF ")));
-    assert!(!keeps_gguf(None) && !keeps_gguf(Some("auto")) && !keeps_gguf(Some("")));
+    for (value, want) in [("gguf", Ok(true)), (" GGUF ", Ok(true)), ("auto", Ok(false)), ("", Ok(false)), ("ggfu", Err("ggfu"))] {
+        assert_eq!(keeps_gguf(Some(value)), want, "{value:?}");
+    }
+    assert_eq!(keeps_gguf(None), Ok(false));
 }
 
-/// Row by row on the type's 1-row tile against the group kernel, whole rows of `blocks`.
+/// Row by row on the type's 1-row tile against both group kernels, whole rows of `blocks`.
 fn assert_kernel_equals_tile(k: &LayoutKernel, bytes: &[u8], case: &str) {
-    let (l, row) = (k.layout, bytes.len() / LAYOUT_ROWS);
+    assert_dot_equals_tile(k.layout, k.dot, bytes, case);
+    assert_dot_equals_tile(k.layout, k.dot_ahead, bytes, &format!("{case}, hinting ahead"));
+}
+
+fn assert_dot_equals_tile(l: &Layout, dot: LayoutDot, bytes: &[u8], case: &str) {
+    let row = bytes.len() / LAYOUT_ROWS;
     let n_in = row / l.block_bytes * l.block_elems;
     let g = group_of(l, bytes);
-    for seed in 0..3 {
-        // The largest codes too (`±127`), where an i32 sum is closest to its limit.
+    for seed in 0..5 {
+        // The largest codes too: mixed signs, then all +1 and all -1, where every product of
+        // a step has one sign and an i32 sum is closest to its limit.
         let mut x = synthetic_floats(n_in, 90 + seed);
-        if seed == 2 {
-            x.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 3 == 0 { -1.0 } else { 1.0 });
+        match seed {
+            2 => x.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 3 == 0 { -1.0 } else { 1.0 }),
+            3 => x.fill(1.0),
+            4 => x.fill(-1.0),
+            _ => {}
         }
         let (mut got, mut want) = ([f32::NAN; LAYOUT_ROWS], [f32::NAN; LAYOUT_ROWS]);
         let rows = bytes.chunks_exact(row).zip(want.iter_mut().map(std::slice::from_mut));
-        match (k.dot, quant_dot(l.type_id).expect("a layout's type has a tile").tile) {
+        match (dot, quant_dot(l.type_id).expect("a layout's type has a tile").tile) {
             (LayoutDot::Q8K(dot), QuantTile::Q8K(tile, _)) => {
                 let y = quantize_rows::<BlockQ8K>(&x, 1, n_in);
                 dot(&g, &y, &mut got);

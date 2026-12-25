@@ -277,7 +277,8 @@ fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
 }
 
 #[test]
-fn a_decode_equals_its_prefill_row_for_every_cache_type_and_row_count() {
+fn regression_a_decode_equals_its_prefill_row_for_every_cache_type_and_row_count() {
+    // regression: a decode step kept to the per-pair loop; it now runs several rows per pass.
     // 1, 2 and 4 query heads per K/V head: a one-token step's units of as many rows, while
     // the prefill's units hold several tokens. Whichever loop each of them takes
     // (`attention_blocks::kernels`), a token's output bits are the same.
