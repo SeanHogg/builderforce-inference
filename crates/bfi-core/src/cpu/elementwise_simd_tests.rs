@@ -26,6 +26,29 @@ fn regression_swiglu_equals_the_scalar_silu_over_the_whole_range() {
 }
 
 #[test]
+fn regression_the_scalar_loops_take_the_shared_exp_not_the_platforms() {
+    // regression: the scalar loops called `f32::exp` while the AVX-512 kernels computed
+    // glibc's, so off glibc a prefill and a decode differed in the last place. The two tests
+    // beside this one see that only on a CPU with vector kernels; this one needs none: it
+    // fails wherever the platform's `expf` is another one (Windows, macOS, musl).
+    use crate::simd::expf::exp;
+    for x in (0..=0x42F0_0000u32).step_by(7919).map(f32::from_bits) {
+        let down = exp(-x);
+        let (mut row, sum) = ([x, 0.0], 1.0 + down);
+        softmax_row_scalar(&mut row);
+        assert_same(&row, &[1.0 / sum, down / sum], "softmax");
+        let (mut gate, high) = ([x, -x], 1.0 / (1.0 + down));
+        swiglu_scalar(&mut gate, &[1.0, 1.0]);
+        assert_same(&gate, &[x * high, -x * (down / (1.0 + down))], "swiglu");
+        if x <= 20.0 {
+            assert_same(&[softplus_f(x), softplus_f(-x)], &[exp(x).ln_1p(), down.ln_1p()], "softplus");
+        } else {
+            assert_same(&[softplus_f(x), softplus_f(-x)], &[x, down], "softplus");
+        }
+    }
+}
+
+#[test]
 fn regression_softmax_equals_the_scalar_loop_at_every_length() {
     // regression: softmax called libm's exp once per key. Lengths around the vector width,
     // wide spreads (weights that underflow to 0) and non-finite scores.

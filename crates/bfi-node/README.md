@@ -28,6 +28,7 @@ const { loadBfiNode } = require('@seanhogg/bfi-node');
 const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_node.node')
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
+support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
 const engine = await BfiEngine.create({ backend: 'auto' }); // 'webgpu' = the GPU via wgpu
 const info = await engine.load(readableStream, totalBytes, onProgress, { kvBudgetBytes });
 const completion = await engine.chat(JSON.stringify(request), (chunkJson) => {}, signal);
