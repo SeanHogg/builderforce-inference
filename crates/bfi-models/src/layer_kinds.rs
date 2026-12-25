@@ -39,12 +39,14 @@ pub fn recurrent_layers(h: &ModelHeader, arch: &str, n_layer: usize) -> Vec<bool
         .collect()
 }
 
-/// The blocks a forward pass runs: `{arch}.block_count` without the MTP
-/// (`{arch}.nextn_predict_layers`) blocks it counts at the end.
+/// The blocks a forward pass runs: `{arch}.block_count`, for `qwen35` without the MTP
+/// (`{arch}.nextn_predict_layers`) blocks it counts at the end. No other architecture's
+/// loader reads that key: it runs every block.
 pub fn trunk_layers(h: &ModelHeader, arch: &str) -> usize {
     let get = |field: &str| h.get(&format!("{arch}.{field}")).and_then(MetaValue::as_u64);
     let blocks = get("block_count").unwrap_or(u64::MAX);
-    usize::try_from(blocks.saturating_sub(get("nextn_predict_layers").unwrap_or(0))).unwrap_or(usize::MAX)
+    let mtp = get("nextn_predict_layers").filter(|_| arch == qwen35::ARCH_NAME).unwrap_or(0);
+    usize::try_from(blocks.saturating_sub(mtp)).unwrap_or(usize::MAX)
 }
 
 /// The kind one entry names, `None` when it names none.
@@ -79,10 +81,13 @@ fn is_full_kind(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn kinds(arch: &str, n_layer: usize, keys: &[(&str, MetaValue)]) -> Vec<bool> {
+    fn header(arch: &str, keys: &[(&str, MetaValue)]) -> ModelHeader {
         let meta = keys.iter().map(|(k, v)| (format!("{arch}.{k}"), v.clone())).collect();
-        let bytes = bfi_gguf::writer::write_gguf(&meta, &[]).unwrap();
-        recurrent_layers(&ModelHeader::from_bytes(&bytes).unwrap(), arch, n_layer)
+        ModelHeader::from_bytes(&bfi_gguf::writer::write_gguf(&meta, &[]).unwrap()).unwrap()
+    }
+
+    fn kinds(arch: &str, n_layer: usize, keys: &[(&str, MetaValue)]) -> Vec<bool> {
+        recurrent_layers(&header(arch, keys), arch, n_layer)
     }
 
     #[test]
@@ -102,5 +107,13 @@ mod tests {
     fn regression_the_mtp_blocks_a_header_counts_are_not_recurrent() {
         let keys = [("block_count", MetaValue::U32(5)), ("nextn_predict_layers", MetaValue::U32(1))];
         assert_eq!(kinds("qwen35", 5, &keys), [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn regression_only_qwen35_counts_mtp_blocks_apart() {
+        // regression: taken off every architecture's blocks, though only qwen35's load does.
+        let keys = [("block_count", MetaValue::U32(5)), ("nextn_predict_layers", MetaValue::U32(1))];
+        let trunk = |arch| trunk_layers(&header(arch, &keys), arch);
+        assert_eq!((trunk("qwen35"), trunk("qwen3"), trunk("llama")), (4, 5, 5));
     }
 }
