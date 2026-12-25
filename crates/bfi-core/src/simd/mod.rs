@@ -47,6 +47,11 @@ pub(crate) mod decode_rows;
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 mod decode_rows_tests;
 pub(crate) mod repack;
+pub(crate) mod prefill;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) mod wide;
+#[cfg(test)]
+mod prefill_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]

@@ -12,6 +12,9 @@
 //!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
 //! - [`vnni`], [`vnni_k`]: the decode passes' VNNI integer dots; [`vnni_group`]: the
 //!   VNNI prefill group kernels.
+//! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
+//!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
+//!   16-row groups.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -20,10 +23,13 @@ use core::arch::x86_64::*;
 
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::{entry as rows_entry, On};
+use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
 
+mod attn512;
 mod decode_rows;
 mod decode_rows_k;
+mod exp512;
 mod float;
 mod group;
 mod kquant;
@@ -31,6 +37,7 @@ mod q8;
 mod vnni;
 mod vnni_group;
 mod vnni_k;
+mod vnni_wide;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
 use decode_rows_k::{Avx2K, KLoop, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
@@ -59,6 +66,25 @@ pub(super) fn best() -> &'static Kernels {
         &KERNELS
     }
 }
+
+/// The multi-token kernels of this CPU: the AVX-512 ones where [`best`] is the AVX-512
+/// VNNI table, else none.
+pub(super) fn prefill() -> &'static Prefill {
+    if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &NONE }
+}
+
+// SAFETY (every closure): `prefill()` returns this table only after `vnni::avx512_vnni()`
+// detected AVX-512 F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
+static PREFILL_AVX512: Prefill = Prefill {
+    attn: Some(AttnRows {
+        dots: |k, q, out| unsafe { attn512::dots(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn512::add_rows(outs, w, v, stride) },
+    }),
+    softmax: Some(|row| unsafe { exp512::softmax(row) }),
+    swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
+    quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
+    wide: &vnni_wide::WIDE,
+};
 
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
