@@ -20,23 +20,21 @@ jobs:
           lscpu | grep 'Model name'; nproc
           f=crates/bfi-core/src/cpu/attention_blocks.rs
           build() { cargo test --release -p bfi-core --lib --no-run --message-format=json > log; cp "$(grep -oE '"executable":"[^"]+"' log | tail -1 | cut -d'"' -f4)" "$1"; }
-          # pair: every step under 9 tokens on the per-pair loop
-          sed -i 's/|_| tq > 1 \&\& n_rows/|_| tq > 8 \&\& n_rows/' $f; grep -q 'tq > 8' $f; build pair
-          # block: the blocked path from MIN_ROWS rows, one-token steps included
-          sed -i 's/|_| tq > 8 \&\& n_rows/|_| tq > 0 \&\& n_rows/' $f; grep -q 'tq > 0' $f; build block
-          # blockpf: the same, each key block's V rows prefetched just before it is read
-          sed -i 's/^    for s0 in (first..n_keys).step_by(BLOCK) {/&\n        if n_keys >= 1024 { for s in s0.max(4)..(s0 + BLOCK).min(n_keys) { prefetch_ahead(values, (s - 4, usize::MAX, hkv, h), d); } }/' $f; grep -q 's0.max(4)' $f; build blockpf
-          sha256sum pair block blockpf
+          # pair: every step on the per-pair loop; rows4/2/1: the blocked path from that many rows, any tq
+          sed -i 's/|_| tq > 1 \&\& n_rows/|_| tq > 99 \&\& n_rows/' $f; grep -q 'tq > 99' $f; build pair
+          sed -i 's/|_| tq > 99 \&\& n_rows/|_| tq > 0 \&\& n_rows/' $f; grep -q 'tq > 0' $f; build rows4
+          for m in 2 1; do sed -i "s/^const MIN_ROWS: usize = .;/const MIN_ROWS: usize = $m;/" $f; grep -q "MIN_ROWS: usize = $m;" $f; build rows$m; done
+          sha256sum pair rows4 rows2 rows1
       - name: Seven interleaved rounds
         run: |
-          for t in 2 4; do for h in 8 4; do for r in 1 2 3 4 5 6 7; do for b in pair block blockpf; do
-            RAYON_NUM_THREADS=$t BFI_ATT_HKV=$h BFI_ATT_DT=F32 BFI_ATT_TQ=1,2,4,8 BFI_ATT_N=512,4096 ./$b time_decode_attention --ignored --nocapture --test-threads=1 2>&1 | grep -oE 'n=[0-9]+ hkv.*us' | sed "s/^/AB $b threads=$t /"
+          for t in 2 4; do for h in 8 16 32; do for r in 1 2 3 4 5 6 7; do for b in pair rows4 rows2 rows1; do
+            RAYON_NUM_THREADS=$t BFI_ATT_HKV=$h BFI_ATT_DT=F32,F16,Q8_0 BFI_ATT_TQ=1,2 BFI_ATT_N=512,4096 ./$b time_decode_attention --ignored --nocapture --test-threads=1 2>&1 | grep -oE 'n=[0-9]+ hkv.*us' | sed "s/^/AB $b threads=$t /"
           done; done; done; done | tee ab.txt
           python3 - <<'PY'
           import collections,statistics as s
           d=collections.defaultdict(lambda: collections.defaultdict(list))
           for l in open('ab.txt'):
-              p=l.split(); d[(p[2],p[4],p[3],p[6].rstrip(':'))][p[1]].append(float(p[8]))
-          print('RES | step | pair | block | blockpf |')
-          for k in sorted(d): print('RES |',*k,'|',' | '.join(f"{s.median(d[k][b]):.1f} ({min(d[k][b]):.1f}-{max(d[k][b]):.1f})" for b in ('pair','block','blockpf')),'|')
+              p=l.split(); d[(p[2],p[4],p[5],p[3],p[6].rstrip(':'))][p[1]].append(float(p[8]))
+          print('RES | step | pair | rows4 | rows2 | rows1 |')
+          for k in sorted(d): print('RES |',*k,'|',' | '.join(f"{s.median(d[k][b]):.1f} ({min(d[k][b]):.1f}-{max(d[k][b]):.1f})" for b in ('pair','rows4','rows2','rows1')),'|')
           PY
