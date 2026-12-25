@@ -23,9 +23,7 @@ pub(super) fn prefetch_ahead<T>(rows: &[T], (s, end, hkv, h): (usize, usize, usi
     if let Some(r) = rows.get(row * row_len..(row + 1) * row_len) {
         let step = (64 / std::mem::size_of::<T>().max(1)).max(1);
         for line in r.chunks(step) {
-            // SAFETY: `_mm_prefetch` is a hint: it never faults and writes nothing; the
-            // address is inside `rows`.
-            unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
+            crate::simd::ahead::prefetch_line(line.as_ptr().cast());
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
