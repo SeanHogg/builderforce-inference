@@ -157,14 +157,23 @@ pub fn logit_rows(t: Tensor, n_vocab: usize) -> anyhow::Result<Vec<crate::Logits
 
 /// The last row of a `[t, d]` F32 tensor, as `[1, d]`.
 pub(crate) fn last_row(x: &Tensor) -> anyhow::Result<Tensor> {
+    let t = shape_of(x).first().copied().unwrap_or(0);
+    ensure!(t > 0, "empty sequence");
+    rows(x, t - 1..t)
+}
+
+/// Rows `range` of a `[t, d]` F32 tensor.
+pub(crate) fn rows(x: &Tensor, range: std::ops::Range<usize>) -> anyhow::Result<Tensor> {
     let s = shape_of(x);
     ensure!(s.len() == 2, "expected [t, d], got {s:?}");
-    let t = s[0];
+    ensure!(range.start <= range.end && range.end <= s[0], "rows {range:?} of {s:?}");
     let d = s[1];
-    ensure!(t > 0, "empty sequence");
-    let data = as_f32(x)?;
-    Ok(f32_tensor(
-        vec![1, d],
-        data[(t - 1) * d..t * d].to_vec(),
-    ))
+    Ok(f32_tensor(vec![range.len(), d], as_f32(x)?[range.start * d..range.end * d].to_vec()))
+}
+
+/// The rows of `a` (`[t, d]`, F32), then those of `b`.
+pub(crate) fn concat_rows(a: &Tensor, b: &Tensor) -> anyhow::Result<Tensor> {
+    let (sa, sb) = (shape_of(a), shape_of(b));
+    ensure!(sa.len() == 2 && sb.len() == 2 && sa[1] == sb[1], "concat_rows {sa:?} and {sb:?}");
+    Ok(f32_tensor(vec![sa[0] + sb[0], sa[1]], [as_f32(a)?, as_f32(b)?].concat()))
 }

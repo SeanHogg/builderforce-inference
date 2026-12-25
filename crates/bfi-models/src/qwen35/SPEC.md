@@ -27,4 +27,8 @@ The fork marks recurrent (gated-delta / linear-attention) layers on load.
 | Linear attention | RMSNorm, mixed QKV, causal `ssm_conv` (`conv1d_causal`), `l2_norm` on q/k, softplus/sigmoid gates, `Backend::gated_delta_step` |
 | Both | SwiGLU FFN, RMSNorm |
 
+The conv is causal over the whole sequence, not over one call: a delta layer keeps the conv's
+last `kernel - 1` input rows with its recurrent state (`SeqState::conv_history`) and puts them
+in front of the next call's rows, so decode equals prefill however the prompt is cut.
+
 MTP / next-n tensors (`mtp.*`, `nextn.*`, `blk.{i}` with `i >= n_layer`) are **loaded and not run**.

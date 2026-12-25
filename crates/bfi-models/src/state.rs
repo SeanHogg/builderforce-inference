@@ -46,7 +46,9 @@ pub struct SeqState {
     /// Per full-attention layer: `[n_ctx, n_head_kv, head_dim]`.
     pub k: Vec<Tensor>,
     pub v: Vec<Tensor>,
-    /// Per-layer recurrent state; `None` for full-attention layers.
+    /// Per-layer recurrent state; `None` for full-attention layers. A gated-delta layer
+    /// with a causal conv adds a second entry, `n_layer` further on: the conv's last input
+    /// rows ([`Self::conv_history`]). Whoever snapshots or restores this list whole keeps both.
     pub recurrent: Vec<Option<Tensor>>,
 }
 
@@ -72,6 +74,16 @@ impl SeqState {
             v,
             recurrent,
         }
+    }
+
+    /// `layer`'s causal-conv history: its last `min(n, kernel - 1)` input rows, `None`
+    /// before the first token. Kept in [`Self::recurrent`], after the layers' own entries.
+    pub(crate) fn conv_history(&mut self, layer: usize) -> &mut Option<Tensor> {
+        let at = self.k.len() + layer;
+        if self.recurrent.len() <= at {
+            self.recurrent.resize_with(at + 1, || None);
+        }
+        &mut self.recurrent[at]
     }
 
     /// Whether [`Self::rewind`] can drop tokens: true for KV-only state. A recurrent

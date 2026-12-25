@@ -252,12 +252,6 @@ impl Qwen3Model {
     pub(crate) fn set_kv_dtype(&mut self, dtype: DType) {
         self.cfg.kv_dtype = crate::kv_cache::effective(dtype, self.cfg.head_dim);
     }
-
-    /// The lm_head: `output.weight`, or the token embedding when tied.
-    fn lm_head(&self) -> &Tensor {
-        self.output.as_ref().unwrap_or(&self.tok_embd)
-    }
-
 }
 
 impl Decoder for Qwen3Model {
@@ -289,7 +283,8 @@ impl Decoder for Qwen3Model {
     }
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
-        self.cfg.head(self.backend.as_ref(), x, &self.output_norm, self.lm_head())
+        let lm_head = decoder::lm_head(&self.output, &self.tok_embd);
+        self.cfg.head(self.backend.as_ref(), x, &self.output_norm, lm_head)
     }
 }
 

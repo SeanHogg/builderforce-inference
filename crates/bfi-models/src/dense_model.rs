@@ -48,10 +48,6 @@ fn soft_cap(logits: &mut [f32], c: f32) {
 }
 
 impl DenseModel {
-    fn lm_head(&self) -> &Tensor {
-        self.output.as_ref().unwrap_or(&self.tok_embd)
-    }
-
     fn dims(&self) -> LayerDims {
         let c = &self.cfg.base;
         LayerDims::new(c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim)
@@ -90,7 +86,8 @@ impl Decoder for DenseModel {
     }
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
-        let mut rows = self.cfg.base.head(self.backend.as_ref(), x, &self.output_norm, self.lm_head())?;
+        let lm_head = decoder::lm_head(&self.output, &self.tok_embd);
+        let mut rows = self.cfg.base.head(self.backend.as_ref(), x, &self.output_norm, lm_head)?;
         if let Some(c) = self.cfg.logit_softcap {
             rows.iter_mut().for_each(|r| soft_cap(&mut r.values, c));
         }

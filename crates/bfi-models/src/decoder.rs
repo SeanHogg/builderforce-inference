@@ -70,6 +70,11 @@ pub(crate) fn embed_step(
     b.get_rows(tok_embd, &ids)
 }
 
+/// The lm_head: `output.weight`, or the token embedding itself when tied (`None`).
+pub(crate) fn lm_head<'a>(output: &'a Option<Tensor>, tok_embd: &'a Tensor) -> &'a Tensor {
+    output.as_ref().unwrap_or(tok_embd)
+}
+
 /// RMS output norm (`norm`, `eps`), then `lm_head`, one `n_vocab` logit row per row of `x`.
 pub(crate) fn norm_head(
     b: &dyn Backend,

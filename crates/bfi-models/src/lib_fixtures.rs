@@ -45,6 +45,11 @@ pub(super) fn synthetic_qwen35() -> Vec<u8> {
 /// [`synthetic_qwen35`] with `output.weight` filled from `output` (`token_embd.weight` is
 /// filled from 0.02), or without one (tied).
 pub(super) fn qwen35_with_output(output: Option<f32>) -> Vec<u8> {
+    qwen35_toy(output, 2)
+}
+
+/// [`qwen35_with_output`] with a causal conv over `kernel` tokens.
+pub(super) fn qwen35_toy(output: Option<f32>, kernel: u32) -> Vec<u8> {
     let mut meta = BTreeMap::new();
     meta.insert("general.architecture".into(), meta_str("qwen35"));
     meta.insert("general.name".into(), meta_str("synth-bonsai"));
@@ -71,7 +76,7 @@ pub(super) fn qwen35_with_output(output: Option<f32>) -> Vec<u8> {
             MetaValue::U32(0),
         ]),
     );
-    meta.insert("qwen35.ssm.conv_kernel".into(), MetaValue::U32(2));
+    meta.insert("qwen35.ssm.conv_kernel".into(), MetaValue::U32(kernel));
     meta.insert(
         "qwen35.attention.layer_types".into(),
         MetaValue::Array(vec![
@@ -93,7 +98,7 @@ pub(super) fn qwen35_with_output(output: Option<f32>) -> Vec<u8> {
         f32_write("blk.0.attn_k.weight", vec![8, 4], 0.03),
         f32_write("blk.0.attn_v.weight", vec![8, 4], 0.03),
         f32_write("blk.0.attn_output.weight", vec![8, 8], 0.03),
-        f32_write("blk.0.ssm_conv1d.weight", vec![2, 16], 0.1),
+        f32_write("blk.0.ssm_conv1d.weight", vec![u64::from(kernel), 16], 0.1),
         f32_write("blk.0.attn_gate.weight", vec![8, 1], 0.02),
         f32_write("blk.0.ssm_dt.weight", vec![8, 1], 0.02),
         ones_write("blk.0.ffn_norm.weight", vec![8]),

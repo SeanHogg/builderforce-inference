@@ -72,8 +72,8 @@ pub(crate) struct Qwen35Model {
     rope: RopeParams,
     pub(crate) tok_embd: Tensor,
     output_norm: Tensor,
-    /// `None` when tied to `tok_embd` ([`Qwen35Model::lm_head`]).
-    output: Option<Tensor>,
+    /// `None` when tied to `tok_embd` ([`decoder::lm_head`]).
+    pub(crate) output: Option<Tensor>,
     layers: Vec<Qwen35Layer>,
     mtp: Vec<(String, Tensor)>,
 }
@@ -153,19 +153,34 @@ impl Qwen35Model {
             mtp,
         })
     }
-
-    /// The lm_head: `output.weight`, or the token embedding itself when tied.
-    pub(crate) fn lm_head(&self) -> &Tensor {
-        self.output.as_ref().unwrap_or(&self.tok_embd)
-    }
 }
 
 /// A delta layer's Q, K and V (`[t, channels]` each) through its causal conv, which runs
 /// over their channels side by side; without a conv they pass as they are, uncopied.
-pub(crate) fn conv_qkv(b: &dyn Backend, conv: Option<&Tensor>, qkv: [Tensor; 3]) -> anyhow::Result<[Tensor; 3]> {
+///
+/// `history` ([`SeqState::conv_history`]) is the conv's last `min(n, kernel - 1)` input rows:
+/// they go in front of this call's, so a token's window reaches the same rows, in the same
+/// order, however the sequence is cut into calls.
+pub(crate) fn conv_qkv(
+    b: &dyn Backend,
+    conv: Option<&Tensor>,
+    qkv: [Tensor; 3],
+    history: &mut Option<Tensor>,
+) -> anyhow::Result<[Tensor; 3]> {
     let Some(kernel) = conv else { return Ok(qkv) };
     let sizes = qkv.each_ref().map(|x| x.shape.last().copied().unwrap_or(0));
-    let mixed = b.conv1d_causal(&tutil::concat_last(&qkv)?, kernel)?;
+    let new = tutil::concat_last(&qkv)?;
+    let (held, x) = match history.as_ref() {
+        Some(h) => (h.shape[0], tutil::concat_rows(h, &new)?),
+        None => (0, new),
+    };
+    let mut mixed = b.conv1d_causal(&x, kernel)?;
+    let n = x.shape[0];
+    if held > 0 {
+        mixed = tutil::rows(&mixed, held..n)?;
+    }
+    let keep = kernel.shape.last().map_or(0, |k| k.saturating_sub(1)).min(n);
+    *history = (keep > 0).then(|| tutil::rows(&x, n - keep..n)).transpose()?;
     <[Tensor; 3]>::try_from(tutil::split_last(&mixed, &sizes)?).map_err(|p| anyhow!("mixed QKV split into {}", p.len()))
 }
 
@@ -200,7 +215,7 @@ impl Decoder for Qwen35Model {
                     a_gate,
                     beta,
                 } => {
-                    let [q, k, v] = conv_qkv(b, conv.as_ref(), [q, k, v])?;
+                    let [q, k, v] = conv_qkv(b, conv.as_ref(), [q, k, v], state.conv_history(i))?;
                     let mut q = tutil::reshape(q, vec![t, n_head, d])?;
                     let mut k = tutil::reshape(k, vec![t, n_kv, d])?;
                     let v = tutil::reshape(v, vec![t, n_kv, d])?;
@@ -246,7 +261,8 @@ impl Decoder for Qwen35Model {
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
         let (b, cfg) = (self.backend.as_ref(), &self.cfg);
-        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, self.lm_head(), cfg.n_vocab)
+        let lm_head = decoder::lm_head(&self.output, &self.tok_embd);
+        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, lm_head, cfg.n_vocab)
     }
 }
 
