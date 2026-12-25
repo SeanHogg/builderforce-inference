@@ -13,7 +13,7 @@ use crate::dense::Act;
 use crate::lora::LoraAdapter;
 
 /// `llama`: Llama 1/2, TinyLlama, SmolLM, and Mistral 7B-style GGUFs (written as `llama`).
-/// RoPE NORM; Llama 3.1+ frequency factors (`rope_freqs.weight`) are refused for now.
+/// RoPE NORM; Llama 3.1+ frequency factors are refused for now (`crate::rope_scaling`).
 pub(crate) static LLAMA: Family = Family {
     name: "llama",
     neox: false,
@@ -26,7 +26,6 @@ pub(crate) static LLAMA: Family = Family {
     default_rope_base: 10_000.0,
     swa_rope_base: 10_000.0,
     query_scale: QueryScale::HeadDim,
-    refused_tensors: &["rope_freqs.weight"],
 };
 
 /// `gemma3`: GeGLU, Q/K norm, sandwich norms, `√n_embd` embedding scale, 5 local
@@ -47,7 +46,6 @@ pub(crate) static GEMMA3: Family = Family {
     // llama.cpp LLM_ARCH_GEMMA3: 62 layers = LLM_TYPE_27B, the one size whose scale is
     // `1/√(n_embd/n_head)` (1B/4B/12B keep `1/√head_dim` though their ratio differs too).
     query_scale: QueryScale::EmbdPerHeadAtLayers(&[62]),
-    refused_tensors: &[],
 };
 
 /// `phi3`: fused `attn_qkv` and gate/up, RoPE NEOX. The long-context (128k) variants'
@@ -65,7 +63,6 @@ pub(crate) const PHI3_FAMILY: Family = Family {
     default_rope_base: 10_000.0,
     swa_rope_base: 10_000.0,
     query_scale: QueryScale::HeadDim,
-    refused_tensors: &["rope_factors_long.weight", "rope_factors_short.weight"],
 };
 
 inventory::submit! { ArchReg(&LLAMA) }

@@ -44,7 +44,7 @@ jobs:
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
       # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
-      - run: bash scripts/cargo-test-at-least.sh 540 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      - run: bash scripts/cargo-test-at-least.sh 560 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)
@@ -73,7 +73,8 @@ jobs:
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/934942/$SDE.tar.xz"
           echo "$SDE_SHA512  $RUNNER_TEMP/sde.tar.xz" | sha512sum -c -
           tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
-          # The emulator attaches to its child process.
+          # The emulator attaches to its child process. Address randomization stays on: with it
+          # off an abort (see retry-emulator-abort.sh) comes back on every retry.
           sudo sysctl -w kernel.yama.ptrace_scope=0
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/$SDE/sde64 -adl --" >> "$GITHUB_ENV"
       - name: The emulated CPU runs the AVX-VNNI table
@@ -111,8 +112,29 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string; exit; fi
           grep -m1 'model name' /proc/cpuinfo
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi))$' | tr '\n' ' '
-      - run: bash scripts/cargo-test-at-least.sh 300 -p bfi-core -p bfi-gguf
+      - run: bash scripts/cargo-test-at-least.sh 305 -p bfi-core -p bfi-gguf
         shell: bash
+      # The models on those kernels, and the embedding recipe's readers.
+      - run: cargo test -p bfi-models -p bfi-engine
+      - run: cargo test -p bf-context --lib embedder
+      - run: cargo test -p bf-index --lib embed
+
+  # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
+  test-wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-wasm
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
+      - run: wasm-pack test --node crates/bfi-core
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
 
   test-aarch64:
     runs-on: ubuntu-24.04-arm
@@ -128,7 +150,7 @@ jobs:
           grep -m1 -i '^features' /proc/cpuinfo
       # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
-      - run: bash scripts/cargo-test-at-least.sh 550 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      - run: bash scripts/cargo-test-at-least.sh 570 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)

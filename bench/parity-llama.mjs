@@ -2,37 +2,40 @@
 // read its raw log-probabilities one step at a time, and do so again under each control
 // configuration of bench/parity-verdict.mjs and on the float reference.
 import { spawn } from 'node:child_process';
-import { rmSync, statfsSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { rmSync, statfsSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { spawnCapture } from './engines-bench.mjs';
-import { CONTROLS, N_PROBS } from './parity-verdict.mjs';
+import { postJson } from './local-server.mjs';
+import { CANDIDATES, CONTROLS, N_PROBS, candidatesOf } from './parity-verdict.mjs';
 
-const PORT = 18080;
-/** Room for the longest prompt in any of the tokenizers, plus the decoded tokens. */
-const CONTEXT = 2048;
+export const PORT = 18080;
 
 /**
- * What the reference's weights may be stored as, best first. `growth` bounds the float file's
- * size over the quantized one's, which has 4 bits per weight or more. F32 computes in f32
+ * What the reference's weights may be stored as, best first, at `bytes` each. F32 computes in f32
  * throughout; F16 rounds weights and matmul inputs to 11 bits, far finer than the 8 bits per
- * block (activations) whose effect the reference is there to leave out.
+ * block (activations) whose effect the reference is there to leave out. `precision` is how far a
+ * stored weight may be from the quantized one's value, over the tensor's largest.
  */
 export const REFERENCE_TYPES = [
-  { type: 'F32', growth: 8 },
-  { type: 'F16', growth: 4 },
+  { type: 'F32', bytes: 4, precision: 1e-6 },
+  { type: 'F16', bytes: 2, precision: 2 ** -11 },
 ];
 
 /** The types greedy_ids names that hold a weight as a float. */
 const FLOAT_TYPES = ['F32', 'F16', 'BF16'];
 
-/** The best reference type of a GGUF of `bytes` that fits in `room` bytes. */
-export function referenceType(bytes, room) {
-  const fit = REFERENCE_TYPES.find((t) => bytes * t.growth <= room);
-  if (!fit) throw new Error(`no float reference fits: up to ${bytes * REFERENCE_TYPES.at(-1).growth} bytes needed, ${room} free`);
-  return fit.type;
+/** The best of REFERENCE_TYPES in which `weights` values fit in `room` bytes. */
+function referenceChoice(weights, room) {
+  const fit = REFERENCE_TYPES.find((t) => weights * t.bytes <= room);
+  if (!fit) throw new Error(`no float reference fits: ${weights * REFERENCE_TYPES.at(-1).bytes} bytes needed, ${room} free`);
+  return fit;
 }
+
+/** The name of that type. */
+export const referenceType = (weights, room) => referenceChoice(weights, room).type;
 
 /**
  * The last token of `tokens` (`/tokenize` with_pieces) that is a plain ASCII word. Such a token
@@ -68,36 +71,42 @@ export function topOf(response, step) {
   return top.map(({ id, logprob }) => ({ id, logprob }));
 }
 
-async function waitHealthy(exited, timeoutMs = 300_000) {
+/** Throw unless a `/completion` response is one token after all of the `sent` prompt ids. */
+export function checkCompletion(response, sent, step) {
+  const { tokens_evaluated: read, tokens_predicted: made, truncated } = response;
+  if (truncated !== false || read !== sent || made !== 1) throw new Error(`/completion at step ${step} read ${read} of ${sent} tokens and made ${made} (truncated: ${truncated})`);
+}
+
+/** Throw unless the server that answered with `props` (`/props`) was started as `alias`. */
+export function checkOwn(props, alias) {
+  if (props.model_alias !== alias) throw new Error(`port ${PORT} is another server's (model ${props.model_alias ?? 'unknown'})`);
+}
+
+async function waitHealthy(exited, alias, timeoutMs = 300_000) {
   const t0 = Date.now();
+  const get = (path) => fetch(`http://127.0.0.1:${PORT}${path}`);
   let last = 'no response';
   while (Date.now() - t0 < timeoutMs) {
     if (exited.why) throw new Error(`llama-server ${exited.why} before it was healthy`);
     try {
-      const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-      if (r.ok) return;
+      const r = await get('/health');
+      if (r.ok) break;
       last = `HTTP ${r.status}`;
     } catch (e) {
       last = e.message; // not listening yet (model loading); kept for the timeout error
     }
     await new Promise((res) => setTimeout(res, 500));
   }
-  throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
+  if (Date.now() - t0 >= timeoutMs) throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
+  checkOwn(await (await get('/props')).json(), alias);
 }
 
-async function post(path, body) {
-  const r = await fetch(`http://127.0.0.1:${PORT}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status} ${await r.text()}`);
-  return r.json();
-}
+const post = (path, body) => postJson(PORT, path, body);
 
 /** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
-async function withServer(server, gguf, threads, extra, fn) {
-  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(CONTEXT), '-np', '1', '--no-warmup', ...extra];
+async function withServer({ server, threads, context }, gguf, extra, fn) {
+  const alias = `parity-${randomUUID()}`;
+  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(context), '-np', '1', '--no-warmup', '--alias', alias, ...extra];
   const proc = spawn(server, args, { stdio: ['ignore', 'inherit', 'inherit'] });
   const exited = { why: '' };
   const gone = new Promise((resolve) => {
@@ -109,7 +118,7 @@ async function withServer(server, gguf, threads, extra, fn) {
     proc.on('error', (e) => done(`did not start: ${e.message}`));
   });
   try {
-    await waitHealthy(exited);
+    await waitHealthy(exited, alias);
     return await fn();
   } finally {
     proc.kill('SIGKILL');
@@ -122,7 +131,9 @@ export async function decodeSteps({ prompt, sampled }, n, forced, send = post) {
   const steps = [];
   const ids = [...prompt];
   for (let i = 0; i < n; i++) {
-    const top = topOf(await send('/completion', stepRequest([...ids], sampled)), i);
+    const response = await send('/completion', stepRequest([...ids], sampled));
+    checkCompletion(response, ids.length, i);
+    const top = topOf(response, i);
     const id = forced ? forced[i] : top[0].id;
     steps.push({ id, top });
     ids.push(id);
@@ -130,25 +141,42 @@ export async function decodeSteps({ prompt, sampled }, n, forced, send = post) {
   return steps;
 }
 
+/** Throw when a step has fewer than CANDIDATES measured log-probs to judge by. */
+export function checkCandidates(steps) {
+  const at = candidatesOf(steps).findIndex((s) => s.length < CANDIDATES);
+  if (at !== -1) throw new Error(`llama.cpp has only ${candidatesOf(steps)[at].length} measured log-probs at step ${at}, ${CANDIDATES} needed`);
+}
+
 /** llama.cpp's ids of `text`, special tokens in it included, as `{ id, piece }`. */
-const tokenize = async (text) => (await post('/tokenize', { content: text, add_special: true, parse_special: true, with_pieces: true })).tokens;
+const tokenize = async (text, send = post) => (await send('/tokenize', { content: text, add_special: true, parse_special: true, with_pieces: true })).tokens;
+
+/**
+ * A chat as the GGUF's template renders it with enable_thinking set, llama-server's default, and
+ * not. bfi leaves it undefined, and which of the two a template then takes is its own choice.
+ */
+export async function renderBoth(messages, send = post) {
+  const render = async (thinking) => (await send('/apply-template', { messages, chat_template_kwargs: { enable_thinking: thinking } })).prompt;
+  return { 'thinking on': await render(true), 'thinking off': await render(false) };
+}
 
 /** `prompt` (PROMPTS) as text and as this model's ids. */
-async function readPrompt({ name, text, messages, minTokens = 1 }) {
-  const rendered = messages ? (await post('/apply-template', { messages })).prompt : text;
-  const ids = (await tokenize(rendered)).map((t) => t.id);
+export async function readPrompt({ name, text, messages, minTokens = 1 }, send = post) {
+  const renderings = messages && (await renderBoth(messages, send));
+  const used = renderings ? renderings['thinking on'] : text;
+  const ids = (await tokenize(used, send)).map((t) => t.id);
   if (ids.length < minTokens) throw new Error(`prompt ${name} has ${ids.length} tokens in this model, ${minTokens} needed`);
-  return { name, text: rendered, prompt: ids };
+  return { name, messages, renderings, text: used, prompt: ids };
 }
 
 /** Per prompt, its text, llama.cpp's ids of it and its raw-argmax greedy continuation with each step's top tokens. */
 export const llamaRuns = (o, gguf, prompts) =>
-  withServer(o.server, gguf, o.threads, [], async () => {
+  withServer(o, gguf, [], async () => {
     const sampled = plainToken(await tokenize('The answer is'));
     const runs = [];
     for (const p of prompts) {
       const input = { ...(await readPrompt(p)), sampled };
       const steps = await decodeSteps(input, o.n);
+      checkCandidates(steps);
       runs.push({ ...input, generated: steps.map((s) => s.id), steps });
     }
     return runs;
@@ -156,7 +184,7 @@ export const llamaRuns = (o, gguf, prompts) =>
 
 /** The steps of every plain run's prompt on one server, teacher-forced on that run's ids. */
 const forcedSteps = (o, gguf, args, llamas) =>
-  withServer(o.server, gguf, o.threads, args, async () => {
+  withServer(o, gguf, args, async () => {
     const all = [];
     for (const llama of llamas) all.push(await decodeSteps(llama, o.n, llama.generated));
     return all;
@@ -169,16 +197,35 @@ export async function controlRuns(o, gguf, llamas) {
   return runs;
 }
 
-/** `{ tensor name: type name }` of a GGUF, read from its header by greedy_ids. */
-async function tensorTypes(o, gguf, run) {
-  const r = await run(o.bfi, [gguf, '--tensor-types']);
-  if (r.code !== 0) throw new Error(`greedy_ids --tensor-types exited ${r.code}: ${r.err.trim().slice(-400)}`);
+/** What greedy_ids reads of a GGUF with `flags`. */
+async function readTensors(o, gguf, run, ...flags) {
+  const r = await run(o.bfi, [gguf, ...flags]);
+  if (r.code !== 0) throw new Error(`greedy_ids ${flags[0]} exited ${r.code}: ${r.err.trim().slice(-400)}`);
   return JSON.parse(r.out.trim().split('\n').pop());
+}
+
+/** `{ tensor name: type name }`, the names of those whose weights are not floats. */
+const quantizedOf = (types) => Object.keys(types).filter((name) => !FLOAT_TYPES.includes(types[name]));
+
+/** The first, middle and last of `names`, each once. */
+const some = (names) => [...new Set([names[0], names[names.length >> 1], names.at(-1)])];
+
+/**
+ * Throw unless the tensors of `source` (`{ name: values }`, elements spread over each) have the
+ * same values in `converted`, up to `precision` x the tensor's largest.
+ */
+export function checkValues(source, converted, precision) {
+  for (const [name, values] of Object.entries(source)) {
+    const largest = Math.max(...values.map(Math.abs));
+    if (!(largest > 0)) throw new Error(`${name} is all zeros in the model`);
+    const at = values.findIndex((v, i) => !(Math.abs(v - converted[name]?.[i]) <= precision * largest));
+    if (at !== -1) throw new Error(`${name} is ${values[at]} in the model and ${converted[name]?.[at]} in the reference (sampled element ${at})`);
+  }
 }
 
 /** Throw unless every quantized tensor of `source` is stored as `type` in `converted`. */
 export function checkConverted(source, converted, type) {
-  const quantized = Object.keys(source).filter((name) => !FLOAT_TYPES.includes(source[name]));
+  const quantized = quantizedOf(source);
   if (!quantized.length) throw new Error('the model has no quantized tensor: a float reference would be the model itself');
   const wrong = quantized.filter((name) => converted[name] !== type);
   if (wrong.length) throw new Error(`${wrong.length} of ${quantized.length} quantized tensors are not ${type} in the reference: ${wrong[0]} is ${converted[wrong[0]] ?? 'missing'}`);
@@ -194,12 +241,15 @@ const floatSteps = (o, file, llamas) => forcedSteps(o, file, ['-ctk', 'f32', '-c
  */
 export async function referenceRun(o, gguf, llamas, dir, { run = spawnCapture, decode = floatSteps } = {}) {
   const { bavail, bsize } = statfsSync(dir);
-  const type = referenceType(statSync(gguf).size, Math.min(freemem(), bavail * bsize));
+  const { type, precision } = referenceChoice(await readTensors(o, gguf, run, '--weights'), Math.min(freemem(), bavail * bsize));
   const file = join(dir, 'reference.gguf');
   try {
     const r = await run(join(dirname(o.server), 'llama-quantize'), ['--allow-requantize', gguf, file, type, String(o.threads)]);
     if (r.code !== 0) throw new Error(`llama-quantize to ${type} exited ${r.code}: ${r.err.trim().slice(-400)}`);
-    checkConverted(await tensorTypes(o, gguf, run), await tensorTypes(o, file, run), type);
+    const types = await readTensors(o, gguf, run, '--tensor-types');
+    checkConverted(types, await readTensors(o, file, run, '--tensor-types'), type);
+    const sampled = ['--tensor-values', some(quantizedOf(types)).join(',')];
+    checkValues(await readTensors(o, gguf, run, ...sampled), await readTensors(o, file, run, ...sampled), precision);
     return { type, steps: await decode(o, file, llamas) };
   } finally {
     rmSync(file, { force: true });

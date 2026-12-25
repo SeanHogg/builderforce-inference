@@ -60,6 +60,48 @@ kernels' work should be the same, but those rows have to be measured again.
 | Qwen3-1.7B-Q4_K_M | 12.14 (12.07–12.14) | 16.73 (16.66–16.77) | 18.73 (18.68–18.82) | 15.17 (15.16–15.21) | 13.71 (13.70–13.80) |
 | Qwen3-4B-Q4_K_M | 5.35 (5.31–5.41) | 6.99 (6.92–7.07) | 7.65 (7.64–7.66) | 6.89 (6.88–6.92) | 6.04 (5.93–6.05) |
 
+## The new default against main
+
+Run 51787374347, seven VMs: main is `748cf8d`, whose picker uses the new rule; the new build is `d16d613` with its own choice. tg128 in
+tokens/s, median (min–max), all engines of a row in the same job; pp512 of the two builds beside it. "Faster" is only written where
+the ranges are apart.
+
+| CPU | Model | main | New | Decode | llama.cpp | ik_llama | main pp512 | New pp512 |
+|---|---|---|---|---|---|---|---|---|
+| AMD EPYC 7763 | 0.6B-Q4_K_M | 45.84 (42.53–46.54) | 45.82 (44.68–46.27) | overlap | 53.28 (49.78–55.73) | 53.80 (50.77–54.39) | 184 (180–185) | 183 (178–185) |
+| AMD EPYC 7763 | 0.6B-Q8_0 | 42.89 (37.75–45.10) | 44.09 (39.07–44.58) | overlap | 38.67 (36.48–39.74) | 40.25 (38.51–41.19) | 137 (133–138) | 137 (123–138) |
+| AMD EPYC 7763 | 4B-Q4_K_M | 8.15 (8.09–8.23) | 8.16 (8.04–8.19) | overlap | 9.30 (9.04–9.53) | 9.48 (9.15–9.54) | 31 (31–31) | 31 (31–31) |
+| AMD EPYC 9V74 | 0.6B-Q4_K_M | 59.28 (58.53–59.83) | 68.97 (65.87–70.05) | faster | 69.57 (68.11–71.10) | 65.43 (62.72–70.36) | 373 (367–380) | 376 (371–379) |
+| AMD EPYC 9V74 | 0.6B-Q8_0 | 48.54 (46.06–50.77) | 49.50 (46.21–51.35) | overlap | 44.61 (41.28–45.28) | 47.44 (44.45–49.88) | 423 (415–427) | 425 (414–431) |
+| AMD EPYC 9V74 | 4B-Q4_K_M | 11.26 (10.82–11.29) | 12.44 (12.13–12.47) | faster | 13.68 (13.36–13.76) | 13.12 (13.08–13.34) | 59 (59–60) | 59 (58–60) |
+| Intel Xeon 6975P-C | 0.6B-Q4_K_M | 51.16 (50.13–51.70) | 57.84 (55.73–59.02) | faster | 38.61 (36.90–40.75) | 26.36 (24.74–31.08) | 431 (424–437) | 428 (421–438) |
+| Intel Xeon 6975P-C | 0.6B-Q8_0 | 34.32 (33.49–36.33) | 42.06 (41.43–43.10) | faster | 46.62 (44.31–50.05) | 34.59 (33.38–35.71) | 491 (476–492) | 489 (475–493) |
+| Intel Xeon 6975P-C | 4B-Q4_K_M | 8.27 (8.03–8.28) | 9.04 (8.97–9.08) | faster | 7.67 (7.47–7.76) | 4.60 (4.53–4.70) | 72 (70–72) | 72 (71–72) |
+| Intel Xeon 6975P-C | 0.6B-Q4_K_M | 50.53 (48.81–52.07) | 59.00 (55.97–59.92) | faster | 39.54 (37.44–41.38) | 29.31 (27.50–30.91) | 432 (415–438) | 434 (410–440) |
+| Intel Xeon 6975P-C | 0.6B-Q8_0 | 35.10 (33.60–37.28) | 42.43 (40.14–43.21) | faster | 46.49 (44.73–50.31) | 34.06 (32.21–35.66) | 491 (475–500) | 492 (482–501) |
+| Intel Xeon 6975P-C | 4B-Q4_K_M | 8.21 (8.19–8.37) | 9.14 (9.05–9.21) | faster | 7.71 (7.66–7.88) | 4.71 (4.59–4.73) | 72 (71–73) | 73 (71–73) |
+| Neoverse-N2 | 0.6B-Q4_K_M | 67.96 (66.78–68.91) | 76.76 (75.14–77.59) | faster | 82.38 (78.50–84.27) | 63.10 (60.96–63.65) | 426 (420–430) | 424 (405–428) |
+| Neoverse-N2 | 0.6B-Q8_0 | 73.95 (71.21–74.82) | 73.15 (71.60–74.55) | overlap | 83.75 (79.89–86.99) | 82.47 (76.47–83.64) | 434 (433–439) | 436 (427–439) |
+| Neoverse-N2 | 4B-Q4_K_M | 11.65 (11.61–11.67) | 13.99 (13.89–14.01) | faster | 16.14 (16.09–16.29) | 10.92 (10.54–10.98) | 68 (67–69) | 68 (67–68) |
+| Neoverse-N2 | 0.6B-Q4_K_M | 67.86 (65.79–68.48) | 76.57 (73.03–77.31) | faster | 83.80 (79.17–85.54) | 62.37 (53.42–62.79) | 426 (409–430) | 426 (418–428) |
+| Neoverse-N2 | 0.6B-Q8_0 | 73.89 (73.13–74.87) | 73.12 (69.67–74.40) | overlap | 83.95 (78.14–85.66) | 81.92 (80.82–83.69) | 435 (429–439) | 432 (428–436) |
+| Neoverse-N2 | 4B-Q4_K_M | 11.63 (11.62–11.64) | 14.04 (13.91–14.05) | faster | 16.21 (16.18–16.28) | 10.94 (10.89–10.96) | 68 (67–69) | 68 (67–68) |
+| Neoverse-V3 | 0.6B-Q4_K_M | 81.77 (78.28–81.86) | 89.73 (80.88–92.65) | overlap | 81.62 (78.95–86.80) | 63.76 (53.79–68.33) | 443 (442–446) | 439 (437–442) |
+| Neoverse-V3 | 0.6B-Q8_0 | 103.29 (100.87–104.43) | 105.17 (95.21–105.82) | overlap | 91.24 (78.28–102.77) | 94.39 (85.03–106.73) | 452 (451–455) | 451 (448–454) |
+| Neoverse-V3 | 4B-Q4_K_M | 12.76 (12.55–12.92) | 15.64 (14.53–15.93) | faster | 15.54 (14.42–16.71) | 11.17 (10.59–11.68) | 74 (74–75) | 75 (74–75) |
+
+- No decode cell is slower with the ranges apart. The new build is faster on Q4_K_M on the Neoverse-N2, the EPYC 9V74 and the Xeon
+  6975P-C, on Qwen3-4B on the Neoverse-V3, and on `Q8_0` only on the Xeon. Qwen3-0.6B on the Neoverse-V3 overlaps, and nothing changes on the
+  EPYC 7763, which has no AVX-512 and runs main's kernels.
+- pp512 on the Neoverse-V3, Qwen3-0.6B Q4_K_M: 442.64 to 439.29 (−0.8%). The same build with the tile forced gave 443.20 in that job, so
+  this is read as noise.
+- llama.cpp is still ahead of the new build on the Neoverse-N2 on every model, on the EPYC 9V74 on Qwen3-4B, on the EPYC 7763 on Q4_K_M,
+  and on the Xeon on `Q8_0`.
+- On the Neoverse-V3, Qwen3-0.6B Q4_K_M, the tile with prefetch forced for the whole model gives 95.31 (92.40–95.82) against the 89.73
+  of the picker's own choice. The cause is not known.
+- After this run the AVX-512 VNNI table got the tile with prefetch back as a fourth K-quant candidate, for the CPUs no run covered. Forced
+  on main, it was behind the new build on both AVX-512 CPUs: 58.31 against 68.97 on the EPYC, 51.38 against 57.84 on the Xeon.
+
 ## The forced steps again, more rounds
 
 Run 51766605609, the same builds' successors: `dc1833a` has no picker, `8331929` is the picker as main has it (decode kernels
@@ -107,11 +149,11 @@ near the 77.14 below came back in nine rounds of that cell.
 A dash is a step the model's main weight type does not list.
 
 - On the Xeon 6975P-C the zmm K-quant row without prefetch is slower than the AVX2 tile it had replaced: 15 to 18% on
-  Qwen3-0.6B, 30% on 1.7B, 33% on 4B. With prefetch it is about 50% faster (0.6B). The reason is not established. That table
-  now starts on the AVX2 tile and times the zmm row, with and without prefetch, against it; the new list is unmeasured.
+  Qwen3-0.6B, 30% on 1.7B, 33% on 4B. With prefetch it is about 50% faster (0.6B). One thread over 256 MB of
+  Q4_K rows reads 6.5–8.0 GB/s with it without prefetch, 10–11 with the AVX2 tile and about 13.5 with either prefetched; in cache the two
+  are equal (15.5 and 16.0). So the loss is in fetching from memory, not in the arithmetic. That table now starts on the AVX2 tile and
+  times the zmm row, with and without prefetch, against it.
 - On the Neoverse cores the new tile without prefetch is faster than `dc1833a`'s on every Q4_K_M model, ranges apart.
-- Main's picker against the new kernels has not been measured with the new rule and the new step list. On the Xeon main's picker
-  runs the AVX2 tile with prefetch, which the new list leaves out.
 - Neoverse-N2, Qwen3-4B Q4_K_M, the build with the selector and the old tiles (`8331929`): tile 11.57 (11.14–11.62) against 11.56
   (11.12–11.60) before, so the 1% regression below did not come back; prefetch costs it 20% (9.29).
 - A CPU with AVX-VNNI and no AVX-512 (desktop CPUs) runs its own table. CI checks its results on an emulated one; its speed is

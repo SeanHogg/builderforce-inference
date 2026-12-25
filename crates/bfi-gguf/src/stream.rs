@@ -2,7 +2,7 @@
 //! `ReadableStream`, an HTTP body) and come out as whole tensors, in file order.
 //!
 //! Peak memory is the header plus the one tensor being assembled — never the
-//! whole file. The browser engine hands each finished tensor straight to its
+//! whole file. `BfiEngine` on a GPU hands each finished tensor straight to its
 //! GPU buffer and drops the host copy.
 
 use std::io;

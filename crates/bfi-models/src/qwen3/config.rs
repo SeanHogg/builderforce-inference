@@ -6,11 +6,12 @@ use bfi_gguf::ModelHeader;
 use super::{Qwen3Config, Qwen3Layer};
 use crate::dense::LayerDims;
 use crate::header_shape::check_header_shape;
+use crate::rope_scaling::RopeScaling;
 use crate::weights::arch_usize;
 
 /// The longest context a header may name: far over any known model, and small enough that
 /// the size of a KV cache cannot overflow 64 bits.
-const MAX_CONTEXT: usize = 1 << 30;
+pub(crate) const MAX_CONTEXT: usize = 1 << 30;
 
 /// The attention / RoPE hyperparameters of a qwen-family header under `arch` — the one
 /// parser behind qwen3 (whose config this is), qwen35 (which adds its layer kinds) and the
@@ -38,6 +39,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         .arch_u64("rope.dimension_count")
         .map(|v| v as usize)
         .unwrap_or(head_dim);
+    let rope_scaling = RopeScaling::parse(h, arch, n_ctx)?;
     Ok(Qwen3Config {
         n_layer,
         n_embd,
@@ -49,6 +51,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         head_dim,
         rms_eps,
         rope_freq_base,
+        rope_scaling,
         n_rot,
         kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
     })

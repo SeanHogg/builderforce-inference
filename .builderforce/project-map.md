@@ -77,7 +77,7 @@ crates/
     src/
       qwen35/
       qwen3_resident/
-      qwen3_stream/
+      stream_loader/
   bfi-node/
     src/
   bfi-prefix/

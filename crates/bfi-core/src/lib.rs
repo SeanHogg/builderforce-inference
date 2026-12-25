@@ -3,7 +3,7 @@
 //! - [`Backend`] / [`CpuBackend`] / [`GpuBackend`]: synchronous, host tensors (native `bfi`).
 //! - `kernels` (feature `cube`): `#[cube]` kernels shared by every CubeCL runtime.
 //! - `resident` (feature `webgpu`): device-resident tensors with async readback, for
-//!   the browser engine (`bfi-web`), runnable natively on wgpu for tests.
+//!   `BfiEngine` on a GPU: WebGPU in a browser (`bfi-web`), native wgpu in Node (`bfi-node`).
 
 mod backend;
 mod compose;
@@ -15,12 +15,14 @@ mod interleaved;
 #[cfg(feature = "cube")]
 pub mod kernels;
 mod par;
+mod rope;
 mod scratch;
 #[cfg(not(target_arch = "wasm32"))]
 mod team;
 mod simd;
 #[cfg(feature = "webgpu")]
 pub mod resident;
+mod resident_types;
 mod tensor;
 
 pub use backend::{
@@ -32,7 +34,9 @@ pub use dtype::DType;
 pub use error::CoreError;
 pub use gpu::GpuBackend;
 pub use interleaved::Interleaved;
+pub use rope::RopePairs;
 pub use par::{choose_threads, current_threads, empty_region, init_global_pool, with_sequential, zip_map_step, MAX_OVERSUBSCRIBE};
+pub use resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 pub use simd::{level as simd_level, SimdLevel};
 pub use tensor::{Pin, Storage, Tensor};
 

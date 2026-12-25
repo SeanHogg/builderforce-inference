@@ -41,7 +41,7 @@ self.onmessage = async (e) => {
     await mod.initThreads(n);
     const check = mod.threadCheck(2048);
     const support = await mod.BfiEngine.support();
-    postMessage({ crossOriginIsolated: self.crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency, check, cpu: support.backends.cpu, embedding: support.embedding });
+    postMessage({ crossOriginIsolated: self.crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency, check, ...support.backends, embedding: support.embedding });
   } catch (err) {
     postMessage({ error: String(err && err.stack || err) });
   }
@@ -60,7 +60,9 @@ const result = await inChrome({
   console.log(`${e.message}. initThreads and threadCheck wait for every pool worker, so a worker that never started looks like this; so does a browser that never loaded the page.`);
   process.exit(3);
 });
-const { check } = result;
-const ok = !result.error && isDeepStrictEqual(result.embedding, RECIPE) && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && result.cpu?.threads > 1;
+const { check, cpu, webgpu } = result;
+// This build has no GPU engine, so its record lists nothing for one.
+const lists = cpu?.architectures.length > 0 && cpu.weightTypes.length > 0 && !webgpu.supported && !webgpu.architectures.length && !webgpu.weightTypes.length;
+const ok = lists && !result.error && isDeepStrictEqual(result.embedding, RECIPE) && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && cpu.threads > 1;
 console.log(JSON.stringify(result, null, 2));
 process.exit(ok ? 0 : 1);

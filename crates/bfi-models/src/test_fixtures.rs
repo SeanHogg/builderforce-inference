@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use bfi_gguf::writer::{write_gguf, TensorWrite};
-use bfi_gguf::{dequant_tensor, lookup_type, quantize_row_q1_0, MetaValue, TYPE_F32, TYPE_Q1_0};
+use bfi_gguf::{
+    dequant_tensor, f32_to_bf16, f32_to_f16, lookup_type, quantize_row_q1_0, synthetic_blocks, GgmlType, MetaValue, StreamedTensor,
+    TensorStream, TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_Q1_0,
+};
 
 pub fn pattern(n: usize, seed: usize) -> Vec<f32> {
     (0..n)
@@ -93,9 +96,86 @@ pub fn bonsai_toy(tied: bool) -> Vec<u8> {
 /// resident GPU). The CPU's integer path multiplies an 8-bit copy of the activations of
 /// a Q1_0 matrix (bfi-core `simd::act`); an F32 matrix takes its f32 path.
 pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
-    let (meta, t) = bonsai_toy_parts(tied);
+    f32_twin(bonsai_toy_parts(tied))
+}
+
+/// The tied toy with a context stretched 4 times by YaRN, as the published Bonsai files
+/// are, and its F32 twin. Of its 32 pairs, 3 to 10 have a blend of the two frequencies.
+pub fn bonsai_toy_yarn() -> [Vec<u8>; 2] {
+    bonsai_toy_yarn_from(Some(512))
+}
+
+/// [`bonsai_toy_yarn`] naming `original` as its context before the stretch. With None the
+/// header names none, and the trained context (32) is it.
+pub fn bonsai_toy_yarn_from(original: Option<u32>) -> [Vec<u8>; 2] {
+    let parts = || {
+        let (mut meta, t) = bonsai_toy_parts(true);
+        meta.insert("qwen3.rope.scaling.type".into(), MetaValue::String("yarn".into()));
+        meta.insert("qwen3.rope.scaling.factor".into(), MetaValue::F32(4.0));
+        if let Some(n) = original {
+            meta.insert("qwen3.rope.scaling.original_context_length".into(), MetaValue::U32(n));
+        }
+        (meta, t)
+    };
+    let (meta, t) = parts();
+    [write_gguf(&meta, &t).unwrap(), f32_twin(parts())]
+}
+
+fn f32_twin((meta, t): (BTreeMap<String, MetaValue>, Vec<TensorWrite>)) -> Vec<u8> {
     let t: Vec<TensorWrite> = t.into_iter().map(dequantized).collect();
     write_gguf(&meta, &t).unwrap()
+}
+
+/// A one-layer qwen3 whose every matrix has type `ty`: 256 wide, whole blocks of any type.
+pub fn typed_toy(ty: &'static GgmlType) -> Vec<u8> {
+    let (e, vocab) = (256u64, 8u64);
+    let s = |v: &str| MetaValue::String(v.into());
+    let meta: BTreeMap<String, MetaValue> = [
+        ("general.architecture", s("qwen3")),
+        ("qwen3.block_count", MetaValue::U32(1)),
+        ("qwen3.embedding_length", MetaValue::U32(e as u32)),
+        ("qwen3.feed_forward_length", MetaValue::U32(e as u32)),
+        ("qwen3.context_length", MetaValue::U32(32)),
+        ("qwen3.attention.head_count", MetaValue::U32(2)),
+        ("qwen3.attention.head_count_kv", MetaValue::U32(1)),
+        ("qwen3.attention.key_length", MetaValue::U32(128)),
+        ("qwen3.attention.layer_norm_rms_epsilon", MetaValue::F32(1e-6)),
+        ("qwen3.rope.freq_base", MetaValue::F32(1_000_000.0)),
+    ]
+    .map(|(k, v)| (k.to_string(), v))
+    .into();
+    let mut t = vec![typed("token_embd.weight", vocab, ty, 1), norm("output_norm.weight", e, 2)];
+    for (i, (name, rows)) in [("attn_q", 256), ("attn_k", 128), ("attn_v", 128), ("attn_output", 256), ("ffn_gate", 256), ("ffn_up", 256), ("ffn_down", 256)]
+        .into_iter()
+        .enumerate()
+    {
+        t.push(typed(&format!("blk.0.{name}.weight"), rows, ty, 10 + i));
+    }
+    for (i, (name, n)) in [("attn_norm", e), ("attn_q_norm", 128), ("attn_k_norm", 128), ("ffn_norm", e)].into_iter().enumerate() {
+        t.push(norm(&format!("blk.0.{name}.weight"), n, 20 + i));
+    }
+    write_gguf(&meta, &t).unwrap()
+}
+
+/// `bytes` streamed in one piece: the stream (for its header) and every tensor.
+pub fn streamed_whole(bytes: &[u8]) -> (TensorStream, Vec<StreamedTensor>) {
+    let mut stream = TensorStream::new();
+    let mut tensors = stream.push(bytes).unwrap();
+    tensors.extend(stream.flush_header().unwrap());
+    (stream, tensors)
+}
+
+/// A `256 x rows` matrix of `ty`: [`pattern`] in a float type, made-up blocks in a packed one.
+fn typed(name: &str, rows: u64, ty: &'static GgmlType, seed: usize) -> TensorWrite {
+    let n = 256 * rows as usize;
+    let floats = || pattern(n, seed);
+    let data = match ty.id {
+        TYPE_F32 => bfi_gguf::le_bytes_of(&floats()),
+        TYPE_F16 => floats().iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect(),
+        TYPE_BF16 => floats().iter().flat_map(|v| f32_to_bf16(*v).to_le_bytes()).collect(),
+        id => synthetic_blocks(id, n / ty.block_elems, seed as u32).unwrap(),
+    };
+    TensorWrite { name: name.into(), dims: vec![256, rows], ty, data }
 }
 
 fn dequantized(t: TensorWrite) -> TensorWrite {

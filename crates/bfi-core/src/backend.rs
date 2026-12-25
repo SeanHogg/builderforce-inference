@@ -5,10 +5,14 @@ use crate::{compose, CoreError, DType, Tensor};
 #[derive(Clone, Debug)]
 pub struct RopeParams {
     pub n_dims: usize,
+    /// The context the frequencies were trained for, before any scaling (YaRN reads it).
     pub n_ctx: usize,
     pub freq_base: f32,
+    /// `1 / factor` of a stretched context, 1 without scaling.
     pub freq_scale: f32,
+    /// How much of YaRN's correction applies: 0 is none (`rope.rs` has the formula).
     pub ext_factor: f32,
+    /// The magnitude of the rotation, before YaRN's own (0 reads as 1).
     pub attn_factor: f32,
     pub beta_fast: f32,
     pub beta_slow: f32,

@@ -91,9 +91,6 @@ pub(crate) struct Family {
     /// `rope.freq_base_swa` (gemma3: 10 000).
     pub(crate) swa_rope_base: f32,
     pub(crate) query_scale: QueryScale,
-    /// Tensors whose presence means a feature this path does not run yet (rope frequency
-    /// factors): the load refuses rather than giving wrong logits.
-    pub(crate) refused_tensors: &'static [&'static str],
 }
 
 /// A family's header, parsed: the shared attention config plus what the family adds.
@@ -103,8 +100,6 @@ pub(crate) struct FamilyConfig {
     pub(crate) window: Option<usize>,
     /// Per layer: attends over `window` only.
     pub(crate) local: Vec<bool>,
-    /// RoPE frequency scale of the global layers (`1 / rope.scaling.factor`, linear).
-    pub(crate) freq_scale: f32,
     /// RoPE base of the local layers (`rope.freq_base_swa`, else [`Family::swa_rope_base`]).
     pub(crate) swa_rope_base: f32,
     /// `c` of the final logit soft cap `c · tanh(x / c)` (`final_logit_softcapping`).
@@ -131,20 +126,10 @@ impl Family {
             Some(_) => self.local_layers(h, base.n_layer)?,
             None => vec![false; base.n_layer],
         };
-        let scaling = h.get_str(&format!("{}.rope.scaling.type", self.name)).unwrap_or("none");
-        ensure!(
-            matches!(scaling, "none" | "linear"),
-            "{}: rope scaling '{scaling}' is not implemented (none / linear only)",
-            self.name
-        );
-        let freq_scale = match h.arch_f64("rope.scaling.factor") {
-            Some(f) if f > 0.0 => (1.0 / f) as f32,
-            _ => 1.0,
-        };
         let q_scale = self.query_scale.q_factor(base.n_layer, base.n_embd, base.n_head, base.head_dim);
         let swa_rope_base = h.arch_f64("rope.freq_base_swa").map_or(self.swa_rope_base, |b| b as f32);
         let logit_softcap = h.arch_f64("final_logit_softcapping").map(|c| c as f32).filter(|&c| c > 0.0);
-        Ok(FamilyConfig { base, window, local, freq_scale, swa_rope_base, logit_softcap, q_scale })
+        Ok(FamilyConfig { base, window, local, swa_rope_base, logit_softcap, q_scale })
     }
 
     /// Which of `n_layer` layers are local: the header's
@@ -175,15 +160,14 @@ impl Family {
 }
 
 impl FamilyConfig {
-    /// The RoPE of layer `il`: the global base and scale, or the local base unscaled.
+    /// The RoPE of layer `il`: the global base and scaling, or the local base unstretched.
     pub(crate) fn rope(&self, family: &Family, il: usize) -> RopeParams {
         let local = self.local.get(il).copied().unwrap_or(false);
-        let (freq_base, freq_scale) = if local {
-            (self.swa_rope_base, 1.0)
-        } else {
-            (self.base.rope_freq_base, self.freq_scale)
-        };
-        self.base.rope_params(freq_base, freq_scale, family.neox)
+        if !local {
+            return self.base.rope_params(self.base.rope_freq_base, family.neox);
+        }
+        let Qwen3Config { rope_scaling, head_dim, n_rot, .. } = self.base;
+        rope_scaling.unstretched().params(self.swa_rope_base, head_dim, n_rot, family.neox)
     }
 
     /// The window layer `il` attends over, if it is a local layer.
