@@ -1,8 +1,8 @@
 //! AVX2 + FMA (+ F16C) kernels (x86_64). [`KERNELS`] is installed only after
 //! [`available`] confirmed all three features at runtime; every entry point relies on it.
-//! [`best`] picks, on top of that, a table whose decode passes run on VNNI
-//! ([`KERNELS_AVX512_VNNI`], [`KERNELS_AVX_VNNI`]); the three tables share every other
-//! kernel ([`TILES`]).
+//! [`best`] picks, on top of that, a table whose decode passes and prefill group kernels
+//! run on VNNI ([`KERNELS_AVX512_VNNI`], [`KERNELS_AVX_VNNI`]); the three tables share
+//! the 1-row tiles and widths ([`x86_tiles!`]).
 //!
 //! - [`float`]: the f32 dot and `axpy`.
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
@@ -10,7 +10,8 @@
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
-//! - [`vnni`], [`vnni_k`]: the decode passes' VNNI integer dots.
+//! - [`vnni`], [`vnni_k`]: the decode passes' VNNI integer dots; [`vnni_group`]: the
+//!   VNNI prefill group kernels.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -28,6 +29,7 @@ mod group;
 mod kquant;
 mod q8;
 mod vnni;
+mod vnni_group;
 mod vnni_k;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
@@ -36,6 +38,7 @@ use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
 use vnni::{Avx512Vnni, AvxVnni, Evex, Q1Mask, Q8Vnni, Vex};
+use vnni_group::{k_group_avx512_vnni, k_group_avx_vnni, q8_group_avx512_vnni, q8_group_avx_vnni};
 use vnni_k::Dp;
 
 /// AVX2, FMA and F16C all present on this CPU.
@@ -67,15 +70,25 @@ const GROUP_TOKENS: usize = 4;
 /// docs/bench/cpu-kernels-phase3-2026-12-23.md).
 const GROUP_MIN_TOKENS: [usize; 7] = [16, 32, 24, 32, 64, 32, 24];
 
-/// The tiles and group kernels every x86 table runs (they need AVX2 + FMA + F16C only).
-const TILES: &[QuantDot] = quant_table!(
-    tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
-    groups: [group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k],
-    widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
-    min_tokens: GROUP_MIN_TOKENS
-);
+/// An x86 tile table: the AVX2 1-row tiles, widths and thresholds every x86 table shares,
+/// with the table's own group kernels (in table order).
+macro_rules! x86_tiles {
+    ($($group:ident),* $(,)?) => {
+        quant_table!(
+            tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
+            groups: [$($group),*],
+            widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
+            min_tokens: GROUP_MIN_TOKENS
+        )
+    };
+}
 
-/// What the three tables share; each sets its own `decode_rows`.
+/// The AVX2 tiles and group kernels (AVX2 + FMA + F16C only).
+const TILES: &[QuantDot] =
+    x86_tiles!(group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
+
+/// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
+/// own group kernels).
 const BASE: Kernels = Kernels { level: SimdLevel::Avx2Fma, dot_f32, axpy, rows: &[], tiles: TILES, decode_rows: &[] };
 
 pub(super) static KERNELS: Kernels = Kernels {
@@ -91,8 +104,20 @@ pub(super) static KERNELS: Kernels = Kernels {
 };
 
 /// AVX-VNNI decode passes: `Q8_0` and the K-quants on VEX `vpdpbusd` (`Q1_0` keeps the
-/// AVX2 pass: its bit expansion costs the same either way).
+/// AVX2 pass: its bit expansion costs the same either way); the `Q8_0` and K-quant
+/// prefill groups on VEX `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
 pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
+    // The VNNI group kernels (the `SMALL` AVX2 q8 group keeps Q1_0 / PQ2_0 / PTQ1_0).
+    // SAFETY (the VNNI groups): installed only after `vnni::avx_vnni()`.
+    tiles: x86_tiles!(
+        group_q8_avx_vnni,
+        group_q8_small,
+        group_q8_small,
+        group_q8_small,
+        group_k_pair_avx_vnni,
+        group_k_pair_avx_vnni,
+        group_k_avx_vnni
+    ),
     decode_rows: &[
         // SAFETY: this table is installed only after `available()` detected AVX2 + FMA + F16C.
         unsafe { rows_entry::<Avx2<RowsQ1>>() },
@@ -107,8 +132,18 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
 };
 
 /// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` and the K-quants on EVEX
-/// `vpdpbusd` (ymm).
+/// `vpdpbusd` (ymm); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
+    // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
+    tiles: x86_tiles!(
+        group_q8_avx512_vnni,
+        group_q8_small,
+        group_q8_small,
+        group_q8_small,
+        group_k_pair_avx512_vnni,
+        group_k_pair_avx512_vnni,
+        group_k_avx512_vnni
+    ),
     // SAFETY (all): installed only after `vnni::avx512_vnni()` detected AVX-512
     // F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
     decode_rows: &[
@@ -142,6 +177,12 @@ width_dispatch!(group group_q8, BlockQ8_0, q8_group, false);
 width_dispatch!(group group_q8_small, BlockQ8_0, q8_group, true);
 width_dispatch!(group group_k, BlockQ8K, k_group, false, true);
 width_dispatch!(group group_k_sum4, BlockQ8K, k_group, true, false);
+width_dispatch!(group group_q8_avx_vnni, BlockQ8_0, q8_group_avx_vnni);
+width_dispatch!(group group_q8_avx512_vnni, BlockQ8_0, q8_group_avx512_vnni);
+width_dispatch!(group group_k_pair_avx_vnni, BlockQ8K, k_group_avx_vnni, true, false);
+width_dispatch!(group group_k_pair_avx512_vnni, BlockQ8K, k_group_avx512_vnni, true, false);
+width_dispatch!(group group_k_avx_vnni, BlockQ8K, k_group_avx_vnni, false, true);
+width_dispatch!(group group_k_avx512_vnni, BlockQ8K, k_group_avx512_vnni, false, true);
 
 /// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
 #[inline]
@@ -278,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vnni_tables_differ_from_avx2_only_in_their_decode_passes() {
+    fn the_vnni_tables_keep_the_avx2_tile_types_and_decode_formats() {
         for (name, k) in [("avxvnni", &KERNELS_AVX_VNNI), ("avx512vnni", &KERNELS_AVX512_VNNI)] {
             let types = |t: &Kernels| t.tiles.iter().map(|q| (q.type_id, q.max_tokens)).collect::<Vec<_>>();
             assert_eq!(types(k), types(&KERNELS), "{name}: the AVX2 tiles");
