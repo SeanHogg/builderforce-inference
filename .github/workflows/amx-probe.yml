@@ -1,0 +1,23 @@
+# Throwaway (branch bench/ai15-prefill-amxprobe only): the parts of an AMX matmul and of attention.
+name: AMX probe
+on:
+  push:
+    branches: [bench/ai15-prefill-amxprobe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: { n: [1, 2, 3, 4] }
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | $(lscpu | grep -E '^L1d|^L2' | tr -s ' ' | tr '\n' ' ') | $(lscpu | grep -oE 'amx_int8|avx512_vnni' | sort -u | tr '\n' ' ')"
+          cargo test -q --release -p bfi-core --no-run 2>&1 | tail -30
+          for i in 1 2; do cargo test -q --release -p bfi-core time_attention_rows_by_stride -- --ignored --nocapture | grep RES; done
+          grep -q amx_int8 /proc/cpuinfo || { echo "RES no AMX on this host"; exit 0; }
+          rustc --edition 2021 -O -A unsafe_op_in_unsafe_fn -o probe-bin probe/amx.rs
+          for i in 1 2; do ./probe-bin 1; taskset -c 0,2 ./probe-bin 2; done

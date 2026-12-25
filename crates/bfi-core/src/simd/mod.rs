@@ -64,6 +64,8 @@ pub(crate) mod repack;
 pub(crate) mod prefill;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod attn_rows;
+#[cfg(test)]
+mod attn_probe;
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) mod expf;
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
