@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// The ONE "skip if published, publish, tag" step for every npm package this repo ships
+// The ONE "verify, skip if published, publish, tag" step for every npm package this repo ships
 // (@seanhogg/bfi-node, @seanhogg/bfi-web).
 //
 //   node scripts/npm-publish.mjs <package-dir> <tag-prefix>
 //   e.g. node scripts/npm-publish.mjs crates/bfi-node bfi-node-v   → tag bfi-node-v2026.12.23
 //
 // Needs NODE_AUTH_TOKEN (the NPM_TOKEN secret) and, to tag, a checkout with push rights.
-import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+// NPM_PROVENANCE=false drops `--provenance` (e.g. a private fork).
+// A package dir may hold `platforms.json` ({"platforms":[…]}); a `files` glob such as
+// `bfi_node.*.node` is then expanded to one required file per platform.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,30 +19,75 @@ export function isPublished(viewOutput, version) {
   return String(viewOutput ?? '').trim() === version;
 }
 
+/** npm's "this package/version does not exist" — the expected first-publish answer. */
+export function isNotFound(text) {
+  return /E404|404 Not Found|is not in this registry/i.test(String(text ?? ''));
+}
+
 export function tagName(prefix, version) {
   if (!prefix || !version) throw new Error('tagName needs a tag prefix and a version');
   return `${prefix}${version}`;
 }
 
-/** Every `files` entry of package.json that is a literal path (globs are checked by the caller's build). */
+/** Expand `*` entries into one path per platform; literal entries pass through. */
+export function expandPlatformGlobs(files, platforms) {
+  return files.flatMap((f) => (f.includes('*') ? platforms.map((p) => f.replace('*', p)) : [f]));
+}
+
+/** Entries (already expanded) that do not exist. */
 export function missingFiles(files, exists) {
-  return files.filter((f) => !/[*?[\]{}]/.test(f) && !exists(f));
+  return files.filter((f) => !exists(f));
+}
+
+/** Expected entries absent from `npm pack`'s file list; a directory entry needs any file under it. */
+export function missingFromPack(expected, packedPaths) {
+  return expected.filter(
+    (e) => !packedPaths.some((p) => p === e || p.startsWith(`${e.replace(/\/$/, '')}/`)),
+  );
+}
+
+/** wasm-pack writes `<out>/.gitignore` = `*`, which npm honours and so packs nothing. */
+export function stray_gitignores(files) {
+  return [...new Set(files.filter((f) => f.includes('/')).map((f) => `${f.split('/')[0]}/.gitignore`))];
+}
+
+export function publishArgs(env) {
+  const args = ['publish', '--access', 'public'];
+  if (env.NPM_PROVENANCE !== 'false') args.push('--provenance');
+  return args;
 }
 
 function run(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...opts });
+  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...opts });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} exited ${r.status}`);
+  return r.stdout ?? '';
+}
+
+/** stdout of a command, with stderr captured (and echoed) so failures can be classified. */
+function runCaptured(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+  if (r.error) throw r.error;
+  if (r.stderr) process.stderr.write(r.stderr);
+  return r;
 }
 
 function npmView(spec) {
-  try {
-    return run('npm', ['view', spec, 'version']);
-  } catch (err) {
-    // E404 = never published (the expected first-publish case). Anything else is a real failure.
-    const text = `${err.stderr ?? ''}${err.stdout ?? ''}${err.message ?? ''}`;
-    if (/E404|404 Not Found|is not in this registry/i.test(text)) return '';
-    // stderr is inherited, so it is already in the log; do not swallow the failure.
-    throw new Error(`npm view ${spec} failed: ${err.message}`);
+  const r = runCaptured('npm', ['view', spec, 'version']);
+  if (r.status === 0) return r.stdout;
+  if (isNotFound(`${r.stderr}${r.stdout}`)) return '';
+  throw new Error(`npm view ${spec} failed (exit ${r.status}): ${r.stderr}`);
+}
+
+function expectedFiles(dir, pkg) {
+  const platformsPath = join(dir, 'platforms.json');
+  const platforms = existsSync(platformsPath)
+    ? JSON.parse(readFileSync(platformsPath, 'utf8')).platforms
+    : [];
+  if ((pkg.files ?? []).some((f) => f.includes('*')) && platforms.length === 0) {
+    throw new Error(`${pkg.name}: package.json files has a glob but ${platformsPath} lists no platforms`);
   }
+  return expandPlatformGlobs(pkg.files ?? [], platforms);
 }
 
 function main() {
@@ -56,10 +104,19 @@ function main() {
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   const { name, version } = pkg;
 
+  const expected = expectedFiles(dir, pkg);
+  for (const g of stray_gitignores(expected)) rmSync(join(dir, g), { force: true });
+  const missing = missingFiles(expected, (f) => existsSync(join(dir, f)));
+  if (missing.length) throw new Error(`${name} publish aborted — missing files: ${missing.join(', ')}`);
+
+  const pack = JSON.parse(runCaptured('npm', ['pack', '--dry-run', '--json'], { cwd: dir }).stdout);
+  const notPacked = missingFromPack(expected, (pack[0]?.files ?? []).map((f) => f.path));
+  if (notPacked.length) throw new Error(`${name} publish aborted — npm pack would omit: ${notPacked.join(', ')}`);
+
   if (isPublished(npmView(`${name}@${version}`), version)) {
-    console.log(`${name}@${version} is already on npm — skipping publish`);
+    console.log(`::warning::${name} version ${version} already published; bump the version to publish`);
   } else {
-    run('npm', ['publish', '--access', 'public', '--provenance'], { cwd: dir, stdio: 'inherit' });
+    run('npm', publishArgs(process.env), { cwd: dir, stdio: 'inherit' });
     console.log(`published ${name}@${version}`);
   }
 

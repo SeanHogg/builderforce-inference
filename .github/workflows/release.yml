@@ -93,7 +93,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Test the engines-bench script (bench-engines.yml runs it)
+      - name: Test the engines-bench scripts (bench-engines.yml runs them) and the npm publish script
         run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs
       - name: Verify the native experience binding against the memory engine
         run: |

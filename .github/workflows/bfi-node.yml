@@ -22,6 +22,8 @@ on:
       - 'crates/bfi-gguf/**'
       - 'crates/bf-home/**'
       - 'Cargo.lock'
+      - 'scripts/npm-publish.mjs'
+      - '.github/workflows/bfi-node.yml'
 
 permissions:
   contents: read
@@ -79,6 +81,10 @@ jobs:
   # Needs the repository secret NPM_TOKEN. Skips when the version is already on npm.
   publish:
     needs: addon
+    # Never cancelled between publish and tag (the matrix's group cancels in-progress runs).
+    concurrency:
+      group: bfi-node-publish
+      cancel-in-progress: false
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
@@ -95,17 +101,9 @@ jobs:
           pattern: bfi-node-*
           path: crates/bfi-node
           merge-multiple: true
-      - name: Every platform addon is present
-        run: |
-          missing=""
-          for p in win32-x64 darwin-arm64 darwin-x64 linux-x64; do
-            [ -f "crates/bfi-node/bfi_node.$p.node" ] || missing="$missing bfi_node.$p.node"
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::bfi-node publish aborted — missing addons:$missing"
-            ls -la crates/bfi-node
-            exit 1
-          fi
+      - name: Test the publish script
+        run: node --test scripts/npm-publish.test.mjs
+      # npm-publish.mjs asserts every platform in crates/bfi-node/platforms.json is present.
       - name: Publish (skip if already on npm) and tag
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

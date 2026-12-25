@@ -51,23 +51,18 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
       - name: Build (default + threads)
         working-directory: crates/bfi-web
         run: |
           npm run build
           npm run build:threads
-      - name: Every packaged file exists
-        working-directory: crates/bfi-web
-        run: |
-          node -e "
-            const fs = require('fs');
-            const files = require('./package.json').files;
-            const missing = files.filter((f) => !fs.existsSync(f));
-            if (missing.length) { console.error('::error::bfi-web publish aborted — missing files: ' + missing.join(', ')); process.exit(1); }
-            console.log('all ' + files.length + ' packaged files present');
-          "
+      - name: Test the publish script
+        run: node --test scripts/npm-publish.test.mjs
+      # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry
+      # exists and is in `npm pack --dry-run`, then publishes + tags.
       - name: Publish (skip if already on npm) and tag
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
