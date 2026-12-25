@@ -137,6 +137,67 @@ impl Qwen3Config {
             trained_ctx: self.n_ctx,
         }
     }
+
+    /// `token_embd.weight` checked against `[n_vocab, n_embd]`; sets `n_vocab` from it.
+    pub(crate) fn checked_embedding(&mut self, tok_embd: Tensor) -> anyhow::Result<Tensor> {
+        ensure!(
+            tok_embd.shape.len() >= 2,
+            "token_embd.weight expected [n_vocab, n_embd], got {:?}",
+            tok_embd.shape
+        );
+        self.n_vocab = tok_embd.shape[0];
+        ensure!(
+            tok_embd.shape[1] == self.n_embd,
+            "token_embd n_embd {} != embedding_length {}",
+            tok_embd.shape[1],
+            self.n_embd
+        );
+        Ok(tok_embd)
+    }
+
+    /// An untied `output.weight` is `[n_vocab, n_embd]`.
+    pub(crate) fn check_output(&self, output: Option<&Tensor>) -> anyhow::Result<()> {
+        if let Some(out) = output {
+            check_in_out(out, self.n_embd, self.n_vocab, 0, "output").map_err(|e| anyhow!("output.weight: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Classic (non-multi-section) RoPE over this config's heads at `freq_base` / `freq_scale`.
+    pub(crate) fn rope_params(&self, freq_base: f32, freq_scale: f32, neox: bool) -> RopeParams {
+        RopeParams {
+            n_dims: self.head_dim,
+            n_ctx: self.n_ctx,
+            freq_base,
+            freq_scale,
+            ext_factor: 0.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            n_rot: self.n_rot,
+            sections: None,
+            neox,
+        }
+    }
+
+    /// The output head over `x`: RMS `norm` at this config's epsilon, then `lm_head`.
+    pub(crate) fn head(&self, b: &dyn Backend, x: &Tensor, norm: &Tensor, lm_head: &Tensor) -> anyhow::Result<Vec<Logits>> {
+        decoder::norm_head(b, x, norm, self.rms_eps, lm_head, self.n_vocab)
+    }
+
+    /// The KV-only state a dense model of this config allocates (no recurrent layers):
+    /// qwen3 and every `crate::family` model.
+    pub(crate) fn state_layout(&self) -> StateLayout {
+        StateLayout {
+            n_layer: self.n_layer,
+            n_ctx: self.n_ctx,
+            n_head_kv: self.n_head_kv,
+            head_dim: self.head_dim,
+            n_recurrent: 0,
+            recurrent_shape: [0, 0, 0],
+            kv_dtype: self.kv_dtype,
+        }
+    }
 }
 
 /// Build the model from named weights. `take(backend, name)` yields `Ok(None)` for a
@@ -150,19 +211,7 @@ pub(crate) fn assemble(
     let mut require = |name: &str| -> anyhow::Result<Tensor> {
         take(backend.as_ref(), name)?.ok_or_else(|| anyhow!("missing tensor {name}"))
     };
-    let tok_embd = require("token_embd.weight")?;
-    ensure!(
-        tok_embd.shape.len() >= 2,
-        "token_embd.weight expected [n_vocab, n_embd], got {:?}",
-        tok_embd.shape
-    );
-    cfg.n_vocab = tok_embd.shape[0];
-    ensure!(
-        tok_embd.shape[1] == cfg.n_embd,
-        "token_embd n_embd {} != embedding_length {}",
-        tok_embd.shape[1],
-        cfg.n_embd
-    );
+    let tok_embd = cfg.checked_embedding(require("token_embd.weight")?)?;
 
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
@@ -176,25 +225,10 @@ pub(crate) fn assemble(
 
     let output_norm = require("output_norm.weight")?;
     let output = take(backend.as_ref(), "output.weight")?;
-    if let Some(out) = &output {
-        check_in_out(out, cfg.n_embd, cfg.n_vocab, 0, "output")
-            .map_err(|e| anyhow!("output.weight: {e}"))?;
-    }
+    cfg.check_output(output.as_ref())?;
 
-    let rope = RopeParams {
-        n_dims: cfg.head_dim,
-        n_ctx: cfg.n_ctx,
-        freq_base: cfg.rope_freq_base,
-        freq_scale: 1.0,
-        ext_factor: 0.0,
-        attn_factor: 1.0,
-        beta_fast: 32.0,
-        beta_slow: 1.0,
-        n_rot: cfg.n_rot,
-        sections: None,
-        // llama.cpp `llama_model_rope_type`: QWEN3 → LLAMA_ROPE_TYPE_NEOX.
-        neox: true,
-    };
+    // llama.cpp `llama_model_rope_type`: QWEN3 → LLAMA_ROPE_TYPE_NEOX.
+    let rope = cfg.rope_params(cfg.rope_freq_base, 1.0, true);
 
     Ok(Qwen3Model {
         backend,
@@ -255,8 +289,7 @@ impl Decoder for Qwen3Model {
     }
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
-        let (b, cfg) = (self.backend.as_ref(), &self.cfg);
-        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, self.lm_head(), cfg.n_vocab)
+        self.cfg.head(self.backend.as_ref(), x, &self.output_norm, self.lm_head())
     }
 }
 
@@ -317,15 +350,7 @@ impl Model for Qwen3Model {
     }
 
     fn state_layout(&self) -> StateLayout {
-        StateLayout {
-            n_layer: self.cfg.n_layer,
-            n_ctx: self.cfg.n_ctx,
-            n_head_kv: self.cfg.n_head_kv,
-            head_dim: self.cfg.head_dim,
-            n_recurrent: 0,
-            recurrent_shape: [0, 0, 0],
-            kv_dtype: self.cfg.kv_dtype,
-        }
+        self.cfg.state_layout()
     }
 }
 

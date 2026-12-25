@@ -1,0 +1,183 @@
+//! The dense families (llama, gemma3, phi3) through the registry, on toy GGUFs built from
+//! the qwen3 toy ([`super::fixtures`]): tensor names, fused splits, norm / activation
+//! variants, and the regression that the config-driven path IS qwen3's forward.
+
+use super::*;
+use bfi_gguf::writer::TensorWrite;
+
+use crate::dense::Act;
+use crate::family::{Family, Fused, SwaLayers};
+
+/// qwen3's settings as a family entry (test-only: qwen3 keeps its own loader).
+static QWEN3_LIKE: Family = Family {
+    name: "qwen3",
+    neox: true,
+    act: Act::SwiGlu,
+    qk_norm: true,
+    post_norms: false,
+    embed_scale: false,
+    fused: Fused::None,
+    swa: SwaLayers::None,
+    default_rope_base: 1_000_000.0,
+    swa_rope_base: 1_000_000.0,
+    refused_tensors: &[],
+};
+
+/// llama with NEOX RoPE: phi3's settings without the fused tensors.
+static UNFUSED_PHI3: Family = Family { name: "llama", fused: Fused::None, ..PHI3_COPY };
+const PHI3_COPY: Family = Family {
+    name: "phi3",
+    neox: true,
+    act: Act::SwiGlu,
+    qk_norm: false,
+    post_norms: false,
+    embed_scale: false,
+    fused: Fused::QkvAndGateUp,
+    swa: SwaLayers::None,
+    default_rope_base: 10_000.0,
+    swa_rope_base: 10_000.0,
+    refused_tensors: &[],
+};
+
+/// The qwen3 toy header renamed to `arch` (every `qwen3.*` key under `{arch}.*`).
+fn toy_meta(arch: &str, n_layer: u32) -> BTreeMap<String, MetaValue> {
+    qwen3_toy_meta(n_layer, 16)
+        .into_iter()
+        .map(|(k, v)| match k.strip_prefix("qwen3.") {
+            Some(rest) => (format!("{arch}.{rest}"), v),
+            None if k == "general.architecture" => (k, meta_str(arch)),
+            None => (k, v),
+        })
+        .collect()
+}
+
+/// Embedding + output norm + every layer of the qwen3 toy (Q/K norms included), tied.
+fn toy_tensors(n_layer: usize) -> Vec<TensorWrite> {
+    let mut t = vec![f32_write("token_embd.weight", vec![8, 4], 0.02), ones_write("output_norm.weight", vec![8])];
+    for i in 0..n_layer {
+        t.extend(qwen3_dense_layer_f32(i, 16));
+    }
+    t
+}
+
+/// The layers' Q/K/V and gate/up written fused, as a Phi-3 GGUF stores them.
+fn fused(tensors: Vec<TensorWrite>, n_layer: usize) -> Vec<TensorWrite> {
+    let mut by_name: BTreeMap<String, TensorWrite> = tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
+    let mut out = Vec::new();
+    for i in 0..n_layer {
+        let mut cat = |parts: &[&str], name: &str| {
+            let parts: Vec<TensorWrite> = parts.iter().map(|p| by_name.remove(&format!("blk.{i}.{p}.weight")).unwrap()).collect();
+            let rows: u64 = parts.iter().map(|p| p.dims[1]).sum();
+            let data = parts.iter().flat_map(|p| p.data.clone()).collect();
+            TensorWrite { name: format!("blk.{i}.{name}.weight"), dims: vec![parts[0].dims[0], rows], ty: parts[0].ty, data }
+        };
+        out.push(cat(&["attn_q", "attn_k", "attn_v"], "attn_qkv"));
+        out.push(cat(&["ffn_gate", "ffn_up"], "ffn_up"));
+    }
+    out.extend(by_name.into_values());
+    out
+}
+
+fn open(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> (tempfile::TempDir, bfi_gguf::GgufFile) {
+    open_bytes(&write_gguf(meta, tensors).unwrap())
+}
+
+/// Prompt logits then one decode step's.
+fn run(model: &dyn Model) -> (Vec<f32>, Vec<f32>) {
+    let mut state = SeqState::allocate(&model.state_layout());
+    let a = model.forward(&[1, 2, 0], &[0, 1, 2], &mut state).unwrap();
+    let b = model.forward(&[3], &[3], &mut state).unwrap();
+    (a.values, b.values)
+}
+
+fn load_as(family: &'static Family, file: &bfi_gguf::GgufFile) -> crate::dense_model::DenseModel {
+    crate::dense_model::load(family, file, Arc::new(CpuBackend), None).unwrap()
+}
+
+fn load_err(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> String {
+    let (_d, file) = open(meta, tensors);
+    match load_model(&file, Arc::new(CpuBackend)) {
+        Ok(_) => panic!("load accepted the file"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+#[test]
+fn regression_qwen3_is_unchanged_and_equals_the_family_path_bit_for_bit() {
+    // regression: the attention block (dense::LayerDims::attend) and FFN (ffn_with) were
+    // generalised for the families; qwen3 calls them with its Q/K norm and no window. Its
+    // logits must equal the config-driven decoder's with qwen3's settings, bit for bit.
+    let bytes = synthetic_qwen3_two_layer();
+    let (_d, file) = open_bytes(&bytes);
+    let qwen3 = load_model(&file, Arc::new(CpuBackend)).unwrap();
+    assert_eq!(qwen3.architecture(), "qwen3");
+    let family = load_as(&QWEN3_LIKE, &file);
+    assert_eq!(run(qwen3.as_ref()), run(&family));
+}
+
+#[test]
+fn every_family_loads_its_toy_and_decodes_finite_logits() {
+    let gemma = {
+        let mut t = toy_tensors(2);
+        for i in 0..2 {
+            t.push(ones_write(&format!("blk.{i}.post_attention_norm.weight"), vec![8]));
+            t.push(ones_write(&format!("blk.{i}.post_ffw_norm.weight"), vec![8]));
+        }
+        t
+    };
+    for (arch, tensors) in [("llama", toy_tensors(2)), ("gemma3", gemma), ("phi3", fused(toy_tensors(2), 2))] {
+        let (_d, file) = open(&toy_meta(arch, 2), &tensors);
+        let model = load_model(&file, Arc::new(CpuBackend)).unwrap_or_else(|e| panic!("{arch}: {e:#}"));
+        assert_eq!(model.architecture(), arch);
+        assert_eq!((model.n_layer(), model.n_embd(), model.n_vocab(), model.head_dim()), (2, 8, 4, 4), "{arch}");
+        let (a, b) = run(model.as_ref());
+        assert!(a.iter().chain(&b).all(|v| v.is_finite()), "{arch}");
+        assert_eq!(model.state_layout().n_recurrent, 0, "{arch}");
+    }
+}
+
+#[test]
+fn phi3_fused_qkv_and_gate_up_split_into_the_unfused_weights() {
+    let meta = toy_meta("phi3", 2);
+    let (_d, phi3) = open(&meta, &fused(toy_tensors(2), 2));
+    let (_e, plain) = open(&toy_meta("llama", 2), &toy_tensors(2));
+    assert_eq!(run(&load_as(&crate::family::registry::PHI3, &phi3)), run(&load_as(&UNFUSED_PHI3, &plain)));
+}
+
+#[test]
+fn each_family_names_the_tensor_it_misses() {
+    let mut no_post = toy_tensors(1);
+    no_post.push(ones_write("blk.0.post_ffw_norm.weight", vec![8]));
+    assert!(load_err(&toy_meta("gemma3", 1), &no_post).contains("missing tensor blk.0.post_attention_norm.weight"));
+    // a phi3 file with unfused tensors: phi3 reads attn_qkv
+    assert!(load_err(&toy_meta("phi3", 1), &toy_tensors(1)).contains("missing tensor blk.0.attn_qkv.weight"));
+    // llama does not read the Q/K norms, so a file without them loads
+    let no_qk: Vec<_> = toy_tensors(1)
+        .into_iter()
+        .filter(|t| !t.name.ends_with("attn_q_norm.weight") && !t.name.ends_with("attn_k_norm.weight"))
+        .collect();
+    let (_d, file) = open(&toy_meta("llama", 1), &no_qk);
+    load_model(&file, Arc::new(CpuBackend)).unwrap();
+}
+
+#[test]
+fn rope_frequency_factors_are_refused_not_ignored() {
+    let mut t = toy_tensors(1);
+    t.push(ones_write("rope_freqs.weight", vec![2]));
+    let err = load_err(&toy_meta("llama", 1), &t);
+    assert!(err.contains("rope_freqs.weight"), "{err}");
+}
+
+#[test]
+fn the_activation_and_norm_variants_change_the_logits() {
+    // gemma3 vs the same weights as llama: GeGLU, embedding scale, NEOX and the sandwich
+    // norms are all live (a variant that silently did nothing would leave them equal).
+    let mut t = toy_tensors(1);
+    t.push(f32_write("blk.0.post_attention_norm.weight", vec![8], 0.5));
+    t.push(f32_write("blk.0.post_ffw_norm.weight", vec![8], 0.5));
+    let (_d, g) = open(&toy_meta("gemma3", 1), &t);
+    let (_e, l) = open(&toy_meta("llama", 1), &t);
+    let gemma = load_model(&g, Arc::new(CpuBackend)).unwrap();
+    let llama = load_model(&l, Arc::new(CpuBackend)).unwrap();
+    assert_ne!(run(gemma.as_ref()), run(llama.as_ref()));
+}

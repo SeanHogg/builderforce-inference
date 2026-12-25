@@ -1,0 +1,130 @@
+//! The dense decoder-only families (llama — which Mistral GGUFs also use —, gemma3, phi3)
+//! as DATA: one [`Family`] per `general.architecture`, read by the one config-driven model
+//! in [`crate::dense_model`]. A family differs from another only by these fields; none of
+//! them has its own forward pass. Entries and their registration: [`registry`].
+//!
+//! qwen3 keeps its own module (`crate::qwen3`): its streaming and GPU-resident loaders and
+//! the LoRA path build on `Qwen3Config` / `qwen3::assemble`. It runs the same attention
+//! block ([`crate::dense::LayerDims::attend`]) and FFN, and a test pins that a family entry
+//! with qwen3's settings gives bit-identical logits (`lib_family_tests.rs`).
+
+use anyhow::ensure;
+use bfi_core::RopeParams;
+use bfi_gguf::ModelHeader;
+
+use crate::dense::Act;
+use crate::qwen3::{parse_attention_config, Qwen3Config};
+
+pub(crate) mod registry;
+
+/// How a family's GGUF stores the Q/K/V and gate/up projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fused {
+    /// `attn_q` / `attn_k` / `attn_v` and `ffn_gate` / `ffn_up`, one tensor each.
+    None,
+    /// Phi-3: `attn_qkv` (Q rows, then K, then V) and `ffn_up` (gate rows, then up).
+    QkvAndGateUp,
+}
+
+/// Which layers attend over a sliding window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwaLayers {
+    /// No layer (llama.cpp also runs Phi-3 without its window: `n_swa` is reset to 0).
+    None,
+    /// Layer `il` is local unless `il % n == n - 1` (gemma3: 5 local, 1 global).
+    AllButEveryNth(usize),
+}
+
+/// One dense family. Every field is a fact llama.cpp's graph for the architecture encodes.
+#[derive(Debug)]
+pub(crate) struct Family {
+    /// `general.architecture`.
+    pub(crate) name: &'static str,
+    /// RoPE pairs `i` with `i + n_rot/2` (NEOX) rather than `i + 1` (llama NORM).
+    pub(crate) neox: bool,
+    pub(crate) act: Act,
+    /// Per-head Q/K RMS norm (`attn_q_norm` / `attn_k_norm`).
+    pub(crate) qk_norm: bool,
+    /// Sandwich norms on each block's output (`post_attention_norm`, `post_ffw_norm`).
+    pub(crate) post_norms: bool,
+    /// Token embeddings scaled by `√n_embd` (gemma).
+    pub(crate) embed_scale: bool,
+    pub(crate) fused: Fused,
+    pub(crate) swa: SwaLayers,
+    /// `rope.freq_base` when the header has none.
+    pub(crate) default_rope_base: f32,
+    /// The local (sliding-window) layers' RoPE base (gemma3: 10 000, fixed by llama.cpp).
+    pub(crate) swa_rope_base: f32,
+    /// Tensors whose presence means a feature this path does not run yet (rope frequency
+    /// factors): the load refuses rather than giving wrong logits.
+    pub(crate) refused_tensors: &'static [&'static str],
+}
+
+/// A family's header, parsed: the shared attention config plus what the family adds.
+pub(crate) struct FamilyConfig {
+    pub(crate) base: Qwen3Config,
+    /// The sliding window of the local layers (`{arch}.attention.sliding_window`).
+    pub(crate) window: Option<usize>,
+    /// Per layer: attends over `window` only.
+    pub(crate) local: Vec<bool>,
+    /// RoPE frequency scale of the global layers (`1 / rope.scaling.factor`, linear).
+    pub(crate) freq_scale: f32,
+}
+
+impl Family {
+    /// Parse `h` (whose `general.architecture` is this family) into its config.
+    pub(crate) fn parse(&self, h: &ModelHeader) -> anyhow::Result<FamilyConfig> {
+        let mut base = parse_attention_config(h, self.name)?;
+        if h.arch_f64("rope.freq_base").is_none() {
+            base.rope_freq_base = self.default_rope_base;
+        }
+        if let Some(n) = h.arch_u64("expert_count") {
+            ensure!(n == 0, "{} with experts (expert_count={n}) is not implemented; dense only", self.name);
+        }
+        let window = match self.swa {
+            SwaLayers::None => None,
+            SwaLayers::AllButEveryNth(_) => h.arch_u64("attention.sliding_window").map(|w| w as usize).filter(|&w| w > 0),
+        };
+        let local = (0..base.n_layer).map(|il| window.is_some() && self.is_local(il)).collect();
+        let scaling = h.get_str(&format!("{}.rope.scaling.type", self.name)).unwrap_or("none");
+        ensure!(
+            matches!(scaling, "none" | "linear"),
+            "{}: rope scaling '{scaling}' is not implemented (none / linear only)",
+            self.name
+        );
+        let freq_scale = match h.arch_f64("rope.scaling.factor") {
+            Some(f) if f > 0.0 => (1.0 / f) as f32,
+            _ => 1.0,
+        };
+        Ok(FamilyConfig { base, window, local, freq_scale })
+    }
+
+    /// Layer `il` is a sliding-window layer under [`Self::swa`].
+    pub(crate) fn is_local(&self, il: usize) -> bool {
+        match self.swa {
+            SwaLayers::None => false,
+            SwaLayers::AllButEveryNth(n) => n > 0 && il % n < n - 1,
+        }
+    }
+}
+
+impl FamilyConfig {
+    /// The RoPE of layer `il`: the global base and scale, or the local base unscaled.
+    pub(crate) fn rope(&self, family: &Family, il: usize) -> RopeParams {
+        let local = self.local.get(il).copied().unwrap_or(false);
+        let (freq_base, freq_scale) = if local {
+            (family.swa_rope_base, 1.0)
+        } else {
+            (self.base.rope_freq_base, self.freq_scale)
+        };
+        self.base.rope_params(freq_base, freq_scale, family.neox)
+    }
+
+    /// The window layer `il` attends over, if it is a local layer.
+    pub(crate) fn window_of(&self, il: usize) -> Option<usize> {
+        self.window.filter(|_| self.local.get(il).copied().unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests;

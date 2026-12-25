@@ -15,6 +15,9 @@ use fixtures::*;
 #[path = "lib_qwen35_tests.rs"]
 mod qwen35_tests;
 
+#[path = "lib_family_tests.rs"]
+mod family_tests;
+
 #[test]
 fn registry_lookup_by_architecture_name() {
     let arch = architecture_for("qwen3").expect("qwen3 must self-register via inventory");
@@ -30,7 +33,7 @@ fn registry_lookup_by_architecture_name() {
     let q35 = architecture_for("qwen35").expect("qwen35 must self-register via inventory");
     assert_eq!(q35.name(), "qwen35");
     assert_eq!(QWEN35.name(), "qwen35");
-    assert!(architecture_for("llama").is_none());
+    assert!(architecture_for("mamba").is_none());
     assert!(architecture_for("").is_none());
     assert!(architecture_for("qwen").is_none());
     assert!(architecture_for("Qwen3").is_none());
@@ -39,7 +42,8 @@ fn registry_lookup_by_architecture_name() {
         .map(|r| r.0.name())
         .collect();
     known.sort();
-    assert_eq!(known, vec!["qwen3", "qwen35"]);
+    // COM-G042: the dense families register beside qwen3 / qwen35.
+    assert_eq!(known, vec!["gemma3", "llama", "phi3", "qwen3", "qwen35"]);
 }
 
 #[test]
@@ -99,7 +103,7 @@ fn qwen3_forward_prompt_then_decode() {
 #[test]
 fn load_model_rejects_unregistered_architecture() {
     let mut meta = BTreeMap::new();
-    meta.insert("general.architecture".into(), meta_str("llama"));
+    meta.insert("general.architecture".into(), meta_str("mamba"));
     let bytes = write_gguf(&meta, &[]).unwrap();
     let (_dir, file) = open_bytes(&bytes);
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
@@ -107,7 +111,7 @@ fn load_model_rejects_unregistered_architecture() {
         Ok(_) => panic!("expected unregistered architecture to fail"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("llama"), "{err}");
+    assert!(err.contains("mamba"), "{err}");
     assert!(err.contains("qwen3"), "{err}");
     assert!(err.contains("qwen35"), "{err}");
 }

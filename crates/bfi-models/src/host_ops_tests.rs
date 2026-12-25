@@ -1,0 +1,102 @@
+use super::*;
+use bfi_core::{CpuBackend, DType};
+use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
+
+use crate::test_fixtures::pattern;
+
+#[test]
+fn geglu_matches_ggml_fp16_table_gelu_and_its_clamps() {
+    assert_eq!(geglu_one(0.0, 3.0), 0.0);
+    assert_eq!(geglu_one(-10.0, 3.0), 0.0, "≤ -10 is 0");
+    assert_eq!(geglu_one(12.0, 0.5), 6.0, "≥ 10 is g · u");
+    // inside: both the input and the GELU are rounded to f16
+    let g = 0.123_456_7f32;
+    let want = f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(f32_to_f16(g))))) * 2.0;
+    assert_eq!(geglu_one(g, 2.0), want);
+    assert!((geglu_one(1.0, 1.0) - 0.841_192).abs() < 1e-3, "tanh GELU(1) ≈ 0.8412");
+}
+
+#[test]
+fn geglu_is_elementwise_and_checks_shapes() {
+    let (g, u) = (tutil::f32_tensor(vec![2, 2], vec![1.0, -1.0, 0.5, 20.0]), tutil::ones_f32(vec![2, 2]));
+    let out = geglu(&g, &u).unwrap();
+    let want: Vec<f32> = [1.0f32, -1.0, 0.5, 20.0].iter().map(|&x| geglu_one(x, 1.0)).collect();
+    assert_eq!(tutil::as_f32(&out).unwrap(), &want[..]);
+    assert!(geglu(&g, &tutil::ones_f32(vec![4])).is_err());
+}
+
+#[test]
+fn scale_multiplies_every_element() {
+    let mut x = tutil::f32_tensor(vec![3], vec![1.0, -2.0, 0.5]);
+    scale_in_place(&mut x, 4.0).unwrap();
+    assert_eq!(tutil::as_f32(&x).unwrap(), &[4.0, -8.0, 2.0]);
+}
+
+#[test]
+fn split_rows_cuts_f32_and_packed_weights_into_their_row_blocks() {
+    let b = CpuBackend;
+    let w = tutil::f32_tensor(vec![4, 2], pattern(8, 1));
+    let parts = split_rows(&b, &w, &[1, 3]).unwrap();
+    assert_eq!((parts[0].shape.clone(), parts[1].shape.clone()), (vec![1, 2], vec![3, 2]));
+    assert_eq!(tutil::as_f32(&parts[1]).unwrap(), &tutil::as_f32(&w).unwrap()[2..]);
+    assert!(split_rows(&b, &w, &[1, 2]).is_err(), "rows must sum to n_out");
+
+    // Q8_0: 3 rows of 32 = 3 blocks of 34 bytes
+    let bytes = synthetic_blocks(TYPE_Q8_0, 3, 5).unwrap();
+    let q = b.upload_quant(&[3, 32], DType::Q8_0, &bytes).unwrap();
+    let parts = split_rows(&b, &q, &[2, 1]).unwrap();
+    let raw = |t: &Tensor| match &t.storage {
+        Storage::Quant { bytes, .. } => bytes.clone(),
+        Storage::F32(_) => panic!("stays packed"),
+    };
+    assert_eq!((raw(&parts[0]), raw(&parts[1])), (bytes[..68].to_vec(), bytes[68..].to_vec()));
+    assert_eq!(parts[1].dtype, DType::Q8_0);
+}
+
+#[test]
+fn the_window_starts_w_minus_one_keys_back() {
+    assert_eq!((window_start(0, 4), window_start(3, 4), window_start(4, 4), window_start(9, 4)), (0, 0, 1, 6));
+}
+
+#[test]
+fn cache_rows_copies_the_rows_in_the_cache_type() {
+    let c = tutil::f32_tensor(vec![4, 1, 2], pattern(8, 2));
+    let r = cache_rows(&c, 1, 2).unwrap();
+    assert_eq!(r.shape, [2, 1, 2]);
+    assert_eq!(tutil::as_f32(&r).unwrap(), &tutil::as_f32(&c).unwrap()[2..6]);
+    assert!(cache_rows(&c, 3, 2).is_err());
+}
+
+#[test]
+fn windowed_attention_is_attention_over_each_rows_last_w_keys() {
+    let b = CpuBackend;
+    let (n_past, t, w) = (3, 3, 2);
+    let k = tutil::f32_tensor(vec![8, 1, 2], pattern(16, 3));
+    let v = tutil::f32_tensor(vec![8, 1, 2], pattern(16, 4));
+    let q = tutil::f32_tensor(vec![t, 2, 2], pattern(t * 4, 5));
+    let got = windowed_attention(&b, &q, &k, &v, n_past, w).unwrap();
+    let qs = tutil::as_f32(&q).unwrap();
+    for j in 0..t {
+        let p = n_past + j;
+        let (start, len) = (p + 1 - w, w);
+        let qj = tutil::f32_tensor(vec![1, 2, 2], qs[j * 4..(j + 1) * 4].to_vec());
+        let ks = cache_rows(&k, start, len).unwrap();
+        let vs = cache_rows(&v, start, len).unwrap();
+        let want = b.attention(&qj, &ks, &vs, true).unwrap();
+        let row = &tutil::as_f32(&got).unwrap()[j * 4..(j + 1) * 4];
+        for (a, e) in row.iter().zip(tutil::as_f32(&want).unwrap()) {
+            assert!((a - e).abs() < 1e-5, "row {j}: {row:?} vs {want:?}");
+        }
+    }
+}
+
+#[test]
+fn a_window_wider_than_the_sequence_is_plain_cached_attention() {
+    let b = CpuBackend;
+    let k = tutil::f32_tensor(vec![4, 1, 2], pattern(8, 6));
+    let v = tutil::f32_tensor(vec![4, 1, 2], pattern(8, 7));
+    let q = tutil::f32_tensor(vec![1, 1, 2], pattern(2, 8));
+    let got = windowed_attention(&b, &q, &k, &v, 3, 16).unwrap();
+    let want = b.attention_cached(&q, &k, &v, 4).unwrap();
+    assert_eq!(tutil::as_f32(&got).unwrap(), tutil::as_f32(&want).unwrap());
+}

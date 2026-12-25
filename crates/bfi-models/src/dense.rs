@@ -17,6 +17,13 @@ pub(crate) struct QkNorm<'a> {
     pub(crate) eps: f32,
 }
 
+/// How [`LayerDims::attend`] treats Q/K: the per-head norm (qwen3, gemma3) or none
+/// (llama, phi3), and the sliding window of a local layer (gemma3), if any.
+pub(crate) struct Attend<'a> {
+    pub(crate) norm: Option<QkNorm<'a>>,
+    pub(crate) window: Option<usize>,
+}
+
 /// The shapes a layer's weights must have.
 pub(crate) struct LayerDims {
     pub(crate) n_embd: usize,
@@ -54,17 +61,39 @@ impl LayerDims {
         state: &mut SeqState,
         i: usize,
     ) -> anyhow::Result<Tensor> {
+        self.attend(b, [q, k, v], Attend { norm: Some(norm), window: None }, rope, state, i)
+    }
+
+    /// [`Self::full_attention`] with the Q/K norm optional and an optional sliding window
+    /// (each query sees only the last `window` keys) — the one attention block of every
+    /// dense family (`crate::family`). With `Some(norm)` and no window it runs exactly the
+    /// backend calls `full_attention` always ran.
+    pub(crate) fn attend(
+        &self,
+        b: &dyn Backend,
+        [q, k, v]: [Tensor; 3],
+        opts: Attend<'_>,
+        rope: impl Fn(&mut Tensor) -> anyhow::Result<()>,
+        state: &mut SeqState,
+        i: usize,
+    ) -> anyhow::Result<Tensor> {
         let (t, d) = (tutil::shape_of(&q)[0], self.head_dim);
         let mut q = tutil::reshape(q, vec![t, self.n_head, d])?;
         let mut k = tutil::reshape(k, vec![t, self.n_head_kv, d])?;
         let v = tutil::reshape(v, vec![t, self.n_head_kv, d])?;
-        q = b.rms_norm(&q, norm.q, norm.eps)?;
-        k = b.rms_norm(&k, norm.k, norm.eps)?;
+        if let Some(norm) = opts.norm {
+            q = b.rms_norm(&q, norm.q, norm.eps)?;
+            k = b.rms_norm(&k, norm.k, norm.eps)?;
+        }
         rope(&mut q)?;
         rope(&mut k)?;
         b.kv_store(&mut state.k[i], state.n, &k)?;
         b.kv_store(&mut state.v[i], state.n, &v)?;
-        let attn = b.attention_cached(&q, &state.k[i], &state.v[i], state.n + t)?;
+        let n_kv = state.n + t;
+        let attn = match opts.window {
+            Some(w) if n_kv > w => crate::host_ops::windowed_attention(b, &q, &state.k[i], &state.v[i], state.n, w)?,
+            _ => b.attention_cached(&q, &state.k[i], &state.v[i], n_kv)?,
+        };
         tutil::reshape(attn, vec![t, self.q_out()])
     }
 
@@ -79,6 +108,25 @@ impl LayerDims {
             );
         }
         Ok(())
+    }
+}
+
+/// The gated FFN activation: `silu(g)·u` (qwen, llama, phi3) or `gelu_tanh(g)·u` (gemma).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Act {
+    SwiGlu,
+    GeGluTanh,
+}
+
+/// `x + w·h`, or `x + rms_norm(w·h, post)` when the family norms a block's output before
+/// the residual (gemma3's sandwich norms).
+pub(crate) fn residual(b: &dyn Backend, w: &Tensor, h: &Tensor, x: &Tensor, post: Option<&Tensor>, eps: f32) -> anyhow::Result<Tensor> {
+    match post {
+        None => b.matmul_add(w, h, x),
+        Some(norm) => {
+            let y = b.rms_norm(&b.matmul_q(w, h)?, norm, eps)?;
+            b.add(x, &y)
+        }
     }
 }
 
@@ -114,9 +162,18 @@ impl DenseWeights {
 
     /// The FFN half of a layer: `x + down(swiglu(gate·h, up·h))` with `h = rms_norm(x)`.
     pub(crate) fn ffn(&self, b: &dyn Backend, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
+        self.ffn_with(b, x, eps, Act::SwiGlu, None)
+    }
+
+    /// [`Self::ffn`] with the gated activation `act` and, when `post` is given, that RMS
+    /// norm on the FFN output before the residual add (gemma3's `post_ffw_norm`).
+    pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
         let h = b.rms_norm(x, &self.ffn_norm, eps)?;
-        let hidden = b.matmul_swiglu(&self.gate, &self.up, &h)?;
-        b.matmul_add(&self.down, &hidden, x)
+        let hidden = match act {
+            Act::SwiGlu => b.matmul_swiglu(&self.gate, &self.up, &h)?,
+            Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(&self.gate, &h)?, &b.matmul_q(&self.up, &h)?)?,
+        };
+        residual(b, &self.down, &hidden, x, post, eps)
     }
 
     /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).

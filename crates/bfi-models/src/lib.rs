@@ -5,6 +5,8 @@
 //!
 //! M2: `qwen3` (dense, all full attention, Q/K-norm per head, GQA, SwiGLU).
 //! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, multi-section RoPE.
+//! Dense families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, all
+//! on the one config-driven decoder (`dense_model`).
 //! [`layer_kinds`]: which layers are recurrent, read once for the load and the fit.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
@@ -16,7 +18,10 @@
 mod arch;
 mod decoder;
 mod dense;
+mod dense_model;
 mod embed;
+mod family;
+mod host_ops;
 pub mod kv_cache;
 pub mod kv_plan;
 pub mod layer_kinds;

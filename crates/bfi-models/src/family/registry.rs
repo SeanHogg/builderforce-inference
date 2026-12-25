@@ -1,0 +1,81 @@
+//! The registered dense families: one [`Family`] entry each, self-registered like qwen3.
+//! A new dense family is a new entry here (plus its tensor-name or norm variant in
+//! [`Family`] if it needs one), never a new forward pass.
+
+use std::sync::Arc;
+
+use bfi_core::Backend;
+use bfi_gguf::GgufFile;
+
+use super::{Family, Fused, SwaLayers};
+use crate::arch::{ArchReg, Architecture, Model};
+use crate::dense::Act;
+use crate::lora::LoraAdapter;
+
+/// `llama`: Llama 1/2, TinyLlama, SmolLM, and Mistral 7B-style GGUFs (written as `llama`).
+/// RoPE NORM; Llama 3.1+ frequency factors (`rope_freqs.weight`) are refused for now.
+pub(crate) static LLAMA: Family = Family {
+    name: "llama",
+    neox: false,
+    act: Act::SwiGlu,
+    qk_norm: false,
+    post_norms: false,
+    embed_scale: false,
+    fused: Fused::None,
+    swa: SwaLayers::None,
+    default_rope_base: 10_000.0,
+    swa_rope_base: 10_000.0,
+    refused_tensors: &["rope_freqs.weight"],
+};
+
+/// `gemma3`: GeGLU, Q/K norm, sandwich norms, `√n_embd` embedding scale, 5 local
+/// (sliding-window, RoPE base 10 000) layers per global one. The GGUF norms already
+/// carry Gemma's `+1` (the converter adds it). Logits tied to the embedding.
+pub(crate) static GEMMA3: Family = Family {
+    name: "gemma3",
+    neox: true,
+    act: Act::GeGluTanh,
+    qk_norm: true,
+    post_norms: true,
+    embed_scale: true,
+    fused: Fused::None,
+    swa: SwaLayers::AllButEveryNth(6),
+    default_rope_base: 1_000_000.0,
+    swa_rope_base: 10_000.0,
+    refused_tensors: &[],
+};
+
+/// `phi3`: fused `attn_qkv` and gate/up, RoPE NEOX. The long-context (128k) variants'
+/// RoPE factors are refused for now.
+pub(crate) static PHI3: Family = Family {
+    name: "phi3",
+    neox: true,
+    act: Act::SwiGlu,
+    qk_norm: false,
+    post_norms: false,
+    embed_scale: false,
+    fused: Fused::QkvAndGateUp,
+    swa: SwaLayers::None,
+    default_rope_base: 10_000.0,
+    swa_rope_base: 10_000.0,
+    refused_tensors: &["rope_factors_long.weight", "rope_factors_short.weight"],
+};
+
+inventory::submit! { ArchReg(&LLAMA) }
+inventory::submit! { ArchReg(&GEMMA3) }
+inventory::submit! { ArchReg(&PHI3) }
+
+impl Architecture for Family {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn load_gguf_adapted(
+        &self,
+        file: &GgufFile,
+        backend: Arc<dyn Backend>,
+        adapter: Option<&LoraAdapter>,
+    ) -> anyhow::Result<Box<dyn Model>> {
+        Ok(Box::new(crate::dense_model::load(self, file, backend, adapter)?))
+    }
+}
