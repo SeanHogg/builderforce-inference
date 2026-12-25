@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use super::qmatmul::{token_block, Columns};
-use crate::simd::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
+use crate::simd::wide::{as_words, block_words, panel, Acts, PanelBlock, WideGroup, MAX_WIDE_TOKENS, WIDE_ROWS, WIDE_TOKENS};
 use crate::{par, scratch};
 
 /// Bytes of a cache line, and of the vectors a wide kernel loads.
@@ -35,13 +35,14 @@ pub(super) fn with_panels<B: PanelBlock, R>(used: bool, xs: &[B], stride: usize,
 }
 
 /// Rows `r0..r0 + n_rows` (`n_rows` a multiple of [`WIDE_ROWS`]): repack each 16-row group
-/// once, then every token block against every group, one panel at a time.
+/// once, then every token block against every group, one tile of tokens at a time.
+/// `xs` are the tokens' blocks and `panels` their panels, if `g` reads those.
 pub(super) fn run_wide<'a, B: PanelBlock>(
     g: &WideGroup,
     row: &dyn Fn(usize) -> &'a [u8],
     r0: usize,
     n_rows: usize,
-    panels: &[u32],
+    (xs, panels): (&[B], &[u32]),
     (stride, n_tokens): (usize, usize),
     cols: &Columns<'_>,
 ) {
@@ -49,8 +50,11 @@ pub(super) fn run_wide<'a, B: PanelBlock>(
         return;
     }
     let per_group = stride * g.group_bytes;
-    let words = stride * B::WORDS;
-    let block = token_block(words * std::mem::size_of::<u32>(), WIDE_TOKENS);
+    let (acts, words) = match g.acts {
+        Acts::Panel => (panels, stride * B::WORDS),
+        Acts::Blocks => (as_words(xs), stride * block_words::<B>()),
+    };
+    let block = token_block(words * std::mem::size_of::<u32>(), g.tokens);
     let bytes = n_rows / WIDE_ROWS * per_group;
     scratch::with(&PACKED, bytes + LINE, 0, |buf| {
         // Line-aligned, so no 64-byte load of the kernels crosses two lines.
@@ -60,13 +64,13 @@ pub(super) fn run_wide<'a, B: PanelBlock>(
             let rows: [&[u8]; WIDE_ROWS] = core::array::from_fn(|k| row(r0 + WIDE_ROWS * i + k));
             (g.repack)(&rows, dst);
         }
-        let mut lanes = [[0.0f32; WIDE_ROWS]; WIDE_TOKENS];
+        let mut lanes = [[0.0f32; WIDE_ROWS]; MAX_WIDE_TOKENS];
         for b0 in (0..n_tokens).step_by(block) {
             let b1 = (b0 + block).min(n_tokens);
             for (i, grp) in packed.chunks_exact(per_group).enumerate() {
-                for t0 in (b0..b1).step_by(WIDE_TOKENS) {
-                    let n = (b1 - t0).min(WIDE_TOKENS);
-                    (g.dot)(grp, &panels[t0 * words..(t0 + n) * words], &mut lanes[..n]);
+                for t0 in (b0..b1).step_by(g.tokens) {
+                    let n = (b1 - t0).min(g.tokens);
+                    (g.dot)(grp, &acts[t0 * words..(t0 + n) * words], &mut lanes[..n]);
                     for (k, l) in lanes[..n].iter().enumerate() {
                         cols.write(t0 + k, r0 + WIDE_ROWS * i, l);
                     }

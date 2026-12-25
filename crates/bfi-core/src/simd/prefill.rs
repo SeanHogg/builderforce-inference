@@ -72,3 +72,14 @@ fn best() -> &'static Prefill {
 fn best() -> &'static Prefill {
     &NONE
 }
+
+/// Every 16-row group table this CPU can run, the active one included (tests).
+#[cfg(test)]
+pub(crate) fn wide_tables() -> Vec<&'static [WideGroup]> {
+    #[cfg(target_arch = "x86_64")]
+    return super::x86::wide_tables();
+    #[cfg(target_arch = "aarch64")]
+    return super::neon::wide_tables();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    vec![]
+}

@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use super::act::{quantize_rows, quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
 use super::repack::GROUP_ROWS;
-use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
+use super::wide::{acts_of, panel, Acts, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{prefill, quant_dot, GroupDot, QuantTile};
 use crate::{Backend, CpuBackend, DType, Tensor};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
@@ -60,10 +60,10 @@ fn l1_group<B: PanelBlock>(type_id: u32, g: &GroupDot<B>, wide: Option<&WideGrou
         let pad = buf.as_ptr().align_offset(64);
         let packed = &mut buf[pad..pad + stride * g.group_bytes];
         (g.repack)(&rows, packed);
-        let mut words = vec![0u32; xs.len() * B::WORDS];
-        panel(&xs, stride, &mut words);
-        let mut out = [[0.0f32; WIDE_ROWS]; WIDE_TOKENS];
-        gmacs(WIDE_ROWS * L1_IN * WIDE_TOKENS, 20_000, || (g.dot)(black_box(packed), black_box(&words), black_box(&mut out)))
+        let xs = quantize_rows::<B>(&synthetic_floats(g.tokens * L1_IN, 6), g.tokens, L1_IN);
+        let words = acts_of(g, &xs, stride);
+        let mut out = vec![[0.0f32; WIDE_ROWS]; g.tokens];
+        gmacs(WIDE_ROWS * L1_IN * g.tokens, 20_000, || (g.dot)(black_box(packed), black_box(&words), black_box(&mut out)))
     });
     (narrow, wide)
 }
@@ -83,7 +83,7 @@ fn packing<B: PanelBlock>(g: &GroupDot<B>, wide: Option<&WideGroup>, (w, row): (
         }
     });
     let mut xs = vec![B::ZERO; tokens * stride];
-    let mut words = vec![0u32; if wide.is_some() { xs.len() * B::WORDS } else { 0 }];
+    let mut words = vec![0u32; if wide.is_some_and(|g| g.acts == Acts::Panel) { xs.len() * B::WORDS } else { 0 }];
     let quantize = crate::with_sequential(|| {
         seconds(3, || {
             quantize_rows_into(black_box(x), tokens, n_in, &mut xs);

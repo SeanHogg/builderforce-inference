@@ -19,11 +19,11 @@ pub(super) const Q8_BYTES: usize = WIDE_ROWS * 4 + WIDE_ROWS * QK8_0;
 const K_BYTES: usize = k_bytes(WIDE_ROWS);
 
 /// The 16 rows' block `b`, each checked to lie inside its row.
-type Blocks = [*const u8; WIDE_ROWS];
+pub(super) type Blocks = [*const u8; WIDE_ROWS];
 
 /// `f(blocks, group block)` for every block of 16 equal rows; `out` is `out_bytes` a block.
 #[inline(always)]
-fn each_block(rows: &[&[u8]], block_bytes: usize, out_bytes: usize, out: &mut [u8], mut f: impl FnMut(&Blocks, &mut [u8])) {
+pub(super) fn each_block(rows: &[&[u8]], block_bytes: usize, out_bytes: usize, out: &mut [u8], mut f: impl FnMut(&Blocks, &mut [u8])) {
     assert_eq!(rows.len(), WIDE_ROWS, "a wide group is {WIDE_ROWS} rows");
     let nb = rows[0].len() / block_bytes;
     assert!(rows.iter().all(|r| r.len() == nb * block_bytes) && out.len() == nb * out_bytes, "repack: rows of {} B into {} B", rows[0].len(), out.len());
@@ -85,15 +85,15 @@ unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
 /// Store `v` at byte `at` of `g`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-fn put(g: &mut [u8], at: usize, v: __m512i) {
+pub(super) fn put(g: &mut [u8], at: usize, v: __m512i) {
     // SAFETY: the 64 bytes are checked by the slice.
     unsafe { _mm512_storeu_si512(g[at..at + 64].as_mut_ptr().cast(), v) }
 }
 
-/// `Q8_0`: `w + 128`, i.e. each byte's top bit flipped.
+/// `Q8_0`: `w + ZERO`, for a `ZERO` of 0 or 128 (each byte's top bit flipped).
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q8_0(rows: &[&[u8]], out: &mut [u8]) {
-    let top = _mm512_set1_epi8(-128);
+pub(super) fn q8_0<const ZERO: u8>(rows: &[&[u8]], out: &mut [u8]) {
+    let top = _mm512_set1_epi8(ZERO as i8);
     each_block(rows, BLOCK_Q8_0_BYTES, Q8_BYTES, out, |blk, g| {
         // SAFETY: a block is a 2-byte scale and 32 codes.
         let (d, s) = unsafe { (f16s(blk, 0), steps(blk, 2)) };
@@ -104,13 +104,13 @@ pub(super) fn q8_0(rows: &[&[u8]], out: &mut [u8]) {
     });
 }
 
-/// `Q1_0`: 129 where the weight's bit is set, 127 where clear.
+/// `Q1_0`: `ZERO + 1` where the weight's bit is set, `ZERO − 1` where clear.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q1_0(rows: &[&[u8]], out: &mut [u8]) {
+pub(super) fn q1_0<const ZERO: u8>(rows: &[&[u8]], out: &mut [u8]) {
     let subs = QK1_0 / QK8_0;
     // Byte k / 8 of the lane in all four bytes, tested against bits k % 8 .. + 4.
     let bit = [_mm512_set1_epi32(0x0804_0201), _mm512_set1_epi32(0x8040_2010_u32 as i32)];
-    let (set, clear) = (_mm512_set1_epi8(129_u8 as i8), _mm512_set1_epi8(127));
+    let (set, clear) = (_mm512_set1_epi8(ZERO.wrapping_add(1) as i8), _mm512_set1_epi8(ZERO.wrapping_sub(1) as i8));
     each_block(rows, BLOCK_Q1_0_BYTES, subs * Q8_BYTES, out, |blk, g| {
         // SAFETY: a block is a 2-byte scale and 16 bytes of bits.
         let d = _mm512_castps_si512(unsafe { f16s(blk, 0) });

@@ -24,7 +24,7 @@ use core::arch::x86_64::*;
 use super::super::act::{BlockQ8K, BlockQ8_0};
 use super::repack512::{self, Q8_BYTES};
 use crate::simd::repack::{k_a, k_b, k_bytes, k_q, put_steps, repack_codes_as, GROUP_ELEMS};
-use crate::simd::wide::{wide_blocks, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
+use crate::simd::wide::{wide_blocks, Acts, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS, WIDE_TOKENS};
 use bfi_gguf::{
     pq2_0_codes, ptq1_0_codes, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0,
     TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -41,13 +41,13 @@ const BY_16: u8 = 2;
 /// The wide kernels, by type. SAFETY of the table and its closures: `super::prefill` returns it only after
 /// `vnni::avx512_vnni()` held.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0::<128>(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0::<128>(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, tokens: WIDE_TOKENS, acts: Acts::Panel },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.
@@ -97,7 +97,7 @@ unsafe fn bcast(p: *const u32) -> __m512i {
 /// 64 bytes at `p`. SAFETY (caller): readable.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn load64(p: *const u8) -> __m512i {
+pub(super) unsafe fn load64(p: *const u8) -> __m512i {
     // SAFETY: the caller's.
     unsafe { _mm512_loadu_si512(p.cast()) }
 }
@@ -126,12 +126,26 @@ fn q8_wide<const T: usize>(packed: &[u8], panel: &[u32], out: &mut [[f32; WIDE_R
             }
             let d = _mm512_loadu_ps(p.cast());
             for t in 0..T {
-                let scale = _mm512_mul_ps(d, _mm512_castsi512_ps(bcast(y.add(t))));
-                acc[t] = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(sum[t]), acc[t]);
+                fold_q8(&mut acc[t], d, *y.add(t), sum[t]);
             }
         }
     }
-    for (o, a) in out.iter_mut().zip(&acc) {
+    store_q8(out, &acc);
+}
+
+/// `acc = fma(d · dy, sum, acc)` per row; `dy` is the activation scale's bits.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn fold_q8(acc: &mut __m512, d: __m512, dy: u32, sum: __m512i) {
+    let scale = _mm512_mul_ps(d, _mm512_castsi512_ps(_mm512_set1_epi32(dy as i32)));
+    *acc = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(sum), *acc);
+}
+
+/// A q8 tile's rows, one vector per token.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn store_q8(out: &mut [[f32; WIDE_ROWS]], acc: &[__m512]) {
+    for (o, a) in out.iter_mut().zip(acc) {
         // SAFETY: `o` is 16 floats.
         unsafe { _mm512_storeu_ps(o.as_mut_ptr(), *a) };
     }
@@ -140,7 +154,7 @@ fn q8_wide<const T: usize>(packed: &[u8], panel: &[u32], out: &mut [[f32; WIDE_R
 /// 16 f32 lanes as two f64 vectors, exactly.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-fn wide_ps(v: __m512) -> [__m512d; 2] {
+pub(super) fn wide_ps(v: __m512) -> [__m512d; 2] {
     let high = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)));
     [_mm512_cvtps_pd(_mm512_castps512_ps256(v)), _mm512_cvtps_pd(high)]
 }
@@ -195,23 +209,38 @@ fn k_wide<const FORM: u8, const MERGE: bool, const T: usize>(packed: &[u8], pane
             }
             let (d, mv) = (wide_ps(_mm512_loadu_ps(g.cast())), wide_ps(_mm512_loadu_ps(g.add(4 * WIDE_ROWS).cast())));
             for t in 0..T {
-                let dy = _mm512_set1_pd(f64::from(f32::from_bits(*y.add(t))));
-                if MERGE {
-                    let sm = wide_epi32(_mm512_add_epi32(s[t], m[t]));
-                    for h in 0..2 {
-                        acc[t][h] = _mm512_fmadd_pd(_mm512_mul_pd(d[h], dy), sm[h], acc[t][h]);
-                    }
-                } else {
-                    let (sv, m2) = (wide_epi32(s[t]), wide_epi32(m[t]));
-                    for h in 0..2 {
-                        acc[t][h] = _mm512_fmadd_pd(_mm512_mul_pd(d[h], dy), sv[h], acc[t][h]);
-                        acc[t][h] = _mm512_fmadd_pd(_mm512_mul_pd(mv[h], dy), m2[h], acc[t][h]);
-                    }
-                }
+                fold_k::<MERGE>(&mut acc[t], (&d, &mv), *y.add(t), s[t], m[t]);
             }
         }
     }
-    for (o, a) in out.iter_mut().zip(&acc) {
+    store_k(out, &acc);
+}
+
+/// `tile::k_fold` per row (`k_fold_merged` of `s + m` with `MERGE`), in two halves of 8;
+/// `dy` is the activation scale's bits.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn fold_k<const MERGE: bool>(acc: &mut [__m512d; 2], (d, mv): (&[__m512d; 2], &[__m512d; 2]), dy: u32, s: __m512i, m: __m512i) {
+    let dy = _mm512_set1_pd(f64::from(f32::from_bits(dy)));
+    if MERGE {
+        let sm = wide_epi32(_mm512_add_epi32(s, m));
+        for h in 0..2 {
+            acc[h] = _mm512_fmadd_pd(_mm512_mul_pd(d[h], dy), sm[h], acc[h]);
+        }
+    } else {
+        let (sv, m2) = (wide_epi32(s), wide_epi32(m));
+        for h in 0..2 {
+            acc[h] = _mm512_fmadd_pd(_mm512_mul_pd(d[h], dy), sv[h], acc[h]);
+            acc[h] = _mm512_fmadd_pd(_mm512_mul_pd(mv[h], dy), m2[h], acc[h]);
+        }
+    }
+}
+
+/// A k tile's rows, each rounded to f32 once.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn store_k(out: &mut [[f32; WIDE_ROWS]], acc: &[[__m512d; 2]]) {
+    for (o, a) in out.iter_mut().zip(acc) {
         // SAFETY: `o` is 16 floats, two halves of 8.
         unsafe {
             _mm256_storeu_ps(o.as_mut_ptr(), _mm512_cvtpd_ps(a[0]));

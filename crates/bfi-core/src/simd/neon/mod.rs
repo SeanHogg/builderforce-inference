@@ -78,6 +78,12 @@ pub(super) fn prefill() -> &'static Prefill {
     if has_i8mm() { &I8MM } else { &NEON }
 }
 
+/// Every 16-row group table this CPU can run (tests).
+#[cfg(test)]
+pub(super) fn wide_tables() -> Vec<&'static [super::wide::WideGroup]> {
+    if has_i8mm() { vec![&mm_wide::WIDE] } else { vec![] }
+}
+
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
 /// Measured on the ARM runner (`.github/workflows/cpu-kernels.yml`, sdot table, pp512
 /// medians in `docs/bench/cpu-kernels-phase3-2026-12-23.md`): 4 is the fastest group

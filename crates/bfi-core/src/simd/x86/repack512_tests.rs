@@ -16,8 +16,8 @@ fn every_repack_writes_the_scalar_layouts_bytes() {
     }
     // SAFETY (every closure): detected just above.
     let cases: [(u32, usize, Repack, Repack); 5] = [
-        (TYPE_Q8_0, Q8_BYTES, |r, o| unsafe { q8_0(r, o) }, |r, o| repack_u8(r, BLOCK_Q8_0_BYTES, QK8_0, q8_0_codes, o)),
-        (TYPE_Q1_0, 4 * Q8_BYTES, |r, o| unsafe { q1_0(r, o) }, |r, o| repack_u8(r, BLOCK_Q1_0_BYTES, QK1_0, q1_0_codes, o)),
+        (TYPE_Q8_0, Q8_BYTES, |r, o| unsafe { q8_0::<128>(r, o) }, |r, o| repack_u8(r, BLOCK_Q8_0_BYTES, QK8_0, q8_0_codes, o)),
+        (TYPE_Q1_0, 4 * Q8_BYTES, |r, o| unsafe { q1_0::<128>(r, o) }, |r, o| repack_u8(r, BLOCK_Q1_0_BYTES, QK1_0, q1_0_codes, o)),
         (TYPE_Q4_K, K_BYTES, |r, o| unsafe { q4_k(r, o) }, |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, o)),
         (TYPE_Q5_K, K_BYTES, |r, o| unsafe { q5_k(r, o) }, |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, o)),
         (TYPE_Q6_K, K_BYTES, |r, o| unsafe { q6_k(r, o) }, |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, o)),
@@ -43,5 +43,5 @@ fn a_wide_repack_takes_exactly_sixteen_rows() {
     }
     let row = [0u8; BLOCK_Q8_0_BYTES];
     // SAFETY: detected just above.
-    unsafe { q8_0(&[&row[..]; 15], &mut [0u8; Q8_BYTES]) };
+    unsafe { q8_0::<128>(&[&row[..]; 15], &mut [0u8; Q8_BYTES]) };
 }

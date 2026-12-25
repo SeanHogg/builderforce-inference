@@ -6,7 +6,7 @@ use super::super::has_i8mm;
 use super::*;
 use crate::simd::act::{quantize_rows, ActBlock};
 use crate::simd::tests::skip_note;
-use crate::simd::wide::{panel, WideFn, WIDE_TOKENS};
+use crate::simd::wide::{panel, WideFn};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats};
 
 /// Each table entry and its kernel at 2, 4, 6 and 8 tokens per register tile.

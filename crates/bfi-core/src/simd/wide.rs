@@ -13,12 +13,25 @@ use super::repack::RepackFn;
 
 /// Rows per wide group.
 pub(crate) const WIDE_ROWS: usize = 16;
-/// Tokens per panel, the wide kernels' widest tile.
+/// Tokens per panel, the widest tile of a kernel that reads panels.
 pub(crate) const WIDE_TOKENS: usize = 8;
 
-/// A wide group (`packed`, whole group blocks) · the `out.len()` tokens of `panel`:
+/// Most tokens any wide kernel takes per call.
+pub(crate) const MAX_WIDE_TOKENS: usize = 16;
+
+/// Where a wide kernel reads its tokens' activations, as 32-bit words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) enum Acts {
+    /// An interleaved [`panel`].
+    Panel,
+    /// The quantized blocks themselves, token after token ([`as_words`]).
+    Blocks,
+}
+
+/// A wide group (`packed`, whole group blocks) · the `out.len()` tokens of `acts`:
 /// `out[t][r]` is row `r`'s dot with token `t`, the 1-row tile's result bit for bit.
-pub(crate) type WideFn = fn(packed: &[u8], panel: &[u32], out: &mut [[f32; WIDE_ROWS]]);
+pub(crate) type WideFn = fn(packed: &[u8], acts: &[u32], out: &mut [[f32; WIDE_ROWS]]);
 
 /// One weight type's wide kernel and the repack that feeds it.
 pub(crate) struct WideGroup {
@@ -28,6 +41,22 @@ pub(crate) struct WideGroup {
     pub dot: WideFn,
     /// Repacked bytes per activation block.
     pub group_bytes: usize,
+    /// Most tokens per call, and how they are laid out.
+    pub tokens: usize,
+    pub acts: Acts,
+}
+
+/// Words of an activation block as it is ([`Acts::Blocks`]).
+pub(crate) const fn block_words<B>() -> usize {
+    std::mem::size_of::<B>() / 4
+}
+
+/// Activation blocks as their 32-bit words.
+pub(crate) fn as_words<B: PanelBlock>(xs: &[B]) -> &[u32] {
+    const { assert!(std::mem::align_of::<B>() == 4 && std::mem::size_of::<B>().is_multiple_of(4)) };
+    // SAFETY: the two block types are `repr(C)` without padding (an f32, bytes, then i16
+    // sums at even offsets), 4-aligned and whole words long (checked above).
+    unsafe { std::slice::from_raw_parts(xs.as_ptr().cast(), std::mem::size_of_val(xs) / 4) }
 }
 
 /// 32-bit words of one token's codes that stay together in a panel: what one weight
@@ -143,14 +172,32 @@ pub(crate) fn panel<B: PanelBlock>(rows: &[B], stride: usize, out: &mut [u32]) {
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 #[inline]
 pub(crate) fn wide_blocks<B: PanelBlock>(packed: &[u8], group_bytes: usize, panel: &[u32], tokens: usize) -> usize {
+    checked_blocks(packed, group_bytes, panel, B::WORDS, tokens, WIDE_TOKENS)
+}
+
+/// [`wide_blocks`] for activation blocks of `words` words and up to `most` tokens.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+#[inline]
+pub(crate) fn checked_blocks(packed: &[u8], group_bytes: usize, acts: &[u32], words: usize, tokens: usize, most: usize) -> usize {
     let nb = packed.len() / group_bytes;
     assert!(
-        packed.len() == nb * group_bytes && (1..=WIDE_TOKENS).contains(&tokens) && panel.len() == nb * B::WORDS * tokens,
-        "wide group shape: {} B of weights ({group_bytes} B blocks), {} panel words, {tokens} tokens",
+        packed.len() == nb * group_bytes && (1..=most).contains(&tokens) && acts.len() == nb * words * tokens,
+        "wide group shape: {} B of weights ({group_bytes} B blocks), {} activation words, {tokens} tokens",
         packed.len(),
-        panel.len()
+        acts.len()
     );
     nb
+}
+
+/// The words `g` reads for `xs`, its tokens of `stride` blocks each (tests).
+#[cfg(test)]
+pub(crate) fn acts_of<B: PanelBlock>(g: &WideGroup, xs: &[B], stride: usize) -> Vec<u32> {
+    if g.acts == Acts::Blocks {
+        return as_words(xs).to_vec();
+    }
+    let mut out = vec![0u32; xs.len() * B::WORDS];
+    panel(xs, stride, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -187,6 +234,19 @@ mod tests {
     fn a_panel_interleaves_every_word_of_its_tokens() {
         check::<BlockQ8_0>(3);
         check::<BlockQ8K>(2);
+    }
+
+    #[test]
+    fn blocks_as_words_keep_the_scale_the_codes_and_the_sums_in_place() {
+        let xs = quantize_rows::<BlockQ8K>(&synthetic_floats(2 * QK_K, 4), 2, QK_K);
+        let w = as_words(&xs);
+        assert_eq!((w.len(), block_words::<BlockQ8K>(), block_words::<BlockQ8_0>()), (146, 73, 9));
+        for (b, w) in xs.iter().zip(w.chunks(73)) {
+            let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(f32::from_bits(w[0]), b.d);
+            assert!(bytes[4..260].iter().zip(&b.qs).all(|(&w, &q)| w as i8 == q));
+            assert!(bytes[260..].chunks(2).zip(&b.bsums).all(|(w, &s)| i16::from_le_bytes([w[0], w[1]]) == s));
+        }
     }
 
     #[test]

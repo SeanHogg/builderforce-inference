@@ -35,7 +35,7 @@ use crate::simd::act::{quantize_rows_into, ActBlock};
 use crate::simd::prefill;
 use crate::simd::repack::GROUP_ROWS;
 use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
-use crate::simd::wide::{PanelBlock, WideGroup, WIDE_ROWS};
+use crate::simd::wide::{Acts, PanelBlock, WideGroup, WIDE_ROWS};
 use crate::simd::{tile_width, GroupDot, QuantDot, QuantTile, TileFn};
 use crate::{par, scratch};
 
@@ -153,14 +153,15 @@ fn matmul_int<B: PanelBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &
             rows = rows.next_multiple_of(WIDE_ROWS);
         }
         let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
-        with_panels(any_wide, xs, stride, |panels| {
+        let any_panel = ops.iter().any(|op| op.wide.is_some_and(|g| g.acts == Acts::Panel));
+        with_panels(any_panel, xs, stride, |panels| {
             let task = |c: usize| {
                 let r = c * rows..((c + 1) * rows).min(s.n_out);
                 for (op, col) in ops.iter().zip(&cols) {
                     let mut at = r.start;
                     if let Some(g) = op.wide {
                         let n = r.len() / WIDE_ROWS * WIDE_ROWS;
-                        run_wide::<B>(g, &|o| op.row(o), at, n, panels, (stride, s.n_tokens), col);
+                        run_wide::<B>(g, &|o| op.row(o), at, n, (xs, panels), (stride, s.n_tokens), col);
                         at += n;
                     }
                     if let Some(g) = op.group {
