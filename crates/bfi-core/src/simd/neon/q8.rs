@@ -15,7 +15,7 @@
 use core::arch::aarch64::*;
 
 use super::f16_at;
-use super::idot::I8Dot;
+use super::idot::{totals4, I8Dot};
 use crate::simd::act::BlockQ8_0;
 use crate::simd::tile::kernel_blocks;
 
@@ -71,7 +71,12 @@ pub(super) unsafe fn codes_tile<C: Codes, D: I8Dot, const T: usize>(
     let nb = kernel_blocks("tile", row, C::BLOCK_BYTES, C::SUBS, xs, stride, T);
     let mut acc = [0.0f32; T];
     let mut w = [vdupq_n_s8(0); MAX_HALVES];
-    for b in 0..nb {
+    let mut done = 0;
+    if T == 1 {
+        // SAFETY: the caller guarantees `D`.
+        (acc[0], done) = unsafe { fold_quads::<C, D>(row, &xs[..nb * C::SUBS]) };
+    }
+    for b in done..nb {
         let dw = C::decode(&row[b * C::BLOCK_BYTES..(b + 1) * C::BLOCK_BYTES], &mut w);
         for s in 0..C::SUBS {
             for (t, acc) in acc.iter_mut().enumerate() {
@@ -83,6 +88,48 @@ pub(super) unsafe fn codes_tile<C: Codes, D: I8Dot, const T: usize>(
         }
     }
     out.copy_from_slice(&acc);
+}
+
+/// Sub-blocks per step of [`fold_quads`].
+const QUAD: usize = 4;
+
+/// One token's dot over the row's leading whole steps of [`QUAD`] sub-blocks, and the
+/// weight blocks they cover. The four exact sums reduce together into one vector (one
+/// convert and one scale multiply for the four), then join the accumulator one after the
+/// other: [`codes_tile`]'s own `fma`s in its order, so the same bits.
+/// SAFETY (caller): the CPU supports `D`.
+#[inline(always)]
+unsafe fn fold_quads<C: Codes, D: I8Dot>(row: &[u8], xs: &[BlockQ8_0]) -> (f32, usize) {
+    const { assert!(QUAD % C::SUBS == 0) };
+    let per = QUAD / C::SUBS;
+    let mut acc = 0.0f32;
+    let mut w = [vdupq_n_s8(0); MAX_HALVES];
+    let steps = row.chunks_exact(per * C::BLOCK_BYTES).zip(xs.chunks_exact(QUAD));
+    let blocks = steps.len() * per;
+    for (blks, ys) in steps {
+        let mut lanes = [vdupq_n_s32(0); QUAD];
+        let mut dw = [0.0f32; QUAD];
+        for (b, blk) in blks.chunks_exact(C::BLOCK_BYTES).enumerate() {
+            let d = C::decode(blk, &mut w);
+            for s in 0..C::SUBS {
+                let (i, q) = (b * C::SUBS + s, ys[b * C::SUBS + s].qs.as_ptr());
+                dw[i] = d;
+                // SAFETY: `qs` is 32 bytes; the caller guarantees `D`.
+                lanes[i] = unsafe { lanes32::<D>(w[2 * s], w[2 * s + 1], (ld(q), ld(q.add(16)))) };
+            }
+        }
+        let dy = [ys[0].d, ys[1].d, ys[2].d, ys[3].d];
+        // SAFETY: baseline NEON; both arrays are 4 floats.
+        unsafe {
+            let d = vmulq_f32(vld1q_f32(dw.as_ptr()), vld1q_f32(dy.as_ptr()));
+            let v = vcvtq_f32_s32(totals4(lanes));
+            acc = vfmas_laneq_f32::<0>(acc, vgetq_lane_f32::<0>(d), v);
+            acc = vfmas_laneq_f32::<1>(acc, vgetq_lane_f32::<1>(d), v);
+            acc = vfmas_laneq_f32::<2>(acc, vgetq_lane_f32::<2>(d), v);
+            acc = vfmas_laneq_f32::<3>(acc, vgetq_lane_f32::<3>(d), v);
+        }
+    }
+    (acc, blocks)
 }
 
 pub(super) struct Q8_0;
@@ -198,5 +245,44 @@ impl Codes for Ptq1_0 {
             }
         }
         f16_at(blk, 26)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::idot::{Mull, Sdot};
+    use super::*;
+    use crate::simd::act::quantize_rows;
+    use bfi_gguf::{synthetic_blocks, synthetic_floats};
+
+    /// The 1-token tile (whose whole steps run [`fold_quads`]) against token 0 of the
+    /// 2-token tile (which never does). SAFETY (caller): the CPU supports `D`.
+    unsafe fn check<C: Codes, D: I8Dot>(type_id: u32, nb: usize) {
+        let n = nb * C::SUBS;
+        let row = synthetic_blocks(type_id, nb, 3 + nb as u32).unwrap();
+        let xs = quantize_rows::<BlockQ8_0>(&synthetic_floats(2 * n * QK8_0, 11 + nb as u32), 2, n * QK8_0);
+        let (mut one, mut two) = ([0.0f32; 1], [0.0f32; 2]);
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            codes_tile::<C, D, 1>(&row, &xs, n, &mut one);
+            codes_tile::<C, D, 2>(&row, &xs, n, &mut two);
+        }
+        assert_eq!(one[0].to_bits(), two[0].to_bits(), "type {type_id}, {nb} blocks: {} vs {}", one[0], two[0]);
+    }
+
+    #[test]
+    fn regression_the_one_token_fold_equals_the_per_block_fold_bit_for_bit() {
+        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        for nb in [1, 3, 4, 5, 7, 8, 32, 97] {
+            // SAFETY: `Mull` is baseline, `Sdot` runs only after detection.
+            unsafe {
+                check::<Q8_0, Mull>(bfi_gguf::TYPE_Q8_0, nb);
+                check::<Q1_0, Mull>(bfi_gguf::TYPE_Q1_0, nb);
+                if dotprod {
+                    check::<Q8_0, Sdot>(bfi_gguf::TYPE_Q8_0, nb);
+                    check::<Q1_0, Sdot>(bfi_gguf::TYPE_Q1_0, nb);
+                }
+            }
+        }
     }
 }
