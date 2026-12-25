@@ -1,0 +1,60 @@
+# The code index before and after a change of how it stores vectors: file size, open and
+# search time by size (crates/bf-index/examples/index_bench.rs), and which of the new
+# tests fail on the old code. No limit; bench branches only.
+name: Index bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['bench/**']
+    paths:
+      - 'crates/bf-index/examples/index_bench.rs'
+      - '.github/workflows/index-bench.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: index-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  index:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BEFORE: fd8b3f9c87360735f368bf783c008a5f4d35b28c
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BEFORE }}
+          path: before
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+      - name: The index's tests
+        run: cargo test -p bf-index
+      - name: The new tests on the old code
+        run: |
+          cp crates/bf-index/tests/vectors_of_two_builds.rs before/crates/bf-index/tests/ 2>/dev/null \
+            || { mkdir -p before/crates/bf-index/tests && cp crates/bf-index/tests/vectors_of_two_builds.rs before/crates/bf-index/tests/; }
+          cargo test --manifest-path before/Cargo.toml --target-dir "$PWD/target-before" -p bf-index --test vectors_of_two_builds || true
+      - name: Measure
+        run: |
+          set -euo pipefail
+          mkdir -p before/crates/bf-index/examples work
+          cp crates/bf-index/examples/index_bench.rs before/crates/bf-index/examples/
+          cargo build --release -p bf-index --example index_bench
+          cargo build --release -p bf-index --example index_bench --manifest-path before/Cargo.toml --target-dir "$PWD/target-before"
+          old=target-before/release/examples/index_bench; new=target/release/examples/index_bench
+          {
+            echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | status ms | one file changed ms |'
+            echo '|---|---|---|---|---|---|---|---|---|---|---|'
+            for n in 500 5000 30000; do
+              echo "| before $($old work/old$n $n)"
+              echo "| after $($new work/new$n $n)"
+              echo "| after, on the file of before $($new work/old$n $n)"
+              rm -rf work/*
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"

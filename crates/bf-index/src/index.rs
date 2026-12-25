@@ -5,25 +5,26 @@
 //! ranking as the embedder catches up. Nothing waits on the embedder.
 
 use crate::chunk;
-use crate::embed::{self, Embedder};
+use crate::embed::Embedder;
 use crate::refs::{self, CodeRef, RefKind};
 use crate::repo_map::{self, RepoMapOptions};
 use crate::search::{self, Source};
-use crate::store::{ChunkRow, Store};
+use crate::store::{ChunkRow, Store, TextHash, Vector};
 use crate::terms;
 use crate::walk;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod vectors;
 
 const CANDIDATES: usize = 60;
 const MAX_LIMIT: usize = 25;
 const SNIPPET_MAX_LINES: usize = 80;
-const EMBED_BATCH: usize = 64;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -68,8 +69,6 @@ pub struct RefReport {
     pub missing: Vec<CodeRef>,
 }
 
-type VectorCache = Arc<Vec<(i64, String, Vec<f32>)>>;
-
 /// A cosine score's 1e-4 bucket — `Math.round(score / 1e-4)` as builderforce-memory's
 /// `quantizeScore` computes it (half rounds up). NaN sorts last.
 fn dense_bucket(score: f32) -> i64 {
@@ -85,8 +84,15 @@ pub struct Index {
     /// Serialises writers (initial scan vs watcher batches); readers only take `store`.
     write_lock: Mutex<()>,
     embedder: Option<Arc<dyn Embedder>>,
+    /// The embedder's fingerprint: its vectors, and no others, are read and written. `None`
+    /// when it has none (its model's file cannot be read): then no vector is touched.
+    recipe: Option<String>,
+    /// Whether the stored vectors were compared with their chunks since this index opened.
+    checked_vectors: AtomicBool,
+    /// The last error `embed_or_report` printed.
+    embed_error: Mutex<Option<String>>,
     phase: RwLock<Phase>,
-    vectors: RwLock<Option<VectorCache>>,
+    vectors: RwLock<Option<Arc<Vec<Vector>>>>,
     /// Bumped on every content change; keys the repo-map cache.
     generation: AtomicU64,
     map_cache: Mutex<Option<(u64, String, String)>>,
@@ -99,12 +105,9 @@ impl Index {
     }
 
     fn with_store(root: &Path, store: Store, embedder: Option<Arc<dyn Embedder>>) -> Result<Self> {
-        if let Some(e) = &embedder {
-            let fp = e.fingerprint();
-            if store.meta("embedder")?.as_deref() != Some(fp.as_str()) {
-                store.clear_embeddings()?;
-                store.set_meta("embedder", &fp)?;
-            }
+        let recipe = embedder.as_ref().map(|e| e.fingerprint()).filter(|fp| !fp.is_empty());
+        if let Some(recipe) = &recipe {
+            store.use_recipe(recipe, now())?;
         }
         let last = store.meta("last_indexed_at")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         Ok(Self {
@@ -112,6 +115,9 @@ impl Index {
             store: Mutex::new(store),
             write_lock: Mutex::new(()),
             embedder,
+            recipe,
+            checked_vectors: AtomicBool::new(false),
+            embed_error: Mutex::new(None),
             phase: RwLock::new(Phase::Scanning { done: 0, total: 0 }),
             vectors: RwLock::new(None),
             generation: AtomicU64::new(1),
@@ -196,35 +202,14 @@ impl Index {
     }
 
     fn settled_phase(&self) -> Phase {
-        let pending = self.embedder.is_some()
-            && self.store.lock().unwrap().counts().map(|c| c.embedded < c.chunks).unwrap_or(false);
+        let store = self.store.lock().unwrap();
+        let pending = self.recipe.is_some()
+            && store.counts().map(|c| self.embedded(&store) < c.chunks).unwrap_or(false);
         if pending {
             Phase::Embedding
         } else {
             Phase::Ready
         }
-    }
-
-    /// Embed every chunk still lacking a vector. The store lock is released while the
-    /// model runs so searches are never blocked behind an embedding batch.
-    pub fn embed_pending(&self) -> Result<usize> {
-        let Some(embedder) = self.embedder.clone() else { return Ok(0) };
-        let mut total = 0;
-        loop {
-            let batch = self.store.lock().unwrap().unembedded(EMBED_BATCH)?;
-            if batch.is_empty() {
-                break;
-            }
-            let texts: Vec<String> =
-                batch.iter().map(|c| embed::chunk_embedding_text(&c.path, c.symbol.as_deref(), &c.text)).collect();
-            let vectors = embedder.embed(&texts)?;
-            let rows: Vec<(i64, Vec<f32>)> = batch.iter().map(|c| c.id).zip(vectors).collect();
-            total += rows.len();
-            self.store.lock().unwrap().set_embeddings(&rows)?;
-            *self.vectors.write().unwrap() = None;
-        }
-        *self.phase.write().unwrap() = self.settled_phase();
-        Ok(total)
     }
 
     /// The embedder could not run: the index is complete as keyword + structure, so it is
@@ -233,15 +218,23 @@ impl Index {
         *self.phase.write().unwrap() = Phase::Ready;
     }
 
+    /// How many chunks have a vector of this index's recipe.
+    fn embedded(&self, store: &Store) -> usize {
+        self.recipe.as_ref().and_then(|r| store.embedded(r).ok()).unwrap_or(0)
+    }
+
     pub fn status(&self) -> IndexStatus {
-        let counts = self.store.lock().unwrap().counts().unwrap_or_default();
+        let (counts, embedded) = {
+            let store = self.store.lock().unwrap();
+            (store.counts().unwrap_or_default(), self.embedded(&store))
+        };
         let last = self.last_indexed_at.load(Ordering::SeqCst);
         IndexStatus {
             root: self.root.to_string_lossy().into_owned(),
             phase: self.phase.read().unwrap().clone(),
             files: counts.files,
             chunks: counts.chunks,
-            embedded: counts.embedded,
+            embedded,
             symbols: counts.symbols,
             embeddings_enabled: self.embedder.is_some(),
             last_indexed_at: (last > 0).then_some(last),
@@ -260,11 +253,13 @@ impl Index {
         let vector = self.vector_candidates(query, prefix.as_deref()).unwrap_or_default();
         let mut rows: HashMap<i64, ChunkRow> = HashMap::new();
         {
-            let ids: Vec<i64> = keyword.iter().chain(vector.iter()).copied().collect();
+            let ids: Vec<i64> = keyword.iter().copied().chain(vector.iter().map(|(id, _)| *id)).collect();
             for row in self.store.lock().unwrap().chunks_by_ids(&ids)? {
                 rows.insert(row.id, row);
             }
         }
+        let current = |id: &i64, hash: &TextHash| rows.get(id).is_some_and(|r| r.embedding_hash() == *hash);
+        let vector: Vec<i64> = vector.iter().filter(|(id, hash)| current(id, hash)).map(|(id, _)| *id).collect();
         let words: Vec<String> = terms::identifiers(query, 2).map(|w| w.to_ascii_lowercase()).collect();
         let fused = search::fuse(&keyword, &vector, &words, |id| rows.get(&id).and_then(|r| r.symbol.clone()));
         Ok(fused
@@ -284,33 +279,6 @@ impl Index {
             })
             .take(limit)
             .collect())
-    }
-
-    fn vector_candidates(&self, query: &str, prefix: Option<&str>) -> Result<Vec<i64>> {
-        let Some(embedder) = &self.embedder else { return Ok(Vec::new()) };
-        let cache = self.vector_cache()?;
-        if cache.is_empty() {
-            return Ok(Vec::new());
-        }
-        let q = embedder.embed(&[query.to_string()])?.pop().unwrap_or_default();
-        // The shared total order (builderforce-memory `compareHits`): score descending,
-        // quantized to 1e-4 so float noise cannot flip a near-tie, then path, then id.
-        let mut scored: Vec<(i64, &str, i64)> = cache
-            .iter()
-            .filter(|(_, path, _)| prefix.map(|p| path.starts_with(p)).unwrap_or(true))
-            .map(|(id, path, v)| (dense_bucket(embed::cosine(&q, v)), path.as_str(), *id))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(&b.2)));
-        Ok(scored.into_iter().take(CANDIDATES).map(|(_, _, id)| id).collect())
-    }
-
-    fn vector_cache(&self) -> Result<VectorCache> {
-        if let Some(c) = self.vectors.read().unwrap().as_ref() {
-            return Ok(c.clone());
-        }
-        let loaded: VectorCache = Arc::new(self.store.lock().unwrap().all_embeddings()?);
-        *self.vectors.write().unwrap() = Some(loaded.clone());
-        Ok(loaded)
     }
 
     /// The repo map, cached per content generation (it only changes when files do).
@@ -373,7 +341,7 @@ fn snippet(text: &str) -> String {
     s
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
@@ -434,15 +402,15 @@ mod tests {
         assert!(hits.iter().any(|h| h.source == Source::Hybrid));
     }
 
-    /// An on-disk index with every chunk embedded, its recorded fingerprint then rewritten
-    /// to `recorded` — what an earlier release left behind.
+    /// An on-disk index with every chunk embedded as releases up to 2026.12.23 did it: a
+    /// vector on the chunk's row, and `recorded` as the fingerprint of them all.
     fn stored_index(dir: &Path, db: &Path, recorded: &str) {
-        let idx = Index::open(dir, db, Some(Arc::new(HashEmbedder))).unwrap();
+        let idx = Index::open(dir, db, None).unwrap();
         idx.scan().unwrap();
-        idx.embed_pending().unwrap();
-        assert_eq!(idx.status().embedded, idx.status().chunks);
         drop(idx);
         Store::open(db).unwrap().set_meta("embedder", recorded).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        assert!(conn.execute("UPDATE chunks SET embedding = zeroblob(256)", []).unwrap() > 0);
     }
 
     #[test]
@@ -480,7 +448,10 @@ mod tests {
     fn the_same_fingerprint_keeps_its_vectors() {
         let dir = workspace();
         let db = dir.path().join("same.db");
-        stored_index(dir.path(), &db, "test/hash-64");
+        let first = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
+        first.scan().unwrap();
+        first.embed_pending().unwrap();
+        drop(first);
         let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
         assert_eq!(idx.status().embedded, idx.status().chunks);
     }

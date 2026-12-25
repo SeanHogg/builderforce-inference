@@ -45,6 +45,12 @@ pub use device::{native_adapter, native_backend, native_limits, open_native, pro
 pub use device::panic_on_open;
 pub use memory::GpuMemory;
 pub use ops::RopeTable;
+<<<<<<< HEAD
+=======
+
+/// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
+/// on wasm32 the browser cannot block, so callers `.await` instead.
+>>>>>>> bench/yarn-land
 #[cfg(not(target_family = "wasm"))]
 pub use wait::block_on;
 pub use wait::RECHECK;

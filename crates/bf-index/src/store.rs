@@ -1,16 +1,20 @@
 //! SQLite persistence for one workspace index — the only module that writes SQL.
 //!
 //! One file per workspace under the app data dir (never inside the repo). FTS5 carries the
-//! keyword side; vectors are BLOBs on the chunk row, NULL until the embedder reaches them.
+//! keyword side; [`vectors`] holds the embeddings.
 
 use crate::chunk::FileChunks;
-use crate::embed;
 use crate::terms;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+mod vectors;
+pub use vectors::{TextHash, Vector, KEEP_UNUSED_SECS};
+
 // 2: `file_imports` (import terms for the repo-map reference graph).
+//    The vectors' tables came later and keep the number: a release that does not know them
+//    shares the rest of the file.
 const SCHEMA_VERSION: &str = "2";
 
 pub struct Store {
@@ -62,7 +66,6 @@ pub struct GraphRows {
 pub struct Counts {
     pub files: usize,
     pub chunks: usize,
-    pub embedded: usize,
     pub symbols: usize,
 }
 
@@ -120,6 +123,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS file_imports(
                 path TEXT NOT NULL, term TEXT NOT NULL, PRIMARY KEY(path, term)) WITHOUT ROWID;",
         )?;
+        self.create_vectors()?;
         self.set_meta("schema", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -197,7 +201,6 @@ impl Store {
         Ok(Counts {
             files: one("SELECT COUNT(*) FROM files")?,
             chunks: one("SELECT COUNT(*) FROM chunks")?,
-            embedded: one("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL")?,
             symbols: one("SELECT COUNT(*) FROM symbols")?,
         })
     }
@@ -225,43 +228,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    /// Chunks still lacking a vector, oldest first, for the background embedder.
-    pub fn unembedded(&self, limit: usize) -> Result<Vec<ChunkRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, start_line, end_line, symbol, kind, text FROM chunks
-             WHERE embedding IS NULL ORDER BY id LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit as i64], chunk_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn set_embeddings(&mut self, rows: &[(i64, Vec<f32>)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare("UPDATE chunks SET embedding=?2 WHERE id=?1")?;
-            for (id, v) in rows {
-                stmt.execute(params![id, embed::to_blob(v)])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn clear_embeddings(&self) -> Result<()> {
-        self.conn.execute("UPDATE chunks SET embedding=NULL", [])?;
-        Ok(())
-    }
-
-    /// Every stored vector with its path — the in-memory vector cache is built from this.
-    pub fn all_embeddings(&self) -> Result<Vec<(i64, String, Vec<f32>)>> {
-        let mut stmt = self.conn.prepare("SELECT id, path, embedding FROM chunks WHERE embedding IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| {
-            let blob: Vec<u8> = r.get(2)?;
-            Ok((r.get(0)?, r.get(1)?, embed::from_blob(&blob)))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The repo-map inputs. The reference rows are ONE join of `file_idents` against the
