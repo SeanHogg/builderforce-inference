@@ -11,7 +11,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use super::act::{quantize_rows, quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
+use super::act::{quantize_rows, quantize_rows_into, BlockQ8K, BlockQ8_0};
 use super::repack::GROUP_ROWS;
 use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{prefill, quant_dot, GroupDot, QuantTile};
