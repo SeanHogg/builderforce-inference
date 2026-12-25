@@ -19,7 +19,7 @@ const MAX_ATTENTION_WIDTH: u64 = 1 << 20;
 pub fn check_header_shape(n_block: u64, n_head: u64, n_head_kv: u64, head_dim: u64) -> anyhow::Result<()> {
     ensure!((1..=MAX_BLOCKS).contains(&n_block), "block_count {n_block} is not in 1..={MAX_BLOCKS}");
     ensure!(n_head > 0 && n_head_kv > 0, "head counts must be > 0");
-    ensure!(n_head % n_head_kv == 0, "GQA: n_head {n_head} % n_head_kv {n_head_kv} != 0");
+    ensure!(n_head.is_multiple_of(n_head_kv), "GQA: n_head {n_head} % n_head_kv {n_head_kv} != 0");
     ensure!(head_dim > 0, "head_dim must be > 0");
     ensure!(
         n_head.checked_mul(head_dim).is_some_and(|width| width <= MAX_ATTENTION_WIDTH),
