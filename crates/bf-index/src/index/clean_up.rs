@@ -43,7 +43,10 @@ impl Index {
             done.deleted = self.delete_orphans()? + self.delete_unused(round.observed)?;
             self.delete_legacy(round.observed)?;
         }
-        done.vacuumed = self.vacuum()?;
+        let version = self.store.lock().unwrap().data_version()?;
+        if self.cleaned_version.lock().unwrap().replace(version) == Some(version) {
+            done.vacuumed = self.vacuum()?;
+        }
         Ok(done)
     }
 
@@ -88,8 +91,9 @@ impl Index {
     }
 
     /// Give the free pages back when they are over a quarter of the file. Only an idle
-    /// index does it; this process's writers wait on `write_lock` meanwhile, and another
-    /// process's on SQLite's lock.
+    /// index does it, and only when no other process wrote since the round before: nobody
+    /// can write meanwhile, and an old release gives its scan up after waiting 5 seconds.
+    /// (One that has the file open and is silent cannot be seen.) Tried once a round.
     fn vacuum(&self) -> Result<bool> {
         let Ok(_w) = self.write_lock.try_lock() else { return Ok(false) };
         if *self.phase.read().unwrap() != Phase::Ready {

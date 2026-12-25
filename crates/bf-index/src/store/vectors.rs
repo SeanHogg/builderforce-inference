@@ -205,10 +205,9 @@ impl Store {
         Ok(())
     }
 
-    /// Whether another connection has changed the file since the last call.
-    pub fn changed_by_others(&self) -> Result<bool> {
-        let version = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        Ok(self.data_version.replace(version) != version)
+    /// A number that is another one after any other connection has changed the file.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 }
 
