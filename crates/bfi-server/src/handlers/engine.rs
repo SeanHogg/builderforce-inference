@@ -170,7 +170,7 @@ pub(super) async fn generate(
     params: SampleParams,
 ) -> Result<Generated, ApiError> {
     run_loaded(state, model, move |loaded, gone| {
-        let prompt = prompt.render(loaded.engine.chat_template());
+        let prompt = prompt.render(loaded.engine.chat_template()).map_err(anyhow::Error::from)?;
         let (text, usage) = loaded.timed(|engine, clock| {
             engine.generate_events(&prompt, params, &mut |ev| {
                 if matches!(ev, TokenEvent::Token(_)) {

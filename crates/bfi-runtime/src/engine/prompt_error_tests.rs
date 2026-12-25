@@ -12,7 +12,7 @@ fn prompt(n: usize) -> String {
 fn over_context(e: &anyhow::Error) -> Option<(usize, usize)> {
     match e.downcast_ref::<PromptError>()? {
         PromptError::OverContext { tokens, n_ctx } => Some((*tokens, *n_ctx)),
-        PromptError::Unsatisfiable | PromptError::Tokenize(_) => None,
+        PromptError::Unsatisfiable | PromptError::Template(_) | PromptError::Tokenize(_) => None,
     }
 }
 

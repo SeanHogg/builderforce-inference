@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, SampleParams, TextEvent};
+use bfi_runtime::{chat_prompt, ChatMessage, ChatTemplate, PromptError, SampleParams, TextEvent};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -51,10 +51,10 @@ pub(crate) enum Prompt {
 }
 
 impl Prompt {
-    pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> String {
+    pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> Result<String, PromptError> {
         match self {
-            Prompt::Chat(messages) => render_prompt(template, messages),
-            Prompt::Raw(p) => p.clone(),
+            Prompt::Chat(messages) => chat_prompt(template, messages),
+            Prompt::Raw(p) => Ok(p.clone()),
         }
     }
 }
@@ -72,7 +72,7 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
         let probe = emit.probe();
         with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
             emit.model(&loaded.name);
-            let text = prompt.render(loaded.engine.chat_template());
+            let text = prompt.render(loaded.engine.chat_template()).map_err(anyhow::Error::from)?;
             // The clock is marked at every TOKEN, as on the non-streamed route: one decode
             // window, even while text is held back for an incomplete UTF-8 sequence.
             let (_, usage) = loaded.timed(|engine, clock| {

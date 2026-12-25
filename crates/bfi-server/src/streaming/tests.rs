@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 
 use super::wire::tests::{frames, text_of, WIRES};
 use super::*;
+use bfi_runtime::render_prompt;
 use crate::test_support::{body_text, PATIENCE};
 
 async fn next_frame(body: &mut Body) -> Option<String> {
@@ -256,7 +257,7 @@ async fn a_stream_that_cannot_start_gets_its_error_status() {
 
 #[test]
 fn a_raw_prompt_is_sent_as_is_and_chat_uses_the_template() {
-    assert_eq!(Prompt::Raw("x <y>".into()).render(Some("ignored")), "x <y>");
+    assert_eq!(Prompt::Raw("x <y>".into()).render(Some("ignored")).unwrap(), "x <y>");
     let msgs = vec![ChatMessage { role: "user".into(), content: "hi".into() }];
-    assert_eq!(Prompt::Chat(msgs.clone()).render(None), render_prompt(None, &msgs));
+    assert_eq!(Prompt::Chat(msgs.clone()).render(None).unwrap(), render_prompt(None, &msgs));
 }

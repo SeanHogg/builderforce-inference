@@ -18,7 +18,8 @@ serde.workspace = true
 # excess digits (`5.9999999999999999` is 6); the default fast path may land one ulp off.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # `json` = the `tojson` filter HF chat templates use for tools.
-minijinja = { workspace = true, features = ["json"] }
+# fuel: a chat template comes with the model file, and what it may run is bounded.
+minijinja = { workspace = true, features = ["fuel", "json"] }
 regex.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true

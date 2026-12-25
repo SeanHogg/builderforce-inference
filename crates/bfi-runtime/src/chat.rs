@@ -8,6 +8,13 @@ use anyhow::Result;
 use minijinja::{context, Environment, Value};
 use serde::Serialize;
 
+use crate::prompt_error::PromptError;
+
+mod limits;
+
+pub use limits::TemplateLimits;
+use limits::LIMITS;
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: String,
@@ -60,22 +67,27 @@ impl ChatTemplate<'_> {
     }
 
     /// The prompt for `messages`, or `None` for no template or one that fails to render.
-    /// The caller then uses [`builtin_prompt`], and `report` is told of the failure.
+    /// The caller then uses [`builtin_prompt`], and `report` is told of the failure. A
+    /// render over [`LIMITS`] is an error: another try would cost as much.
     pub(crate) fn render_or_report(
         self,
         messages: impl FnOnce() -> Value,
         tools: Option<&serde_json::Value>,
         report: impl FnOnce(String),
-    ) -> Option<String> {
+    ) -> Result<Option<String>, PromptError> {
         if self.is_empty() {
-            return None;
+            return Ok(None);
         }
-        render_template(self, messages(), tools, true)
-            .map_err(|e| {
-                let builtin = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
-                report(format!("bfi: the model's chat template failed, so the prompt is {builtin}: {e:#}"));
-            })
-            .ok()
+        let failure = match render_template(self, messages(), tools, true) {
+            Ok(prompt) => return Ok(Some(prompt)),
+            Err(e) => match e.downcast::<PromptError>() {
+                Ok(limit) => return Err(limit),
+                Err(failure) => failure,
+            },
+        };
+        let builtin = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
+        report(format!("bfi: the model's chat template failed, so the prompt is {builtin}: {failure:#}"));
+        Ok(None)
     }
 }
 
@@ -102,8 +114,18 @@ pub fn render_template<'a>(
     tools: Option<&serde_json::Value>,
     add_generation_prompt: bool,
 ) -> Result<String> {
-    let template = template.into();
+    render_within(LIMITS, template.into(), messages, tools, add_generation_prompt)
+}
+
+fn render_within(
+    limits: TemplateLimits,
+    template: ChatTemplate,
+    messages: Value,
+    tools: Option<&serde_json::Value>,
+    add_generation_prompt: bool,
+) -> Result<String> {
     let mut env = Environment::new();
+    env.set_fuel(Some(limits.instructions));
     // What chat templates are written for: transformers and llama.cpp set both. A trailing
     // newline of the template is dropped by default here, as in Jinja2.
     env.set_trim_blocks(true);
@@ -114,23 +136,33 @@ pub fn render_template<'a>(
     let tools = tools
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .map(Value::from_serialize);
-    let rendered = tmpl.render(context! {
+    let context = context! {
         messages => messages,
         tools => tools,
         add_generation_prompt => add_generation_prompt,
         bos_token => template.bos,
         eos_token => template.eos,
-    })?;
+    };
+    let rendered = limits::render(&tmpl, context, limits)?;
     Ok(template.without_added_tokens(rendered))
 }
 
 /// The prompt a model sees for `messages`: the GGUF template when it renders, else
 /// [`builtin_prompt`] (a template that fails is reported on stderr).
+pub fn chat_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> Result<String, PromptError> {
+    let template = template.into();
+    let rendered = template.render_or_report(|| Value::from_serialize(messages), None, |line| eprintln!("{line}"))?;
+    Ok(rendered.unwrap_or_else(|| builtin_prompt(template, messages)))
+}
+
+/// [`chat_prompt`] for a command-line tool, which goes on with [`builtin_prompt`] where a
+/// server refuses.
 pub fn render_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> String {
     let template = template.into();
-    template
-        .render_or_report(|| Value::from_serialize(messages), None, |line| eprintln!("{line}"))
-        .unwrap_or_else(|| builtin_prompt(template, messages))
+    chat_prompt(template, messages).unwrap_or_else(|e| {
+        eprintln!("bfi: {e}");
+        builtin_prompt(template, messages)
+    })
 }
 
 /// The prompt without the template's help: ChatML for a ChatML-shaped template, else
@@ -177,6 +209,8 @@ fn turns(messages: &[ChatMessage], [open, between, close]: [&str; 3], generation
 
 #[cfg(test)]
 mod real_templates;
+#[cfg(test)]
+mod limits_tests;
 #[cfg(test)]
 mod template_tests;
 

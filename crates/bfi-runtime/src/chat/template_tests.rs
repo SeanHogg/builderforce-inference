@@ -190,7 +190,7 @@ fn regression_a_failing_template_is_reported_and_no_template_is_not() {
     let attempt = |source: &str| {
         let mut reported = Vec::new();
         let model = ChatTemplate::from(source);
-        let rendered = model.render_or_report(|| Value::from_serialize(&msgs), None, |line| reported.push(line));
+        let rendered = model.render_or_report(|| Value::from_serialize(&msgs), None, |line| reported.push(line)).unwrap();
         (rendered, reported)
     };
     let (rendered, reported) = attempt("<|im_start|>{{ raise_exception('roles must alternate') }}");
