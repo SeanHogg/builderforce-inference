@@ -13,7 +13,7 @@
 // The verdict rule (identical / drift / within-noise / different: is bfi as close to the
 // reference as llama.cpp is?) is in parity-verdict.mjs. bfi's own tokenization of the prompt is
 // compared too and reported apart, so a tokenizer gap is not read as a model gap (or hidden by
-// one).
+// one). So is its rendering of a chat prompt with the GGUF's own template (TEMPLATE_GAPS).
 //
 // Run: node bench/arch-parity.mjs --server <llama-server> --bfi <greedy_ids> --threads 4
 //        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--n 32] [--out parity-out]
@@ -22,13 +22,36 @@ import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
+import { detectionTable } from './parity-calibrate.mjs';
 import { controlRuns, llamaRuns, referenceRun, topOf } from './parity-llama.mjs';
-import { PROMPTS } from './parity-prompts.mjs';
+import { PROMPTS, contextFor, promptsFor } from './parity-prompts.mjs';
 import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, ratiosOf, runsFault, stepWarnings } from './parity-verdict.mjs';
 
 export { firstDivergence, topOf };
 
 export const N_TOKENS = 32;
+
+/**
+ * Models whose chat bfi is known to render unlike llama.cpp, and why. Such a row warns; it fails
+ * once the renderings match, so that a fixed gap leaves this list.
+ */
+export const TEMPLATE_GAPS = {
+  'llama-spm': 'bug: bfi-runtime chat.rs gives the template an empty eos_token and does not trim block lines',
+  'llama-mistral': 'policy: the GGUF has no chat template, for which llama.cpp uses ChatML and bfi plain "role: content" lines',
+};
+
+/**
+ * How bfi's rendering of `llama`'s chat compares: `{ label, ok, gap }`. `label` names the
+ * rendering of llama.cpp's it equals, and `gap` is why a listed model differs.
+ */
+export function templateCheck(name, llama, bfi, gaps = TEMPLATE_GAPS) {
+  if (!llama.messages) return { label: '-', ok: true };
+  const same = Object.entries(llama.renderings).filter(([, text]) => text === bfi.rendered).map(([which]) => which);
+  const gap = gaps[name.split('/')[0]];
+  if (!same.length) return { label: gap ? 'KNOWN GAP' : 'DIFFERENT', ok: Boolean(gap), gap };
+  const label = same.length === Object.keys(llama.renderings).length ? 'identical' : `identical (${same.join(', ')})`;
+  return gap ? { label: `${label}, but listed in TEMPLATE_GAPS`, ok: false } : { label, ok: true };
+}
 
 export function parseParityArgs(argv) {
   const o = { server: '', bfi: '', model: [], threads: 4, n: N_TOKENS, out: 'parity-out' };
@@ -66,6 +89,7 @@ export function compareRun(name, llama, bfi, controls = [], reference = null) {
     ...judge(gen, numbers),
     generatedEqual: gen === -1,
     tokenizerEqual: tok === -1,
+    template: templateCheck(name, llama, bfi),
     divergesAt: gen,
     tokenizerDivergesAt: tok,
     closeness: numbers,
@@ -82,38 +106,38 @@ const VERDICT = {
   unmeasured: { label: 'UNMEASURED', passes: false },
 };
 
-/** A run fails on an error, a verdict that does not pass, or a tokenization difference. */
-export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual;
+/** A run fails on an error, a verdict that does not pass, or another prompt: other ids, or a chat rendering that templateCheck refuses. */
+export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual || !r.template.ok;
 
-/** One line per step of `r` that is over the warning factor; it does not change the verdict. */
+/** One line per step of `r` that is over the warning factor, and its known template gap; neither changes the verdict. */
 export function warningsOf(r) {
   if (!r.closeness) return [];
   const { stepWarning, step } = ERROR_FACTORS;
-  return stepWarnings(r.closeness).map(({ at, ratio }) => `${r.name}: bfi's error at step ${at} is ${ratio.toFixed(2)} x llama.cpp's (warns over ${stepWarning} x, fails over ${step} x)`);
+  const gap = r.template?.gap ? [`${r.name}: bfi renders the chat unlike llama.cpp (${r.template.gap})`] : [];
+  return gap.concat(stepWarnings(r.closeness).map(({ at, ratio }) => `${r.name}: bfi's error at step ${at} is ${ratio.toFixed(2)} x llama.cpp's (warns over ${stepWarning} x, fails over ${step} x)`));
 }
 
 export function toMarkdown(results, meta) {
-  const yes = (b) => (b ? 'identical' : 'DIFFERENT');
   const lines = [
     '## bfi vs llama.cpp greedy equivalence',
     '',
     `${meta.n} greedy tokens per prompt, llama.cpp ${meta.llamaTag ?? '?'}, on ${meta.cpu ?? 'an unknown CPU'}`,
     '',
-    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, and ${ERROR_FACTORS.step} × at any step (a warning over ${ERROR_FACTORS.stepWarning} ×). The step shown is bfi's nearest to its limit.`,
+    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, ${ERROR_FACTORS.step} × at any step (a warning over ${ERROR_FACTORS.stepWarning} ×), and ${ERROR_FACTORS.candidate} × the largest single error, or the step's limit if that is more, on any candidate. The step shown is bfi's nearest to its limit.`,
     '',
-    '| model/prompt | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit | bfi max error (not judged) |',
-    '|---|---|---|---|---|---|---|---|---|---|---|---|',
+    '| model/prompt | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit | chat rendering | llama.cpp max error | bfi max error |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   const notes = [];
   for (const r of results) {
     if (r.error) {
-      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/').replace(/\s*[\r\n]+\s*/g, ' ')} |${' |'.repeat(10)}`);
+      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/').replace(/\s*[\r\n]+\s*/g, ' ')} |${' |'.repeat(12)}`);
       continue;
     }
     const c = r.closeness;
     const near = c?.steps.reduce((a, b) => (b.error / b.limit > a.error / a.limit ? b : a));
-    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), fmt(c?.bfi.max)];
-    lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${yes(r.tokenizerEqual)} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
+    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), r.template.label, fmt(c?.worstMax), fmt(c?.bfi.max)];
+    lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${r.tokenizerEqual ? 'identical' : 'DIFFERENT'} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
   const warnings = results.flatMap(warningsOf).map((w) => `- WARNING ${w}`);
@@ -133,6 +157,7 @@ export function describe(r) {
     out.push(`at token ${at} llama.cpp picks ${llama}, bfi picks ${bfi}; the reference agrees with ${agrees}. ${llama} over ${bfi} by: ${margins.map((m) => `${m.name} ${fmt(m.margin)}`).join(', ')}`);
   }
   out.push(...r.reasons.map((why) => `${VERDICT[r.verdict].label}: ${why}`));
+  if (!r.template.label.startsWith('identical') && r.llama.messages) out.push(`llama.cpp renders the chat as ${JSON.stringify(r.llama.renderings)}, bfi as ${JSON.stringify(r.bfi.rendered)}`);
   return [`${r.llama.prompt.length} prompt tokens`, ...out].map((line) => `- ${r.name}: ${line}`);
 }
 
@@ -140,14 +165,17 @@ async function bfiRun(o, gguf, llama) {
   const candidates = candidatesOf(llama.steps).map((step) => step.map((t) => t.id).join(','));
   const args = [gguf, '--prompt', llama.text, '--ids', llama.prompt.join(','), '-n', String(o.n)];
   args.push('--force', llama.generated.join(','), '--candidates', candidates.join(';'));
+  if (llama.messages) args.push('--messages', JSON.stringify(llama.messages));
   const r = await spawnCapture(o.bfi, args);
   if (r.code !== 0) throw new Error(`greedy_ids exited ${r.code}: ${r.err.trim().slice(-400)}`);
   return JSON.parse(r.out.trim().split('\n').pop());
 }
 
 /** One model over every prompt, a result each: `{ name, error }` for a prompt that failed. */
-async function modelResults(o, model, gguf, scratch) {
-  const llamas = await llamaRuns(o, gguf, PROMPTS);
+async function modelResults(options, model, gguf, scratch) {
+  const prompts = promptsFor(model);
+  const o = { ...options, context: contextFor(prompts) };
+  const llamas = await llamaRuns(o, gguf, prompts);
   const controls = await controlRuns(o, gguf, llamas);
   const reference = await referenceRun(o, gguf, llamas, scratch);
   const results = [];
@@ -193,7 +221,8 @@ async function main() {
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
   // What a calibration reads (parity-calibrate.mjs), without the log-probs that make results.json large.
   writeFileSync(join(o.out, 'ratios.json'), JSON.stringify({ meta, ratios: results.filter((r) => r.closeness).map(ratiosOf) }));
-  writeFileSync(join(o.out, 'results.md'), toMarkdown(results, meta));
+  const detection = detectionTable(results.filter((r) => r.closeness), (r) => r.name.split('/')[0]);
+  writeFileSync(join(o.out, 'results.md'), `${toMarkdown(results, meta)}\n${detection}\n`);
   const bad = results.filter(failed);
   if (bad.length) {
     console.error(`parity failed: ${bad.map((r) => r.name).join(', ')}`);
