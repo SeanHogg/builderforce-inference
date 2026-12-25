@@ -38,6 +38,12 @@ fn group_dots(w: &Interleaved, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the last tile step [`Kernel::dots`] ran on this thread hinted ahead.
+    pub(super) static RAN_AHEAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The activation row in every format a call's kernels read.
 pub(super) struct Acts<'a> {
     pub x: &'a [f32],
@@ -106,6 +112,10 @@ impl<'a> Kernel<'a> {
     #[inline]
     pub(super) fn dots(&self, r0: usize, end: usize, a: &Acts<'_>, out: &mut [f32]) {
         let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums };
+        #[cfg(test)]
+        if let Kernel::Tile(_, StepKernel::Tile { ahead }, ..) = *self {
+            RAN_AHEAD.set(Some(ahead));
+        }
         match *self {
             Kernel::Tile(_, StepKernel::Rows { rows, .. }, w, rb) => rows(&w[r0 * rb..(r0 + out.len()) * rb], &acts, out),
             Kernel::Tile(_, StepKernel::RowsAhead { rows, .. }, w, rb) => {

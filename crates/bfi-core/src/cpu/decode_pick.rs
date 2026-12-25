@@ -2,11 +2,11 @@
 //! regions themselves.
 //!
 //! Every candidate gives the same bits, but which is fastest depends on the CPU's memory
-//! system: software prefetch makes every type faster on a Xeon 6975P-C, and on a
-//! Neoverse-N2 `Q1_0` faster but Qwen3-0.6B's `Q4_K` and `Q8_0` slower (bench-engines run
-//! 51746051569, docs/bench/decode-steps-2026-12-25.md). So
-//! there is no CPU list: the first regions of each shape run the candidates in turn, timed,
-//! and the shape keeps the fastest.
+//! system: software prefetch makes every type faster on a Xeon 6975P-C, while on a
+//! Neoverse-N2 it makes `Q1_0` faster, `Q8_0` slower and, with these tiles, `Q4_K` slower
+//! (Qwen3-0.6B Q4_K_M: 67.07 against 72.85 tok/s forced; bench-engines run 51746051569,
+//! docs/bench/decode-steps-2026-12-25.md). So there is no CPU list: the first regions of each
+//! shape run the candidates in turn, timed, and the shape keeps the fastest.
 //!
 //! - **Key**: the region's shape ([`Shape`]): each weight's type, row bytes, row count and
 //!   job, and the thread count. Two samples of one key read the same number of bytes in

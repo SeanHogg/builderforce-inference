@@ -46,7 +46,7 @@ impl Interleaved {
         let mut out = Self::zeroed(kernel, n_rows, blocks);
         let zero = vec![0u8; if n_rows.is_multiple_of(LAYOUT_ROWS) { 0 } else { row }];
         let (group, start, len) = (LAYOUT_ROWS * row, out.start, out.n_bytes());
-        par::for_each_chunk_indexed(par::Pool::for_tokens(usize::MAX), &mut out.buf[start..start + len], group, |g, dst| {
+        par::for_each_chunk_at_load(&mut out.buf[start..start + len], group, |g, dst| {
             let rows: GroupRows<'_> = core::array::from_fn(|k| match LAYOUT_ROWS * g + k {
                 r if r < n_rows => &bytes[r * row..(r + 1) * row],
                 _ => &zero[..],
