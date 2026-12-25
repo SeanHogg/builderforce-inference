@@ -1,4 +1,4 @@
-use crate::backend::{Backend, GatedDeltaParams, RopeParams};
+use crate::backend::{Backend, GatedDeltaParams, KeyWindow, RopeParams};
 use crate::error::CoreError;
 use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
@@ -9,6 +9,7 @@ use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, unary};
 
 mod attention;
 mod attention_dequant;
+mod attention_prefetch;
 mod elementwise;
 mod gemv;
 pub use gemv::row_gemv;
@@ -283,7 +284,7 @@ impl Backend for CpuBackend {
         kv::attention(q, k, v, n_kv)
     }
 
-    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: usize) -> anyhow::Result<Option<Tensor>> {
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: KeyWindow) -> anyhow::Result<Option<Tensor>> {
         kv::attention_windowed(q, k, v, n_kv, Some(window)).map(Some)
     }
 }

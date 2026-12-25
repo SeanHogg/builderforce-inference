@@ -216,6 +216,17 @@ fn regression_the_score_budget_is_sized_from_a_units_own_rows() {
 }
 
 #[test]
+fn regression_a_prefills_short_last_chunk_stays_on_the_steps_pool() {
+    // regression: windowed attention picked its pool from the chunk's queries, so the
+    // 10-query tail of a 50-token prefill moved from rayon to the decode team while
+    // rayon's threads still spun. The pool comes from the step's token count.
+    let window = KeyWindow { keys: 20, n_tokens: 50 };
+    assert_eq!(step_tokens(10, Some(window)), 50);
+    assert!(!par::Pool::for_tokens(step_tokens(10, Some(window))).is_team());
+    assert!(par::Pool::for_tokens(step_tokens(10, None)).is_team(), "a 10-token step of its own");
+}
+
+#[test]
 fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
     // regression: a decode's unit read one K/V head's rows a page apart, which the
     // hardware prefetcher does not follow; `prefetch_ahead` now hints the row

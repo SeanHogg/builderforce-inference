@@ -24,7 +24,7 @@ mod tensor;
 
 pub use backend::{
     device_available, open_backend, select_backend, select_backend_from, Backend, DeviceKind,
-    GatedDeltaParams, RopeParams, DEVICE_PROBE_ORDER,
+    GatedDeltaParams, KeyWindow, RopeParams, DEVICE_PROBE_ORDER,
 };
 pub use cpu::{row_gemv, CpuBackend};
 pub use dtype::DType;

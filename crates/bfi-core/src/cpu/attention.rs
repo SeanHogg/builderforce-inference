@@ -23,8 +23,12 @@ use std::cell::Cell;
 
 use bfi_gguf::{dequant_tensor, GgmlType};
 
+#[cfg(test)]
+use super::attention_prefetch::PREFETCH_KEYS;
+use super::attention_prefetch::{prefetch_ahead, PREFETCH_MIN_KEYS};
 use super::elementwise::softmax_row;
 use super::gemv::{Acts, Kernel};
+use crate::backend::KeyWindow;
 use crate::simd::act::{ActBlock, BlockQ8_0};
 use crate::{par, scratch, simd};
 
@@ -50,12 +54,6 @@ pub(super) const MAX_UNIT_TOKENS: usize = 16;
 /// unit per thread lost to the former per-token split at ctx 512, t = 5..8 (1.3-1.5x),
 /// because a single slow thread sets the step's time; 4 a thread matched it.
 pub(super) const IN_PLACE_UNITS_PER_THREAD: usize = 4;
-/// Keys ahead [`prefetch_ahead`] fetches. Measured at 8 threads (ctx 4096, F32, t = 1):
-/// 4 ahead 0.80x, 8 0.83x, 16 0.82x the time without.
-const PREFETCH_KEYS: usize = 4;
-/// Fewest keys a unit must see to prefetch: below this a head's rows stay cached between
-/// steps (ctx 70 and 512 measured no gain), and the hints would only cost instructions.
-const PREFETCH_MIN_KEYS: usize = 1024;
 
 /// The V rows: F32 in place, or packed rows of one GGML type (F16 included).
 #[derive(Clone, Copy)]
@@ -136,10 +134,18 @@ pub(super) fn attend(
     attend_window(q, keys, values, dims, kv, causal, None)
 }
 
-/// [`attend`], each query row at position `p` also blind to keys `< p + 1 - window`
-/// (llama.cpp `LLAMA_SWA_TYPE_STANDARD`). A row's scores are softmaxed over exactly its
-/// window, in key order, and its masked keys weigh 0 (skipped), so a row equals [`attend`]
-/// of that row alone over its window's keys, bit for bit.
+/// The token count a call's pool comes from: the forward step's when the call is one chunk
+/// of it ([`KeyWindow::n_tokens`]), so a short last chunk of a prefill stays on rayon like
+/// the rest of its step; else the call's own `tq` queries.
+fn step_tokens(tq: usize, window: Option<KeyWindow>) -> usize {
+    window.map_or(tq, |w| w.n_tokens)
+}
+
+/// [`attend`], each query row at position `p` also blind to keys `< p + 1 - window.keys`
+/// (llama.cpp `LLAMA_SWA_TYPE_STANDARD`), on the pool of [`step_tokens`]. A
+/// row's scores are softmaxed over exactly its window, in key order, and its masked keys
+/// weigh 0 (skipped), so a row equals [`attend`] of that row alone over its window's keys,
+/// bit for bit.
 pub(super) fn attend_window(
     q: &[f32],
     keys: Kernel<'_>,
@@ -147,7 +153,7 @@ pub(super) fn attend_window(
     (tq, hq, d): (usize, usize, usize),
     (tk, hkv): (usize, usize),
     causal: bool,
-    window: Option<usize>,
+    window: Option<KeyWindow>,
 ) -> Vec<f32> {
     // A prefill reads its packed K/V rows from an F32 copy made once (same bits).
     if let Some(un) = super::attention_dequant::once(keys, values, (tq, tk * hkv, d), MAX_UNIT_TOKENS) {
@@ -175,14 +181,15 @@ pub(super) fn attend_window(
     let qpos = |t: usize| if tq == tk { t } else { tk.saturating_sub(tq) + t };
     // Row `t` sees keys `first(t)..visible(t)`.
     let visible = |t: usize| if causal { (qpos(t) + 1).min(tk) } else { tk };
-    let first = |t: usize| window.map_or(0, |w| (qpos(t) + 1).saturating_sub(w)).min(visible(t));
+    let first = |t: usize| window.map_or(0, |w| (qpos(t) + 1).saturating_sub(w.keys)).min(visible(t));
     let seen = |t: usize| (first(t), visible(t));
     let run = |unit: &mut [Piece<'_>]| attend_unit(unit, q, d, keys, values, (unit[0].unit.0, hkv, reps), &seen);
+    let n_tokens = step_tokens(tq, window);
     if tq == 1 {
-        // A decode: the pieces were pushed in unit order and each is a unit of its own,
+        // One query: the pieces were pushed in unit order and each is a unit of its own,
         // so they are the tasks' units as they stand.
         let per_task = par::task_len(pieces.len(), 1);
-        par::for_each_task(par::Pool::for_tokens(tq), pieces.chunks_mut(per_task).collect(), |task| {
+        par::for_each_task(par::Pool::for_tokens(n_tokens), pieces.chunks_mut(per_task).collect(), |task| {
             task.iter_mut().for_each(|p| run(std::slice::from_mut(p)));
         });
         return out;
@@ -191,7 +198,7 @@ pub(super) fn attend_window(
     let mut units: Vec<&mut [Piece<'_>]> = pieces.chunk_by_mut(|a, b| a.unit == b.unit).collect();
     let per_task = par::task_len(units.len(), 1);
     let tasks: Vec<_> = units.chunks_mut(per_task).collect();
-    par::for_each_task(par::Pool::for_tokens(tq), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
+    par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
     out
 }
 
@@ -345,30 +352,6 @@ fn add_value<'o>(outs: impl Iterator<Item = &'o mut [f32]>, r0: usize, w: impl F
             simd::axpy(o, w, v);
         }
     }
-}
-
-/// While on key `s` of a run ending at `end`, prefetch the row of key `s + PREFETCH_KEYS`
-/// (called only for units that see [`PREFETCH_MIN_KEYS`] keys or more)
-/// (K/V head `h` of `hkv`, `row_len` elements a row) into L1. One head's consecutive
-/// keys are `hkv × row` apart, a 4 KiB page each for an F32 head of 128 at 8 heads, and
-/// the hardware prefetcher does not cross pages; a hint changes no value.
-#[inline(always)]
-fn prefetch_ahead<T>(rows: &[T], (s, end, hkv, h): (usize, usize, usize, usize), row_len: usize) {
-    if s + PREFETCH_KEYS >= end {
-        return;
-    }
-    let row = (s + PREFETCH_KEYS) * hkv + h;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(r) = rows.get(row * row_len..(row + 1) * row_len) {
-        let step = (64 / std::mem::size_of::<T>().max(1)).max(1);
-        for line in r.chunks(step) {
-            // SAFETY: `_mm_prefetch` is a hint: it never faults and writes nothing; the
-            // address is inside `rows`.
-            unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(line.as_ptr().cast()) };
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (rows, row, row_len);
 }
 
 /// A unit's keys in runs, each with the first row that sees them: the rows are in token

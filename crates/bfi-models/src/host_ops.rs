@@ -3,8 +3,8 @@
 //! weight by rows, and sliding-window attention over a KV cache. Every backend keeps its
 //! tensors in host storage ([`Storage`]), so these run on any of them.
 
-use anyhow::{bail, ensure};
-use bfi_core::{Backend, Pin, Storage, Tensor};
+use anyhow::{anyhow, ensure};
+use bfi_core::{Backend, KeyWindow, Pin, Storage, Tensor};
 use bfi_gguf::{f16_to_f32, f32_to_f16};
 
 use crate::tutil;
@@ -125,32 +125,38 @@ pub(crate) fn chunked_attention(
     n_past: usize,
     w: usize,
 ) -> anyhow::Result<Option<Tensor>> {
+    // The whole step's token count goes with every chunk: it picks the thread pool.
+    let window = KeyWindow { keys: w, n_tokens: q.shape.first().copied().unwrap_or(0) };
+    by_chunks(q, k, v, (n_past, w, w), |q, k, v, len| b.attention_cached_window(q, k, v, len, window))
+}
+
+/// `q`'s rows (positions `n_past..`) in chunks of at most `chunk`, each given to
+/// `attend(queries, keys, values, n_kv)` with the K/V rows its first query's window of `w`
+/// starts at, up to its last query's; the outputs joined to `[t, hq, d]`. `None` as soon
+/// as `attend` gives none.
+fn by_chunks(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (n_past, w, chunk): (usize, usize, usize),
+    attend: impl Fn(&Tensor, &Tensor, &Tensor, usize) -> anyhow::Result<Option<Tensor>>,
+) -> anyhow::Result<Option<Tensor>> {
     let s = q.shape.as_slice();
     ensure!(s.len() == 3 && w > 0, "windowed_attention: q {s:?}, window {w}");
     let (t, row) = (s[0], s[1] * s[2]);
     let qs = tutil::as_f32(q)?;
     let mut out = Vec::with_capacity(t * row);
-    for j0 in (0..t).step_by(w) {
-        let c = w.min(t - j0);
-        let (p0, p1) = (n_past + j0, n_past + j0 + c - 1);
-        let start = window_start(p0, w);
-        let len = p1 + 1 - start;
+    for j0 in (0..t).step_by(chunk) {
+        let c = chunk.min(t - j0);
+        let start = window_start(n_past + j0, w);
+        let len = n_past + j0 + c - start;
         let qc = tutil::f32_tensor(vec![c, s[1], s[2]], qs[j0 * row..(j0 + c) * row].to_vec());
-        let Some(o) = b.attention_cached_window(&qc, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len, w)? else {
+        let Some(o) = attend(&qc, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len)? else {
             return Ok(None);
         };
-        extend_f32(&mut out, o)?;
+        out.extend_from_slice(tutil::as_f32(&o)?);
     }
-    let hd = out.len() / t.max(1);
-    Ok(Some(tutil::f32_tensor(vec![t, hd / s[2], s[2]], out)))
-}
-
-fn extend_f32(out: &mut Vec<f32>, o: Tensor) -> anyhow::Result<()> {
-    match o.storage {
-        Storage::F32(d) => out.extend_from_slice(&d),
-        Storage::Quant { .. } => bail!("windowed_attention: attention returned a packed tensor"),
-    }
-    Ok(())
+    Ok(Some(tutil::f32_tensor(vec![t, s[1], s[2]], out)))
 }
 
 /// [`windowed_attention`] one query row at a time, each over its own window's K/V rows.
@@ -162,21 +168,8 @@ pub(crate) fn per_query_attention(
     n_past: usize,
     w: usize,
 ) -> anyhow::Result<Tensor> {
-    let s = q.shape.as_slice();
-    ensure!(s.len() == 3 && w > 0, "windowed_attention: q {s:?}, window {w}");
-    let (t, row) = (s[0], s[1] * s[2]);
-    let qs = tutil::as_f32(q)?;
-    let mut out = Vec::with_capacity(t * row);
-    for j in 0..t {
-        let p = n_past + j;
-        let start = window_start(p, w);
-        let len = p + 1 - start;
-        let qj = tutil::f32_tensor(vec![1, s[1], s[2]], qs[j * row..(j + 1) * row].to_vec());
-        let o = b.attention_cached(&qj, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len)?;
-        extend_f32(&mut out, o)?;
-    }
-    let hd = out.len() / t.max(1);
-    Ok(tutil::f32_tensor(vec![t, hd / s[2], s[2]], out))
+    by_chunks(q, k, v, (n_past, w, 1), |q, k, v, len| b.attention_cached(q, k, v, len).map(Some))?
+        .ok_or_else(|| anyhow!("windowed_attention: no output"))
 }
 
 #[cfg(test)]

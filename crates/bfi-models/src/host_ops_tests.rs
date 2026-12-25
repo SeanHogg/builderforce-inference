@@ -3,6 +3,7 @@ use bfi_core::{CpuBackend, DType};
 use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
 
 use crate::test_fixtures::pattern;
+use crate::test_recording::{NoWindow, Recording};
 
 #[test]
 fn geglu_matches_ggml_fp16_table_gelu_and_its_clamps() {
@@ -107,10 +108,13 @@ fn regression_chunked_windowed_attention_equals_the_per_query_loop_bit_for_bit()
     // per query; it now runs chunks of ≤ w queries over one shared K/V slice with a
     // per-row window mask. Every row must keep its bits (t > 2w: several chunks, the
     // last one short), from a fresh and a continued sequence, on F32 / F16 / Q8_0 caches.
+    // w = 20 > 16 queries a chunk: rayon, several units, and F16 / Q8_0 rows dequantized
+    // once per call. A backend without windowed attention must give the same bits.
     let b = CpuBackend;
-    let (hq, hkv, d, w, t) = (4, 2, 32, 3, 8);
+    let plain = NoWindow(Recording::new());
+    let (hq, hkv, d) = (4, 2, 32);
     for dtype in [DType::F32, DType::F16, DType::Q8_0] {
-        for n_past in [0, 2, 5] {
+        for (w, t, n_past) in [(3, 8, 0), (3, 8, 2), (3, 8, 5), (20, 50, 0), (20, 50, 7)] {
             let cap = n_past + t;
             let cache = |seed| {
                 let mut c = b.alloc(&[cap, hkv, d], dtype).unwrap();
@@ -122,10 +126,25 @@ fn regression_chunked_windowed_attention_equals_the_per_query_loop_bit_for_bit()
             let q = tutil::f32_tensor(vec![t, hq, d], pattern(t * hq * d, 13));
             let chunked = chunked_attention(&b, &q, &k, &v, n_past, w).unwrap().expect("the CPU backend masks windows");
             let per_query = per_query_attention(&b, &q, &k, &v, n_past, w).unwrap();
-            assert_eq!(chunked.shape, per_query.shape, "{dtype:?} n_past {n_past}");
+            assert_eq!(chunked.shape, per_query.shape, "{dtype:?} w {w} n_past {n_past}");
             let bits = |x: &Tensor| tutil::as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&chunked), bits(&per_query), "{dtype:?} n_past {n_past}");
+            assert_eq!(bits(&chunked), bits(&per_query), "{dtype:?} w {w} n_past {n_past}");
             assert_eq!(bits(&windowed_attention(&b, &q, &k, &v, n_past, w).unwrap()), bits(&per_query));
+            let fallback = windowed_attention(&plain, &q, &k, &v, n_past, w).unwrap();
+            assert_eq!(bits(&fallback), bits(&per_query), "fallback {dtype:?} w {w} n_past {n_past}");
+            assert_eq!(plain.0.take(), vec!["attention_cached"; t], "the fallback attends row by row");
         }
     }
+}
+
+#[test]
+fn regression_every_chunk_carries_the_steps_token_count() {
+    // regression: a chunk told the backend only its own size, so the short last chunk of
+    // a prefill (10 of 50 queries) was run as a decode, on the other thread pool.
+    let rec = Recording::new();
+    let (k, v) = (tutil::f32_tensor(vec![50, 1, 2], pattern(100, 6)), tutil::f32_tensor(vec![50, 1, 2], pattern(100, 7)));
+    let q = tutil::f32_tensor(vec![50, 1, 2], pattern(100, 8));
+    windowed_attention(&rec, &q, &k, &v, 0, 20).unwrap();
+    let window = KeyWindow { keys: 20, n_tokens: 50 };
+    assert_eq!(rec.take_windows(), [(20, window), (20, window), (10, window)]);
 }

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, RopeParams, Storage, Tensor};
+use bfi_core::{Backend, CpuBackend, DType, GatedDeltaParams, KeyWindow, RopeParams, Storage, Tensor};
 
 struct Timed {
     inner: CpuBackend,
@@ -138,7 +138,7 @@ impl Backend for Timed {
     fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize) -> R<Tensor> {
         self.time("attention_cached", || self.inner.attention_cached(q, k, v, n))
     }
-    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize, w: usize) -> R<Option<Tensor>> {
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize, w: KeyWindow) -> R<Option<Tensor>> {
         self.time("attention_cached_window", || self.inner.attention_cached_window(q, k, v, n, w))
     }
 }

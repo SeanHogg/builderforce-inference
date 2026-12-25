@@ -253,7 +253,7 @@ impl Backend for GpuBackend {
         self.cpu.attention_cached(q, k, v, n_kv)
     }
 
-    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: usize) -> anyhow::Result<Option<Tensor>> {
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: crate::KeyWindow) -> anyhow::Result<Option<Tensor>> {
         self.cpu.attention_cached_window(q, k, v, n_kv, window)
     }
 }

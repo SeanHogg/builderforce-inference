@@ -33,6 +33,16 @@ pub struct GatedDeltaParams<'a> {
     pub state: &'a mut Tensor,
 }
 
+/// The sliding window of [`Backend::attention_cached_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyWindow {
+    /// Keys each query row sees, its own position's included.
+    pub keys: usize,
+    /// Tokens of the whole forward step the queries are a chunk of: it picks the thread
+    /// pool, so every chunk of a step runs where the rest of the step does.
+    pub n_tokens: usize,
+}
+
 pub trait Backend: Send + Sync {
     fn name(&self) -> &str;
     fn alloc(&self, shape: &[usize], dtype: DType) -> anyhow::Result<Tensor>;
@@ -103,10 +113,10 @@ pub trait Backend: Send + Sync {
         compose::attention_cached(self, q, k, v, n_kv)
     }
     /// [`Backend::attention_cached`] with each query row (at position `p`) also blind to
-    /// keys before `p + 1 - window` (llama.cpp `LLAMA_SWA_TYPE_STANDARD`), every row equal
+    /// keys before `p + 1 - window.keys` (llama.cpp `LLAMA_SWA_TYPE_STANDARD`), every row equal
     /// bit for bit to `attention_cached` of that row alone over its window's keys. `None`:
     /// this backend has no windowed attention, and the caller attends row by row.
-    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: usize) -> anyhow::Result<Option<Tensor>> {
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: KeyWindow) -> anyhow::Result<Option<Tensor>> {
         let _ = (q, k, v, n_kv, window);
         Ok(None)
     }
