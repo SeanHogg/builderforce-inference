@@ -30,6 +30,9 @@ on:
         description: 'bfi commit B (candidate), any rev git can resolve in this repo'
         required: true
         default: 'main'
+      bfi_c:
+        description: 'bfi commit C (second candidate)'
+        required: true
       rounds:
         description: 'Samples per cell (rounds)'
         required: true
@@ -72,7 +75,13 @@ jobs:
           - arch: x64
             runner: ubuntu-24.04
             prebuilt_asset: ubuntu-x64
+          - arch: x64b
+            runner: ubuntu-24.04
+            prebuilt_asset: ubuntu-x64
           - arch: arm64
+            runner: ubuntu-24.04-arm
+            prebuilt_asset: ubuntu-arm64
+          - arch: arm64b
             runner: ubuntu-24.04-arm
             prebuilt_asset: ubuntu-arm64
     env:
@@ -110,6 +119,9 @@ jobs:
           cd repo
           A=$(git rev-parse --verify "${{ inputs.bfi_a }}^{commit}")
           B=$(git rev-parse --verify "${{ inputs.bfi_b }}^{commit}")
+          C=$(git rev-parse --verify "${{ inputs.bfi_c }}^{commit}")
+          git worktree add ../src-c "$C"
+          echo "BFI_C_SHA=$C" >> "$GITHUB_ENV"
           echo "BFI_A_SHA=$A" >> "$GITHUB_ENV"
           echo "BFI_B_SHA=$B" >> "$GITHUB_ENV"
           git worktree add ../src-a "$A"
@@ -130,6 +142,7 @@ jobs:
           set -euo pipefail
           cargo build --release -p bfi --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
           cargo build --release -p bfi --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-b"
+          cargo build --release -p bfi --manifest-path src-c/Cargo.toml --target-dir "$PWD/target-c"
           ./target-a/release/bfi --version
           ./target-b/release/bfi --version
 
@@ -245,6 +258,27 @@ jobs:
           echo "physical cores: $THREADS (nproc $(nproc))"
           echo "THREADS=$THREADS" >> "$GITHUB_ENV"
 
+      # Controls (AI-15): the order weight bytes are read in, alone; and the same llama.cpp source
+      # build without its load-time weight copies (--repack 0: no interleaved layout, no AMX buffer).
+      - name: Read-pattern probe and the no-repack llama-bench
+        if: inputs.engines
+        run: |
+          set -euo pipefail
+          gcc -O3 -march=native -fopenmp repo/bench/read-probe.c -o read-probe
+          mkdir -p bench-out
+          OMP_NUM_THREADS="$THREADS" OMP_PROC_BIND=true OMP_PLACES=cores ./read-probe | tee bench-out/read-probe.md
+          printf '#!/bin/sh\nexec "%s" "$@" --repack 0\n' "$PWD/llama-src/build/bin/llama-bench" > llama-norepack
+          chmod +x llama-norepack
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          lscpu | sed -n 's/^Model name:[[:space:]]*//p' | tee bench-out/cpu.txt
+          # p = bfi B, n = bfi C; the decode step forced (tile, tile+prefetch, rows, rows+prefetch).
+          for v in tile tile+prefetch rows rows+prefetch; do
+            n=$(echo "$v" | sed 's/+prefetch/p/')
+            printf '#!/bin/sh\nexport BFI_DECODE_STEP=%s\nexec "%s" "$@"\n' "$v" "$PWD/target-b/release/bfi" > "v-p-$n"
+            printf '#!/bin/sh\nexport BFI_DECODE_STEP=%s\nexec "%s" "$@"\n' "$v" "$PWD/target-c/release/bfi" > "v-n-$n"
+          done
+          chmod +x v-*
+
       - name: Run the benchmark (interleaved rounds, A/B order alternated)
         if: inputs.engines
         run: |
@@ -252,25 +286,65 @@ jobs:
           node repo/bench/engines-bench.mjs \
             --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
-            --engine "llamacpp_prebuilt=$LLAMA_PREBUILT" \
-            --engine "bfi_b=$PWD/target-b/release/bfi" \
+            --engine "bfi_p_auto=$PWD/target-b/release/bfi" \
+            --engine "bfi_p_tile=$PWD/v-p-tile" \
+            --engine "bfi_p_tilep=$PWD/v-p-tilep" \
+            --engine "bfi_p_rows=$PWD/v-p-rows" \
+            --engine "bfi_p_rowsp=$PWD/v-p-rowsp" \
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
+            --engine "bfi_n_auto=$PWD/target-c/release/bfi" \
+            --engine "bfi_n_tile=$PWD/v-n-tile" \
+            --engine "bfi_n_tilep=$PWD/v-n-tilep" \
+            --engine "bfi_n_rows=$PWD/v-n-rows" \
+            --engine "bfi_n_rowsp=$PWD/v-n-rowsp" \
             --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
             --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf" \
-            --pair bfi_b:bfi_a \
-            --pair bfi_a:llamacpp_prebuilt --pair bfi_a:llamacpp_source --pair bfi_a:ik_llama \
-            --pair bfi_b:llamacpp_prebuilt --pair bfi_b:llamacpp_source --pair bfi_b:ik_llama \
-            --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source \
+            --pair bfi_p_auto:bfi_a \
+            --pair bfi_p_auto:llamacpp_source \
+            --pair bfi_p_auto:ik_llama \
+            --pair bfi_n_auto:bfi_p_auto \
+            --pair bfi_n_auto:llamacpp_source \
+            --pair bfi_n_auto:ik_llama \
             --meta "runner=${{ matrix.runner }} (${{ matrix.arch }})" \
             --meta "image=${ImageOS:-unknown} ${ImageVersion:-unknown}" \
-            --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" \
+            --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" --meta "bfi_c=$BFI_C_SHA" \
             --meta "llama_tag=$LLAMA_TAG" --meta "ik_sha=$IK_SHA" \
             --meta "gcc=$(gcc --version | head -1)" \
             --meta "cmake_flags=$CMAKE_FLAGS" \
             --meta "bfi_build=cargo build --release -p bfi (no RUSTFLAGS), $(rustc --version)" \
             --meta "models_sha256=$(tr '\n' ';' < models.sha256 | sed 's#models/##g')"
+
+      # The choice's cost on larger weights, Q5_K, and peak memory.
+      - name: More models and peak memory
+        if: inputs.engines
+        run: |
+          set -euo pipefail
+          for m in "$PWD"/models/*.gguf; do
+            for b in a b c; do
+              kb=$(BFI_THREADS="$THREADS" /usr/bin/time -f %M ./target-$b/release/bfi bench "$m" --pp 512 --tg 128 2>&1 >/dev/null | tail -1) || true
+              echo "$(basename "$m") bfi_$b peak RSS KiB: $kb"
+            done
+          done | tee bench-out/peak-rss.txt
+          mkdir -p models2 bench-out2
+          get() { curl -fL --retry 5 -o "models2/$1" "$2"; }
+          get Qwen3-0.6B-Q5_K_M.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q5_K_M.gguf"
+          get Qwen3-1.7B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+          get Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+          node repo/bench/engines-bench.mjs \
+            --out bench-out2 --threads "$THREADS" --rounds 3 \
+            --engine "bfi_a=$PWD/target-a/release/bfi" \
+            --engine "bfi_p_auto=$PWD/target-b/release/bfi" \
+            --engine "bfi_p_tile=$PWD/v-p-tile" \
+            --engine "bfi_p_tilep=$PWD/v-p-tilep" \
+            --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" \
+            --engine "bfi_n_auto=$PWD/target-c/release/bfi" \
+            --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
+            --model "Qwen3-0.6B-Q5_K_M=$PWD/models2/Qwen3-0.6B-Q5_K_M.gguf" \
+            --model "Qwen3-1.7B-Q4_K_M=$PWD/models2/Qwen3-1.7B-Q4_K_M.gguf" \
+            --model "Qwen3-4B-Q4_K_M=$PWD/models2/Qwen3-4B-Q4_K_M.gguf" \
+            --pair bfi_p_auto:bfi_a --pair bfi_p_auto:llamacpp_source --pair bfi_n_auto:bfi_p_auto --pair bfi_n_auto:llamacpp_source
 
       # Why bfi decode (tg128) trails llama.cpp: the per-op table (and GB/s per matmul shape) of
       # the candidate build B on this same runner, thread count and models, 3 interleaved rounds.
@@ -315,6 +389,10 @@ jobs:
           path: |
             bench-out/results.json
             bench-out/results.md
+            bench-out/read-probe.md
+            bench-out/cpu.txt
+            bench-out/peak-rss.txt
+            bench-out2/
             models.sha256
 
       - uses: actions/upload-artifact@v4
