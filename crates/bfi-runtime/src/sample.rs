@@ -18,7 +18,7 @@ use constraint::parse_id_union;
 use constraint::masked;
 pub(crate) use prefix::ReplyPrefix;
 pub(crate) use seed::Rng;
-pub use seed::{fresh_seed, RequestSeed};
+pub use seed::{add_entropy, fresh_seed, RequestSeed};
 
 /// Sampling parameters for token generation.
 #[derive(Debug, Clone, PartialEq)]

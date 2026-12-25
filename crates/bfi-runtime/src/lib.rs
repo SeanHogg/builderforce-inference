@@ -42,7 +42,7 @@ pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 pub use bfi_models::LoraError;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use prompt_error::PromptError;
-pub use sample::{apply_constraint, fresh_seed, sample, token_pieces, RequestSeed, SampleParams};
+pub use sample::{add_entropy, apply_constraint, fresh_seed, sample, token_pieces, RequestSeed, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
     aliases, list_models, list_models_in, model_path, model_path_with, models_dir, options_with_adapter, reported_aliases,

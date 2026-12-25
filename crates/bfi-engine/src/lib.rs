@@ -51,3 +51,5 @@ pub use plan::context_for;
 pub use state::EngineState;
 pub use stream::ByteSource;
 pub use support::{AdapterInfo, CpuInfo, Support};
+/// For a host whose standard library has no random source: a browser.
+pub use bfi_runtime::add_entropy;

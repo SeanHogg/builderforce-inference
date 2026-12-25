@@ -231,6 +231,7 @@ impl BfiEngine {
         #[wasm_bindgen(unchecked_param_type = "BfiCreateOptions")] options: Option<Object>,
     ) -> Result<BfiEngine, JsValue> {
         console_error_panic_hook::set_once();
+        bfi_engine::add_entropy(js::random_bits());
         let raw = options.as_ref().map(|o| js::get(o, "backend")).filter(js::present);
         let name = raw.map(|v| v.as_string().unwrap_or_else(|| format!("{v:?}")));
         let choice = BackendChoice::parse(name.as_deref()).map_err(js_error)?;

@@ -1,6 +1,7 @@
 //! Where a request's draws come from: its generator, and the seed that starts it.
 
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,11 +25,24 @@ impl Rng {
     }
 }
 
+/// What the host gave [`add_entropy`].
+static ENTROPY: AtomicU64 = AtomicU64::new(0);
+
+/// Mix a host's random bits into every later [`fresh_seed`]. A browser must: its standard
+/// library has no random source, so the hasher keys repeat after a page load.
+pub fn add_entropy(bits: u64) {
+    ENTROPY.fetch_xor(bits, Ordering::Relaxed);
+}
+
 /// A seed for a request that gives none: another one at every call. It comes from the
-/// standard library's random hasher keys, which the operating system seeds. A browser has no
-/// such source there: the keys differ from call to call, and repeat after a page load.
+/// standard library's random hasher keys, which the operating system seeds, and from
+/// [`add_entropy`].
 pub fn fresh_seed() -> u64 {
-    std::collections::hash_map::RandomState::new().hash_one(())
+    mixed_seed(std::collections::hash_map::RandomState::new().hash_one(()), ENTROPY.load(Ordering::Relaxed))
+}
+
+pub(super) fn mixed_seed(hashed: u64, entropy: u64) -> u64 {
+    Rng(hashed ^ entropy).next_u64()
 }
 
 /// A request's `seed` as every API takes it: an integer of 64 bits, signed or not, or a

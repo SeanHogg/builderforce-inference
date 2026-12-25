@@ -66,3 +66,11 @@ fn a_request_seed_is_any_integer_of_64_bits() {
         assert!(seed(bad).unwrap_err().starts_with("seed must be an integer"), "{bad}");
     }
 }
+
+#[test]
+fn regression_the_same_hasher_keys_give_other_seeds_with_other_entropy() {
+    // regression: in a browser the keys repeat after a page load, and the seeds with them.
+    let page = |entropy| (0..100).map(|keys| super::seed::mixed_seed(keys, entropy)).collect::<HashSet<u64>>();
+    assert_eq!(page(1), page(1));
+    assert!(page(1 << 40).is_disjoint(&page(2 << 40)));
+}

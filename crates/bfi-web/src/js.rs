@@ -31,6 +31,15 @@ pub fn call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValue,
     f.apply(target, &arr)
 }
 
+/// 64 random bits from `crypto.getRandomValues`; the time where a realm has no `crypto`.
+pub fn random_bits() -> u64 {
+    let bytes = Uint8Array::new_with_length(8);
+    let filled = call(&get(&js_sys::global(), "crypto"), "getRandomValues", &[bytes.clone().into()]);
+    let mut raw = [0; 8];
+    bytes.copy_to(&mut raw);
+    filled.map_or_else(|_| js_sys::Date::now().to_bits(), |_| u64::from_le_bytes(raw))
+}
+
 /// `signal?.aborted === true`.
 pub fn aborted(signal: Option<&Object>) -> bool {
     signal.is_some_and(|s| get(s, "aborted").as_bool() == Some(true))
