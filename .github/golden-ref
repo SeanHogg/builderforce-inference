@@ -9,4 +9,4 @@
 #   git -C ../Builderforce.ai log -1 --format=%H origin/main -- packages/model-artifact/test-fixtures/manifest-golden.json
 # and commit it with the bfi change that meets the new cases. Lines starting with # are
 # comments; the one other line is the SHA.
-5f6bef666105c9b4c60223fd2c38d690a5a22096
+b0bc8942a00ac21d9d2b811cead6418141b4262c
