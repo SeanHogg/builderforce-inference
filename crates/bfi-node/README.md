@@ -29,7 +29,7 @@ const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_
                                                 // of another build throws with code 'addon_mismatch'
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
-support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
+support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3', 'llama', …]
 support.backends.cpu.weightTypes;               // the GGML types its weight matrices may have: ['F32', …, 'Q4_K', …]
 support.embedding;                              // embed()'s recipe: { revision, pooling, normalised }, before any load.
                                                 // It does not say embed() is available: only a model on the CPU embeds
@@ -55,7 +55,10 @@ The choice is made from the file's header. A GPU that runs out of memory after t
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
 
-Differences from `bfi-web`, all in the device record: the GPU is native wgpu (its real
+A file on the CPU may answer differently in a browser and on a desktop where two tokens are nearly
+equally likely: the desktop's kernels round activations to 8 bits, the browser's do not.
+
+Other differences from `bfi-web`, all in the device record: the GPU is native wgpu (its real
 limits and `shader-f16`); the CPU runs on rayon's pool, plans against half the machine's
 RAM, and its default KV budget is a quarter of that share (512 MiB–2 GiB) rather than
 wasm's 512 MiB. A panic inside the engine is the native twin of a wasm trap: the call

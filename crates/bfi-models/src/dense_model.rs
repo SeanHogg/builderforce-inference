@@ -16,7 +16,7 @@ use crate::family::{Family, FamilyConfig};
 use crate::state::{Logits, SeqState, StateLayout};
 
 mod load;
-pub(crate) use load::load;
+pub(crate) use load::{load, open_streamed};
 
 /// One layer: the shared dense weights plus the family's optional norms.
 pub(crate) struct DenseLayer {
