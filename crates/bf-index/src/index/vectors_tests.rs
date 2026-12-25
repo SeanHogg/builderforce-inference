@@ -44,6 +44,21 @@ fn three_sets(dir: &Path, files: usize) -> Index {
     index
 }
 
+/// A file that an old release made: it gives no page back until it is written anew.
+fn old_file(dir: &Path) {
+    sql(dir).execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    assert_eq!(pragma(dir, "auto_vacuum"), "0");
+}
+
+fn pragma(dir: &Path, name: &str) -> String {
+    let value = sql(dir).query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
+    match value {
+        rusqlite::types::Value::Integer(n) => n.to_string(),
+        rusqlite::types::Value::Text(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The vectors that are left: own, of the other recipe, in the old releases' column.
 fn left(dir: &Path) -> [usize; 3] {
     let store = Store::open(&dir.join("i.db")).unwrap();
@@ -182,8 +197,9 @@ fn regression_a_stale_check_that_failed_is_done_again() {
 }
 
 #[test]
-fn the_space_waits_while_another_process_writes() {
+fn an_old_file_is_written_anew_once_nobody_else_writes() {
     let dir = tempfile::tempdir().unwrap();
+    old_file(dir.path());
     let index = three_sets(dir.path(), 100);
     let start = now();
     let other = sql(dir.path());
@@ -195,6 +211,42 @@ fn the_space_waits_while_another_process_writes() {
     assert!(round(21), "a round without a write of another");
     assert!(!round(22) && !round(23), "there is nothing left to give back");
     assert_eq!(left(dir.path()), [100, 0, 0]);
+    // A process that had the file open all the time goes on in the file's new mode.
+    other.execute("INSERT INTO meta VALUES('later', hex(zeroblob(50000)))", []).unwrap();
+    other.execute("DELETE FROM meta WHERE key = 'later'", []).unwrap();
+    assert_eq!((pragma(dir.path(), "auto_vacuum"), pragma(dir.path(), "integrity_check")), ("2".into(), "ok".into()));
+}
+
+#[test]
+fn regression_a_large_old_file_is_never_locked_to_shrink_it() {
+    // regression: the vacuum of a 760 MB file kept every other process from writing for 4.8 s.
+    let dir = tempfile::tempdir().unwrap();
+    old_file(dir.path());
+    let index = three_sets(dir.path(), 1);
+    let bytes = crate::index::clean_up::WHOLE_VACUUM_BYTES;
+    sql(dir.path())
+        .execute_batch(&format!("CREATE TABLE ballast(b); INSERT INTO ballast VALUES(zeroblob({bytes})); DROP TABLE ballast;"))
+        .unwrap();
+    let start = now();
+    for day in 0..=3 {
+        assert!(!index.clean_up_at(start + day * DAY).unwrap().vacuumed, "day {day}");
+    }
+    assert!(pragma(dir.path(), "freelist_count").parse::<u64>().unwrap() * 4096 >= bytes, "kept for later vectors");
+}
+
+#[test]
+fn a_new_file_gives_its_space_back_while_another_process_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = three_sets(dir.path(), 400);
+    let start = now();
+    let other = sql(dir.path());
+    for day in 0..=20 {
+        other.execute("UPDATE meta SET value = ?1 WHERE key = 'last_indexed_at'", [day]).unwrap();
+        assert_eq!(index.clean_up_at(start + day * DAY).unwrap().vacuumed, day == 15, "day {day}");
+    }
+    assert_eq!(left(dir.path()), [400, 0, 0]);
+    let read = ["auto_vacuum", "freelist_count", "integrity_check"].map(|name| pragma(dir.path(), name));
+    assert_eq!(read, ["2", "0", "ok"]);
 }
 
 #[test]

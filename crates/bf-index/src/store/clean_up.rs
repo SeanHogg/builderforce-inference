@@ -28,6 +28,8 @@ const LEGACY_SINCE: &str = "legacy_vectors_since";
 
 /// How long a vacuum waits for another process that writes.
 const VACUUM_WAIT: Duration = Duration::from_secs(5);
+/// What `PRAGMA auto_vacuum` reads in a file that can give its pages back in steps.
+const INCREMENTAL: i64 = 2;
 
 pub struct Round {
     /// The observed time, now.
@@ -40,6 +42,9 @@ pub struct Round {
 pub struct Space {
     pub free_bytes: u64,
     pub total_bytes: u64,
+    /// Whether [`Store::free_pages`] can give it back. Only a whole vacuum can, in a file
+    /// that an old release made.
+    pub in_steps: bool,
 }
 
 impl Store {
@@ -134,18 +139,38 @@ impl Store {
     pub fn space(&self) -> Result<Space> {
         let read = |name: &str| self.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
         let page = read("page_size")? as u64;
-        Ok(Space { free_bytes: read("freelist_count")? as u64 * page, total_bytes: read("page_count")? as u64 * page })
+        Ok(Space {
+            free_bytes: read("freelist_count")? as u64 * page,
+            total_bytes: read("page_count")? as u64 * page,
+            in_steps: read("auto_vacuum")? == INCREMENTAL,
+        })
+    }
+
+    /// Give up to `limit` free pages back in one short write. Returns how many went.
+    pub fn free_pages(&self, limit: usize) -> Result<usize> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA incremental_vacuum({limit})"))?;
+        let mut rows = stmt.query([])?;
+        // SQLite frees one page for each row that is asked for.
+        let mut freed = 0;
+        while rows.next()?.is_some() {
+            freed += 1;
+        }
+        Ok(freed)
     }
 
     /// Write the file at `path` anew without its free pages, over a connection of its own:
-    /// this process goes on reading. Nobody can write meanwhile.
+    /// this process goes on reading. Nobody can write meanwhile. From then on the file can
+    /// give its pages back in steps.
     pub fn vacuum(path: &Path) -> Result<()> {
         let conn = rusqlite::Connection::open(path)?;
         conn.busy_timeout(VACUUM_WAIT)?;
-        conn.execute_batch("VACUUM")?;
-        // The file itself shrinks when the log is written back; a reader puts that off.
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(())
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")?;
+        write_log_back(&conn)
+    }
+
+    /// The file itself shrinks when the log is written back.
+    pub fn write_log_back(&self) -> Result<()> {
+        write_log_back(&self.conn)
     }
 
     /// The one number that `sql` gives.
@@ -171,6 +196,16 @@ impl Store {
 
     #[cfg(not(test))]
     fn count_steps(&self, _: &rusqlite::Statement) {}
+}
+
+/// Write the log to the file, and then empty the log. The first part lets others write
+/// meanwhile; the second does not, and has next to nothing left to copy. A process that is
+/// reading puts either off.
+fn write_log_back(conn: &rusqlite::Connection) -> Result<()> {
+    for mode in ["PASSIVE", "TRUNCATE"] {
+        conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
