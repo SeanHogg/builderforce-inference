@@ -32,6 +32,18 @@ pub(crate) fn layouts() -> &'static [LayoutKernel] {
     if avx512_vnni() { &LAYOUTS } else { &[] }
 }
 
+/// Bench only: hint the block `BFI_EXP_LEAD` bytes on.
+#[inline(always)]
+fn exp_ahead(g: *const u8, len: usize) {
+    static LEAD: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("BFI_EXP_LEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let lead = *LEAD;
+    if lead > 0 {
+        for l in (0..len).step_by(64) {
+            crate::simd::ahead::prefetch_line(g.wrapping_add(lead + l));
+        }
+    }
+}
+
 /// `vpermd` indices of two steps: words `2k` in the low and `2k + 1` in the high half.
 static TWO_STEPS: [[i32; 16]; 4] = {
     let mut t = [[0; 16]; 4];
@@ -124,6 +136,7 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     let mut acc = [_mm512_setzero_pd(); 2];
     for (g, x) in g.chunks_exact(fmt::Q4_K.group_bytes()).zip(x) {
         let g = g.as_ptr();
+        exp_ahead(g, 2304);
         // SAFETY (whole block): `check` gives a whole 2304-byte block per activation block,
         // and every offset below is inside it.
         unsafe {
@@ -176,6 +189,7 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     let mut acc = [_mm512_setzero_pd(); 2];
     for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
         let g = g.as_ptr();
+        exp_ahead(g, 3360);
         // SAFETY (whole block): `check` gives a whole 3360-byte block per activation block,
         // and every offset below is inside it.
         unsafe {
@@ -209,6 +223,7 @@ unsafe fn q8_0(g: &[u8], x: &[BlockQ8_0], out: &mut [f32; LAYOUT_ROWS]) {
     let mut acc = _mm512_setzero_ps();
     for (g, x) in g.chunks_exact(fmt::Q8_0.group_bytes()).zip(x) {
         let (g, y) = (g.as_ptr(), x.qs.as_ptr());
+        exp_ahead(g, 544);
         // SAFETY (whole block): `check` gives a whole 544-byte block per activation block,
         // and every offset below is inside it; `y` is 32 bytes.
         unsafe {

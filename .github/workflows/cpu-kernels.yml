@@ -1,85 +1,74 @@
-# Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
-# crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
-# `dotprod`) execute on each change instead of only at release time. Release publishing
-# stays in release.yml and is not triggered from here. The x86_64 job runs the same tests on
-# whichever hosted x64 CPU it lands on; the features line says which tables that covered.
+# Bench-only (throwaway branch): the interleaved layout against GGUF rows in the same binary.
 name: CPU kernels (aarch64)
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/cpu-kernels.yml'
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
-  group: cpu-kernels-${{ github.ref }}
+  group: layout-ab-${{ github.ref }}
   cancel-in-progress: true
-
+env:
+  BASE: 74d9d79eb4029629a066228b4be07f7446a68d22
+  CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
 jobs:
-  # The AVX2 / VNNI kernels on a hosted x86_64 runner (each table's tests run where its CPU
-  # features are detected; the step below prints which those are).
-  test-x86_64:
+  ab:
+    name: ab-${{ matrix.n }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
         with:
-          key: cpu-kernels-x86_64
-      - name: CPU model and the features that pick the table
-        run: |
-          lscpu | grep 'Model name'
-          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-
-  test-aarch64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          key: cpu-kernels-aarch64
-      - name: CPU model and features (asimddp = dotprod, the sdot table; i8mm, the smmla one)
+          toolchain: 1.100.1
+      - name: Build
         run: |
-          lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
-          grep -m1 -i '^features' /proc/cpuinfo
-      # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-      # Group-threshold data for the NEON tables (AI-15): tile-only (BFI_GROUP_MIN_TOKENS huge)
-      # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4 to 64 tokens, synthetic 3072x1024
-      # weights (no model download). Five interleaved rounds; the median of each is printed
-      # with group/tile (< 1 means the group path wins at that batch).
-      - name: Group-threshold bench (median of 5 interleaved rounds)
+          set -euo pipefail
+          lscpu | grep 'Model name'; cat /sys/kernel/mm/transparent_hugepage/enabled
+          echo THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) >> $GITHUB_ENV
+          git worktree add ../base "$BASE"
+          cargo build --release -p bfi --target-dir "$PWD/../t-lay" 2>&1 | tail -2
+          cargo build --release -p bfi --manifest-path ../base/Cargo.toml --target-dir "$PWD/../t-base" 2>&1 | tail -2
+          git clone -q --depth 1 --branch b13628 https://github.com/ggml-org/llama.cpp ../llama
+          cmake -S ../llama -B ../llama/build $CMAKE_FLAGS > /dev/null
+          cmake --build ../llama/build --target llama-bench -j4 2>&1 | tail -1
+          mkdir -p ../ik && cd ../ik && git init -q && git remote add origin https://github.com/ikawrakow/ik_llama.cpp
+          git fetch -q --depth 1 origin 4b410dc16a0a1a2857d2744f7e29f3e4a2145273 && git checkout -q FETCH_HEAD && cd -
+          cmake -S ../ik -B ../ik/build $CMAKE_FLAGS > /dev/null
+          cmake --build ../ik/build --target llama-bench -j4 2>&1 | tail -1
+          printf '#!/bin/sh\nexport BFI_WEIGHT_LAYOUT=gguf\nexec "%s" "$@"\n' "$PWD/../t-lay/release/bfi" > ../gguf.sh
+          v() { printf '#!/bin/sh\nexport %s\nexec "%s" "$@"\n' "$2" "$PWD/../t-lay/release/bfi" > ../$1.sh; }
+          v lead1k BFI_EXP_LEAD=1024; v lead4k BFI_EXP_LEAD=4096; v huge BFI_EXP_HUGE=1; v huge4k "BFI_EXP_HUGE=1 BFI_EXP_LEAD=4096"
+          chmod +x ../*.sh
+      - name: Models
         run: |
-          cargo build --release -p bfi
-          grep -m1 -i '^features' /proc/cpuinfo | grep -qw asimddp && echo "table=sdot" || echo "table=mull"
-          rm -f group-bench.txt
-          for r in 1 2 3 4 5; do
-            for d in q8_0 q1_0 pq2 ptq1 q4_k q5_k q6_k; do
-              for t in 4 8 12 16 24 32 48 64; do
-                for g in 1000000 1; do
-                  BFI_GROUP_MIN_TOKENS=$g ./target/release/bfi bench-kernel --dtype $d --n-out 3072 --n-in 1024 \
-                    --tokens $t --iters 20 \
-                    | awk -v d=$d -v t=$t -v g=$g -F= '/^backend_matmul_us=/{print d, t, (g == 1 ? "group" : "tile"), $2}' \
-                    >> group-bench.txt
-                done
-              done
-            done
-          done
-          awk '
-            function med(s,  a, n, i, j, x) { n = split(s, a, " "); for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j > 0 && a[j] + 0 > x + 0; j--) a[j + 1] = a[j]; a[j + 1] = x } return (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2 }
-            { k = $1 " " $2; v[k " " $3] = v[k " " $3] " " $4; keys[k] = 1 }
-            END { for (k in keys) { a = med(v[k " tile"]); b = med(v[k " group"]); printf "group_threshold %s tile_us=%.1f group_us=%.1f group/tile=%.3f\n", k, a, b, b / a } }' \
-            group-bench.txt | sort -k2,2 -k3,3n
+          set -euo pipefail
+          mkdir ../m
+          R=50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o ../m/Qwen3-0.6B-$q.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$R/Qwen3-0.6B-$q.gguf"; done
+          curl -fsSL --retry 5 -o ../m/Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+          sha256sum ../m/*.gguf
+      - name: tg128 and pp512
+        run: |
+          set -euo pipefail
+          W="$PWD/.."
+          E="--engine bfi_next3=$W/t-base/release/bfi --engine bfi_gguf=$W/gguf.sh --engine bfi_layout=$W/t-lay/release/bfi --engine bfi_lead1k=$W/lead1k.sh --engine bfi_lead4k=$W/lead4k.sh --engine bfi_huge=$W/huge.sh --engine bfi_huge4k=$W/huge4k.sh --engine llamacpp_source=$W/llama/build/bin/llama-bench --engine ik_llama=$W/ik/build/bin/llama-bench"
+          node bench/engines-bench.mjs --out "$W/out" --threads "$THREADS" --rounds 5 $E \
+            --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" \
+            --pair bfi_layout:bfi_gguf --pair bfi_layout:llamacpp_source --pair bfi_layout:ik_llama > /dev/null
+          node bench/engines-bench.mjs --out "$W/out4" --threads "$THREADS" --rounds 5 $E --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" \
+            --pair bfi_layout:bfi_gguf --pair bfi_layout:llamacpp_source --pair bfi_layout:ik_llama > /dev/null
+          grep -hE '^#|^\|' "$W/out/results.md" "$W/out4/results.md" | sed 's/^/AB /'
+      - name: Short prompts, load time, memory
+        run: |
+          set -euo pipefail
+          W="$PWD/.."
+          E="--engine bfi_gguf=$W/gguf.sh --engine bfi_layout=$W/t-lay/release/bfi"
+          node bench/prefill-lengths.mjs --out "$W/len" --threads "$THREADS" --rounds 5 --lengths 4,8,16,32,128,512 $E --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" > /dev/null
+          node bench/prefill-lengths.mjs --out "$W/len4" --threads "$THREADS" --rounds 5 --lengths 8,128 $E --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" > /dev/null
+          cat "$W/len/lengths.md" "$W/len4/lengths.md" | sed 's/^/AB /'

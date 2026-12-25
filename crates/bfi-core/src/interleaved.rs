@@ -60,6 +60,19 @@ impl Interleaved {
     /// Room for the groups, line-aligned.
     fn zeroed(kernel: &'static LayoutKernel, n_rows: usize, blocks: usize) -> Self {
         let len = n_rows.div_ceil(LAYOUT_ROWS) * blocks * kernel.layout.group_bytes();
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("BFI_EXP_HUGE").is_some() && len >= 4 << 20 {
+            const HUGE: usize = 2 << 20;
+            extern "C" {
+                fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+            }
+            let mut buf = vec![0u8; len + HUGE];
+            let start = buf.as_ptr().align_offset(HUGE).min(HUGE);
+            // SAFETY: whole pages of this buffer; MADV_HUGEPAGE changes no byte.
+            let r = unsafe { madvise(buf.as_mut_ptr().add(start), len / HUGE * HUGE, 14) };
+            assert_eq!(r, 0, "madvise");
+            return Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start };
+        }
         let buf = vec![0u8; len + LINE];
         let start = buf.as_ptr().align_offset(LINE).min(LINE);
         Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start }
