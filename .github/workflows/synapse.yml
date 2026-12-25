@@ -139,6 +139,9 @@ jobs:
       - name: Check the crate notices
         if: matrix.platform == 'linux'
         uses: ./.github/actions/crate-notices
+      # Before the build: the binary carries the notices of the toolchain that compiles it.
+      - name: Add the Rust standard library notices
+        run: node scripts/rust-std-notices.mjs add
       - name: Build the bundled bfi CLI
         shell: bash
         run: |

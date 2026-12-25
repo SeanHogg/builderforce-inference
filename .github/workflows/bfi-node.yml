@@ -24,6 +24,7 @@ on:
       - 'Cargo.lock'
       - 'scripts/npm-publish.mjs'
       - 'scripts/notices.mjs'
+      - 'scripts/rust-std-notices.mjs'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
       - '.github/workflows/bfi-node.yml'
@@ -67,6 +68,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      # Before the build: the binary carries the notices of the toolchain that compiles it.
+      - name: Add the Rust standard library notices
+        run: node scripts/rust-std-notices.mjs add
       - name: Build
         run: node crates/bfi-node/build.mjs --target ${{ matrix.target }}
       # The CPU path end to end (a runner has no GPU; `auto` falls back to the CPU).
@@ -80,6 +84,11 @@ jobs:
             crates/bfi-node/bfi_node.${{ matrix.platform }}.node
             crates/bfi-node/.bfi-build-stamp.${{ matrix.platform }}.json
           include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices-${{ matrix.platform }}
+          path: THIRD_PARTY_NOTICES
           if-no-files-found: error
 
   # Publish @seanhogg/bfi-node to npm from main (COM-G040): every platform's .node, one package.
@@ -103,9 +112,15 @@ jobs:
           path: crates/bfi-node
           merge-multiple: true
       - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: notices-*
+          path: notices
+      - name: Take the notices the binaries were built with
+        run: node scripts/rust-std-notices.mjs collect notices
       # npm-publish.mjs asserts every platform in crates/bfi-node/platforms.json is present.
       - name: Publish (skip if already on npm) and tag
         env:

@@ -18,6 +18,7 @@ on:
       - 'scripts/crate-notices*.mjs'
       - 'scripts/crate-texts*.mjs'
       - 'scripts/notices*.mjs'
+      - 'scripts/rust-std-notices*.mjs'
       - '.github/actions/crate-notices/**'
       - '.github/workflows/crate-notices.yml'
 
@@ -34,5 +35,8 @@ jobs:
         with:
           node-version: 24
       - name: Test the notices scripts
-        run: node --test scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs
+        run: node --test scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
       - uses: ./.github/actions/crate-notices
+      # As the release jobs do, on the current stable: prints the size it adds.
+      - name: Add the Rust standard library notices
+        run: node scripts/rust-std-notices.mjs add

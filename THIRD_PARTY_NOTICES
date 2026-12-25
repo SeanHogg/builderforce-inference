@@ -8,6 +8,7 @@ MIT-licensed, and their notices are reproduced in full as that license requires.
 
 Any copy of this repository, or of a binary built from it, must keep the notices in this file and in
 LICENSE.
+Release builds add the notices of the Rust standard library at the end (scripts/rust-std-notices.mjs).
 
 Files that port from them (crates/); scripts/notices.test.mjs holds this list to the comments that
 name these projects. Where it is unclear whether a file ports or only refers to them, it is listed:

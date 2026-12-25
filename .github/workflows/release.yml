@@ -94,7 +94,7 @@ jobs:
         with:
           node-version: 22
       - name: Test the engines-bench scripts (bench-engines.yml runs them), the npm publish script and the notices
-        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs
+        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
       - name: Verify the native experience binding against the memory engine
@@ -203,6 +203,9 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 5
         run: cargo test --locked -p bf-teach --test mac_layout --target ${{ matrix.target }}
+      # Before the build: the binary carries the notices of the toolchain that compiles it.
+      - name: Add the Rust standard library notices
+        run: node scripts/rust-std-notices.mjs add
       - name: Build bfi and bf-context
         run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
       # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
@@ -274,6 +277,11 @@ jobs:
           name: cli-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices-${{ matrix.target }}
+          path: THIRD_PARTY_NOTICES
+          if-no-files-found: error
 
   # Collects every leg's binaries, writes SHA256SUMS, and (unless dry_run) attaches everything
   # and publishes the release as a normal, non-draft, NOT-latest release.
@@ -287,6 +295,12 @@ jobs:
           pattern: cli-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: notices-*
+          path: notices
+      - name: Take the notices the binaries were built with
+        run: node scripts/rust-std-notices.mjs collect notices
       - name: Write SHA256SUMS
         shell: bash
         run: |
