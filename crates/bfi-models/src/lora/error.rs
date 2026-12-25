@@ -36,9 +36,8 @@ pub enum LoraError {
     #[error("{}: adapter is for architecture '{adapter}', the base is '{base}'", ADAPTER_ARCHITECTURE_MISMATCH)]
     ArchitectureMismatch { adapter: String, base: String },
     /// A qwen35 full-attention `q_proj` that also produces the output gate (query+gate,
-    /// `out = 2 × n_head × head_dim`): bfi's qwen35 `attn_q` holds no gate rows, and the
-    /// GGUF row order of a gated query is not confirmed, so it is never merged.
-    #[error("{}: {tensor} is a query+gate q_proj ({adapter_out} rows over the base's {base_out}); bfi's {base} attn_q has no gate rows", ADAPTER_ARCHITECTURE_MISMATCH)]
+    /// `out = 2 × n_head × head_dim`) over a base whose `attn_q` has no gate rows.
+    #[error("{}: {tensor} is a query+gate q_proj ({adapter_out} rows over the base's {base_out}); this {base} base's attn_q has no gate rows", ADAPTER_ARCHITECTURE_MISMATCH)]
     GatedQuery { tensor: String, base: String, base_out: usize, adapter_out: usize },
     /// A module the adapter targets that has no bfi tensor (`lm_head`, `embed_tokens`, …).
     #[error("lora: unsupported target module '{module}' (in {key})")]

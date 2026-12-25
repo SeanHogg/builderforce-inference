@@ -46,11 +46,11 @@ pub fn embed_input_ids(text_ids: &[u32], eos: Option<u32>, max_tokens: usize) ->
     ids
 }
 
-/// One vector for `ids` on a FRESH sequence: `state` is rewound to empty first, so the
-/// result never depends on what was cached before.
+/// One vector for `ids` on a FRESH sequence: `state` is emptied first, its recurrent part
+/// included, so the result never depends on what was cached before.
 pub fn embed_ids(model: &dyn Model, ids: &[u32], state: &mut SeqState) -> Result<Vec<f32>> {
     ensure!(!ids.is_empty(), "embed: empty token list");
-    state.n = 0;
+    state.rewind_or_clear(0);
     let pos: Vec<i32> = (0..ids.len() as i32).collect();
     model.embed_last(ids, &pos, state)
 }

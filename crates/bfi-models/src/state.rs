@@ -33,7 +33,7 @@ pub struct StateLayout {
     pub head_dim: usize,
     /// Gated-delta layers. Always 0 for qwen3.
     pub n_recurrent: usize,
-    /// `[n_kv_heads, head_dim, head_dim]` per recurrent layer. Unused for qwen3.
+    /// `[v_heads, d, d]` per recurrent layer. Unused for qwen3.
     pub recurrent_shape: [usize; 3],
     /// The KV cache's storage type (`crate::kv_cache`): F32, F16 or `Q8_0`.
     pub kv_dtype: DType,
@@ -103,6 +103,20 @@ impl SeqState {
         self.n = n;
         true
     }
+
+    /// Keep the first `n` tokens where the state can rewind, else none: a recurrent state
+    /// starts over as [`Self::allocate`] made it. `n` at or past the end changes nothing.
+    pub(crate) fn rewind_or_clear(&mut self, n: usize) {
+        if n >= self.n || self.rewind(n) {
+            return;
+        }
+        self.n = 0;
+        // The conv histories follow the layers' own entries.
+        self.recurrent.truncate(self.k.len());
+        for memory in self.recurrent.iter_mut().flatten() {
+            *memory = tutil::zeros_f32(memory.shape.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +159,25 @@ mod tests {
         assert!(!r.is_rewindable());
         assert!(!r.rewind(1));
         assert_eq!(r.n, 3, "a recurrent state is never rewound");
+    }
+    #[test]
+    fn rewind_or_clear_starts_a_recurrent_state_over() {
+        let mut kv = SeqState::allocate(&layout(0));
+        kv.n = 3;
+        kv.rewind_or_clear(5);
+        assert_eq!(kv.n, 3, "past the end");
+        kv.rewind_or_clear(1);
+        assert_eq!(kv.n, 1, "a KV state keeps the prefix");
+
+        let mut r = SeqState::allocate(&layout(1));
+        r.n = 3;
+        r.recurrent[0] = Some(tutil::ones_f32(vec![1, 2, 2]));
+        *r.conv_history(1) = Some(tutil::ones_f32(vec![1, 4]));
+        r.rewind_or_clear(3);
+        assert_eq!((r.n, r.recurrent.len()), (3, 4), "nothing to drop");
+        r.rewind_or_clear(2);
+        assert_eq!((r.n, r.recurrent.len()), (0, 2));
+        let zeros = |m: &Option<Tensor>| tutil::as_f32(m.as_ref().unwrap()).unwrap() == [0.0; 4];
+        assert!(r.recurrent.iter().all(zeros));
     }
 }

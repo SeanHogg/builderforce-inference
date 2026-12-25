@@ -1,34 +1,48 @@
-# qwen35 (Bonsai) spec pin
+# qwen35 (Qwen3.5, Bonsai) spec pin
 
-Treat the PrismML llama.cpp fork as the architecture spec:
+The architecture is what llama.cpp runs: tag `b13628`, `src/models/qwen35.cpp`, with ggml's
+`ggml_ssm_conv` and `ggml_gated_delta_net`. bfi's kernels and layers follow those files
+(THIRD_PARTY_NOTICES).
 
-- Repo: `PrismML-Eng/llama.cpp`
-- Branch: `prism`
-- File: `src/models/qwen35.cpp`
-- Commit SHA: **not vendored in this tree** (pin when the fork is imported). Until then, the layer-kind rule below is the portable subset of lines 8–30.
+## Layer kinds
 
-## Layer kind (qwen35.cpp ~L8–L30)
+`block_count` includes the `nextn_predict_layers` MTP blocks at its end. The blocks before them
+are the trunk. A trunk layer's kind comes from the first of these that names it
+(`src/layer_kinds.rs`):
 
-The fork marks recurrent (gated-delta / linear-attention) layers on load.
+1. `qwen35.attention.recurrent_layers`: a bool per block, true = gated delta.
+2. `qwen35.attention.layer_types` (bfi only): `linear_attention` / `recurrent` / `gated_delta` /
+   `delta_net` / `ssm`, or a nonzero integer, = gated delta; `full_attention` / `attention` /
+   `full` / `mha`, or 0, = full attention.
+3. `qwen35.full_attention_interval` = n, 4 when absent: layer `il` is full iff `(il + 1) % n == 0`.
 
-1. If GGUF `{arch}.attention.layer_types` is present:
-   - string values `linear_attention` / `recurrent` / `gated_delta` / `delta_net` / `ssm` → recurrent
-   - `full_attention` / `attention` / `full` / `mha` → full softmax attention
-   - integer array: `0` = full, nonzero = recurrent
-2. Else the default 3+1 hybrid (~75% linear, ~25% full):
-   - layer `il` is **full** iff `(il + 1) % 4 == 0`
-   - otherwise **recurrent** (gated delta net)
+## Layer
 
-## Ops
+`x += attn(rms_norm(x, attn_norm))`, then `x += swiglu_ffn(rms_norm(x, post_attention_norm))`.
 
-| Kind | Path |
+**Full attention** (`full.rs`). `attn_q` has `2 × head_dim` rows a head: the query, then a gate.
+Q and K RMS norm per head, RoPE, softmax attention, then each head's output times
+`sigmoid(gate)`, then `attn_output`.
+
+**RoPE** turns the first `rope.dimension_count` dims, pair `(i, i + n_rot / 2)`. llama.cpp picks
+one of four positions per pair (interleaved M-RoPE). For text the first three are equal, so this
+is qwen3's RoPE. Sections that give a pair to the fourth position are refused.
+
+**Gated delta** (`delta.rs`). Its heads come from `ssm.group_count` (Q/K), `ssm.time_step_rank`
+(V) and `ssm.state_size` (width), not from `attention.*`.
+
+| Step | Tensors |
 |---|---|
-| Full attention | RMSNorm, Q/K/V, per-head RMSNorm, `rope_multi` + `RopeParams.sections`, `Backend::attention` |
-| Linear attention | RMSNorm, mixed QKV, causal `ssm_conv` (`conv1d_causal`), `l2_norm` on q/k, softplus/sigmoid gates, `Backend::gated_delta_step` |
-| Both | SwiGLU FFN, RMSNorm |
+| project `[q, k, v]` and `z` | `attn_qkv` + `attn_gate`, or fused `attn_qkv_gate` |
+| project `beta` and `alpha` | `ssm_beta` + `ssm_alpha`, or fused `ssm_beta_alpha` |
+| `g = softplus(alpha + dt) · a` | `ssm_dt.bias`, `ssm_a` (no `.weight`; already negative) |
+| causal depthwise conv over `[q, k, v]`, then SiLU | `ssm_conv1d` (entry 0 = oldest token) |
+| L2 norm of q and k per head | |
+| `M *= exp(g)`; `M += (v - M·k) · sigmoid(beta) ⊗ k`; `y = M·q / √d` | state `[v_heads, d, d]` |
+| `rms_norm(y) ⊙ silu(z)`, then the output projection | `ssm_norm`, `ssm_out` |
 
 The conv is causal over the whole sequence, not over one call: a delta layer keeps the conv's
 last `kernel - 1` input rows with its recurrent state (`SeqState::conv_history`) and puts them
 in front of the next call's rows, so decode equals prefill however the prompt is cut.
 
-MTP / next-n tensors (`mtp.*`, `nextn.*`, `blk.{i}` with `i >= n_layer`) are **loaded and not run**.
+MTP / next-n tensors (`mtp.*`, `nextn.*`, `blk.{i}` past the trunk) are **loaded and not run**.

@@ -42,7 +42,8 @@ fn gelu_table() -> &'static [f32] {
 }
 
 /// Fewest elements a [`geglu`] reads [`gelu_table`] for. A real FFN row is wider; a toy
-/// model's few elements are not worth its 65,536 entries. The bits are the same.
+/// model's few elements are not worth its 65,536 entries. The bits are the same, except
+/// that a NaN only stays a NaN.
 const MIN_TABLE_ELEMS: usize = 1 << 10;
 
 /// One GeGLU element as llama.cpp's CPU `ggml_vec_geglu_f32` computes it: `gelu(g) · u`,
@@ -59,7 +60,8 @@ fn geglu_with(g: f32, u: f32, gelu: impl Fn(u16) -> f32) -> f32 {
 }
 
 /// `gelu(gate) ⊙ up` over two F32 tensors of one shape, a long one split over the step's
-/// threads (elementwise, so the bits do not depend on it).
+/// threads. Elementwise, so the values do not depend on the split; a NaN stays a NaN, but
+/// not always with the same bits.
 pub(crate) fn geglu(gate: &Tensor, up: &Tensor) -> anyhow::Result<Tensor> {
     ensure!(gate.shape == up.shape, "geglu: gate {:?} != up {:?}", gate.shape, up.shape);
     let (g, u) = (tutil::as_f32(gate)?, tutil::as_f32(up)?);

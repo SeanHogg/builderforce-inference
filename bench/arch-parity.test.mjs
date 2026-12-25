@@ -52,12 +52,12 @@ const sameIds = (shift) => {
 const moved = (llama, d) => llama.steps.map((s) => ({ ...s, top: s.top.map((t) => ({ ...t, logprob: t.logprob + d })) }));
 const reference = (llama, d) => ({ type: 'F32', steps: moved(llama, d) });
 const judged = (llama, bfi, d, controls = []) => compareRun('m', llama, bfi, controls, reference(llama, d));
-// Ten steps of two candidates; llama.cpp is 0.1 off the reference everywhere, bfi too but for
-// `error` at step 4.
-const tenSteps = { prompt: [1], generated: Array(10).fill(3), steps: Array.from({ length: 10 }, () => step(3, [3, -1], [4, -2])) };
+// A run of two candidates; llama.cpp is 0.1 off the reference everywhere, bfi too but for
+// `error` at step 4. 32 steps, as in CI: over fewer the mean sees a wrong step first.
+const fullRun = { prompt: [1], generated: Array(N_TOKENS).fill(3), steps: Array.from({ length: N_TOKENS }, () => step(3, [3, -1], [4, -2])) };
 const oneStepOff = (error) => {
-  const forced = Array.from({ length: 10 }, (_, i) => (i === 4 ? error : 0.1)).map((e) => ({ argmax: 3, argmax_logprob: -0.9 - e, logprobs: [-0.9 - e, -1.9 - e] }));
-  return { tokenized: [1], generated: tenSteps.generated, forced };
+  const forced = Array.from({ length: N_TOKENS }, (_, i) => (i === 4 ? error : 0.1)).map((e) => ({ argmax: 3, argmax_logprob: -0.9 - e, logprobs: [-0.9 - e, -1.9 - e] }));
+  return { tokenized: [1], generated: fullRun.generated, forced };
 };
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
 const md = (r) => toMarkdown([r], { prompt: 'hi', n: 2 });
@@ -78,7 +78,7 @@ test('differing ids pass as within noise when bfi is as close to the reference a
   near(r.closeness.meanLimit, ERROR_FACTORS.mean * 0.05);
   near(r.closeness.steps[0].limit, ERROR_FACTORS.step * 0.05);
   near(r.closeness.bfi.max, 0.06);
-  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0300 \| 0\.0500 \| 0\.0750 \| 1 \| 0\.0367 \| 0\.2000 \|/);
+  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0300 \| 0\.0500 \| 0\.0750 \| 1 \| 0\.0367 \| 0\.3500 \|/);
 });
 
 test('bfi may be far from llama.cpp when it is near the reference, and not the reverse', () => {
@@ -95,14 +95,14 @@ test('regression: identical ids with log-probs off the reference are a drift and
 });
 
 test('regression: one wrong step fails, though the mean over the run hides it', () => {
-  const wrong = judged(tenSteps, oneStepOff(0.5), 0.1);
+  const wrong = judged(fullRun, oneStepOff(0.9), 0.1);
   assert.deepEqual([wrong.verdict, failed(wrong)], ['drift', true]);
-  assert.deepEqual(wrong.reasons, ["bfi's error at step 4 0.5000 > 4 x llama.cpp's 0.1000"]);
-  assert.equal(judged(tenSteps, oneStepOff(0.3), 0.1).verdict, 'identical');
-  const fragile = { name: 'fa-off', steps: moved(tenSteps, 0) };
-  fragile.steps[4] = moved(tenSteps, -0.1)[4]; // 0.2 off the reference there
-  assert.equal(judged(tenSteps, oneStepOff(0.5), 0.1, [fragile]).verdict, 'identical', 'llama.cpp is off there too');
-  assert.match(judged(tenSteps, oneStepOff(0.9), 0.1, [fragile]).reasons.join('; '), /at step 4 0\.9000 > 4 x llama\.cpp's 0\.2000/);
+  assert.deepEqual(wrong.reasons, ["bfi's error at step 4 0.9000 > 7 x llama.cpp's 0.1000"]);
+  assert.equal(judged(fullRun, oneStepOff(0.6), 0.1).verdict, 'identical');
+  const fragile = { name: 'fa-off', steps: moved(fullRun, 0) };
+  fragile.steps[4] = moved(fullRun, -0.1)[4]; // 0.2 off the reference there
+  assert.equal(judged(fullRun, oneStepOff(0.9), 0.1, [fragile]).verdict, 'identical', 'llama.cpp is off there too');
+  assert.match(judged(fullRun, oneStepOff(1.6), 0.1, [fragile]).reasons.join('; '), /at step 4 1\.6000 > 7 x llama\.cpp's 0\.2000/);
 });
 
 test('regression: a reference that cannot be judged by is an error, not a verdict', () => {

@@ -1,7 +1,9 @@
-//! The weights every qwen-family layer has, whatever its attention: the two pre-norms,
-//! the Q/K/V/O projections and the SwiGLU gate/up/down. qwen3 and qwen35 load and check
-//! them here once; each adds only its own attention weights. The full-attention block and
-//! the SwiGLU FFN tail they share run here too.
+//! The weights every dense layer has: the two pre-norms,
+//! the Q/K/V/O projections and the SwiGLU gate/up/down. qwen3 and the dense families load
+//! and check them here once. The full-attention block and the gated FFN tail, which qwen35
+//! runs over its own weights too, live here.
+
+use std::borrow::Borrow;
 
 use anyhow::ensure;
 use bfi_core::{Backend, Tensor};
@@ -136,6 +138,29 @@ pub(crate) fn residual(b: &dyn Backend, w: &Tensor, h: &Tensor, x: &Tensor, post
     }
 }
 
+/// The FFN half of a pre-norm layer: its norm and the gate / up / down projections, owned
+/// or borrowed from the layer that holds them.
+pub(crate) struct Ffn<T> {
+    pub(crate) norm: T,
+    pub(crate) gate: T,
+    pub(crate) up: T,
+    pub(crate) down: T,
+}
+
+impl<T: Borrow<Tensor>> Ffn<T> {
+    /// `x + down(act(gate·h, up·h))` with `h = rms_norm(x)`; `post`, when given, is an RMS
+    /// norm on the output before the residual add (gemma3's `post_ffw_norm`).
+    pub(crate) fn run(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
+        let (gate, up) = (self.gate.borrow(), self.up.borrow());
+        let h = b.rms_norm(x, self.norm.borrow(), eps)?;
+        let hidden = match act {
+            Act::SwiGlu => b.matmul_swiglu(gate, up, &h)?,
+            Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(gate, &h)?, &b.matmul_q(up, &h)?)?,
+        };
+        residual(b, self.down.borrow(), &hidden, x, post, eps)
+    }
+}
+
 /// A layer's norms and projections, as the forward pass reads them.
 pub(crate) struct DenseWeights {
     pub(crate) attn_norm: Tensor,
@@ -171,15 +196,9 @@ impl DenseWeights {
         self.ffn_with(b, x, eps, Act::SwiGlu, None)
     }
 
-    /// [`Self::ffn`] with the gated activation `act` and, when `post` is given, that RMS
-    /// norm on the FFN output before the residual add (gemma3's `post_ffw_norm`).
+    /// [`Self::ffn`] with the gated activation `act` and the norm `post` ([`Ffn::run`]).
     pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
-        let h = b.rms_norm(x, &self.ffn_norm, eps)?;
-        let hidden = match act {
-            Act::SwiGlu => b.matmul_swiglu(&self.gate, &self.up, &h)?,
-            Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(&self.gate, &h)?, &b.matmul_q(&self.up, &h)?)?,
-        };
-        residual(b, &self.down, &hidden, x, post, eps)
+        Ffn { norm: &self.ffn_norm, gate: &self.gate, up: &self.up, down: &self.down }.run(b, x, eps, act, post)
     }
 
     /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).

@@ -50,77 +50,132 @@ pub(super) fn qwen35_with_output(output: Option<f32>) -> Vec<u8> {
 
 /// [`qwen35_with_output`] with a causal conv over `kernel` tokens.
 pub(super) fn qwen35_toy(output: Option<f32>, kernel: u32) -> Vec<u8> {
-    let mut meta = BTreeMap::new();
-    meta.insert("general.architecture".into(), meta_str("qwen35"));
-    meta.insert("general.name".into(), meta_str("synth-bonsai"));
-    meta.insert("qwen35.block_count".into(), MetaValue::U32(2));
-    meta.insert("qwen35.embedding_length".into(), MetaValue::U32(8));
-    meta.insert("qwen35.feed_forward_length".into(), MetaValue::U32(16));
-    meta.insert("qwen35.context_length".into(), MetaValue::U32(8));
-    meta.insert("qwen35.attention.head_count".into(), MetaValue::U32(2));
-    meta.insert("qwen35.attention.head_count_kv".into(), MetaValue::U32(1));
-    meta.insert("qwen35.attention.key_length".into(), MetaValue::U32(4));
-    meta.insert("qwen35.attention.value_length".into(), MetaValue::U32(4));
-    meta.insert(
-        "qwen35.attention.layer_norm_rms_epsilon".into(),
-        MetaValue::F32(1e-6),
-    );
-    meta.insert("qwen35.rope.freq_base".into(), MetaValue::F32(10_000.0));
-    meta.insert("qwen35.rope.dimension_count".into(), MetaValue::U32(4));
-    meta.insert(
-        "qwen35.rope.dimension_sections".into(),
-        MetaValue::Array(vec![
-            MetaValue::U32(2),
-            MetaValue::U32(2),
-            MetaValue::U32(0),
-            MetaValue::U32(0),
-        ]),
-    );
-    meta.insert("qwen35.ssm.conv_kernel".into(), MetaValue::U32(kernel));
-    meta.insert(
-        "qwen35.attention.layer_types".into(),
-        MetaValue::Array(vec![
-            meta_str("linear_attention"),
-            meta_str("full_attention"),
-        ]),
-    );
+    Qwen35Toy { output, kernel, v_heads: 1, fused: false }.write()
+}
 
-    let mut tensors = vec![
-        f32_write("token_embd.weight", vec![8, 4], 0.02),
-        ones_write("output_norm.weight", vec![8]),
-        ones_write("mtp.0.output_norm.weight", vec![8]),
-    ];
-    tensors.extend(output.map(|fill| f32_write("output.weight", vec![8, 4], fill)));
-    // Layer 0: gated-delta (linear). Mixed QKV channels = 8+4+4 = 16.
-    tensors.extend([
-        ones_write("blk.0.attn_norm.weight", vec![8]),
-        f32_write("blk.0.attn_q.weight", vec![8, 8], 0.03),
-        f32_write("blk.0.attn_k.weight", vec![8, 4], 0.03),
-        f32_write("blk.0.attn_v.weight", vec![8, 4], 0.03),
-        f32_write("blk.0.attn_output.weight", vec![8, 8], 0.03),
-        f32_write("blk.0.ssm_conv1d.weight", vec![u64::from(kernel), 16], 0.1),
-        f32_write("blk.0.attn_gate.weight", vec![8, 1], 0.02),
-        f32_write("blk.0.ssm_dt.weight", vec![8, 1], 0.02),
-        ones_write("blk.0.ffn_norm.weight", vec![8]),
-        f32_write("blk.0.ffn_gate.weight", vec![8, 16], 0.02),
-        f32_write("blk.0.ffn_up.weight", vec![8, 16], 0.02),
-        f32_write("blk.0.ffn_down.weight", vec![16, 8], 0.02),
-    ]);
-    // Layer 1: full attention + multi-section RoPE.
-    tensors.extend([
-        ones_write("blk.1.attn_norm.weight", vec![8]),
-        f32_write("blk.1.attn_q.weight", vec![8, 8], 0.03),
-        f32_write("blk.1.attn_k.weight", vec![8, 4], 0.03),
-        f32_write("blk.1.attn_v.weight", vec![8, 4], 0.03),
-        f32_write("blk.1.attn_output.weight", vec![8, 8], 0.03),
-        ones_write("blk.1.attn_q_norm.weight", vec![4]),
-        ones_write("blk.1.attn_k_norm.weight", vec![4]),
-        ones_write("blk.1.ffn_norm.weight", vec![8]),
-        f32_write("blk.1.ffn_gate.weight", vec![8, 16], 0.02),
-        f32_write("blk.1.ffn_up.weight", vec![8, 16], 0.02),
-        f32_write("blk.1.ffn_down.weight", vec![16, 8], 0.02),
-    ]);
-    write_gguf(&meta, &tensors).expect("write synthetic qwen35 gguf")
+/// What [`qwen35_toy`] can vary.
+pub(super) struct Qwen35Toy {
+    pub(super) output: Option<f32>,
+    /// Tokens the causal conv sees.
+    pub(super) kernel: u32,
+    /// The delta layer's V heads, over one Q/K head.
+    pub(super) v_heads: u64,
+    /// Store the projections fused, and an MTP block that `block_count` includes.
+    pub(super) fused: bool,
+}
+
+/// An F32 matrix of varied values (`crate::test_fixtures::pattern`).
+fn varied(name: &str, dims: [u64; 2], seed: usize) -> TensorWrite {
+    let values = crate::test_fixtures::pattern((dims[0] * dims[1]) as usize, seed);
+    f32_tensor(name, dims.to_vec(), |i| values[i])
+}
+
+/// `parts` (matrices of one input width) as they are, or as the one tensor `name` whose
+/// rows are theirs in order.
+fn stored(fused: bool, name: &str, parts: Vec<TensorWrite>) -> Vec<TensorWrite> {
+    if !fused {
+        return parts;
+    }
+    let dims = vec![parts[0].dims[0], parts.iter().map(|p| p.dims[1]).sum()];
+    let data = parts.iter().flat_map(|p| p.data.iter().copied()).collect();
+    vec![TensorWrite { name: name.into(), dims, ty: parts[0].ty, data }]
+}
+
+impl Qwen35Toy {
+    pub(super) fn write(&self) -> Vec<u8> {
+        write_gguf(&self.meta(), &self.tensors()).expect("write synthetic qwen35 gguf")
+    }
+
+    fn meta(&self) -> BTreeMap<String, MetaValue> {
+        let mut meta = BTreeMap::new();
+        meta.insert("general.architecture".into(), meta_str("qwen35"));
+        meta.insert("general.name".into(), meta_str("synth-bonsai"));
+        let mtp = u32::from(self.fused);
+        meta.insert("qwen35.block_count".into(), MetaValue::U32(2 + mtp));
+        meta.insert("qwen35.nextn_predict_layers".into(), MetaValue::U32(mtp));
+        meta.insert("qwen35.embedding_length".into(), MetaValue::U32(8));
+        meta.insert("qwen35.feed_forward_length".into(), MetaValue::U32(16));
+        meta.insert("qwen35.context_length".into(), MetaValue::U32(8));
+        meta.insert("qwen35.attention.head_count".into(), MetaValue::U32(2));
+        meta.insert("qwen35.attention.head_count_kv".into(), MetaValue::U32(1));
+        meta.insert("qwen35.attention.key_length".into(), MetaValue::U32(4));
+        meta.insert("qwen35.attention.value_length".into(), MetaValue::U32(4));
+        meta.insert(
+            "qwen35.attention.layer_norm_rms_epsilon".into(),
+            MetaValue::F32(1e-6),
+        );
+        meta.insert("qwen35.rope.freq_base".into(), MetaValue::F32(10_000.0));
+        meta.insert("qwen35.rope.dimension_count".into(), MetaValue::U32(4));
+        meta.insert(
+            "qwen35.rope.dimension_sections".into(),
+            MetaValue::Array(vec![
+                MetaValue::U32(2),
+                MetaValue::U32(2),
+                MetaValue::U32(0),
+                MetaValue::U32(0),
+            ]),
+        );
+        let v_heads = self.v_heads as u32;
+        for (key, value) in [("conv_kernel", self.kernel), ("state_size", 4), ("group_count", 1), ("time_step_rank", v_heads), ("inner_size", 4 * v_heads)] {
+            meta.insert(format!("qwen35.ssm.{key}"), MetaValue::U32(value));
+        }
+        let recurrent = [true, false, false].map(MetaValue::Bool);
+        meta.insert("qwen35.attention.recurrent_layers".into(), MetaValue::Array(recurrent[..2 + mtp as usize].to_vec()));
+        meta
+    }
+
+    fn tensors(&self) -> Vec<TensorWrite> {
+        let mut tensors = vec![
+            f32_write("token_embd.weight", vec![8, 4], 0.02),
+            ones_write("output_norm.weight", vec![8]),
+        ];
+        tensors.push(ones_write(if self.fused { "blk.2.attn_norm.weight" } else { "mtp.0.output_norm.weight" }, vec![8]));
+        tensors.extend(self.output.map(|fill| f32_write("output.weight", vec![8, 4], fill)));
+        // Layer 0: gated delta. The conv runs over Q (4), K (4) and V side by side.
+        let (heads, v_out) = (self.v_heads, 4 * self.v_heads);
+        tensors.push(varied("blk.0.ssm_conv1d.weight", [u64::from(self.kernel), 8 + v_out], 1));
+        tensors.extend(stored(
+            self.fused,
+            "blk.0.attn_qkv_gate.weight",
+            vec![varied("blk.0.attn_qkv.weight", [8, 8 + v_out], 2), varied("blk.0.attn_gate.weight", [8, v_out], 3)],
+        ));
+        tensors.extend(stored(
+            self.fused,
+            "blk.0.ssm_beta_alpha.weight",
+            vec![varied("blk.0.ssm_beta.weight", [8, heads], 4), varied("blk.0.ssm_alpha.weight", [8, heads], 5)],
+        ));
+        tensors.extend([
+            f32_write("blk.0.ssm_dt.bias", vec![heads], 0.5),
+            f32_write("blk.0.ssm_a", vec![heads], -1.0),
+            ones_write("blk.0.ssm_norm.weight", vec![4]),
+            varied("blk.0.ssm_out.weight", [v_out, 8], 6),
+        ]);
+        // Layer 1: full attention, a gate beside each query head.
+        tensors.extend(stored(
+            self.fused,
+            "blk.1.attn_qkv.weight",
+            vec![
+                f32_write("blk.1.attn_q.weight", vec![8, 16], 0.03),
+                f32_write("blk.1.attn_k.weight", vec![8, 4], 0.03),
+                f32_write("blk.1.attn_v.weight", vec![8, 4], 0.03),
+            ],
+        ));
+        tensors.extend([
+            f32_write("blk.1.attn_output.weight", vec![8, 8], 0.03),
+            ones_write("blk.1.attn_q_norm.weight", vec![4]),
+            ones_write("blk.1.attn_k_norm.weight", vec![4]),
+        ]);
+        for i in 0..2 {
+            tensors.extend([
+                ones_write(&format!("blk.{i}.attn_norm.weight"), vec![8]),
+                ones_write(&format!("blk.{i}.post_attention_norm.weight"), vec![8]),
+                f32_write(&format!("blk.{i}.ffn_gate.weight"), vec![8, 16], 0.02),
+                f32_write(&format!("blk.{i}.ffn_up.weight"), vec![8, 16], 0.02),
+                f32_write(&format!("blk.{i}.ffn_down.weight"), vec![16, 8], 0.02),
+            ]);
+        }
+        tensors
+    }
 }
 
 pub(super) fn open_bytes(bytes: &[u8]) -> (tempfile::TempDir, GgufFile) {

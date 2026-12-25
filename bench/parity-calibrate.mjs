@@ -64,7 +64,7 @@ function printFactors(files) {
   const pool = pooledRatios(files.flat());
   const [results] = files;
   const tests = { mean: results.length, step: results.reduce((n, r) => n + r.llama.steps.length, 0) };
-  for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 8] })) {
+  for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 7, 8] })) {
     const sample = pool[kind].sort((a, b) => b - a);
     console.log(`${kind}: ${sample.length} llama.cpp ratios, largest ${sample.slice(0, 6).map((x) => x.toFixed(2)).join(' ')}; ${tests[kind]} tests per CI run`);
     for (const limit of limits) console.log(`  limit ${limit}: ${(tests[kind] * tailProbability(sample, limit)).toFixed(4)} false failures per CI run, ${sample.filter((x) => x > limit).length} in the sample`);

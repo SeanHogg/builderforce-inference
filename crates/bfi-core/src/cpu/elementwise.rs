@@ -95,7 +95,7 @@ pub(super) fn softmax_row_scalar(row: &mut [f32]) {
     }
 }
 
-/// Fewest elements one [`map_rows`] task covers: a decode step's rows (a hidden row,
+/// Fewest elements one [`map_runs`] task covers: a decode step's rows (a hidden row,
 /// one token's heads) stay one inline task; a prefill's are split across the pool.
 const MIN_ROWS_TASK_ELEMS: usize = 1 << 14;
 
@@ -124,26 +124,41 @@ fn square_sums(rows: &[f32], d: usize, sums: &mut [f32]) {
     }
 }
 
-/// `f(r, Σ x_row², x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
-/// rows split over the token pool in whole rows. Each row runs the same `f` alone, so
-/// the bits never depend on the thread count (they are the former serial loop's).
-fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, f32, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+/// `f(first, x_rows, out_rows)` for every task's run of whole `d`-wide rows of `x` (`first` is
+/// the run's first row) into a new `x`-shaped tensor: the one row split over the token pool.
+fn map_runs(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
     let x_f = x.as_f32()?;
     let mut out = vec![0.0f32; x_f.len()];
     let rows_per_task = (MIN_ROWS_TASK_ELEMS / d).max(1);
     par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(x)), &mut out, rows_per_task * d, |c, part| {
         let first = c * rows_per_task;
-        for (b, part) in part.chunks_mut(SUM_ROWS * d).enumerate() {
-            let r0 = first + b * SUM_ROWS;
-            let xs = &x_f[r0 * d..][..part.len()];
-            let mut sums = [0.0f32; SUM_ROWS];
-            square_sums(xs, d, &mut sums[..part.len() / d]);
-            for (j, (dst, xs)) in part.chunks_mut(d).zip(xs.chunks(d)).enumerate() {
-                f(r0 + j, sums[j], xs, dst);
-            }
-        }
+        f(first, &x_f[first * d..][..part.len()], part);
     });
     Ok(Tensor::f32(x.shape.clone(), out))
+}
+
+/// `f(r, x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
+/// rows split over the token pool in whole rows. Each row runs the same `f` alone, so
+/// the bits never depend on the thread count (they are the former serial loop's).
+pub(super) fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+    map_runs(x, d, |first, xs, out| {
+        for (j, (dst, xs)) in out.chunks_mut(d).zip(xs.chunks(d)).enumerate() {
+            f(first + j, xs, dst);
+        }
+    })
+}
+
+/// [`map_rows`] for a norm: `f(r, Σ x_row², x_row, out_row)`.
+fn map_norms(x: &Tensor, d: usize, f: impl Fn(usize, f32, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+    map_runs(x, d, |first, xs, out| {
+        for (b, (out, xs)) in out.chunks_mut(SUM_ROWS * d).zip(xs.chunks(SUM_ROWS * d)).enumerate() {
+            let mut sums = [0.0f32; SUM_ROWS];
+            square_sums(xs, d, &mut sums[..xs.len() / d]);
+            for (j, (dst, xs)) in out.chunks_mut(d).zip(xs.chunks(d)).enumerate() {
+                f(first + b * SUM_ROWS + j, sums[j], xs, dst);
+            }
+        }
+    })
 }
 
 /// `Backend::rms_norm`: each row of the last dim `d` times `(mean(x²) + eps)^-½` and
@@ -159,7 +174,7 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<
         return Err(shape_err("rms_norm", "n_elems not divisible by last dim"));
     }
     let w_per_row = w.len() == d;
-    map_rows(x, d, |r, sum_sq, xs, dst| {
+    map_norms(x, d, |r, sum_sq, xs, dst| {
         let mean_sq = sum_sq / d as f32;
         let scale = (mean_sq + eps).sqrt().recip();
         let ws = if w_per_row { w } else { &w[r * d..(r + 1) * d] };
@@ -179,7 +194,7 @@ pub(super) fn l2_norm(x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
     if x_f.len() % d != 0 {
         return Err(shape_err("l2_norm", "n_elems not divisible by last dim"));
     }
-    map_rows(x, d, |_, n2, src, dst| {
+    map_norms(x, d, |_, n2, src, dst| {
         let inv = (n2 + eps).sqrt().recip();
         for i in 0..d {
             dst[i] = src[i] * inv;
