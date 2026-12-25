@@ -2,7 +2,7 @@
 //! - [`dots4`]: `dot_f32_neon` keeps four 4-lane accumulators over 16-float steps, added
 //!   `(a0 + a1) + (a2 + a3)`, then pairwise across. One row alone leaves the multiplier
 //!   waiting on its four chains; four rows fill it.
-//! - [`strip`]: `axpy_neon` is `o + w·v`, a multiply, then an add.
+//! - `strip`: `axpy_neon` is `o + w·v`, a multiply, then an add.
 
 use core::arch::aarch64::*;
 
@@ -19,8 +19,7 @@ pub(super) struct NeonRows;
 impl RowKernels for NeonRows {
     const DOT_ROWS: usize = DOT_ROWS;
     const STEP: usize = STEP;
-    const STRIP: usize = 16;
-    const NARROW: usize = 4;
+    const LANES: usize = 4;
 
     unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
         unsafe { dot_f32_neon(a, b) }
@@ -31,11 +30,29 @@ impl RowKernels for NeonRows {
     unsafe fn dots_block(key: &[f32], queries: &[f32], out: &mut [f32]) {
         unsafe { dots4(key, queries, out) }
     }
-    unsafe fn strip<const R: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
-        unsafe { strip::<R, 4, ZEROS>(po, pw, pv, stride, keys) }
-    }
-    unsafe fn narrow<const R: usize>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
-        unsafe { strip::<R, 1, true>(po, pw, pv, stride, keys) }
+    #[target_feature(enable = "neon")]
+    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
+        // SAFETY (whole body): the caller's bounds.
+        unsafe {
+            let mut acc: [[float32x4_t; N]; R] = core::array::from_fn(|r| core::array::from_fn(|n| vld1q_f32(po[r].add(4 * n))));
+            for s in 0..keys {
+                let v: [float32x4_t; N] = core::array::from_fn(|n| vld1q_f32(pv.add(s * stride + 4 * n)));
+                for (acc, pw) in acc.iter_mut().zip(&pw) {
+                    let w = *pw.add(s);
+                    if ZEROS && w == 0.0 {
+                        continue;
+                    }
+                    for (a, &v) in acc.iter_mut().zip(&v) {
+                        *a = vaddq_f32(*a, vmulq_n_f32(v, w));
+                    }
+                }
+            }
+            for (po, acc) in po.iter().zip(&acc) {
+                for (n, &a) in acc.iter().enumerate() {
+                    vst1q_f32(po.add(4 * n), a);
+                }
+            }
+        }
     }
 }
 
@@ -61,31 +78,4 @@ fn dots4(key: &[f32], queries: &[f32], out: &mut [f32]) {
     let all = vpaddq_f32(vpaddq_f32(s[0], s[1]), vpaddq_f32(s[2], s[3]));
     // SAFETY: `out` is 4 floats.
     unsafe { vst1q_f32(out.as_mut_ptr(), all) };
-}
-
-/// `N` vectors of `R` output rows, held in registers over `keys` keys.
-/// SAFETY (caller): `RowKernels::strip`'s bounds for 4·N floats.
-#[target_feature(enable = "neon")]
-unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
-    // SAFETY (whole body): the caller's bounds.
-    unsafe {
-        let mut acc: [[float32x4_t; N]; R] = core::array::from_fn(|r| core::array::from_fn(|n| vld1q_f32(po[r].add(4 * n))));
-        for s in 0..keys {
-            let v: [float32x4_t; N] = core::array::from_fn(|n| vld1q_f32(pv.add(s * stride + 4 * n)));
-            for (acc, pw) in acc.iter_mut().zip(&pw) {
-                let w = *pw.add(s);
-                if ZEROS && w == 0.0 {
-                    continue;
-                }
-                for (a, &v) in acc.iter_mut().zip(&v) {
-                    *a = vaddq_f32(*a, vmulq_n_f32(v, w));
-                }
-            }
-        }
-        for (po, acc) in po.iter().zip(&acc) {
-            for (n, &a) in acc.iter().enumerate() {
-                vst1q_f32(po.add(4 * n), a);
-            }
-        }
-    }
 }
