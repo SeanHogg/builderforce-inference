@@ -34,6 +34,7 @@ mod qwen3;
 mod qwen3_resident;
 mod stream_loader;
 mod qwen35;
+mod rope_scaling;
 mod session;
 mod state;
 mod streamed;

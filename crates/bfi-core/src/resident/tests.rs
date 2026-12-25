@@ -170,6 +170,22 @@ fn rms_norm_and_rope_neox_match_cpu() {
 }
 
 #[test]
+fn regression_rope_neox_scales_like_the_cpu() {
+    // regression: the resident engine rotated a YaRN model by its unscaled frequencies and
+    // had no magnitude. Positions on both sides of the original context (512).
+    let Some(g) = gpu() else { return };
+    let (t, h, d) = (4usize, 2usize, 128usize);
+    let params = crate::rope::tests::yarn(d, 1_000_000.0, 512, 4.0);
+    let x = pattern(t * h * d, 8);
+    let pos = [0i32, 5, 400, 900];
+    let mut want = crate::Tensor::f32(vec![t, h, d], x.clone());
+    CpuBackend.rope(&mut want, &pos, &params).unwrap();
+    let got = g.upload_f32(&x);
+    g.rope_neox(&got, &g.upload_u32(&pos.map(|p| p as u32)), &g.rope_table(&params, d), t, h, d);
+    assert!(max_rel_err(&read(&g, &got), want.as_f32().unwrap()) <= 1e-3);
+}
+
+#[test]
 fn attention_with_f32_cache_matches_cpu() {
     attention_with_cache(false, 1e-3);
 }

@@ -14,6 +14,7 @@ mod gpu;
 #[cfg(feature = "cube")]
 pub mod kernels;
 mod par;
+mod rope;
 mod scratch;
 #[cfg(not(target_arch = "wasm32"))]
 mod team;
@@ -31,6 +32,7 @@ pub use cpu::{decode_step_report, row_gemv, CpuBackend};
 pub use dtype::DType;
 pub use error::CoreError;
 pub use gpu::GpuBackend;
+pub use rope::RopePairs;
 pub use par::{choose_threads, current_threads, empty_region, init_global_pool, with_sequential, zip_map_step, MAX_OVERSUBSCRIBE};
 pub use resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 pub use simd::{level as simd_level, SimdLevel};

@@ -20,7 +20,6 @@ use crate::tensor::Tensor;
 const MIN_TASK_ELEMS: usize = 1 << 13;
 
 pub(super) fn rope_impl(x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-    let _ = (params.n_ctx, params.beta_fast, params.beta_slow, params.ext_factor);
     let (n_tokens, n_heads, head_dim) = match x.shape.as_slice() {
         &[tok, heads, dim] => (tok, heads, dim),
         &[tok, dim] => (tok, 1, dim),

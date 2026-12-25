@@ -7,7 +7,7 @@
 //! [`embed_ids`] — none pools on its own.
 //!
 //! The recipe has a revision. Anything that changes the vector for the same text (the
-//! pooling, the end token, the norm) bumps [`EMBED_RECIPE_REVISION`], and the TypeScript
+//! pooling, the end token, the norm, how a model's positions are rotated) bumps [`EMBED_RECIPE_REVISION`], and the TypeScript
 //! fingerprint (`embedderChain.ts` in builderforce-memory) bumps its own `revision` with it,
 //! so a store of the old vectors reads as stale.
 
@@ -18,7 +18,9 @@ use crate::state::SeqState;
 
 /// The recipe's revision. Mirrors the `revision` of the declared Bonsai link in
 /// builderforce-memory's `EMBEDDER_CHAIN`.
-pub const EMBED_RECIPE_REVISION: &str = "r1";
+///
+/// - `r2`: a model's RoPE scaling is applied (Bonsai asks for YaRN). `r1` ignored it.
+pub const EMBED_RECIPE_REVISION: &str = "r2";
 /// How the per-token states become one vector.
 pub const EMBED_POOLING: &str = "last-token";
 /// Whether [`Model::embed_last`] returns unit vectors.
@@ -73,6 +75,30 @@ mod tests {
         let mut v = vec![0.0, 0.0, 0.0];
         l2_normalise(&mut v);
         assert_eq!(v, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn regression_the_rope_recipe_belongs_to_the_revision() {
+        // regression: r1 vectors were made with the YaRN keys ignored. A change to what a
+        // model rotates by changes every vector, so it needs a new revision: when this
+        // fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
+        let rope = crate::rope_scaling::RopeScaling {
+            freq_scale: 0.25,
+            ext_factor: 1.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            original_ctx: 8192,
+        }
+        .params(5_000_000.0, 128, 128, true);
+        // Bonsai 4B, the default embedder: 5e6^(-i/64), a quarter of it from pair 30 on,
+        // and (2/3 + 1/3 / 4) of it at pair 20, a third of the way from 15 to 30.
+        let inv = rope.pairs(128).inv_freq();
+        let recipe = (EMBED_RECIPE_REVISION, [0, 15, 20, 30, 63].map(|i| inv[i]), rope.magnitude());
+        let r2 = [1.0, 0.026_910_942, 0.006_048_297, 0.000_181_049_7, 6.362_699e-8];
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 2e-6;
+        assert_eq!(recipe.0, "r2");
+        assert!(recipe.1.iter().zip(r2).all(|(&a, b)| near(a, b)) && near(recipe.2, 1.138_629_4), "{recipe:?}");
     }
 
     #[test]
