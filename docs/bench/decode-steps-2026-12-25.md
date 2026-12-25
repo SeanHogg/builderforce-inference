@@ -110,7 +110,10 @@ extra picking time, and any effect on the choice, is not measured.
 ### What picking costs
 
 The same run: milliseconds the slower candidates added, summed over a process (its region shapes), on a quiet machine. Mean (max) of 5
-processes for main and 20 for the new build. All of it falls at the start of the first answer.
+processes for main and 20 for the new build. A process decodes 256 tokens. Only part of the cost is at the start of the answer: a
+shape times its candidates in its first 9 to 15 regions and then once each every 512 regions. Of the 100 ms of Qwen3-4B on
+the Xeon, the output head's 33 ms are all at the start (12 to 15 regions timed). The gate and up weights cost 43 ms over 66
+timed regions, at least 51 of them rechecks.
 
 | CPU | Model | main | New, three candidates |
 |---|---|---|---|
