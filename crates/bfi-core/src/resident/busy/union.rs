@@ -31,13 +31,19 @@ impl Interval {
 /// Only the newest covered run stays open, so memory does not grow with the span. A
 /// timestamp that cannot be placed exactly (a clock that ran backwards, a stale or unwritten
 /// query, a pass starting inside time already closed) makes the total `None` for good: the
-/// answer is exact or absent, never low.
+/// answer is absent rather than low. On a coarse clock it is exact to the clock's step, and
+/// absent when more than one busy run in [`UNSEEN_SHARE`] was too short for it to see.
+const UNSEEN_SHARE: u64 = 10;
+
 #[derive(Debug, Default)]
 pub(crate) struct BusyUnion {
     /// A clock quantised to around 100 µs (browsers): a short pass may read as zero long.
     coarse_clock: bool,
     closed: u64,
     closed_until: u64,
+    /// Closed runs, and how many of them read as zero long.
+    runs: u64,
+    unseen: u64,
     open: Option<Interval>,
     last: Option<Interval>,
     unplaceable: bool,
@@ -79,13 +85,16 @@ impl BusyUnion {
     fn close(&mut self, i: Interval) {
         self.closed += i.len();
         self.closed_until = i.end;
+        self.runs += 1;
+        self.unseen += u64::from(i.len() == 0);
     }
 
     /// Covered nanoseconds: `Some(0)` when nothing was added, `None` when an interval could
-    /// not be placed or every pass was shorter than the clock can see.
+    /// not be placed or too many runs were shorter than the clock can see.
     pub(crate) fn total(&self) -> Option<u64> {
         let total = self.closed + self.open.map_or(0, |o| o.len());
-        let unseen = self.open.is_some() && total == 0;
-        (!self.unplaceable && !unseen).then_some(total)
+        let runs = self.runs + u64::from(self.open.is_some());
+        let unseen = self.unseen + u64::from(self.open.is_some_and(|o| o.len() == 0));
+        (!self.unplaceable && unseen * UNSEEN_SHARE <= runs).then_some(total)
     }
 }

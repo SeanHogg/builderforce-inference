@@ -2,59 +2,97 @@
 //! conv over time and the gated delta-rule state step. Both follow ggml's CPU kernels
 //! (`ggml_ssm_conv`, `ggml_gated_delta_net`), so a GGUF's weights mean the same here.
 
-use anyhow::bail;
-
 use super::elementwise::map_rows;
 use super::{parse_bth, shape_err};
 use crate::backend::GatedDeltaParams;
 use crate::tensor::Tensor;
 use crate::{par, simd};
 
-/// `out[t][c] = Σ_k kernel[c][k] · x[t - (k_len - 1 - k)][c]`: `kernel[c][0]` weighs the
-/// OLDEST row of the window and the last entry row `t` itself (ggml's order). Rows before
-/// the first count as zero. The terms are added oldest first.
-pub(super) fn conv1d_causal(x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor> {
-    let x_f = x.as_f32()?;
+/// Channels a decode step's conv runs at once: they fit the stack and the L1 cache.
+const STEP_CHANNELS: usize = 64;
+
+/// `out[t][c] = Σ_k kernel[k][c] · x[t - (k_len - 1 - k)][c]`: `kernel`'s first row weighs
+/// the OLDEST row of the window and its last one row `t` itself (ggml's order). The rows
+/// before `x` are `history`'s, those before them count as zero. Only `x`'s rows are
+/// computed, and every row adds its terms oldest first, so the bits do not depend on how a
+/// sequence is cut into calls.
+pub(super) fn conv1d_causal(mut x: Tensor, kernel: &Tensor, history: &mut Option<Tensor>) -> anyhow::Result<Tensor> {
+    let shape = |what: String| shape_err("conv1d_causal", what);
+    let &[n, channels] = x.shape.as_slice() else {
+        return Err(shape(format!("x expected [tokens, channels], got {:?}", x.shape)));
+    };
+    let &[k_len @ (1..), k_channels] = kernel.shape.as_slice() else {
+        return Err(shape(format!("kernel expected [k_len, channels], got {:?}", kernel.shape)));
+    };
+    if k_channels != channels {
+        return Err(shape(format!("kernel channels {k_channels} vs x {channels}")));
+    }
+    let held = match history.as_ref().map(|h| h.shape.as_slice()) {
+        None => 0,
+        Some(&[held, c]) if c == channels && held < k_len => held,
+        Some(other) => return Err(shape(format!("history {other:?} for a kernel of {k_len} over {channels} channels"))),
+    };
+    if n == 0 || channels == 0 {
+        return Ok(x);
+    }
     let k_f = kernel.as_f32()?;
-    let &[_, channels] = x.shape.as_slice() else {
-        return Err(shape_err(
-            "conv1d_causal",
-            format!("x expected [tokens, channels], got {:?}", x.shape),
-        ));
+    if let Some(history) = history.as_mut().filter(|_| n == 1 && held + 1 == k_len) {
+        conv_step(x.as_f32_mut()?, k_f, history.as_f32_mut()?);
+        return Ok(x);
+    }
+
+    let before = history.as_ref().map(Tensor::as_f32).transpose()?.unwrap_or_default();
+    let x_f = x.as_f32()?;
+    // Row `r` of the history followed by `x`.
+    let row = |r: usize| match r.checked_sub(held) {
+        None => &before[r * channels..(r + 1) * channels],
+        Some(r) => &x_f[r * channels..(r + 1) * channels],
     };
-    let (k_ch, k_len) = match kernel.shape.as_slice() {
-        &[len] => (1usize, len),
-        &[ch, len] => (ch, len),
-        other => {
-            return Err(shape_err(
-                "conv1d_causal",
-                format!("kernel expected [k_len] or [channels, k_len], got {other:?}"),
-            ))
+    let out = map_rows(&x, channels, |t, _, dst| {
+        let end = held + t + 1;
+        let first = end.saturating_sub(k_len);
+        for (r, k) in (first..end).zip(k_f.chunks_exact(channels).skip(k_len - (end - first))) {
+            add_product(dst, row(r), k);
         }
-    };
-    if k_len == 0 {
-        bail!("conv1d_causal: empty kernel");
-    }
-    if k_ch != 1 && k_ch != channels {
-        return Err(shape_err(
-            "conv1d_causal",
-            format!("kernel channels {k_ch} vs x {channels}"),
-        ));
-    }
-    if channels == 0 {
-        return Ok(x.clone());
-    }
-    // One kernel shared by every channel is read at stride 0.
-    let stride = if k_ch == 1 { 0 } else { k_len };
-    map_rows(x, channels, |t, _, dst| {
-        for k in k_len.saturating_sub(t + 1)..k_len {
-            let src_t = t + 1 + k - k_len;
-            let src = &x_f[src_t * channels..(src_t + 1) * channels];
-            for (c, (o, &xv)) in dst.iter_mut().zip(src).enumerate() {
-                *o += xv * k_f[c * stride + k];
-            }
+    })?;
+    let total = held + n;
+    let keep = total.min(k_len - 1);
+    let mut kept = Vec::with_capacity(keep * channels);
+    (total - keep..total).for_each(|r| kept.extend_from_slice(row(r)));
+    *history = (keep > 0).then(|| Tensor::f32(vec![keep, channels], kept));
+    Ok(out)
+}
+
+/// One token's conv in place, behind a full `history` (`k_len - 1` rows), which moves on by
+/// this token: no allocation, and [`STEP_CHANNELS`] channels at a time, so each pass reads
+/// short contiguous runs.
+fn conv_step(x: &mut [f32], kernel: &[f32], history: &mut [f32]) {
+    let channels = x.len();
+    let held = history.len() / channels;
+    for (chunk, x) in x.chunks_mut(STEP_CHANNELS).enumerate() {
+        let at = chunk * STEP_CHANNELS;
+        let of = |row: usize| row * channels + at..row * channels + at + x.len();
+        let mut sum = [0.0f32; STEP_CHANNELS];
+        let sum = &mut sum[..x.len()];
+        for r in 0..held {
+            add_product(sum, &history[of(r)], &kernel[of(r)]);
         }
-    })
+        add_product(sum, x, &kernel[of(held)]);
+        for r in 1..held {
+            history.copy_within(of(r), of(r - 1).start);
+        }
+        if held > 0 {
+            history[of(held - 1)].copy_from_slice(x);
+        }
+        x.copy_from_slice(sum);
+    }
+}
+
+/// `out += x ⊙ k`, multiplied and added apart (never fused) wherever it runs.
+fn add_product(out: &mut [f32], x: &[f32], k: &[f32]) {
+    for ((o, &x), &k) in out.iter_mut().zip(x).zip(k) {
+        *o += x * k;
+    }
 }
 
 /// The gated delta net over `n_tokens` tokens, one state matrix `M` per V head. For each

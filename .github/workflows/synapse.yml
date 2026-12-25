@@ -135,6 +135,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: synapse-bfi-${{ matrix.platform }}-${{ matrix.arch }}
+      # One leg is enough: a failed leg keeps the release a draft.
+      - name: Check the crate notices
+        if: matrix.platform == 'linux'
+        uses: ./.github/actions/crate-notices
       - name: Build the bundled bfi CLI
         shell: bash
         run: |

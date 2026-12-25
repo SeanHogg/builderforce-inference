@@ -15,9 +15,14 @@ use bfi_gguf::ModelHeader;
 
 use super::projections::{LayerSource, Projections};
 use super::ARCH_NAME;
+use crate::hadamard::{fold_owned, Fold, VHeads};
 use crate::state::SeqState;
 use crate::tutil;
 use crate::weights::arch_usize;
+
+/// The most values a delta layer may keep per sequence, in its state or its conv history:
+/// 20 times the state of the largest known model (48 heads of 128 × 128).
+const MAX_LAYER_STATE: usize = 1 << 24;
 
 /// The delta layers' own shape (`{arch}.ssm.*`), apart from the full layers' heads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +48,27 @@ impl DeltaDims {
         };
         ensure!(dims.k_heads > 0 && dims.v_heads > 0 && dims.head_dim > 0 && dims.kernel > 0, "zero in {dims:?}");
         ensure!(dims.v_heads.is_multiple_of(dims.k_heads), "{} V heads over {} Q/K heads", dims.v_heads, dims.k_heads);
+        dims.check_sizes()?;
         let inner = get("inner_size")?;
         ensure!(inner == dims.v_out(), "ssm.inner_size {inner} != {} heads of {}", dims.v_heads, dims.head_dim);
         Ok(dims)
+    }
+
+    /// Every size below, computed without overflow and bounded: the header alone decides
+    /// what a sequence allocates.
+    fn check_sizes(&self) -> anyhow::Result<()> {
+        let largest = || {
+            let (k_out, v_out) = (self.k_heads.checked_mul(self.head_dim)?, self.v_heads.checked_mul(self.head_dim)?);
+            let channels = k_out.checked_mul(2)?.checked_add(v_out)?;
+            Some(v_out.checked_mul(self.head_dim)?.max(channels.checked_mul(self.kernel)?))
+        };
+        ensure!(largest().is_some_and(|n| n <= MAX_LAYER_STATE), "{self:?} keeps over {MAX_LAYER_STATE} values a layer");
+        Ok(())
+    }
+
+    /// The V heads, as a folded `ssm_out` may regroup them.
+    pub(super) fn heads(&self) -> VHeads {
+        VHeads { k_heads: self.k_heads, v_heads: self.v_heads, head_dim: self.head_dim }
     }
 
     /// Q's (and K's) width.
@@ -74,17 +97,21 @@ pub(super) struct DeltaAttn {
     /// `[q | k | v]` and `z`.
     qkv_z: Projections<2>,
     beta_alpha: Projections<2>,
-    /// `[channels, kernel]`, oldest token first.
+    /// `[kernel, channels]`, a row per token of the window, the oldest first.
     conv: Tensor,
     dt_bias: Tensor,
     a: Tensor,
     norm: Tensor,
     pub(super) out: Tensor,
+    out_fold: Option<Fold>,
 }
 
 impl DeltaAttn {
     pub(super) fn load(at: LayerSource<'_>, dims: DeltaDims, n_embd: usize) -> anyhow::Result<Self> {
         let heads = dims.v_heads;
+        // The conv reads F32; a converter may store the kernel in a smaller type.
+        let conv = at.backend.dequant(&at.matrix("ssm_conv1d.weight", dims.kernel, dims.channels())?)?;
+        ensure!(conv.shape.len() == 2, "blk.{}.ssm_conv1d.weight {:?} is not [channels, kernel]", at.layer, conv.shape);
         Ok(Self {
             dims,
             qkv_z: Projections::load(
@@ -99,27 +126,24 @@ impl DeltaAttn {
                 [("ssm_beta.weight", heads), ("ssm_alpha.weight", heads)],
                 n_embd,
             )?,
-            // The conv reads F32; a converter may store the kernel in a smaller type.
-            conv: at.backend.dequant(&at.matrix("ssm_conv1d.weight", dims.kernel, dims.channels())?)?,
+            conv: tutil::transposed(&conv)?,
             dt_bias: at.vector("ssm_dt.bias", heads)?,
             a: at.vector("ssm_a", heads)?,
             norm: at.vector("ssm_norm.weight", dims.head_dim)?,
             out: at.matrix("ssm_out.weight", dims.v_out(), n_embd)?,
+            out_fold: at.fold(&["ssm_out.weight"], dims.v_out())?,
         })
     }
 
     /// The input of `ssm_out` for the normed rows `h` of layer `i`, `[t, v_out]`.
     pub(super) fn forward(&self, b: &dyn Backend, h: &Tensor, eps: f32, state: &mut SeqState, i: usize) -> anyhow::Result<Tensor> {
         let (t, dims) = (tutil::shape_of(h)[0], &self.dims);
-        let weights: Vec<&Tensor> = self.qkv_z.weights().chain(self.beta_alpha.weights()).collect();
-        let mut products = b.matmul_many(&weights, h)?.into_iter();
-        let [qkv, z] = self.qkv_z.outputs(&mut products)?;
-        let [beta, alpha] = self.beta_alpha.outputs(&mut products)?;
+        let ([qkv, z], [beta, alpha]) = self.qkv_z.project_with(&self.beta_alpha, b, h)?;
 
         let beta = b.sigmoid(&beta)?;
         let g = b.mul(&b.softplus(&b.add(&alpha, &self.dt_bias)?)?, &self.a)?;
 
-        let mixed = b.silu(&causal_conv(b, &self.conv, qkv, state.conv_history(i))?)?;
+        let mixed = b.silu(&b.conv1d_causal(qkv, &self.conv, state.conv_history(i))?)?;
         let parts = tutil::split_last(&mixed, &[dims.k_out(), dims.k_out(), dims.v_out()])?;
         let mut parts = parts.into_iter().zip([dims.k_heads, dims.k_heads, dims.v_heads]);
         let mut heads = || {
@@ -132,28 +156,8 @@ impl DeltaAttn {
         let y = b.gated_delta_step(GatedDeltaParams { q: &q, k: &k, v: &v, g: &g, beta: &beta, state: memory })?;
         let z = tutil::reshape(z, vec![t, dims.v_heads, dims.head_dim])?;
         let gated = b.swiglu(&z, &b.rms_norm(&y, &self.norm, eps)?)?;
-        tutil::reshape(gated, vec![t, dims.v_out()])
+        fold_owned(&self.out_fold, b, tutil::reshape(gated, vec![t, dims.v_out()])?)
     }
-}
-
-/// `x` (`[t, channels]`) through the causal conv `kernel` (`[channels, k]`).
-///
-/// `history` ([`SeqState::conv_history`]) is the conv's last `min(n, k - 1)` input rows:
-/// they go in front of this call's, so a token's window reaches the same rows, in the same
-/// order, however the sequence is cut into calls.
-fn causal_conv(b: &dyn Backend, kernel: &Tensor, new: Tensor, history: &mut Option<Tensor>) -> anyhow::Result<Tensor> {
-    let (held, x) = match history.as_ref() {
-        Some(h) => (h.shape[0], tutil::concat_rows(h, &new)?),
-        None => (0, new),
-    };
-    let mut mixed = b.conv1d_causal(&x, kernel)?;
-    let n = x.shape[0];
-    if held > 0 {
-        mixed = tutil::rows(&mixed, held..n)?;
-    }
-    let keep = kernel.shape.last().map_or(0, |k| k.saturating_sub(1)).min(n);
-    *history = (keep > 0).then(|| tutil::rows(&x, n - keep..n)).transpose()?;
-    Ok(mixed)
 }
 
 #[cfg(test)]

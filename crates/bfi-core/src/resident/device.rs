@@ -22,6 +22,8 @@
 use cubecl::prelude::Runtime;
 use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
+#[cfg(not(target_family = "wasm"))]
+use super::adapter::AdapterIdentity;
 use super::busy::DeviceEpoch;
 use super::Gpu;
 
@@ -56,6 +58,7 @@ pub struct NativeLimits {
 struct NativeDevice {
     device: wgpu::Device,
     limits: NativeLimits,
+    adapter: AdapterIdentity,
     health: super::health::DeviceHealth,
     epoch: DeviceEpoch,
 }
@@ -93,6 +96,7 @@ fn native_device() -> Option<&'static NativeDevice> {
                         max_binding_bytes: limits.max_storage_buffer_binding_size,
                         f16: setup.device.features().contains(wgpu::Features::SHADER_F16),
                     },
+                    adapter: setup.adapter.get_info().into(),
                     device: setup.device,
                     health,
                     epoch,
@@ -129,21 +133,37 @@ pub fn native_limits() -> Option<NativeLimits> {
 /// per process (CubeCL requests every feature and limit that adapter offers).
 #[cfg(not(target_family = "wasm"))]
 pub fn probe_native() -> Result<NativeLimits, String> {
+    probed().map(|(limits, _)| limits)
+}
+
+/// Which GPU [`probe_native`] describes: the opened device's, else the one that would open.
+/// It may be a software adapter ([`AdapterIdentity::is_software`]) or an integrated GPU:
+/// wgpu takes the best kind present, whatever that is.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_adapter() -> Result<AdapterIdentity, String> {
+    probed().map(|(_, adapter)| adapter)
+}
+
+#[cfg(not(target_family = "wasm"))]
+type Probed = Result<(NativeLimits, AdapterIdentity), String>;
+
+#[cfg(not(target_family = "wasm"))]
+fn probed() -> Probed {
     match NATIVE.get() {
         Some(Some(native)) => match native.health.lost() {
             Some(why) => Err(format!("the GPU device was lost ({why}); restart the editor to use it again")),
-            None => Ok(native.limits),
+            None => Ok((native.limits, native.adapter.clone())),
         },
         Some(None) => Err(format!("the {:?} GPU device would not open", native_backend())),
         None => {
-            static ADAPTER: std::sync::OnceLock<Result<NativeLimits, String>> = std::sync::OnceLock::new();
+            static ADAPTER: std::sync::OnceLock<Probed> = std::sync::OnceLock::new();
             ADAPTER.get_or_init(probe_adapter).clone()
         }
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn probe_adapter() -> Result<NativeLimits, String> {
+pub(super) fn probe_adapter() -> Probed {
     let backend = native_backend();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: backend.into(),
@@ -156,9 +176,10 @@ fn probe_adapter() -> Result<NativeLimits, String> {
     };
     let adapter = super::block_on(instance.request_adapter(&options)).map_err(|e| format!("no {backend:?} GPU adapter: {e}"))?;
     let limits = adapter.limits();
-    Ok(NativeLimits {
+    let limits = NativeLimits {
         max_buffer_bytes: limits.max_buffer_size,
         max_binding_bytes: limits.max_storage_buffer_binding_size,
         f16: adapter.features().contains(wgpu::Features::SHADER_F16),
-    })
+    };
+    Ok((limits, adapter.get_info().into()))
 }

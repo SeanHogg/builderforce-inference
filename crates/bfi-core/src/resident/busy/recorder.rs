@@ -29,11 +29,19 @@ pub(crate) const MAX_PENDING_SEGMENTS: usize = 1024;
 /// A held-back kernel launch.
 pub(crate) type Launch<C> = Box<dyn FnOnce(&C) + Send>;
 
-/// A client that can time a batch of launches on the GPU.
+/// The interval of one segment, once the GPU delivered it; `None` when it never will.
+pub(crate) type Ticks = DynFut<Option<Interval>>;
+
+/// A device that can time a batch of launches.
 pub(crate) trait SegmentTimer: Sized {
+    /// What launches enqueue on.
+    type Queue;
+    fn queue(&self) -> &Self::Queue;
+    /// The device is gone: nothing may be timed or read back any more.
+    fn is_lost(&self) -> bool;
     /// Run every launch in order, whatever happens, and return the pass's interval. `Err`
     /// is a device error the launches (or work before them) raised.
-    fn time(&self, launches: Vec<Launch<Self>>, epoch: Instant) -> Result<DynFut<Interval>, String>;
+    fn time(&self, launches: Vec<Launch<Self::Queue>>, epoch: Instant) -> Result<Ticks, String>;
 }
 
 /// The facts a device's timing depends on.
@@ -47,27 +55,30 @@ pub(crate) struct Clock {
     pub timestamps: bool,
 }
 
-/// One segment's timestamps: read back, or still on their way.
+/// One segment's timestamps: arrived, or still on their way.
 enum Pending {
-    Ready(Interval),
-    Waiting(DynFut<Interval>),
+    Arrived(Option<Interval>),
+    Waiting(Ticks),
 }
 
 impl Pending {
     /// Poll without waiting. The first poll also starts the readback's buffer mapping.
-    fn poll(&mut self) -> Option<Interval> {
+    fn poll(&mut self) -> Poll<Option<Interval>> {
+        if let Self::Waiting(f) = self {
+            match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(i) => *self = Self::Arrived(i),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         match self {
-            Self::Ready(i) => Some(*i),
-            Self::Waiting(f) => match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                Poll::Ready(i) => Some(i),
-                Poll::Pending => None,
-            },
+            Self::Arrived(i) => Poll::Ready(*i),
+            Self::Waiting(_) => Poll::Pending,
         }
     }
 }
 
-pub(crate) struct Recorder<C> {
-    held: Vec<Launch<C>>,
+pub(crate) struct Recorder<T: SegmentTimer> {
+    held: Vec<Launch<T::Queue>>,
     pending: VecDeque<Pending>,
     busy: BusyUnion,
     /// CubeCL keeps a clock origin per calling thread, so intervals recorded on two
@@ -79,7 +90,7 @@ pub(crate) struct Recorder<C> {
     pub(crate) peak_unread: usize,
 }
 
-impl<C: SegmentTimer> Recorder<C> {
+impl<T: SegmentTimer> Recorder<T> {
     fn new(coarse_clock: bool) -> Self {
         Self {
             held: Vec::new(),
@@ -93,20 +104,21 @@ impl<C: SegmentTimer> Recorder<C> {
     }
 
     /// Enqueue the held launches as one timed segment (untimed once invalid).
-    fn cut(&mut self, client: &C, epoch: Instant) -> Result<(), String> {
+    fn cut(&mut self, device: &T, epoch: Instant) -> Result<(), String> {
         let launches = std::mem::take(&mut self.held);
         if launches.is_empty() {
             return Ok(());
         }
         let here = std::thread::current().id();
-        if *self.thread.get_or_insert(here) != here || self.pending.len() >= MAX_PENDING_SEGMENTS {
+        let moved = *self.thread.get_or_insert(here) != here;
+        if moved || self.pending.len() >= MAX_PENDING_SEGMENTS || device.is_lost() {
             self.invalidate();
         }
         if !self.valid {
-            launches.into_iter().for_each(|launch| launch(client));
+            launches.into_iter().for_each(|launch| launch(device.queue()));
             return Ok(());
         }
-        match client.time(launches, epoch) {
+        match device.time(launches, epoch) {
             Ok(ticks) => {
                 self.arrive(ticks);
                 Ok(())
@@ -124,20 +136,30 @@ impl<C: SegmentTimer> Recorder<C> {
     }
 
     /// Queue a segment and fold every one that has arrived, oldest first.
-    fn arrive(&mut self, ticks: DynFut<Interval>) {
+    fn arrive(&mut self, ticks: Ticks) {
         let mut newest = Pending::Waiting(ticks);
-        if let Some(i) = newest.poll() {
-            newest = Pending::Ready(i);
-        }
+        let _ = newest.poll();
         self.pending.push_back(newest);
-        while let Some(i) = self.pending.front_mut().and_then(Pending::poll) {
-            self.pending.pop_front();
-            self.busy.add(i);
-        }
+        self.fold();
         #[cfg(test)]
         {
             self.peak_unread = self.peak_unread.max(self.pending.len());
         }
+    }
+
+    /// Fold every segment that has arrived, oldest first, without waiting.
+    fn fold(&mut self) {
+        while let Some(Poll::Ready(arrived)) = self.pending.front_mut().map(Pending::poll) {
+            let Some(i) = arrived else { return self.invalidate() };
+            self.pending.pop_front();
+            self.busy.add(i);
+        }
+    }
+
+    /// Segments not folded yet.
+    #[cfg(test)]
+    pub(crate) fn unread(&self) -> usize {
+        self.pending.len()
     }
 
     /// Await the segments still on their way and total them.
@@ -147,26 +169,27 @@ impl<C: SegmentTimer> Recorder<C> {
         }
         while let Some(next) = self.pending.pop_front() {
             self.busy.add(match next {
-                Pending::Ready(i) => i,
+                Pending::Arrived(i) => i,
                 Pending::Waiting(ticks) => ticks.await,
-            });
+            }?);
         }
         self.busy.total().map(Duration::from_nanos)
     }
 }
 
 /// The launch gate of one [`super::super::Gpu`] and its clones. Closed (the default), a
-/// launch costs one atomic load; open, launches are held and timed.
-pub(crate) struct Gate<C> {
+/// launch costs one atomic load here (and the caller's clones of the handles it owns);
+/// open, launches are held and timed.
+pub(crate) struct Gate<T: SegmentTimer> {
     open: AtomicBool,
-    recorder: Mutex<Option<Recorder<C>>>,
+    recorder: Mutex<Option<Recorder<T>>>,
     /// The first device error a timed segment raised. CubeCL hands it to the profile call
     /// and forgets it, so it is kept for the next readback to report.
     error: Mutex<Option<String>>,
     clock: Clock,
 }
 
-impl<C: SegmentTimer> Gate<C> {
+impl<T: SegmentTimer> Gate<T> {
     pub(crate) fn new(clock: Clock) -> Self {
         Self { open: AtomicBool::new(false), recorder: Mutex::new(None), error: Mutex::new(None), clock }
     }
@@ -186,48 +209,78 @@ impl<C: SegmentTimer> Gate<C> {
         true
     }
 
-    pub(crate) fn launch(&self, client: &C, launch: impl FnOnce(&C) + Send + 'static) {
+    pub(crate) fn launch(&self, device: &T, launch: impl FnOnce(&T::Queue) + Send + 'static) {
         if !self.is_open() {
-            return launch(client);
+            return launch(device.queue());
         }
         let mut recorder = self.recorder.lock();
         match recorder.as_mut().filter(|r| r.valid) {
             Some(r) => {
                 r.held.push(Box::new(launch));
                 if r.held.len() >= self.clock.segment.max(1) {
-                    self.cut(r, client);
+                    self.cut(r, device);
                 }
             }
-            None => launch(client),
+            None => launch(device.queue()),
         }
     }
 
     /// Enqueue whatever is held: before anything that must come after it on the queue.
-    pub(crate) fn settle(&self, client: &C) {
+    pub(crate) fn settle(&self, device: &T) {
         if self.is_open() {
             if let Some(r) = self.recorder.lock().as_mut() {
-                self.cut(r, client);
+                self.cut(r, device);
+            }
+        }
+    }
+
+    /// Fold the timestamps that have arrived. While one is unread CubeCL's poll thread
+    /// spins, so this runs whenever the caller learns the GPU caught up.
+    pub(crate) fn fold(&self) {
+        if self.is_open() {
+            if let Some(r) = self.recorder.lock().as_mut() {
+                r.fold();
             }
         }
     }
 
     /// [`Self::settle`], then the device error a timed segment raised, once.
-    pub(crate) fn settle_checked(&self, client: &C) -> Result<(), String> {
-        self.settle(client);
+    pub(crate) fn settle_checked(&self, device: &T) -> Result<(), String> {
+        self.settle(device);
         self.error.lock().take().map_or(Ok(()), Err)
     }
 
-    /// Stop recording, enqueueing what is held.
-    pub(crate) fn close(&self, client: &C) -> Option<Recorder<C>> {
+    /// Put back an error [`Self::settle_checked`] handed to a caller it does not belong to.
+    pub(crate) fn keep_error(&self, error: Option<String>) {
+        if error.is_some() {
+            *self.error.lock() = error;
+        }
+    }
+
+    /// Stop recording, enqueueing what is held as the last segment.
+    pub(crate) fn close(&self, device: &T) -> Option<Recorder<T>> {
+        self.stop(device, true)
+    }
+
+    /// Stop recording for a scope nobody will finish: what is held is enqueued untimed.
+    pub(crate) fn abandon(&self, device: &T) {
+        self.stop(device, false);
+    }
+
+    fn stop(&self, device: &T, timed: bool) -> Option<Recorder<T>> {
         let mut slot = self.recorder.lock();
         let mut recorder = slot.take()?;
-        self.cut(&mut recorder, client);
+        // Closed before the last launches run: one that panics must not leave the gate open.
         self.open.store(false, Ordering::Release);
+        if !timed {
+            recorder.invalidate();
+        }
+        self.cut(&mut recorder, device);
         Some(recorder)
     }
 
-    fn cut(&self, recorder: &mut Recorder<C>, client: &C) {
-        if let Err(e) = recorder.cut(client, self.clock.epoch) {
+    fn cut(&self, recorder: &mut Recorder<T>, device: &T) {
+        if let Err(e) = recorder.cut(device, self.clock.epoch) {
             self.error.lock().get_or_insert(e);
         }
     }

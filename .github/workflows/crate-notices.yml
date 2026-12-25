@@ -1,0 +1,36 @@
+# A dependency change must bring its licence notice: this fails the push that changes Cargo.lock without running
+# scripts/crate-notices.mjs, or adds a crate whose licence is not accepted. release.yml, bfi-node.yml, bfi-web.yml
+# and synapse.yml run the same check before they publish anything.
+name: Crate notices
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'THIRD_PARTY_NOTICES'
+      - 'LICENSE'
+      - 'scripts/crate-licenses.toml'
+      - 'scripts/crate-notices*.mjs'
+      - 'scripts/notices*.mjs'
+      - '.github/actions/crate-notices/**'
+      - '.github/workflows/crate-notices.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Test the notices scripts
+        run: node --test scripts/notices.test.mjs scripts/crate-notices.test.mjs
+      - uses: ./.github/actions/crate-notices

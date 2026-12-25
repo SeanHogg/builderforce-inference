@@ -1,7 +1,7 @@
 //! GGUF weights onto a backend and their shape checks: the one copy every
 //! architecture's loader (`qwen3`, `qwen35`, the streaming `qwen3`) uses.
 
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{anyhow, bail, ensure, Context};
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
@@ -123,11 +123,10 @@ pub(crate) fn check_in_out(
         "blk.{layer}.{name} expected rank >= 2, got {:?}",
         w.shape
     );
-    let got_in = *w.shape.last().unwrap();
-    let got_out = w.n_elems() / got_in;
+    let got_in = last_dim(w);
     ensure!(
-        got_in == n_in && got_out == n_out,
-        "blk.{layer}.{name} shape {:?} (in={got_in} out={got_out}) != expected in={n_in} out={n_out}",
+        got_in == n_in && n_in > 0 && w.n_elems() / n_in == n_out,
+        "blk.{layer}.{name} shape {:?} != expected in={n_in} out={n_out}",
         w.shape
     );
     Ok(())
@@ -136,6 +135,16 @@ pub(crate) fn check_in_out(
 /// The last dimension of `t` (0 for a scalar).
 pub(crate) fn last_dim(t: &Tensor) -> usize {
     t.shape.last().copied().unwrap_or(0)
+}
+
+/// Refuse a file with a bias this architecture's forward pass does not add, rather than
+/// ignore it and give wrong logits (llama.cpp adds `attn_q.bias`, `output.bias`, … when
+/// present). `applied` names those it reads, or never runs.
+pub(crate) fn refuse_biases(h: &ModelHeader, arch: &str, applied: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    match h.tensors.iter().find(|t| t.name.ends_with(".bias") && !applied(&t.name)) {
+        Some(t) => bail!("{arch}: tensor {} (a bias) is not supported yet", t.name),
+        None => Ok(()),
+    }
 }
 
 /// `{arch}.{field}` as a usize, or an error naming the missing key.
@@ -165,5 +174,16 @@ mod tests {
         assert_eq!(norm.as_f32().unwrap(), &want[..]);
         let matrix = weight_from_bytes(&CpuBackend, "blk.0.attn_q.weight", TYPE_Q8_0, &[32, 2], &bytes).unwrap();
         assert_eq!((matrix.dtype, matrix.shape.clone()), (DType::Q8_0, vec![2, 32]), "a matrix stays packed");
+    }
+
+    #[test]
+    fn regression_a_matrix_with_no_inputs_is_refused_not_divided_by() {
+        // regression: the outputs were counted by dividing by the file's own input width
+        // before it was checked, so a zero-width matrix panicked the load.
+        let check = |shape: Vec<usize>, n_in, n_out| check_in_out(&tutil::zeros_f32(shape), n_in, n_out, 0, "attn_q");
+        assert!(check(vec![4, 0], 8, 4).is_err());
+        assert!(check(vec![4, 0], 0, 4).is_err());
+        assert!(check(vec![4, 8], 8, 2).is_err());
+        check(vec![2, 2, 8], 8, 4).unwrap();
     }
 }

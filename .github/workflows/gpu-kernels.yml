@@ -1,0 +1,51 @@
+# The GPU-resident engine on a software GPU: Mesa's lavapipe, a Vulkan adapter that runs on
+# the runner's CPU and has timestamp queries. It proves results and behaviour, never speed.
+# release.yml only compiles these tests.
+name: GPU kernels (lavapipe)
+
+on:
+  push:
+    branches: [main, 'bench/gpu-*']
+    paths:
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-gguf/**'
+      - 'crates/bfi-models/**'
+      - 'Cargo.lock'
+      - '.github/workflows/gpu-kernels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-kernels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lavapipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # A test that finds no GPU fails instead of skipping.
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-kernels
+      - name: Install lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          vulkaninfo --summary
+      # Kernels, busy scope (its interval union and launch gate included), memory ledger,
+      # adapter identity and device health.
+      - name: Resident engine
+        run: 'cargo test -p bfi-core --features webgpu --lib -- --nocapture resident::'
+      - name: Resident qwen3
+        if: always()
+        run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+      - name: Backend selection with a GPU present
+        if: always()
+        run: cargo test -p bfi-core --features vulkan --lib --no-fail-fast -- backend

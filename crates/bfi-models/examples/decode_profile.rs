@@ -81,9 +81,6 @@ impl Backend for Timed {
     fn rope(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
         self.time("rope", || self.inner.rope(x, pos, p))
     }
-    fn rope_multi(&self, x: &mut Tensor, pos: &[i32], p: &RopeParams) -> R<()> {
-        self.time("rope", || self.inner.rope_multi(x, pos, p))
-    }
     fn softmax_inplace(&self, x: &mut Tensor) -> R<()> {
         self.time("softmax", || self.inner.softmax_inplace(x))
     }
@@ -102,8 +99,11 @@ impl Backend for Timed {
     fn l2_norm(&self, x: &Tensor, eps: f32) -> R<Tensor> {
         self.time("l2_norm", || self.inner.l2_norm(x, eps))
     }
-    fn conv1d_causal(&self, x: &Tensor, k: &Tensor) -> R<Tensor> {
-        self.time("conv1d", || self.inner.conv1d_causal(x, k))
+    fn conv1d_causal(&self, x: Tensor, k: &Tensor, h: &mut Option<Tensor>) -> R<Tensor> {
+        self.time("conv1d", || self.inner.conv1d_causal(x, k, h))
+    }
+    fn hadamard(&self, x: &mut Tensor, block: usize, signs: Option<&[f32]>, inverse: bool) -> R<()> {
+        self.time("hadamard", || self.inner.hadamard(x, block, signs, inverse))
     }
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> R<Tensor> {
         self.time("gated_delta", || self.inner.gated_delta_step(p))

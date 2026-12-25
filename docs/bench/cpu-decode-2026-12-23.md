@@ -419,6 +419,7 @@ Checks at the fourth re-review fixes:
 - `cargo check -p bfi-node`: clean.
 - The bfi-core webgpu tests `resident_matches_cpu_qwen3_prompt_then_decode_f32_kv` and `small_binding_shrinks_prefill_chunk_not_results` fail on this machine's GPU with prompt logits rel err 0.00689, over their tolerance.
 - They fail identically at 5bff36a, 25dfd57, f814176 and 6583583, so they predate this workstream.
+- **Fixed later the same day in d6eb236; the GPU was not at fault.** Since b3ad2ae the CPU's Q1_0 kernels multiply a Q8_0 copy of the activations, while the GPU multiplies them as f32. The tests compared the two. They now compare with the CPU on f32 activations: prompt rel err 9.6e-7 (f32 KV) and 1.2e-4 (f16 KV), tolerances unchanged.
 
 ## Fourth re-review: t=1 attention (e785847) and the bf-teach split (7df029b)
 

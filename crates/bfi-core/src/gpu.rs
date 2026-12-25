@@ -180,10 +180,6 @@ impl Backend for GpuBackend {
         self.cpu.rope(x, pos, params)
     }
 
-    fn rope_multi(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-        self.cpu.rope_multi(x, pos, params)
-    }
-
     fn softmax_inplace(&self, x: &mut Tensor) -> anyhow::Result<()> {
         // Flash-attn / softmax CubeCL kernel is later; CPU reference.
         self.cpu.softmax_inplace(x)
@@ -209,8 +205,12 @@ impl Backend for GpuBackend {
         self.cpu.l2_norm(x, eps)
     }
 
-    fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor> {
-        self.cpu.conv1d_causal(x, kernel)
+    fn conv1d_causal(&self, x: Tensor, kernel: &Tensor, history: &mut Option<Tensor>) -> anyhow::Result<Tensor> {
+        self.cpu.conv1d_causal(x, kernel, history)
+    }
+
+    fn hadamard(&self, x: &mut Tensor, block: usize, signs: Option<&[f32]>, inverse: bool) -> anyhow::Result<()> {
+        self.cpu.hadamard(x, block, signs, inverse)
     }
 
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor> {
