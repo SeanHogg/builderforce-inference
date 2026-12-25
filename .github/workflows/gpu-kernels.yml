@@ -15,6 +15,7 @@ on:
       - 'crates/bfi-web/**'
       - 'Cargo.lock'
       - 'scripts/cargo-test-at-least.sh'
+      - 'scripts/embed-recipe.mjs'
       - '.github/workflows/gpu-kernels.yml'
   workflow_dispatch:
 
@@ -48,6 +49,9 @@ jobs:
         run: npm run build
       - name: Lost device, browser
         run: node crates/bfi-web/device-lost/run.mjs target/tmp/toy.gguf
+      - name: Embeddings name their recipe, browser
+        if: always()
+        run: node crates/bfi-web/embed/run.mjs target/tmp/toy.gguf
 
   lavapipe:
     runs-on: ubuntu-24.04
@@ -77,7 +81,7 @@ jobs:
         run: |
           bash scripts/cargo-test-at-least.sh 1 -p bfi-core --features test-hooks --test device_lost
           bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test device_lost
-      - name: Lost device, Node addon
+      - name: Lost device and embeddings, Node addon
         if: always()
         run: |
           cargo build -p bfi-node --features test-hooks
