@@ -1,0 +1,22 @@
+# Throwaway (branch bench/ai15-prefill-win only): the kernel tests on several Windows hosts, to land on an AVX-512 one.
+name: Windows kernel tests
+on:
+  push:
+    branches: [bench/ai15-prefill-win]
+jobs:
+  t:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { rev: [step1, step2], n: [1, 2, 3, 4, 5] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - shell: bash
+        run: |
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: *//'); v=$(grep -m1 '^flags' /proc/cpuinfo | grep -o avx512_vnni | head -1)
+          echo "HOST $cpu | ${v:-no avx512_vnni}"
+          [ ${{ matrix.rev }} = step1 ] && git checkout -q 9c64bbe784e5f53192d0e9c9a1afc5ce92f34365
+          [ -z "$v" ] && exit 0
+          cargo test -p bfi-core --lib 2>&1 | grep -E "^test result|FAILED|error" | sed 's/^/RES ${{ matrix.rev }} /'
