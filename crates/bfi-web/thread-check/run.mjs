@@ -4,7 +4,8 @@
  * cross-origin-isolation headers wasm threads need (COOP same-origin + COEP
  * require-corp), open it in headless Chrome, and inside a dedicated worker — where hosts
  * run bfi — start the rayon pool and run `threadCheck`: a Q1_0 matmul on the pool,
- * bit-compared with the same matmul on one thread, plus how many pool threads took work.
+ * bit-compared with the same matmul on one thread, plus a broadcast every pool thread must
+ * answer.
  * The page POSTs the result back; this prints it and exits non-zero unless it holds.
  *
  *   node crates/bfi-web/build-threads.mjs && node crates/bfi-web/thread-check/run.mjs
@@ -71,7 +72,8 @@ const server = createServer((req, res) => {
     req.on('end', () => {
       res.end('ok');
       const result = JSON.parse(body);
-      const ok = !result.error && result.check?.identical === true && result.check?.threadsUsed > 1 && result.cpu?.threads > 1;
+      const { check } = result;
+      const ok = !result.error && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && result.cpu?.threads > 1;
       finish(ok ? 0 : 1, JSON.stringify(result, null, 2));
     });
     return;
@@ -113,5 +115,5 @@ server.listen(0, '127.0.0.1', () => {
     `--user-data-dir=${join(tmpdir(), `bfi-thread-check-${port}`)}`,
     `http://127.0.0.1:${port}/`,
   ], { stdio: 'ignore' });
-  setTimeout(() => finish(3, 'timed out after 120 s'), 120_000);
+  setTimeout(() => finish(3, 'timed out after 120 s with no result. initThreads and threadCheck wait for every pool worker, so a worker that never started looks like this; so does a browser that never loaded the page.'), 120_000);
 });
