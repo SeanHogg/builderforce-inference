@@ -1,85 +1,38 @@
-# Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
-# crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
-# `dotprod`) execute on each change instead of only at release time. Release publishing
-# stays in release.yml and is not triggered from here. The x86_64 job runs the same tests on
-# whichever hosted x64 CPU it lands on; the features line says which tables that covered.
+# Bench-only (throwaway branch): where a decode step's time goes on the interleaved layout.
 name: CPU kernels (aarch64)
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/cpu-kernels.yml'
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
-  group: cpu-kernels-${{ github.ref }}
+  group: layout-prof-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  # The AVX2 / VNNI kernels on a hosted x86_64 runner (each table's tests run where its CPU
-  # features are detected; the step below prints which those are).
-  test-x86_64:
-    runs-on: ubuntu-24.04
+  ab:
+    name: ab-${{ matrix.n }}
+    runs-on: ${{ matrix.r }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { n: 1, r: ubuntu-24.04-arm }
+          - { n: 2, r: ubuntu-24.04 }
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          key: cpu-kernels-x86_64
-      - name: CPU model and the features that pick the table
+          toolchain: 1.100.1
+      - name: Profile
         run: |
+          set -euo pipefail
           lscpu | grep 'Model name'
-          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-
-  test-aarch64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: cpu-kernels-aarch64
-      - name: CPU model and features (asimddp = dotprod, the sdot table; i8mm, the smmla one)
-        run: |
-          lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
-          grep -m1 -i '^features' /proc/cpuinfo
-      # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-      # Group-threshold data for the NEON tables (AI-15): tile-only (BFI_GROUP_MIN_TOKENS huge)
-      # vs group+repack (BFI_GROUP_MIN_TOKENS=1) at 4 to 64 tokens, synthetic 3072x1024
-      # weights (no model download). Five interleaved rounds; the median of each is printed
-      # with group/tile (< 1 means the group path wins at that batch).
-      - name: Group-threshold bench (median of 5 interleaved rounds)
-        run: |
-          cargo build --release -p bfi
-          grep -m1 -i '^features' /proc/cpuinfo | grep -qw asimddp && echo "table=sdot" || echo "table=mull"
-          rm -f group-bench.txt
-          for r in 1 2 3 4 5; do
-            for d in q8_0 q1_0 pq2 ptq1 q4_k q5_k q6_k; do
-              for t in 4 8 12 16 24 32 48 64; do
-                for g in 1000000 1; do
-                  BFI_GROUP_MIN_TOKENS=$g ./target/release/bfi bench-kernel --dtype $d --n-out 3072 --n-in 1024 \
-                    --tokens $t --iters 20 \
-                    | awk -v d=$d -v t=$t -v g=$g -F= '/^backend_matmul_us=/{print d, t, (g == 1 ? "group" : "tile"), $2}' \
-                    >> group-bench.txt
-                done
-              done
-            done
-          done
-          awk '
-            function med(s,  a, n, i, j, x) { n = split(s, a, " "); for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j > 0 && a[j] + 0 > x + 0; j--) a[j + 1] = a[j]; a[j + 1] = x } return (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2 }
-            { k = $1 " " $2; v[k " " $3] = v[k " " $3] " " $4; keys[k] = 1 }
-            END { for (k in keys) { a = med(v[k " tile"]); b = med(v[k " group"]); printf "group_threshold %s tile_us=%.1f group_us=%.1f group/tile=%.3f\n", k, a, b, b / a } }' \
-            group-bench.txt | sort -k2,2 -k3,3n
+          T=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+          cargo build --release -p bfi-models --example decode_profile 2>&1 | tail -1
+          R=50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$R/Qwen3-0.6B-$q.gguf"; done
+          curl -fsSL --retry 5 -o 4B.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+          for r in 1 2; do for m in Q4_K_M Q8_0 4B; do for l in gguf auto; do
+            echo "AB ## $m $l round $r threads $T"
+            BFI_THREADS=$T BFI_WEIGHT_LAYOUT=$l target/release/examples/decode_profile $m.gguf 64 2>&1 | sed 's/^/AB /'
+          done; done; done
