@@ -96,12 +96,15 @@ impl LayerDims {
         if let Some(s) = opts.q_scale {
             crate::host_ops::scale_in_place(&mut q, s)?;
         }
-        b.kv_store(&mut state.k[i], state.n, &k)?;
-        b.kv_store(&mut state.v[i], state.n, &v)?;
-        let n_kv = state.n + t;
+        let n = state.n;
+        let cache = state.host_mut()?;
+        let (k_cache, v_cache) = (&mut cache.k[i], &mut cache.v[i]);
+        b.kv_store(k_cache, n, &k)?;
+        b.kv_store(v_cache, n, &v)?;
+        let n_kv = n + t;
         let attn = match opts.window {
-            Some(w) if n_kv > w => crate::host_ops::windowed_attention(b, &q, &state.k[i], &state.v[i], state.n, w)?,
-            _ => b.attention_cached(&q, &state.k[i], &state.v[i], n_kv)?,
+            Some(w) if n_kv > w => crate::host_ops::windowed_attention(b, &q, k_cache, v_cache, n, w)?,
+            _ => b.attention_cached(&q, k_cache, v_cache, n_kv)?,
         };
         tutil::reshape(attn, vec![t, self.q_out()])
     }

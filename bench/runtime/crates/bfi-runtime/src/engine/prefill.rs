@@ -1,0 +1,80 @@
+//! Prefill: encode a prompt and bring its state up, resuming from the prefix cache
+//! where an entry covers part of it.
+
+use anyhow::Result;
+
+use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
+use crate::sample::SampleParams;
+
+impl Engine {
+    /// Encode and prefill `prompt`; `share` caches the prompt state right away for other
+    /// sequences of the same batch.
+    pub(super) fn prefill(&mut self, prompt: &str, params: &SampleParams, share: bool) -> Result<GenSlot> {
+        let ids = self.tokenizer.encode(prompt, true)?;
+        self.prefill_ids(ids, params, share)
+    }
+
+    pub(super) fn prefill_ids(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool) -> Result<GenSlot> {
+        let prompt_len = ids.len();
+        let all_ids = ids.clone();
+
+        let max_tokens = if params.max_tokens == 0 {
+            self.model.n_ctx().saturating_sub(prompt_len)
+        } else {
+            params.max_tokens as usize
+        };
+
+        let hit = self.prefix_cache.lookup(&ids);
+        let restored = hit.and_then(|h| self.prefix_cache.restore(h).map(|r| (h, r)));
+        let (state, logits, cached) = match restored {
+            Some((h, (state, Some(logits)))) if h.restore == ids.len() => {
+                self.prefix_cache.note_forward(0);
+                (state, logits, h.matched)
+            }
+            Some((h, (mut state, _))) => {
+                let rest = &ids[h.restore..];
+                let pos: Vec<i32> = (h.restore as i32..ids.len() as i32).collect();
+                self.prefix_cache.note_forward(rest.len());
+                let logits = self.model.forward(rest, &pos, &mut state)?;
+                (state, logits, h.matched)
+            }
+            None => {
+                let mut state = self.model.new_state(self.model.n_ctx())?;
+                let pos: Vec<i32> = (0..ids.len() as i32).collect();
+                self.prefix_cache.note_forward(ids.len());
+                let logits = self.model.forward(&ids, &pos, &mut state)?;
+                (state, logits, 0)
+            }
+        };
+
+        // The finished sequence is cached, without a copy, in `finish`; for a KV-only state
+        // that entry also serves this prompt by rewinding, so copying the prompt state now
+        // would only add its copy to the time to first token. It is copied when a
+        // concurrent sequence of the same batch could reuse it (`share`), or when the state
+        // cannot rewind (the completion entry would not serve the prompt), unless an entry
+        // already covers the whole prompt.
+        let cached_now = cached < ids.len() && (share || !state.is_rewindable());
+        if cached_now {
+            self.prefix_cache.insert_copy(&ids, &state, &logits);
+        }
+        // Kept for `finish_after`, which caches the prompt when the decode fails. The copy
+        // costs about 40 us for a 151,936-token vocabulary (measured: 40.8-44.0 us per clone
+        // of 593 KiB, release, this machine), under 0.1 % of the fastest TTFT measured here
+        // (54 ms over HTTP), so it is not deferred to the failing step.
+        let prompt_logits = (cached < ids.len() && !cached_now).then(|| logits.clone());
+
+        Ok(GenSlot {
+            all_ids,
+            prompt_len,
+            state,
+            logits,
+            done: max_tokens == 0,
+            max_tokens,
+            pending: None,
+            prompt_logits,
+            tool_stop: ToolStop::new(params),
+            lookup: LookupIndex::default(),
+            rng: spec::slot_rng(params, prompt_len),
+        })
+    }
+}

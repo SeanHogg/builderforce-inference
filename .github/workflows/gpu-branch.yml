@@ -1,0 +1,63 @@
+# Branch-only checks beside gpu-kernels.yml.
+name: gpu-branch
+on:
+  push:
+    branches: ['bench/gpu-*']
+permissions:
+  contents: read
+concurrency:
+  group: gpu-branch-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: 'cargo test -p bfi-core --features webgpu --lib --no-fail-fast -- --nocapture resident:: backend'
+      - if: always()
+        run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
+      - if: always()
+        name: Tests, the runtime unchanged
+        run: cargo test -p bfi-models -p bfi-prefix -p bfi-engine -p bfi-runtime -p bfi-server --no-fail-fast
+      - if: always()
+        run: cargo test -p bfi-core --lib -- backend cpu::tests::select
+      - if: always()
+        name: Clippy of the crates this branch changes
+        run: cargo clippy -p bfi-models -p bfi-prefix -p bfi-engine --no-deps --all-targets -- -D warnings
+      - if: always()
+        name: Tests, the runtime on the new calls
+        run: |
+          cp -r bench/runtime/crates .
+          git diff --stat
+          cargo test -p bfi-runtime -p bfi-server -p bfi --no-fail-fast
+      - if: always()
+        name: BFI_BACKEND naming a missing backend
+        run: |
+          cargo build -p bfi
+          BFI_BACKEND=garbage ./target/debug/bfi bench nothing.gguf || true
+  cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: git fetch origin f2b5f16 2>/dev/null || true
+      - run: bash bench/state/compare.sh

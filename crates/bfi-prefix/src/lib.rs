@@ -27,6 +27,9 @@
 //! sequences are stored as fixed-size pages chained by prefix hash instead — shared pages
 //! are held once, lookup returns the longest run of whole pages, eviction is per leaf
 //! page ([`paged`]). Recurrent-state sequences stay whole snapshots ([`snapshot`]).
+//!
+//! The cache never looks inside a state: rows are cut, counted and laid back by the state's
+//! own store ([`bfi_models::StateRows`]).
 
 mod lru;
 mod paged;
@@ -39,7 +42,7 @@ mod eviction_tests;
 use bfi_core::Tensor;
 
 use paged::PageStore;
-use snapshot::{Entry, Kept, SnapshotStore};
+use snapshot::{Entry, SnapshotStore};
 
 /// Default prefix-cache budget: 1 GiB of cached K/V + recurrent state + logits.
 pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 1 << 30;
@@ -161,13 +164,9 @@ impl PrefixCache {
         if snapshot::borrowed_entry_bytes(tokens.len(), state, n, logits.values.len()) > self.budget_bytes {
             return; // would be refused by insert_whole: skip the copy
         }
-        self.insert_whole(Entry::new(
-            tokens.to_vec(),
-            state.k.iter().map(|t| Kept::from_borrowed(t, n)).collect(),
-            state.v.iter().map(|t| Kept::from_borrowed(t, n)).collect(),
-            state.recurrent.clone(),
-            logits.values.clone(),
-        ));
+        if let Some(rows) = state.snapshot() {
+            self.insert_whole(Entry::new(tokens.to_vec(), rows, logits.values.clone()));
+        }
     }
 
     /// Cache a finished sequence's state, taking ownership (no data copy in whole mode;
@@ -176,14 +175,9 @@ impl PrefixCache {
         if tokens.is_empty() || state.n != tokens.len() || self.insert_paged(&tokens, &state) {
             return;
         }
-        let n = state.n;
-        self.insert_whole(Entry::new(
-            tokens,
-            state.k.into_iter().map(|t| Kept::from_owned(t, n)).collect(),
-            state.v.into_iter().map(|t| Kept::from_owned(t, n)).collect(),
-            state.recurrent,
-            logits.values,
-        ));
+        if let Some(rows) = state.into_snapshot() {
+            self.insert_whole(Entry::new(tokens, rows, logits.values));
+        }
     }
 
     fn insert_whole(&mut self, e: Entry) {
@@ -242,12 +236,8 @@ mod tests {
         for (i, x) in data.iter_mut().enumerate().take(n * 2) {
             *x = i as f32 + 1.0;
         }
-        bfi_models::SeqState {
-            n,
-            k: vec![Tensor::f32(vec![512, 1, 2], data.clone())],
-            v: vec![Tensor::f32(vec![512, 1, 2], data)],
-            recurrent: vec![None],
-        }
+        let rows = |data| vec![Tensor::f32(vec![512, 1, 2], data)];
+        bfi_models::SeqState::from_host(n, rows(data.clone()), rows(data), vec![None])
     }
 
     fn recurrent_state(n: usize) -> bfi_models::SeqState {

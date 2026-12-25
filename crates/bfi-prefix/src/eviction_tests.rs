@@ -12,7 +12,7 @@ const P: usize = 4;
 /// `n` tokens of one layer, one float a row.
 fn state(n: usize, recurrent: Vec<Option<Tensor>>) -> SeqState {
     let rows = |x: f32| vec![Tensor::f32(vec![n, 1, 1], vec![x; n])];
-    SeqState { n, k: rows(1.0), v: rows(2.0), recurrent }
+    SeqState::from_host(n, rows(1.0), rows(2.0), recurrent)
 }
 
 fn insert(c: &mut PrefixCache, tokens: &[u32]) {
