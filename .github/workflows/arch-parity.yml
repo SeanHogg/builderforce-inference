@@ -1,6 +1,8 @@
 # Greedy equivalence of bfi against llama.cpp, one public GGUF per architecture family bfi
 # loads besides qwen3 / qwen35 (COM-G042): the same prompt token ids into both engines, 32
-# greedy tokens, identical ids required. bfi's own tokenization of the prompt is checked
+# greedy tokens. Identical ids pass; differing ids pass only as a reported near-tie, whose
+# tolerance is what llama.cpp differs from itself by under other flags on the same model
+# (the rule: bench/parity-verdict.mjs). bfi's own tokenization of the prompt is checked
 # against llama.cpp's too (bench/arch-parity.mjs reports the two verdicts apart).
 #
 # llama.cpp is the official prebuilt release (llama-server), as in bench-engines.yml. Models
@@ -61,6 +63,7 @@ jobs:
           set -euo pipefail
           cargo build --release -p bfi-runtime --example greedy_ids
           test -x target/release/examples/greedy_ids
+          cargo test --release -p bfi-runtime --example greedy_ids
 
       - name: Official prebuilt llama.cpp (CPU)
         run: |
