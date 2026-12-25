@@ -11,6 +11,7 @@ use cubecl::wgpu::WgpuRuntime;
 use bfi_gguf::{TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 
 use super::{DeviceTensor, Gpu, KvBuffer, Weight};
+use crate::RopeParams;
 use crate::kernels::bytes::{F16Words, F32Words, Q1_0Words, Q8_0Words};
 use crate::kernels::{elementwise_cubes, gemm, gemm_cubes, lanes, ops, rows};
 
@@ -25,7 +26,35 @@ fn warr(w: &Weight) -> ArrayArg<R> {
     unsafe { ArrayArg::from_raw_parts(w.handle.clone(), w.words.max(1)) }
 }
 
+/// What [`Gpu::rope_neox`] rotates by.
+#[derive(Clone)]
+pub struct RopeTable {
+    /// Each pair's angle per position.
+    inv_freq: DeviceTensor,
+    magnitude: f32,
+}
+
+impl From<&RopeTable> for RopeTable {
+    fn from(table: &RopeTable) -> Self {
+        table.clone()
+    }
+}
+
+/// Plain inverse frequencies: a rotation that keeps every pair's length.
+impl From<&DeviceTensor> for RopeTable {
+    fn from(inv_freq: &DeviceTensor) -> Self {
+        Self { inv_freq: inv_freq.clone(), magnitude: 1.0 }
+    }
+}
+
 impl Gpu {
+    /// Upload the table `params` rotate `head_dim`-wide heads by: the frequencies and the
+    /// magnitude the CPU backend uses.
+    pub fn rope_table(&self, params: &RopeParams, head_dim: usize) -> RopeTable {
+        let inv_freq = self.upload_f32(&params.pairs(head_dim).inv_freq());
+        RopeTable { inv_freq, magnitude: params.magnitude() }
+    }
+
     /// `y[t, :] = W · x[t, :]` for `n_tokens` rows of `x` (`[n_tokens, n_in]`).
     pub fn matmul(&self, w: &Weight, x: &DeviceTensor, n_tokens: usize) -> DeviceTensor {
         debug_assert_eq!(x.len, n_tokens * w.n_in as usize);
@@ -105,19 +134,20 @@ impl Gpu {
     }
 
     /// NEOX RoPE in place on `x` (`[n_tokens, n_heads, head_dim]`).
-    /// `pos` holds `n_tokens` u32 positions; `inv_freq` holds `n_rot / 2` values.
+    /// `pos` holds `n_tokens` u32 positions; `table` is [`Self::rope_table`]'s.
     pub fn rope_neox(
         &self,
         x: &DeviceTensor,
         pos: &DeviceTensor,
-        inv_freq: &DeviceTensor,
+        table: impl Into<RopeTable>,
         n_tokens: usize,
         n_heads: usize,
         head_dim: usize,
     ) {
+        let RopeTable { inv_freq, magnitude } = table.into();
         let half = inv_freq.len;
         let total = (n_tokens * n_heads * half) as u32;
-        let (x, pos, inv_freq) = (x.clone(), pos.clone(), inv_freq.clone());
+        let (x, pos) = (x.clone(), pos.clone());
         self.launch(move |c| unsafe {
             ops::rope_neox::launch_unchecked::<R>(
                 c,
@@ -130,6 +160,7 @@ impl Gpu {
                 head_dim as u32,
                 half as u32,
                 total,
+                magnitude,
             );
         });
     }

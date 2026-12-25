@@ -120,6 +120,6 @@ mod tests {
         assert_eq!(v["bfi"]["dimensions"], 2);
         assert_eq!(v["bfi"]["pooling"], "last-token");
         assert_eq!(v["bfi"]["normalised"], true);
-        assert_eq!(v["bfi"]["revision"], "r1");
+        assert_eq!(v["bfi"]["revision"], "r2");
     }
 }
