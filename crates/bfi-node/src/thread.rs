@@ -8,23 +8,63 @@
 //! A panic inside a command is the native twin of a wasm trap: the engine's state can no
 //! longer be trusted, so the command — and every one after it — answers `trap`, which the
 //! JS face raises as a `RuntimeError` (what a host's trap handling already keys on: it
-//! starts a fresh worker, and with it a fresh engine).
+//! starts a fresh worker, and with it a fresh engine). A lost GPU is not that: the engine
+//! answers `webgpu_unavailable:`, now and for every later command.
+//!
+//! Every command is answered: [`Events`] dropped without an answer sends an error, so no
+//! JS promise stays pending.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use bfi_engine::{BackendChoice, EngineState, HostProfile, LoadOptions};
+use bfi_core::panic_message;
+use bfi_engine::{error, BackendChoice, EngineError, EngineState, HostProfile, Kind, LoadOptions};
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 
 use crate::host::{block_on, ChannelSource, ChunkSlot, NativeHost};
 use crate::support;
 
-/// `(kind, payload)` to the JS side: `ready` / `progress` / `chunk` / `done` / `error`.
-pub type Events = ThreadsafeFunction<(String, String), ErrorStrategy::Fatal>;
+type Sink = ThreadsafeFunction<(String, String), ErrorStrategy::Fatal>;
+
+/// `(kind, payload)` to the JS side: `progress` / `chunk`, then one answer: `ready` /
+/// `done` / `error` / `trap`. The last clone dropped without one answers `error`.
+#[derive(Clone)]
+pub struct Events(Arc<Unanswered>);
+
+struct Unanswered {
+    sink: Sink,
+    settled: AtomicBool,
+}
+
+impl Events {
+    pub fn new(sink: Sink) -> Self {
+        Self(Arc::new(Unanswered { sink, settled: AtomicBool::new(false) }))
+    }
+
+    /// It was answered another way (the call itself threw).
+    pub fn settled(&self) {
+        self.0.settled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if !*self.settled.get_mut() {
+            send(&self.sink, "error", error(Kind::Engine, "the engine ended without answering").to_string());
+        }
+    }
+}
+
+fn send(sink: &Sink, kind: &str, payload: String) {
+    sink.call((kind.to_string(), payload), ThreadsafeFunctionCallMode::NonBlocking);
+}
 
 pub fn emit(events: &Events, kind: &str, payload: String) {
-    events.call((kind.to_string(), payload), ThreadsafeFunctionCallMode::NonBlocking);
+    if !matches!(kind, "progress" | "chunk") {
+        events.settled();
+    }
+    send(&events.0.sink, kind, payload);
 }
 
 pub enum Command {
@@ -51,6 +91,16 @@ pub enum Command {
     Unload,
 }
 
+impl Command {
+    /// Where its answer goes (`Unload` has none).
+    pub fn events(&self) -> Option<&Events> {
+        match self {
+            Self::Load { events, .. } | Self::Chat { events, .. } | Self::Embed { events, .. } => Some(events),
+            Self::Unload => None,
+        }
+    }
+}
+
 /// What the JS thread and the engine thread both see.
 #[derive(Default)]
 pub struct Shared {
@@ -72,22 +122,30 @@ pub fn spawn(choice: BackendChoice, ready: Events, shared: Arc<Shared>) -> std::
     Ok(tx)
 }
 
+/// The engine and its host's rules. A panic here (the GPU's is already the choice's own
+/// failure) is an error, never a thread that ends in silence.
+fn start(choice: BackendChoice) -> Result<(EngineState, HostProfile), EngineError> {
+    let started = || Ok((EngineState::new(support::open(choice)?), support::profile()));
+    std::panic::catch_unwind(started)
+        .unwrap_or_else(|panic| Err(error(Kind::Engine, format!("the engine could not start: {}", panic_message(&*panic)))))
+}
+
 fn run(choice: BackendChoice, commands: Receiver<Command>, ready: Events, shared: Arc<Shared>) {
-    let device = match support::open(choice) {
-        Ok(d) => d,
+    let (mut state, profile) = match start(choice) {
+        Ok(started) => started,
         Err(e) => return emit(&ready, "error", e.to_string()),
     };
-    let profile = support::profile();
-    let mut state = EngineState::new(device);
     emit(&ready, "ready", state.backend().to_string());
     drop(ready);
 
     let mut poisoned: Option<String> = None;
     for command in commands {
-        let events = match &command {
-            Command::Load { events, .. } | Command::Chat { events, .. } | Command::Embed { events, .. } => Some(events.clone()),
-            Command::Unload => None,
-        };
+        #[cfg(feature = "test-hooks")]
+        if crate::hooks::drops_command() {
+            shared.busy.store(false, Ordering::SeqCst);
+            continue;
+        }
+        let events = command.events().cloned();
         if let Some(why) = &poisoned {
             // Drop first: a load's source must close its slot before the claim is
             // released, or it would close the NEXT load's.
@@ -102,7 +160,7 @@ fn run(choice: BackendChoice, commands: Receiver<Command>, ready: Events, shared
             execute(command, &mut state, &profile, &shared)
         }));
         if let Err(panic) = ran {
-            let why = format!("the native engine panicked: {}", panic_message(&panic));
+            let why = format!("the native engine panicked: {}", panic_message(&*panic));
             shared.busy.store(false, Ordering::SeqCst);
             if let Some(events) = events {
                 emit(&events, "trap", why.clone());
@@ -110,14 +168,6 @@ fn run(choice: BackendChoice, commands: Receiver<Command>, ready: Events, shared
             poisoned = Some(why);
         }
     }
-}
-
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".into())
 }
 
 /// Run one command on the engine thread and answer it.

@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::js::{self, js_error, StreamSource, WebHost};
+use crate::recheck::Rechecked;
 use crate::support;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -165,8 +166,8 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     }
     #[cfg(feature = "webgpu")]
     {
-        let gpu = open_webgpu().await;
-        Ok(Device::Gpu { gpu, adapter })
+        let opened = open_webgpu().await;
+        choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
     }
     #[cfg(not(feature = "webgpu"))]
     unreachable!("probe_webgpu reports unsupported in a build without WebGPU")
@@ -279,7 +280,8 @@ impl BfiEngine {
                 Ok(s)
             }) {
                 Ok(mut source) => {
-                    let r = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts).await;
+                    let load = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts);
+                    let r = Rechecked::new(load).await;
                     source.release();
                     r
                 }
@@ -312,7 +314,7 @@ impl BfiEngine {
             };
             // Stop at the next step on the signal, an unload, or a lost device.
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop).await;
+            let result = Rechecked::new(EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)
@@ -335,7 +337,7 @@ impl BfiEngine {
         future_to_promise(async move {
             let mut loaded = state.borrow_mut().begin_chat().map_err(js_error)?;
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::embed(&mut loaded, &request_json, &WebHost, &stop).await;
+            let result = Rechecked::new(EngineState::embed(&mut loaded, &request_json, &WebHost, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)
