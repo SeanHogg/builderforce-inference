@@ -35,14 +35,16 @@ Do not compare numbers between architectures or between runs: the VMs differ.
 
 ## What this shows
 
-- **Bonsai-1.7B Q1_0:** bfi is faster than both engines on both metrics and both architectures.
+- **Bonsai-1.7B Q1_0:** bfi is faster than both engines on both metrics on these two CPUs. This does not hold on AMD: on an
+  EPYC 9V74 (run 51721454556, same bfi kernels for this format) tg128 is 30.6–30.9 against llama.cpp 31.40 and ik_llama 44.17.
 - **Qwen3-0.6B text generation:** llama.cpp is faster everywhere. Its lead is 1.11–1.56×.
 - **Qwen3-0.6B prompt processing:** on arm64 bfi beats llama.cpp but not ik_llama. On x64 both are about twice as fast
   as bfi or more. This VM has AMX, which bfi
   has no kernels for. AMX was not the whole gap before this work: on an EPYC 9V74 without AMX (run 51668403945, bfi
   `828b96e`, which predates the VNNI prefill kernels) ik_llama was 1.9× faster on Q4_K_M and 2.8× on Q8_0. The new code
   has not been measured on that CPU.
-- **Regression:** the new code generates Q4_K_M text about 7% slower than the old code on x64.
+- **Regression:** the new code generates Q4_K_M text about 7% slower than the old code on the Xeon. On an EPYC 9V74 the
+  multi-row K-quant decode is far worse: 26.60 (25.42–27.08) against 60.21 (59.32–60.66) with the 1-row tile (run 51721454556).
 
 ## Decode profile (arm64)
 
