@@ -7,5 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-bfi-core = { path = "../bfi-core" }
 bfi-models = { path = "../bfi-models" }
+
+[dev-dependencies]
+bfi-core = { path = "../bfi-core" }
