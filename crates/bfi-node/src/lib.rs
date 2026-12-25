@@ -7,6 +7,7 @@
 //! - [`support`]: the native capability probe (a wgpu adapter, the machine's RAM) and
 //!   the device opener: native wgpu on Vulkan (Metal on macOS), else the multi-threaded
 //!   CPU backend (its pool sized by `bfi_core::init_global_pool`).
+//! - [`probe`]: one such probe at a time, off libuv's few threads, for every worker.
 //! - [`host`]: the engine thread's clock, executor and the pushed-chunk byte source.
 //!
 //! The JS face is `index.js` — the `BfiEngine` class with `bfi-web`'s contract
@@ -17,6 +18,7 @@
 #[cfg(feature = "test-hooks")]
 mod hooks;
 mod host;
+mod probe;
 mod support;
 mod thread;
 
@@ -25,8 +27,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use bfi_engine::{context_for as plan_context, BackendChoice, LoadOptions};
-use napi::bindgen_prelude::{AsyncTask, Buffer};
-use napi::Task;
+use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::ThreadSafeCallContext;
 use napi::{Env, JsFunction, JsObject};
 use napi_derive::napi;
@@ -47,26 +48,20 @@ fn events(f: &JsFunction) -> napi::Result<Events> {
     Ok(Events::new(sink))
 }
 
-/// The capability record as JSON (`BfiSupport`), probed on the libuv pool: the first
-/// probe requests a GPU adapter, which must not block the JS thread.
-pub struct SupportTask;
+/// What this addon exports, numbered: `index.js` refuses an addon with another number, so the
+/// two are never mixed. 1 is every addon without it.
+#[napi]
+pub const INTERFACE: u32 = 2;
 
-impl Task for SupportTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> napi::Result<String> {
-        Ok(support::probe().to_json().to_string())
-    }
-
-    fn resolve(&mut self, _env: Env, output: String) -> napi::Result<String> {
-        Ok(output)
-    }
-}
-
+/// The capability record. `onEvent` gets `done` with its JSON (`BfiSupport`), or `error`.
 #[napi(js_name = "support")]
-pub fn support_json() -> AsyncTask<SupportTask> {
-    AsyncTask::new(SupportTask)
+pub fn support_json(on_event: Option<JsFunction>) -> napi::Result<()> {
+    // An index.js of interface 1 passes none, and does not check the number.
+    let on_event = on_event.ok_or_else(|| {
+        reason("engine_error: index.js and the addon are from different builds of @seanhogg/bfi-node. Install both from the same build.")
+    })?;
+    probe::ask(events(&on_event)?);
+    Ok(())
 }
 
 /// `contextFor` over a `BfiContextShape` JSON, under this machine's CPU rules.
