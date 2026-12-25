@@ -18,6 +18,7 @@ mod matmul;
 mod qmatmul;
 mod recurrent;
 mod rope;
+mod rope_angles;
 
 use crate::tensor::matmul_dims;
 use matmul::{matmul_f32, matmul_fused, matmul_quant};
