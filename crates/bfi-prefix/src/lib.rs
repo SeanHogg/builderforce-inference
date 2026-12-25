@@ -244,7 +244,7 @@ mod tests {
 
     fn recurrent_state(n: usize) -> bfi_models::SeqState {
         let mut s = kv_state(n);
-        s.recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
+        s.host_mut().unwrap().recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
         s
     }
 
@@ -266,7 +266,7 @@ mod tests {
         let (state, l) = c.restore(hit).unwrap();
         assert_eq!(state.n, 5);
         assert_eq!(l.unwrap().values, vec![0.1, 0.2]);
-        let k = state.k[0].as_f32().unwrap();
+        let k = state.host().unwrap().k[0].as_f32().unwrap();
         assert_eq!(k.len(), 1024, "restored at full capacity");
         assert_eq!(&k[..10], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]);
         assert!(k[10..].iter().all(|&x| x == 0.0));
@@ -315,7 +315,7 @@ mod tests {
         let hit = c.lookup(&longer).unwrap();
         assert_eq!((hit.matched, hit.restore), (80, 80));
         let (state, l) = c.restore(hit).unwrap();
-        assert!(state.recurrent[0].is_some());
+        assert!(state.host().unwrap().recurrent[0].is_some());
         assert!(l.is_some());
     }
 

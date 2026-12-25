@@ -9,7 +9,7 @@ mod kept;
 mod store;
 
 use std::any::Any;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::Range;
 
 use anyhow::{ensure, Context};
 use bfi_core::{DType, Tensor};
@@ -57,11 +57,8 @@ impl StateLayout {
     }
 }
 
-/// One sequence: its length and its memory.
-///
-/// Transition: it dereferences to the CPU's [`HostState`], for callers that still read
-/// `state.k` and `state.recurrent`. That panics on any other store, so it goes away before
-/// the first device store arrives. New code asks for [`Self::host`] or a capability.
+/// One sequence: its length and its memory. Who needs the CPU's tensors asks for
+/// [`Self::host`]; everyone else asks for a capability.
 pub struct SeqState {
     /// Tokens already committed to the cache.
     pub n: usize,
@@ -176,20 +173,6 @@ impl SeqState {
 
 const NOT_HOST: &str = "this sequence state is not in host memory";
 
-impl Deref for SeqState {
-    type Target = HostState;
-
-    fn deref(&self) -> &HostState {
-        self.host().expect(NOT_HOST)
-    }
-}
-
-impl DerefMut for SeqState {
-    fn deref_mut(&mut self) -> &mut HostState {
-        self.host_mut().expect(NOT_HOST)
-    }
-}
-
 #[cfg(test)]
 #[path = "state/seq_tests.rs"]
 mod seq_tests;
@@ -247,13 +230,13 @@ mod tests {
 
         let mut r = SeqState::allocate(&layout(1));
         r.n = 3;
-        r.recurrent[0] = Some(tutil::ones_f32(vec![1, 2, 2]));
-        *r.conv_history(1) = Some(tutil::ones_f32(vec![1, 4]));
+        r.host_mut().unwrap().recurrent[0] = Some(tutil::ones_f32(vec![1, 2, 2]));
+        *r.host_mut().unwrap().conv_history(1) = Some(tutil::ones_f32(vec![1, 4]));
         r.rewind_or_clear(3);
-        assert_eq!((r.n, r.recurrent.len()), (3, 4), "nothing to drop");
+        assert_eq!((r.n, r.host().unwrap().recurrent.len()), (3, 4), "nothing to drop");
         r.rewind_or_clear(2);
-        assert_eq!((r.n, r.recurrent.len()), (0, 2));
+        assert_eq!((r.n, r.host().unwrap().recurrent.len()), (0, 2));
         let zeros = |m: &Option<Tensor>| tutil::as_f32(m.as_ref().unwrap()).unwrap() == [0.0; 4];
-        assert!(r.recurrent.iter().all(zeros));
+        assert!(r.host().unwrap().recurrent.iter().all(zeros));
     }
 }

@@ -74,7 +74,7 @@ fn kv_rows(runner: &Runner) -> (usize, Vec<f32>) {
     match runner {
         Runner::Cpu(s) => {
             let st = s.state();
-            (st.n, st.k[0].as_f32().unwrap()[..st.n].to_vec())
+            (st.n, st.host().unwrap().k[0].as_f32().unwrap()[..st.n].to_vec())
         }
         #[cfg(feature = "webgpu")]
         Runner::Gpu(_) => unreachable!("the toy models run on the CPU backend"),

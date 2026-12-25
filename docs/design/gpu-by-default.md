@@ -108,7 +108,6 @@ trait Model {
 
 - **The length stays outside the store.** An in-place rewind only changes `n`, so a store has nothing to do for it.
 - **A state given to the wrong kind of model is a typed error.** The CPU decoders ask for `state.host_mut()?`.
-- **Transition:** `SeqState` dereferences to the CPU's tensors, so bfi-runtime and the existing tests keep compiling while they still read `state.k` and `state.recurrent`. A device state would panic there. No device state exists before step 3, and the dereference must be removed first.
 
 A recurrent snapshot covers the whole state at one point, not a range of rows. Such a state cannot be paged, so the paged cache keeps refusing it, as it does now.
 
@@ -318,7 +317,7 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 ## 5. No silent fallback
 
-`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()`; bfi-runtime still calls the older `select_backend()`, which prints the error and then chooses automatically. Automatic choice logs the device and the reason.
+`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()` and used by bfi-runtime. Automatic choice logs the device and the reason.
 
 ## 6. Failure
 
@@ -382,8 +381,8 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 
 ## Order of work
 
-1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**, except the one-line change in bfi-runtime.
-2. Opaque sequence state with capabilities, CPU only. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
+1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**.
+2. Opaque sequence state with capabilities, CPU only. **Done**. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
 3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`.
 4. Readback timing on real GPUs; then the device sampler if it pays.
 5. Q4_K_M and llama.
