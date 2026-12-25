@@ -24,8 +24,8 @@ pub(super) fn with_panels<B: PanelBlock, R>(used: bool, xs: &[B], stride: usize,
     let words = if used { xs.len() * B::WORDS } else { 0 };
     scratch::with(&PANELS, words, 0, |panels| {
         if words > 0 {
-            let pool = par::Pool::for_tokens(xs.len() / stride);
-            par::for_each_chunk_indexed(pool, panels, WIDE_TOKENS * stride * B::WORDS, |c, out| {
+            let n_tokens = xs.len() / stride;
+            par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), panels, WIDE_TOKENS * stride * B::WORDS, |c, out| {
                 let from = c * WIDE_TOKENS * stride;
                 panel(&xs[from..from + out.len() / B::WORDS], stride, out);
             });

@@ -315,9 +315,17 @@ jobs:
           mkdir -p profile-out
           { lscpu | grep -E 'Model name|L1d|L2|L3'; lscpu | grep -oE 'avx512_vnni|avx_vnni|amx_int8|i8mm|asimddp' | sort -u | tr '\n' ' '; echo; } | tee profile-out/prefill.md
           export BFI_THREADS="$THREADS"
+          # bfi A is profiled beside B (interleaved) where its decode_profile has the prefill mode.
+          builds=b
+          if grep -q PREFILL_REPS src-a/crates/bfi-models/examples/decode_profile.rs; then
+            cargo build --release -p bfi-models --example decode_profile --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
+            builds='a b'
+          fi
           for r in 1 2 3; do
             for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0 Bonsai-1.7B-Q1_0; do
-              { echo; echo "## $m round $r"; ./target-b/release/examples/decode_profile "models/$m.gguf" 0 512; } | tee -a profile-out/prefill.md
+              for x in $builds; do
+                { echo; echo "## $m bfi_$x round $r"; ./target-$x/release/examples/decode_profile "models/$m.gguf" 0 512; } | tee -a profile-out/prefill.md
+              done
             done
           done
           cargo build --release -p bfi-models --example decode_profile --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-sym"
