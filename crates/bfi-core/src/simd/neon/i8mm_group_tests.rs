@@ -28,8 +28,7 @@ fn regression_the_smmla_group_equals_the_step_group_bit_for_bit() {
     // (row, token) the bits of the sdot / vmull group kernel, so prefill stays equal to
     // the tiles and to decode.
     if !std::arch::is_aarch64_feature_detected!("i8mm") {
-        eprintln!("skipped: this CPU has no i8mm");
-        return;
+        return crate::skip_test("i8mm not detected");
     }
     let formats: [(u32, RepackFn, RepackFn); 4] = [
         (TYPE_Q8_0, repack_q8_0, repack_q8_0_mm),

@@ -1,4 +1,4 @@
-//! `smmla` against the scalar 2×2 product (returns early on a CPU without `i8mm`).
+//! `smmla` against the scalar 2×2 product (skipped on a CPU without `i8mm`).
 
 use core::arch::aarch64::*;
 
@@ -7,7 +7,7 @@ use super::smmla;
 #[test]
 fn smmla_is_the_exact_two_by_two_product_of_eight_byte_rows_and_columns() {
     if !std::arch::is_aarch64_feature_detected!("i8mm") {
-        return;
+        return crate::skip_test("i8mm not detected");
     }
     const ROW: [i8; 8] = [-128, 127, -1, 0, 5, -77, 100, -128];
     let n: [i8; 16] = core::array::from_fn(|i| ROW[i % 8].wrapping_add((i / 8) as i8));

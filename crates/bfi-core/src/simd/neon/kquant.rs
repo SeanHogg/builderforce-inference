@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn regression_sub_block_totals_times_scales_equal_the_scalar_sum() {
-        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        let dotprod = crate::simd::neon::dotprod_or_skip();
         for seed in 0..64 {
             let mut y = BlockQ8K::ZERO;
             y.qs = bytes::<256>(seed + 100).map(|b| b as i8);
