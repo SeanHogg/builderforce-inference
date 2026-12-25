@@ -202,10 +202,15 @@ const PREFILL_REPS: usize = 3;
 /// The prefill table: `prompt` in one forward from an empty state, per op.
 fn profile_prefill(model: &dyn bfi_models::Model, timed: &Timed, layout: &bfi_models::StateLayout, prompt: &[u32], pos: &[i32]) -> anyhow::Result<()> {
     let mut forward = Duration::ZERO;
+    // Throwaway switch: one state for every repetition, as llama-bench keeps its context.
+    let reuse = std::env::var_os("PROF_REUSE").is_some();
+    let mut kept = bfi_models::SeqState::allocate(layout);
     for rep in 0..=PREFILL_REPS {
-        let mut state = bfi_models::SeqState::allocate(layout);
+        let mut fresh = (!reuse).then(|| bfi_models::SeqState::allocate(layout));
+        let state = fresh.as_mut().unwrap_or(&mut kept);
+        assert!(state.rewind(0));
         let t0 = Instant::now();
-        std::hint::black_box(model.forward(prompt, pos, &mut state)?);
+        std::hint::black_box(model.forward(prompt, pos, state)?);
         let dt = t0.elapsed();
         if rep == 0 {
             timed.ops.lock().unwrap().clear();
