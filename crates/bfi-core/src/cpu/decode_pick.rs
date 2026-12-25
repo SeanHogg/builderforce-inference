@@ -14,9 +14,11 @@
 //!   the same split, so their times compare directly. A region that mixes types
 //!   (`Q4_K` with `Q6_K`) runs candidate `i` of each.
 //! - **Settling**: [`WINDOW`] samples per candidate, interleaved; one that is
-//!   [`DROP_RATIO`] slower after [`DROP_AFTER`] samples is dropped early. The first listed
-//!   step runs unless another's median and fastest sample are both lower by [`MARGIN`]: a
-//!   tie, or a stall that hit only one of them, leaves the default.
+//!   [`DROP_RATIO`] slower after [`DROP_AFTER`] samples is dropped early, but never the first
+//!   listed step, the default: two stalled samples must not hand its place away. The default
+//!   runs unless another's median and fastest sample are both lower by [`WIN_MARGIN`], and
+//!   runs again when that lead falls under [`STAY_MARGIN`]: a tie, or a stall that hit only
+//!   one of them, leaves the default.
 //! - **Concurrent sessions**: a shape has at most one sample out at a time; a region that
 //!   starts meanwhile runs the current choice untimed. A region that ran on rayon because
 //!   another session held the team is not a sample, nor is one that panicked.
@@ -46,9 +48,12 @@ const MIN_SAMPLES: usize = 3;
 /// Samples after which a clearly slower candidate leaves the settling phase.
 const DROP_AFTER: usize = 2;
 const DROP_RATIO: f64 = 1.25;
-/// How much faster a candidate must be to replace the current choice, and to stay chosen
-/// over the default ([`Picker::beats`]).
-const MARGIN: f64 = 0.03;
+/// How much faster than the current choice a candidate must be to replace it
+/// ([`Picker::leads`]).
+const WIN_MARGIN: f64 = 0.03;
+/// How much faster than the default the choice must remain to stay: less than to win, so a
+/// step that is faster by about [`WIN_MARGIN`] does not come and go with the rechecks.
+const STAY_MARGIN: f64 = 0.01;
 /// Regions of a shape between two rechecks.
 const RECHECK: u32 = 512;
 
@@ -172,32 +177,32 @@ impl Picker {
         }
     }
 
-    /// Whether the settling phase has seen enough of `c`.
+    /// Whether the settling phase has seen enough of `c` (never of the default).
     fn dropped(&self, c: usize) -> bool {
         let floor = |c: usize| self.tracks[c].min().filter(|_| self.tracks[c].seen >= DROP_AFTER);
         let fastest = (0..self.n).filter_map(floor).min();
         self.settling
+            && c != 0
             && matches!((floor(c), fastest), (Some(own), Some(best)) if own as f64 > DROP_RATIO * best as f64)
     }
 
     fn decide(&mut self) {
+        if self.best != 0 && !self.leads(self.best, 0, STAY_MARGIN) {
+            self.best = 0;
+        }
         let faster = (0..self.n)
-            .filter(|&c| self.tracks[c].seen >= MIN_SAMPLES && self.beats(c, self.best))
+            .filter(|&c| self.tracks[c].seen >= MIN_SAMPLES && self.leads(c, self.best, WIN_MARGIN))
             .min_by_key(|&c| self.tracks[c].median());
         if let Some(c) = faster {
             self.best = c;
         }
-        // Another step has to keep its lead over the default, not only to have had it once.
-        if self.best != 0 && !self.beats(self.best, 0) {
-            self.best = 0;
-        }
     }
 
-    /// Whether `c` is faster than `other` by [`MARGIN`] in the median AND in the fastest
-    /// sample. A stall only adds time, so one that hit most of `other`'s samples moves its
-    /// median and not its fastest: that is no win for `c`.
-    fn beats(&self, c: usize, other: usize) -> bool {
-        let less = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(a), Some(b)) if (a as f64) < (1.0 - MARGIN) * b as f64);
+    /// Whether `c` is faster than `other` by `margin` in the median AND in the fastest sample.
+    /// A stall only adds time, so one that hit most of `other`'s samples moves its median and
+    /// not its fastest: that is no lead for `c`.
+    fn leads(&self, c: usize, other: usize, margin: f64) -> bool {
+        let less = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(a), Some(b)) if (a as f64) < (1.0 - margin) * b as f64);
         let (c, other) = (&self.tracks[c], &self.tracks[other]);
         less(c.median(), other.median()) && less(c.min(), other.min())
     }

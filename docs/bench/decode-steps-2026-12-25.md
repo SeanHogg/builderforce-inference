@@ -8,6 +8,10 @@ kernels' work should be the same, but those rows have to be measured again.
 - Before: `95b1296`. Selector: `f32d29c`, the same kernels with each region shape on the step
   `cpu::decode_pick` timed fastest. The selector was changed after this run (`facc262`: when a turn is handed out and given
   back, what counts as a sample, the key) and has not been measured since.
+- **The choice rule changed too**: another step must now lead the default by 3% in the median and in the fastest sample,
+  gives way under 1%, and the default is never dropped early. Every cell that ran the selector's own choice (the Selector
+  and Kernels columns, "auto") is from the old rule and must be measured again before it is quoted. The forced steps are
+  not affected.
 - Kernels: `6527b47`, the selector with the arm64 one-row K-quant tiles, the AVX-512 VNNI K-quant row (`x86::k_row`) and the
   AVX-512 VNNI `Q8_0` stream (`x86::q8_seq`) in place of the 8-row pass.
 - llama.cpp `b13628` and ik_llama.cpp `4b410dc`, built from source with the same gcc and flags.
