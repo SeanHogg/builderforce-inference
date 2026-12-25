@@ -5,7 +5,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { checkConverted, decodeSteps, plainToken, referenceRun, referenceType, stepRequest } from './parity-llama.mjs';
+import { CANDIDATES } from './parity-verdict.mjs';
+import { checkCandidates, checkConverted, checkValues, decodeSteps, plainToken, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave
@@ -39,10 +40,17 @@ test('regression: forced decoding feeds the forced ids, free decoding the most l
 });
 
 test('the reference is F32 when that fits, else F16, else an error', () => {
-  assert.equal(referenceType(100, 800), 'F32');
-  assert.equal(referenceType(100, 799), 'F16');
-  assert.equal(referenceType(100, 400), 'F16');
-  assert.throws(() => referenceType(100, 399), /no float reference fits: up to 400 bytes needed, 399 free/);
+  // regression: the size came from the file's, at 4 bits a weight or more, so a file of 2 bits a
+  // weight got an F32 reference larger than the memory, and llama-server died.
+  assert.equal(referenceType(200, 800), 'F32');
+  assert.equal(referenceType(200, 799), 'F16');
+  assert.equal(referenceType(200, 400), 'F16');
+  assert.throws(() => referenceType(200, 399), /no float reference fits: 400 bytes needed, 399 free/);
+});
+
+test('a chat is rendered with thinking on and off', async () => {
+  const send = async (path, body) => ({ prompt: `${path} ${body.messages[0]} ${body.chat_template_kwargs.enable_thinking}` });
+  assert.deepEqual(await renderBoth(['hi'], send), { 'thinking on': '/apply-template hi true', 'thinking off': '/apply-template hi false' });
 });
 
 test('every quantized tensor must be the reference type, the rest may be anything', () => {
@@ -53,15 +61,32 @@ test('every quantized tensor must be the reference type, the rest may be anythin
   assert.throws(() => checkConverted({ 'norm.weight': 'F32' }, {}, 'F32'), /no quantized tensor/);
 });
 
+test('regression: a reference with other values in its tensors is refused, whatever its types say', () => {
+  const source = { 'a.weight': [0, -2, 1] };
+  checkValues(source, { 'a.weight': [0, -2 - 1e-6, 1] }, 1e-6);
+  assert.throws(() => checkValues(source, { 'a.weight': [0, -2, 1.01] }, 2 ** -11), /a\.weight is 1 in the model and 1\.01 in the reference \(sampled element 2\)/);
+  assert.throws(() => checkValues(source, {}, 1e-6), /a\.weight is 0 in the model and undefined/);
+  assert.throws(() => checkValues(source, { 'a.weight': [0, null, 1] }, 1e-6), /sampled element 1/);
+  assert.throws(() => checkValues({ 'a.weight': [0, 0] }, { 'a.weight': [0, 0] }, 1e-6), /all zeros/);
+});
+
+test('a step with fewer log-probs than are compared is an error', () => {
+  const steps = (n) => [{ id: 0, top: Array.from({ length: CANDIDATES }, (_, id) => ({ id, logprob: id < n ? -id - 1 : -3.4e38 })) }];
+  checkCandidates(steps(CANDIDATES));
+  assert.throws(() => checkCandidates(steps(CANDIDATES - 1)), /only 9 measured log-probs at step 0, 10 needed/);
+});
+
 /** referenceRun on a tiny file with stand-in tools; `converted` is what the reference holds. */
-async function referenceWith({ quantizeCode = 0, converted = 'F32', decode = async () => ['steps'] }) {
+async function referenceWith({ quantizeCode = 0, converted = 'F32', values = [1, 2], decode = async () => ['steps'] }) {
   const dir = mkdtempSync(join(tmpdir(), 'parity-llama-test-'));
   const [gguf, file] = [join(dir, 'model.gguf'), join(dir, 'reference.gguf')];
   writeFileSync(gguf, 'quantized');
   const calls = [];
   const run = async (exe, args) => {
     calls.push([exe, ...args]);
+    if (args.includes('--weights')) return { code: 0, err: '', out: '2' };
     if (args.includes('--tensor-types')) return { code: 0, err: '', out: JSON.stringify({ 'a.weight': args[0] === file ? converted : 'Q8_0' }) };
+    if (args.includes('--tensor-values')) return { code: 0, err: '', out: JSON.stringify({ [args[2]]: args[0] === file ? values : [1, 2] }) };
     writeFileSync(file, 'partly written');
     return { code: quantizeCode, err: 'disk full', out: '' };
   };
@@ -81,8 +106,8 @@ test('referenceRun converts, checks and decodes the float file, then deletes it'
   };
   const r = await referenceWith({ decode });
   assert.deepEqual(r.value, { type: 'F32', steps: ['steps'] });
-  assert.deepEqual(r.calls[0].slice(0, 2), [join('rel', 'llama-quantize'), '--allow-requantize']);
-  assert.deepEqual(r.calls[0].slice(3), [r.file, 'F32', '2']);
+  assert.deepEqual(r.calls[1].slice(0, 2), [join('rel', 'llama-quantize'), '--allow-requantize']);
+  assert.deepEqual(r.calls[1].slice(3), [r.file, 'F32', '2']);
   assert.deepEqual([existed, r.left], [true, false]);
 });
 
@@ -90,6 +115,7 @@ test('regression: referenceRun leaves no file behind when a step of it fails', a
   const failures = [
     [{ quantizeCode: 1 }, /llama-quantize to F32 exited 1: disk full/],
     [{ converted: 'Q8_0' }, /1 of 1 quantized tensors are not F32/],
+    [{ values: [1, 3] }, /a\.weight is 2 in the model and 3 in the reference/],
     [{ decode: async () => { throw new Error('server died'); } }, /server died/],
   ];
   for (const [how, message] of failures) {

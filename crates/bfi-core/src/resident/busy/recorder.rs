@@ -118,8 +118,12 @@ impl<T: SegmentTimer> Recorder<T> {
             launches.into_iter().for_each(|launch| launch(device.queue()));
             return Ok(());
         }
+        // Invalid until the segment is timed: a caller may catch a panic from in there, and
+        // the launches it lost must not leave a total that looks whole.
+        self.valid = false;
         match device.time(launches, epoch) {
             Ok(ticks) => {
+                self.valid = true;
                 self.arrive(ticks);
                 Ok(())
             }

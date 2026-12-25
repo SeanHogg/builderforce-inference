@@ -242,11 +242,11 @@ fn a_device_error_in_a_segment_reaches_the_next_readback_once() {
     assert_eq!(g.settle_checked(&f), Ok(()));
 }
 
-/// After a loss nothing is timed (CubeCL's timestamp readback would panic), whichever call
-/// reaches the held launches first, and every launch still runs.
+/// After a loss nothing is timed, whichever call reaches the held launches first, and all run.
 #[test]
 fn regression_a_lost_device_is_never_timed_and_loses_no_launch() {
-    let ends: [(&str, fn(&Gate<Fake>, &Fake)); 4] = [
+    type End = fn(&Gate<Fake>, &Fake);
+    let ends: [(&str, End); 4] = [
         ("the launch that fills the segment", |g, f| launch(g, f, 3..4)),
         ("a readback", |g, f| g.settle(f)),
         ("finish", |g, f| assert_eq!(finish(g, f), None)),

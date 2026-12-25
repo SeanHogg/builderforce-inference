@@ -19,10 +19,12 @@ mod busy;
 mod device;
 mod health;
 mod memory;
+#[cfg(not(target_family = "wasm"))]
+mod opening;
 mod ops;
-
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use std::sync::Arc;
 
@@ -39,15 +41,13 @@ pub use busy::BusyScope;
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
 pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
+#[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+pub use device::panic_on_open;
 pub use memory::GpuMemory;
 pub use ops::RopeTable;
-
-/// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
-/// on wasm32 the browser cannot block, so callers `.await` instead.
 #[cfg(not(target_family = "wasm"))]
-pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    cubecl::future::block_on(f)
-}
+pub use wait::block_on;
+pub use wait::RECHECK;
 
 /// The runtime every resident tensor lives on.
 pub type ResidentClient = ComputeClient<WgpuRuntime>;
@@ -242,13 +242,15 @@ impl Gpu {
     }
 
     /// Await the buffer's contents. The only host sync point in a decode step.
+    /// `Err(DeviceLost)` when the device is gone, or goes while this waits.
     pub async fn read_f32(&self, x: &DeviceTensor) -> Result<Vec<f32>, ResidentError> {
-        self.gate.settle_checked(self).map_err(ResidentError::Readback)?;
+        self.ensure_alive()?;
+        self.gate.settle_checked(self).map_err(|e| self.lost_or(ResidentError::Readback(e)))?;
+        let client = &self.client;
         let mut out = self
-            .client
-            .read_async(vec![x.handle.clone()])
-            .await
-            .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
+            .wait(async move { client.read_async(vec![x.handle.clone()]).await })
+            .await?
+            .map_err(|e| self.lost_or(ResidentError::Readback(format!("{e:?}"))))?;
         if self.gate.is_open() {
             // The queue runs in order: the timestamps of the work before this are in.
             self.gate.fold();
@@ -279,5 +281,11 @@ impl Gpu {
     /// Release pooled device memory that no live handle references (after unload).
     pub fn release_unused(&self) {
         self.client.memory_cleanup();
+    }
+
+    /// Lose the device for real, as a driver reset does: every `Gpu` on it dies.
+    #[cfg(feature = "test-hooks")]
+    pub fn destroy_device(&self) {
+        self.probe_device.destroy();
     }
 }

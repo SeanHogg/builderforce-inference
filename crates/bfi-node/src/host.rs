@@ -22,8 +22,8 @@ impl Host for NativeHost {
     async fn yield_now(&self) {}
 }
 
-/// Drive an engine future on this thread. With the GPU this is CubeCL's own executor
-/// (it polls the wgpu device while a readback is pending); CPU futures never pend.
+/// Drive an engine future on this thread. With the GPU this is bfi-core's executor, which
+/// also ends a wait on a device that stopped answering; CPU futures never pend.
 #[cfg(feature = "webgpu")]
 pub fn block_on<F: Future>(f: F) -> F::Output {
     bfi_core::resident::block_on(f)

@@ -1,7 +1,7 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, warningsOf, N_TOKENS } from './arch-parity.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, templateCheck, warningsOf, N_TOKENS, TEMPLATE_GAPS } from './arch-parity.mjs';
 import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_FLIP_MARGIN, MAX_REFERENCE_DISTANCE, STEP_SUPPORT, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
@@ -108,7 +108,7 @@ test('regression: one wrong step fails, though the mean over the run hides it', 
 test('regression: a reference that cannot be judged by is an error, not a verdict', () => {
   const [llama, bfi] = [base(0.02), sameIds(0.05)];
   assert.throws(() => judged(llama, bfi, 0), /no error against the reference/);
-  assert.throws(() => judged(llama, bfi, MAX_REFERENCE_DISTANCE + 0.1), /mean error against the reference is 1\.1000 > 1: it is not the same model/);
+  assert.throws(() => judged(llama, bfi, MAX_REFERENCE_DISTANCE + 0.1), /mean error against the reference is 0\.8500 > 0\.75: it is not the same model/);
 });
 
 test('regression: llama.cpp runs that cannot be judged by are an error, whatever bfi did', () => {
@@ -204,6 +204,29 @@ test('regression: a control wrong at one step does not widen the limit there, an
   assert.throws(() => compareRun('m', odd, bfi, [{ name: 'fa-off', steps: fullRun.steps }], ref), /llama\.cpp's plain run is 7\.50 x as far off/);
 });
 
+test('regression: one wrong candidate that does not become the choice fails', () => {
+  // regression: in real runs a candidate up to 26 nats off, still below the top one, passed: one
+  // of ten hardly moves its step's mean.
+  const top = Array.from({ length: CANDIDATES }, (_, id) => [id, id === 0 ? -0.1 : -12 - id]);
+  const llama = { prompt: [1], generated: [0, 0, 0, 0], steps: Array.from({ length: 4 }, () => step(0, ...top)) };
+  const withError = (error, controls = []) => {
+    const forced = llama.steps.map(() => ({ argmax: 0, argmax_logprob: -0.1, logprobs: top.map(([, lp]) => lp) }));
+    forced[2].logprobs[5] += 0.5 + error; // the reference is 0.5 above llama.cpp everywhere
+    return judged(llama, { tokenized: [1], generated: llama.generated, forced }, 0.5, controls);
+  };
+  // the step's own limit, 7 x 0.5, is above 3.5 x the largest single error, 0.5
+  assert.deepEqual([withError(3.4).verdict, withError(3.6).verdict], ['identical', 'drift']);
+  assert.deepEqual(withError(3.6).reasons, ["bfi is 3.6000 off on one candidate at step 2, at most 3.5000 (llama.cpp's largest in the run is 0.5000)"]);
+  // a single error of llama.cpp's own widens it by the factor, one run alone at most twofold
+  const control = (extra) => {
+    const steps = moved(llama, 0);
+    steps[0].top[3].logprob -= extra;
+    return [{ name: 'fa-off', steps }];
+  };
+  near(withError(0, control(0.4)).closeness.steps[2].candidateLimit, ERROR_FACTORS.step * (0.5 + 0.4 / 40));
+  near(withError(0, control(4)).closeness.steps[2].candidateLimit, Math.max(ERROR_FACTORS.candidate * STEP_SUPPORT * 0.5, ERROR_FACTORS.step * (0.5 + 4 / 40)));
+});
+
 test('regression: a control bit-identical to the plain run is reported as not exercised', () => {
   const llama = base(0.02);
   const r = judged(llama, sameIds(0.05), 0.05, [{ name: 'no-repack', steps: moved(llama, 0) }, { name: 'fa-off', steps: moved(llama, 0.01) }]);
@@ -272,6 +295,30 @@ test('missing numbers never pass', () => {
 test('a tokenizer difference fails whatever the model verdict', () => {
   const r = judged(base(0.02), { ...sameIds(0.05), tokenized: [2] }, 0.05);
   assert.deepEqual([r.verdict, failed(r)], ['identical', true]);
+});
+
+test("regression: a chat that bfi's own template renders differently fails, and says how", () => {
+  const llama = { ...base(0.02), messages: [{ role: 'user', content: 'hi' }], renderings: { 'thinking on': '<|user|>hi', 'thinking off': '<|user|>hi' } };
+  const chat = (rendered) => judged(llama, { ...sameIds(0.05), rendered }, 0.05);
+  assert.deepEqual([failed(chat('<|user|>hi')), failed(chat('user: hi')), failed(chat(null))], [false, true, true]);
+  assert.match(md(chat('user: hi')), /\| DIFFERENT \|[^]*llama\.cpp renders the chat as \{"thinking on":"<\|user\|>hi",.*, bfi as "user: hi"/);
+});
+
+test('the chat rendering names which of llama.cpp\'s it equals', () => {
+  const llama = { messages: ['m'], renderings: { 'thinking on': 'a', 'thinking off': 'b' } };
+  const check = (rendered) => templateCheck('qwen35/chat', llama, { rendered });
+  assert.deepEqual([check('b').label, check('a').label, check('c').label], ['identical (thinking off)', 'identical (thinking on)', 'DIFFERENT']);
+  assert.deepEqual([check('b').ok, check('a').ok, check('c').ok], [true, true, false]);
+  assert.deepEqual(templateCheck('qwen35/prose', {}, {}), { label: '-', ok: true });
+});
+
+test('regression: a known template gap warns while it is there, and fails once the renderings match', () => {
+  const llama = { ...base(0.02), messages: ['m'], renderings: { 'thinking on': 'a', 'thinking off': 'a' } };
+  const row = (rendered) => compareRun('llama-spm/chat', llama, { ...sameIds(0.05), rendered }, [], reference(llama, 0.05));
+  assert.deepEqual([failed(row('x')), failed(row('a'))], [false, true]);
+  assert.match(warningsOf(row('x')).join(), /llama-spm\/chat: bfi renders the chat unlike llama\.cpp \(bug: .*eos_token/);
+  assert.match(md(row('a')), /identical, but listed in TEMPLATE_GAPS/);
+  for (const why of Object.values(TEMPLATE_GAPS)) assert.match(why, /^(bug|policy): /);
 });
 
 test('bfi passes that disagree in the same context are an error, not a verdict', () => {
