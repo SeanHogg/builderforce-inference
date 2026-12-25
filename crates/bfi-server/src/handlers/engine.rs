@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::serve_metrics::{timed_load, GenerationClock};
+use bfi_runtime::serve_metrics::timed_load;
+
+mod spans;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
     list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
     TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
-use crate::engine_port::{stop_if, ServeEngine};
-use crate::streaming::{Prompt, Timings, Usage};
+use crate::engine_port::stop_if;
+use crate::streaming::{Prompt, Usage};
 use crate::{AppState, Inner, Loaded};
 
 /// nginx's "client closed request": nobody is left to read it.
@@ -177,37 +179,6 @@ pub(super) async fn generate(
     .await
 }
 
-impl Loaded {
-    /// Run one generation on the engine, timed by the one generation clock
-    /// ([`GenerationClock`], the clock `bfi run --metrics-json` uses): `run` marks the
-    /// first token on it. The usage it answers carries the timings, with the load this
-    /// request waited for (0 once the model was resident).
-    pub(crate) fn timed<T>(
-        &mut self,
-        run: impl FnOnce(&mut dyn ServeEngine, &mut GenerationClock) -> anyhow::Result<T>,
-    ) -> Result<(T, Usage), ApiError> {
-        let load_ms = std::mem::take(&mut self.unreported_load_ms);
-        let mut clock = GenerationClock::start(self.engine.forwarded_tokens());
-        let out = match run(self.engine.as_mut(), &mut clock) {
-            Ok(out) => out,
-            Err(e) => {
-                // Nothing reported the load: the next generation that answers does.
-                self.unreported_load_ms = load_ms;
-                return Err(e.into());
-            }
-        };
-        let mut usage = self.engine.usage();
-        let timing = clock.stop(
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            self.engine.unforwarded_tokens(),
-            self.engine.forwarded_tokens(),
-        );
-        usage.timings = Some(Timings { load_ms, run: timing });
-        Ok((out, usage))
-    }
-}
-
 /// One vector per text, the model's name, and the tokens read. Stops between texts once
 /// the request is dropped.
 pub(super) async fn embed_texts(
@@ -242,12 +213,13 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
         }
     }
 
-    let (path, options) = match configured {
-        Some(p) => (p.to_path_buf(), inner.engine_options.clone()),
+    let (path, options, trace_id) = match configured {
+        Some(p) => (p.to_path_buf(), inner.engine_options.clone(), None),
         None if !model.is_empty() => resolve_model(model, &named_model_options(&inner.engine_options))?,
         None => return Err(ApiError::NoModel),
     };
 
+    let start = std::time::Instant::now();
     match timed_load(&path, options) {
         Ok((engine, load_ms)) => {
             let name = if model.is_empty() {
@@ -258,10 +230,15 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
             } else {
                 model.to_string()
             };
-            inner.install(slot, Loaded { name, engine: Box::new(engine), unreported_load_ms: load_ms });
+            inner.install(slot, Loaded { trace_id, name, engine: Box::new(engine), unreported_load_ms: load_ms });
             Ok(())
         }
-        Err(e) => Err(load_error(&path, &e)),
+        Err(e) => {
+            if let Some(trace) = trace_id.as_deref() {
+                spans::load_failed(trace, model, start.elapsed());
+            }
+            Err(load_error(&path, &e))
+        }
     }
 }
 
@@ -288,7 +265,7 @@ fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
 
 /// The GGUF `name` loads and the options it loads under, from the store's one scan. A scan
 /// that fails is written to the server log (as [`load_error`] does) and reads as empty.
-fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
     let scan = scan_store(&models_dir()).unwrap_or_else(|e| {
         eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
         StoreScan::default()
@@ -297,7 +274,7 @@ fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, Engine
 }
 
 /// [`resolve_in_at`] in the store, [`models_dir`].
-fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
     resolve_in_at(scan, &models_dir(), name, options)
 }
 
@@ -309,7 +286,7 @@ fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(
 /// file of an artifact loaded by its path; any other name that resolves to nothing is "no
 /// model loaded", logged, and never loaded. (`bfi run` keeps loading an explicit local
 /// file path: that is the operator's own.)
-fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions), ApiError> {
+fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
     if let Some(problem) = request_name_problem(name) {
         return Err(ApiError::BadRequest(format!("model '{name}' {problem}")));
     }
@@ -320,7 +297,10 @@ fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOpt
         return Err(not_found());
     }
     match scan.resolve_in_store(store, name) {
-        Ok(model) => Ok((model.path.clone(), model.engine_options(options))),
+        Ok(model) => {
+            let trace = model.trace_id.clone().or_else(|| tenant_artifact_id(name).map(|_| spans::new_trace()));
+            Ok((model.path.clone(), model.engine_options(options), trace))
+        }
         Err(Unresolved::Refused(refusal)) => Err(refused_model(&refusal)),
         Err(Unresolved::NotFound(_)) if reaches_tenant(name) => Err(not_found()),
         Err(Unresolved::NotFound(path)) => {

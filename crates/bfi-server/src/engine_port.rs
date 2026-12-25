@@ -9,6 +9,7 @@ use bfi_runtime::{Engine, SampleParams, TextEvent, TokenEvent};
 use crate::streaming::Usage;
 
 pub(crate) trait ServeEngine: Send {
+    fn resident_bytes(&self) -> u64 { 0 }
     fn chat_template(&self) -> Option<&str>;
     fn n_ctx(&self) -> usize;
     /// [`Engine::generate_events`].
@@ -44,6 +45,10 @@ pub(crate) fn stop_if(stop: bool) -> ControlFlow<()> {
 }
 
 impl ServeEngine for Engine {
+    fn resident_bytes(&self) -> u64 {
+        self.weight_bytes() + self.prefix_cache_bytes() as u64
+    }
+
     fn chat_template(&self) -> Option<&str> {
         Engine::chat_template(self)
     }

@@ -219,7 +219,7 @@ pub fn tenant_model_name(artifact_id: &str) -> String {
 /// share. Where a filesystem tells `Tenant` (or `tenant.`) from `tenant`, the walk also
 /// checks the folder IS `<store>/tenant` before skipping it.
 pub fn is_tenant_dir_name(segment: &str) -> bool {
-    segment.trim_end_matches(|c: char| c == '.' || c == ' ').eq_ignore_ascii_case(TENANT_DIR)
+    segment.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(TENANT_DIR)
 }
 
 /// Whether the canonical path `real` lies under the store's tenant folder: its first

@@ -157,7 +157,7 @@ fn regression_a_request_name_never_resolves_against_the_working_directory() {
     let file = store.path().join("org--m").join("Q4.gguf");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, b"GGUF").unwrap();
-    let (path, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).ok().expect("in the store");
+    let (path, _, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).ok().expect("in the store");
     // The canonical path that was checked (a temp dir may sit under a symlink, as on macOS).
     assert_eq!(path, bf_home::canonicalize(&file).unwrap());
 }
@@ -209,7 +209,7 @@ fn regression_the_serve_level_adapter_never_reaches_a_model_a_request_names() {
 
 #[test]
 fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
-    let mut loaded = Loaded { name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5 };
+    let mut loaded = Loaded { trace_id: None, name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5 };
     let failed = loaded.timed(|_, _| -> anyhow::Result<()> { anyhow::bail!("boom") });
     assert!(matches!(failed, Err(ApiError::Generate(m)) if m == "boom"));
     assert_eq!(loaded.unreported_load_ms, 12.5, "not reported, so not dropped");

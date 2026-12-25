@@ -83,8 +83,7 @@ fn cmd_pull(spec_raw: &str) -> Result<()> {
 
 /// Clap flags → engine options (unset flags keep the engine defaults).
 pub(crate) fn engine_options(flags: &EngineFlags) -> EngineOptions {
-    let mut opts = EngineOptions::default();
-    opts.lora_adapter = flags.adapter.as_ref().map(LoraDir::new);
+    let mut opts = EngineOptions { lora_adapter: flags.adapter.as_ref().map(LoraDir::new), ..EngineOptions::default() };
     if flags.spec_lookup {
         opts.spec_lookup = Some(SpecLookup { draft_len: flags.draft_len.max(1), ..SpecLookup::default() });
     }

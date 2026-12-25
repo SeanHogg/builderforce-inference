@@ -37,6 +37,7 @@ use handlers::{
 };
 
 pub(crate) struct Loaded {
+    pub trace_id: Option<String>,
     pub name: String,
     pub engine: Box<dyn ServeEngine>,
     /// The load time no response has reported yet: the first generation after a load

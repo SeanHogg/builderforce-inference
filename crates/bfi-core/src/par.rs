@@ -126,23 +126,30 @@ pub fn task_len_for(n: usize, min: usize, threads: usize) -> usize {
 }
 
 /// `f(task)` for every task, each task its own unit of work (no further splitting), on
-/// `pool`. Team tasks must not call rayon (see `crate::team`).
-#[cfg_attr(target_arch = "wasm32", allow(unused_variables, unused_mut))]
-pub fn for_each_task<T: Send>(pool: Pool, mut tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
+/// `pool` ([`for_each_index`] over the tasks). Team tasks must not call rayon (see
+/// `crate::team`).
+pub fn for_each_task<T: Send>(pool: Pool, tasks: Vec<T>, f: impl Fn(T) + Sync + Send) {
+    let slots = TaskSlots(tasks.into_iter().map(|t| std::cell::UnsafeCell::new(Some(t))).collect());
+    for_each_index(pool, slots.0.len(), &|i| f(slots.take(i).expect("each task runs once")));
+}
+
+/// `f(i)` for every `i` in `0..n`, each index its own unit of work, on `pool`: the decode
+/// team (`crate::team::run`) for a team pool, else — or when the team is busy (another
+/// caller's region, or nested inside a team task) — rayon, else a plain loop. Each index
+/// runs exactly once, so a caller that keeps its work list in a reused buffer and splits
+/// it by index allocates nothing per region. Team tasks must not call rayon.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn for_each_index(pool: Pool, n: usize, f: &(dyn Fn(usize) + Sync)) {
     #[cfg(not(target_arch = "wasm32"))]
-    if parallel() && tasks.len() > 1 && pool.is_team() {
-        let slots = TaskSlots(tasks.into_iter().map(|t| std::cell::UnsafeCell::new(Some(t))).collect());
-        if crate::team::run(slots.0.len(), &|i| f(slots.take(i).expect("each task runs once"))) {
-            return;
-        }
-        tasks = slots.0.into_iter().filter_map(|c| c.into_inner()).collect();
-    }
-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    if parallel() && tasks.len() > 1 {
-        tasks.into_par_iter().with_max_len(1).for_each(f);
+    if parallel() && n > 1 && pool.is_team() && crate::team::run(n, f) {
         return;
     }
-    tasks.into_iter().for_each(f);
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+    if parallel() && n > 1 {
+        (0..n).into_par_iter().with_max_len(1).for_each(f);
+        return;
+    }
+    (0..n).for_each(f);
 }
 
 /// One [`for_each_task`] region of `n_tasks` empty tasks on the pool of an `n_tokens`-token
@@ -154,19 +161,16 @@ pub fn empty_region(n_tokens: usize, n_tasks: usize) {
     });
 }
 
-/// [`for_each_task`]'s tasks, each taken by exactly one team task.
-#[cfg(not(target_arch = "wasm32"))]
+/// [`for_each_task`]'s tasks, each taken by exactly one [`for_each_index`] index.
 struct TaskSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
 
-// SAFETY: slot `i` is only touched by the single team task `i` (or, when the team
-// refused the region, after `run` returned), so no slot is shared between threads.
-#[cfg(not(target_arch = "wasm32"))]
+// SAFETY: slot `i` is only touched by the single index `i` of one `for_each_index`
+// region, which runs each index exactly once, so no slot is shared between threads.
 unsafe impl<T: Send> Sync for TaskSlots<T> {}
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<T> TaskSlots<T> {
     fn take(&self, i: usize) -> Option<T> {
-        // SAFETY: the team runs each index exactly once, so slot `i` has one user.
+        // SAFETY: `for_each_index` runs each index exactly once, so slot `i` has one user.
         unsafe { (*self.0[i].get()).take() }
     }
 }

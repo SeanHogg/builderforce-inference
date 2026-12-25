@@ -18,7 +18,7 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 /// Load `engine` into `state` as the model `name`.
 pub(crate) fn install(state: &AppState, name: &str, engine: Scripted) {
     let mut slot = state.inner.engine.lock();
-    state.inner.install(&mut slot, Loaded { name: name.into(), engine: Box::new(engine), unreported_load_ms: 0.0 });
+    state.inner.install(&mut slot, Loaded { trace_id: None, name: name.into(), engine: Box::new(engine), unreported_load_ms: 0.0 });
 }
 
 /// A server whose loaded model "m" is `engine`.
