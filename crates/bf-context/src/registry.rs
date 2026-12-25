@@ -233,7 +233,7 @@ mod tests {
         assert!(matches!(index.status().phase, Phase::Scanning { .. }), "the scan is left alone");
 
         index.scan().unwrap();
-        round(&index);
+        index.embed_or_report();
         assert_eq!((index.status().embedded, index.status().phase), (0, Phase::Ready));
         there.store(true, Ordering::SeqCst);
         round(&index);

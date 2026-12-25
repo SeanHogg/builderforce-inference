@@ -207,7 +207,9 @@ impl Embedder for Overtaken {
         HashEmbedder.fingerprint()
     }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        if let Ok(left) = self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)) {
+        let left = self.left.load(Ordering::SeqCst);
+        if left > 0 {
+            self.left.store(left - 1, Ordering::SeqCst);
             sql(&self.dir).execute("UPDATE chunks SET text = 'text ' || ?1", [left])?;
         }
         HashEmbedder.embed(texts)
