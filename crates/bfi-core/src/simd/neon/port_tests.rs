@@ -11,7 +11,7 @@ const ACCS: usize = 16;
 
 macro_rules! port_loop {
     ($name:ident, $feature:literal, $insn:ident) => {
-        #[target_feature(enable = $feature)]
+        #[target_feature(enable = "neon", enable = $feature)]
         fn $name(rounds: usize) {
             let (a, b) = (vdupq_n_s8(black_box(3)), vdupq_n_s8(black_box(5)));
             let mut s = [vdupq_n_s32(0); ACCS];

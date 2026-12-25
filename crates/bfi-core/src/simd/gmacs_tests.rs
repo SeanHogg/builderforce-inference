@@ -6,12 +6,12 @@
 //! - **L1**: a kernel over one repacked group and one tile of activations, all of it in
 //!   L1. Limit → L1 is what the tile loses (loads, scales, folds, register spills).
 //! - **matmul**: `CpuBackend::matmul_q` at a prefill's size, sequential. L1 → matmul is
-//!   quantizing, repacking, cache misses and stores.
+//!   quantizing, repacking (both timed on their own, in ms), cache misses and stores.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use super::act::{quantize_rows, ActBlock, BlockQ8K, BlockQ8_0};
+use super::act::{quantize_rows, quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
 use super::repack::GROUP_ROWS;
 use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{prefill, quant_dot, GroupDot, QuantTile};
@@ -22,7 +22,12 @@ use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_
 const L1_IN: usize = 256;
 
 /// Median GMAC/s of 9 samples of `calls` calls of `f`, each `macs` multiply-adds.
-fn gmacs(macs: usize, calls: usize, mut f: impl FnMut()) -> f64 {
+fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
+    macs as f64 / seconds(calls, f) / 1e9
+}
+
+/// Median seconds per call of `f` over 9 samples of `calls` calls.
+fn seconds(calls: usize, mut f: impl FnMut()) -> f64 {
     f();
     let mut v: Vec<f64> = (0..9)
         .map(|_| {
@@ -30,7 +35,7 @@ fn gmacs(macs: usize, calls: usize, mut f: impl FnMut()) -> f64 {
             for _ in 0..calls {
                 f();
             }
-            (macs * calls) as f64 / t0.elapsed().as_secs_f64() / 1e9
+            t0.elapsed().as_secs_f64() / calls as f64
         })
         .collect();
     v.sort_by(f64::total_cmp);
@@ -63,12 +68,39 @@ fn l1_group<B: PanelBlock>(type_id: u32, g: &GroupDot<B>, wide: Option<&WideGrou
     (narrow, wide)
 }
 
+/// Milliseconds to repack `w` (rows of `row` bytes) in the layout the level's prefill
+/// reads, and to quantize `x` (`[tokens, n_in]`), panels included.
+fn packing<B: PanelBlock>(g: &GroupDot<B>, wide: Option<&WideGroup>, (w, row): (&[u8], usize), (x, n_in): (&[f32], usize)) -> (f64, f64) {
+    let (repack, group_bytes, n) = wide.map_or((g.repack, g.group_bytes, GROUP_ROWS), |g| (g.repack, g.group_bytes, WIDE_ROWS));
+    let rows: Vec<&[u8]> = w.chunks_exact(row).collect();
+    let (stride, tokens) = (n_in / B::ELEMS, x.len() / n_in);
+    // One task's rows at a time, as the matmul repacks them.
+    let mut packed = vec![0u8; 64 / n * stride * group_bytes];
+    let repack = seconds(3, || {
+        for (i, rows) in rows.chunks_exact(n).enumerate() {
+            let at = i % (64 / n) * stride * group_bytes;
+            repack(black_box(rows), &mut packed[at..at + stride * group_bytes]);
+        }
+    });
+    let mut xs = vec![B::ZERO; tokens * stride];
+    let mut words = vec![0u32; if wide.is_some() { xs.len() * B::WORDS } else { 0 }];
+    let quantize = crate::with_sequential(|| {
+        seconds(3, || {
+            quantize_rows_into(black_box(x), tokens, n_in, &mut xs);
+            for (xs, out) in xs.chunks(WIDE_TOKENS * stride).zip(words.chunks_mut(WIDE_TOKENS * stride * B::WORDS)) {
+                panel(xs, stride, out);
+            }
+        })
+    });
+    (repack * 1e3, quantize * 1e3)
+}
+
 #[test]
 #[ignore]
 fn time_prefill_gmacs() {
     println!("port limit ({}): {:.0} GMAC/s on one thread", port::NAME, port::limit());
-    println!("| type | 8-row group, L1 | 16-row group, L1 | matmul 1024x1024 x 512 tokens |");
-    println!("|---|---|---|---|");
+    println!("| type | 8-row group, L1 | 16-row group, L1 | matmul 1024x1024 x 512 tokens | its ms | repack ms | quantize ms |");
+    println!("|---|---|---|---|---|---|---|");
     for (type_id, kind) in [(TYPE_Q8_0, DType::Q8_0), (TYPE_Q1_0, DType::Q1_0), (TYPE_Q4_K, DType::Q4_K), (TYPE_Q5_K, DType::Q5_K), (TYPE_Q6_K, DType::Q6_K)] {
         let Some(q) = quant_dot(type_id) else { continue };
         let wide = prefill::wide(type_id);
@@ -76,12 +108,19 @@ fn time_prefill_gmacs() {
             QuantTile::Q8K(_, g) => l1_group::<BlockQ8K>(type_id, g, wide),
             QuantTile::Q8_0(_, g) => l1_group::<BlockQ8_0>(type_id, g, wide),
         };
-        let (n, tokens) = (1024, 512);
+        let (n, tokens) = (1024usize, 512usize);
         let bytes = synthetic_blocks(type_id, n * n / lookup_type(type_id).unwrap().block_elems, 7).unwrap();
         let w = CpuBackend.upload_quant(&[n, n], kind, &bytes).unwrap();
-        let x = Tensor::f32(vec![tokens, n], synthetic_floats(tokens * n, 8));
+        let floats = synthetic_floats(tokens * n, 8);
+        let (rows, acts) = ((&bytes[..], bytes.len() / n), (&floats[..], n));
+        let (repack, quantize) = match &q.tile {
+            QuantTile::Q8K(_, g) => packing::<BlockQ8K>(g, prefill::wide(type_id), rows, acts),
+            QuantTile::Q8_0(_, g) => packing::<BlockQ8_0>(g, prefill::wide(type_id), rows, acts),
+        };
+        let x = Tensor::f32(vec![tokens, n], floats);
         let full = crate::with_sequential(|| gmacs(n * n * tokens, 3, || drop(black_box(CpuBackend.matmul_q(&w, &x).unwrap()))));
-        println!("| {kind:?} | {narrow:.0} | {} | {full:.0} |", wide.map_or("-".into(), |g| format!("{g:.0}")));
+        let ms = (n * n * tokens) as f64 / full / 1e6;
+        println!("| {kind:?} | {narrow:.0} | {} | {full:.0} | {ms:.2} | {repack:.3} | {quantize:.3} |", wide.map_or("-".into(), |g| format!("{g:.0}")));
     }
 }
 
