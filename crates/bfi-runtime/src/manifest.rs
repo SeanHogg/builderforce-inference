@@ -12,13 +12,15 @@ use serde_json::{json, Value};
 
 use crate::digest::DigestAlg;
 
+mod adapter;
 mod numbers;
 mod path;
 pub(crate) mod tally;
 mod validate;
 
+pub use adapter::AdapterFiles;
 pub use numbers::MAX_SAFE_INTEGER;
-pub(crate) use path::ArtifactDir;
+pub(crate) use path::{safe_path, ArtifactDir};
 pub use path::{is_blank, MAX_ARTIFACT_PATH_LENGTH};
 
 /// The sidecar's file name in an artifact directory.

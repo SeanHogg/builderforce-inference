@@ -3,6 +3,7 @@
 //! the shared golden fixture is the spec): which paths are refused, where a listed file
 //! sits inside its artifact directory, and whether the file on disk has the listed size.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,38 +21,7 @@ impl ArtifactFile {
     /// everywhere). Anything else is a refusal reason. (A lone UTF-16 surrogate, which
     /// TypeScript also refuses, cannot reach here: a Rust `String` cannot hold one.)
     pub fn relative_path(&self) -> Result<PathBuf, String> {
-        let path = self.path.as_str();
-        let refuse = |why: &str| Err(format!("{MANIFEST_FILE}: file path {path:?} {why}"));
-        if is_blank(path) {
-            return refuse("is empty");
-        }
-        if path.encode_utf16().count() > MAX_ARTIFACT_PATH_LENGTH {
-            return refuse(&format!("is longer than {MAX_ARTIFACT_PATH_LENGTH} UTF-16 units"));
-        }
-        if path.chars().any(is_control) {
-            return refuse("has a control character (U+0000-U+001F or U+007F)");
-        }
-        if path.starts_with('/') || path.contains(':') {
-            return refuse("is absolute (a root, drive or stream)");
-        }
-        let segments: Vec<&str> = path.split('/').collect();
-        if segments[0].trim_end_matches(['.', ' ']).eq_ignore_ascii_case(MANIFEST_FILE) {
-            return refuse("conflicts with the artifact completion marker");
-        }
-        if segments.contains(&"..") {
-            return refuse("leaves the artifact directory");
-        }
-        if path.contains('\\') {
-            return refuse("has a backslash (paths are /-separated)");
-        }
-        if segments.iter().any(|s| is_blank(s) || *s == ".") {
-            return refuse("has an empty, blank or `.` segment");
-        }
-        let relative: PathBuf = segments.iter().collect();
-        if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
-            return refuse("is not a file inside the artifact directory");
-        }
-        Ok(relative)
+        safe_path(&self.path).map_err(|why| format!("{MANIFEST_FILE}: file path {:?} {why}", self.path))
     }
 
     /// This file's path inside the artifact directory `dir` ([`Self::relative_path`]), as
@@ -78,6 +48,59 @@ impl ArtifactFile {
         }
         Ok(len)
     }
+}
+
+/// `path` held to the rules of [`ArtifactFile::relative_path`], or why it breaks one: THE one
+/// check of a path that must stay inside a folder.
+pub(crate) fn safe_path(path: &str) -> Result<PathBuf, String> {
+    let refuse = |why: &str| Err(why.to_string());
+    if is_blank(path) {
+        return refuse("is empty");
+    }
+    if path.encode_utf16().count() > MAX_ARTIFACT_PATH_LENGTH {
+        return refuse(&format!("is longer than {MAX_ARTIFACT_PATH_LENGTH} UTF-16 units"));
+    }
+    if path.chars().any(is_control) {
+        return refuse("has a control character (U+0000-U+001F or U+007F)");
+    }
+    if path.starts_with('/') || path.contains(':') {
+        return refuse("is absolute (a root, drive or stream)");
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if drop_trailing(segments[0]).eq_ignore_ascii_case(MANIFEST_FILE) {
+        return refuse("conflicts with the artifact completion marker");
+    }
+    if segments.contains(&"..") {
+        return refuse("leaves the artifact directory");
+    }
+    if path.contains('\\') {
+        return refuse("has a backslash (paths are /-separated)");
+    }
+    if segments.iter().any(|s| is_blank(s) || *s == ".") {
+        return refuse("has an empty, blank or `.` segment");
+    }
+    let relative: PathBuf = segments.iter().collect();
+    if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        return refuse("is not a file inside the artifact directory");
+    }
+    Ok(relative)
+}
+
+/// `segment` without the trailing dots and spaces Windows drops from a file name.
+fn drop_trailing(segment: &str) -> &str {
+    segment.trim_end_matches(['.', ' '])
+}
+
+/// The first two of `files` that name ONE file on some platform (a filesystem that ignores
+/// case, or drops trailing dots and spaces): the rule is BuilderForce's `collidingPaths`
+/// (`tenantPaths.ts`), the same on every platform. Upper then lower case, so characters that
+/// differ only in one direction (`ſ`/`s`) fold together too.
+pub(super) fn colliding_paths(files: &[ArtifactFile]) -> Option<(&str, &str)> {
+    let mut seen = HashMap::with_capacity(files.len());
+    files.iter().map(|f| f.path.as_str()).find_map(|path| {
+        let folded = path.split('/').map(drop_trailing).collect::<Vec<_>>().join("/").to_uppercase().to_lowercase();
+        seen.insert(folded, path).map(|first| (first, path))
+    })
 }
 
 /// An artifact directory resolved ONCE, for every file its manifest lists: the containment

@@ -175,6 +175,30 @@ fn regression_every_golden_sidecar_text_is_judged_as_typescript_judges_it() {
 }
 
 #[test]
+fn regression_every_golden_adapter_opens_the_files_typescript_opens() {
+    // regression: bfi served only a file named adapter_model.safetensors, and refused a root
+    // one beside a checkpoint's. A fixture from before the cases existed has none.
+    let Some(g) = golden() else { return };
+    let Some(cases) = g.get("adapterWeights") else {
+        eprintln!("the golden fixture at this ref has no adapterWeights cases");
+        return;
+    };
+    let cases = cases.as_array().expect("adapterWeights is a list");
+    assert!(!cases.is_empty(), "adapterWeights is empty");
+    for c in cases {
+        let note = c["note"].as_str().unwrap_or("");
+        let files: Vec<Value> = strings(&c["files"]).into_iter().map(|p| serde_json::to_value(file(p)).unwrap()).collect();
+        let manifest = serde_json::json!({
+            "id": "lora1", "tenantId": 1, "format": "lora-adapter", "architecture": "qwen3",
+            "license": "apache-2.0", "adapterOf": "base1", "files": files
+        });
+        let m = ArtifactManifest::from_json_in("lora1", manifest.to_string().as_bytes()).unwrap_or_else(|e| panic!("{note}: {e}"));
+        let opened = m.adapter_files().ok().map(|f| serde_json::json!({ "weights": f.weights.path, "config": f.config.path }));
+        assert_eq!(opened.unwrap_or(Value::Null), c["serves"], "{note}");
+    }
+}
+
+#[test]
 fn every_golden_digest_vector_is_computed_as_stated() {
     let Some(g) = golden() else { return };
     let vectors = g["digestVectors"].as_array().expect("digestVectors");
