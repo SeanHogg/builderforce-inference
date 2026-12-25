@@ -61,6 +61,16 @@ pub(super) fn best() -> &'static Kernels {
     }
 }
 
+/// Whether a test can run its `sdot` half here; without it the test counts as skipped.
+#[cfg(test)]
+fn dotprod_or_skip() -> bool {
+    let found = std::arch::is_aarch64_feature_detected!("dotprod");
+    if !found {
+        crate::skip_test("dotprod not detected; the sdot half skipped");
+    }
+    found
+}
+
 /// The tables this CPU can run.
 #[cfg(test)]
 pub(super) fn detected() -> Vec<&'static Kernels> {
@@ -306,7 +316,7 @@ mod tests {
     #[test]
     fn neon_tiles_match_the_dequantized_references_at_every_width() {
         assert_tiles_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_tiles_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -315,7 +325,7 @@ mod tests {
     fn neon_q1_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
         use super::super::decode_rows_tests::assert_decode_rows_match_reference;
         assert_decode_rows_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -324,7 +334,7 @@ mod tests {
     fn neon_q8_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
         use super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference;
         assert_q8_0_decode_rows_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_q8_0_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -333,7 +343,7 @@ mod tests {
     fn neon_k_quant_tiles_equal_the_exact_reference_bit_for_bit() {
         use super::super::k_tile_tests::assert_k_tiles_match_reference;
         assert_k_tiles_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_k_tiles_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -358,7 +368,7 @@ mod tests {
     fn neon_kernels_are_exact_on_saturated_blocks() {
         use super::super::saturation_tests::assert_saturated_blocks_are_exact;
         assert_saturated_blocks_are_exact(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_saturated_blocks_are_exact(&KERNELS_DOTPROD);
         }
     }

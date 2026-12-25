@@ -89,12 +89,14 @@ pub(crate) const DECODE_STEPS: &[(u32, &[DecodeStep])] = decode_steps!(PASSES, T
 /// CPU and loses to it on another that runs the same table (run 51746051569). The K-quant
 /// stream without hints is 15 to 33% slower than the tile on a Xeon 6975P-C (Qwen3-0.6B, 1.7B
 /// and 4B), and with them about 50% faster (0.6B; run 51766605609);
-/// `docs/bench/decode-steps-2026-12-25.md`.
+/// `docs/bench/decode-steps-2026-12-25.md`. The tile with hints stays listed for the CPUs no run
+/// covered (Ice Lake, Zen 5): an earlier release could pick it there.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const DECODE_STEPS_STREAM: &[(u32, &[DecodeStep])] =
     decode_steps!(&[DecodeStep::Rows, DecodeStep::RowsAhead, DecodeStep::StreamAhead], K_STREAMS);
 #[cfg(target_arch = "x86_64")]
-const K_STREAMS: &[DecodeStep] = &[DecodeStep::Tile, DecodeStep::Stream, DecodeStep::StreamAhead];
+const K_STREAMS: &[DecodeStep] =
+    &[DecodeStep::Tile, DecodeStep::TileAhead, DecodeStep::Stream, DecodeStep::StreamAhead];
 const TILES: &[DecodeStep] = &[DecodeStep::Tile, DecodeStep::TileAhead];
 const PASSES: &[DecodeStep] = &[DecodeStep::Rows, DecodeStep::RowsAhead];
 
@@ -167,6 +169,15 @@ mod tests {
             }
             for id in [TYPE_Q1_0, TYPE_Q8_0] {
                 assert_eq!(k.steps(id)[0], DecodeStep::Rows, "type {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_every_table_can_still_pick_the_k_quant_steps_an_earlier_release_had() {
+        for k in crate::simd::detected_tables().into_iter().filter(|k| !k.decode_steps.is_empty()) {
+            for id in [TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K] {
+                assert!(TILES.iter().all(|s| k.steps(id).contains(s)), "type {id}: {:?}", k.steps(id));
             }
         }
     }

@@ -102,7 +102,7 @@ mod tests {
                 .sum::<i32>()
         });
         assert_eq!(lanes::<Mull>(&a, &b), want);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if crate::simd::neon::dotprod_or_skip() {
             assert_eq!(lanes::<Sdot>(&a, &b), want);
         }
     }
