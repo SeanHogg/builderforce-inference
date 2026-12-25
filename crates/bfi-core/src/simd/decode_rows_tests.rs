@@ -3,27 +3,13 @@
 //! the driver's own tests are in [`driver`].
 
 use super::act::{BlockQ8_0, QK8_0};
+use super::kernel_cases::{Acts, Rng, EDGE_SCALES};
 use super::decode_rows::{act_sums, DecodeActs, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
 use super::{Kernels, QuantTile, TileFn};
 use bfi_gguf::synthetic_blocks;
 
 /// `Q1_0` sub-blocks per block.
 const SUBS: usize = Q1_0.subs;
-
-/// xorshift64: deterministic test bytes.
-pub(super) struct Rng(pub u64);
-
-impl Rng {
-    pub fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    pub fn byte(&mut self) -> u8 {
-        (self.next() >> 24) as u8
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 enum Bits {
@@ -45,34 +31,8 @@ enum Codes {
     Extremes,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Acts {
-    /// Any int8, `−128` included.
-    Random,
-    /// The quantizer's range, `−127..=127`.
-    Quantized,
-    Max,
-    Min,
-    /// `127` and `−128` interleaved.
-    Extremes,
-}
-
-impl Acts {
-    /// Whether every byte is in the quantizer's `±127` (what the sign-trick byte dots
-    /// are exact on).
-    fn quantizer_range(self) -> bool {
-        matches!(self, Acts::Quantized | Acts::Max)
-    }
-}
-
-const ACTS: [Acts; 5] = [Acts::Random, Acts::Quantized, Acts::Max, Acts::Min, Acts::Extremes];
-
 /// Row counts around the pass width (tails).
 const ROW_COUNTS: [usize; 8] = [1, 2, 7, PASS_ROWS, PASS_ROWS + 1, 15, 17, 33];
-
-/// Edge scales (f16 bits) some blocks get: zero, the smallest subnormal, `−1`, the
-/// largest finite, and a small normal.
-const EDGE_SCALES: [u16; 5] = [0x0000, 0x0001, 0xBC00, 0x7BFF, 0x2E66];
 
 /// `n` blocks of `fmt` from the synthetic generator, every 7th with an edge scale, and
 /// each code byte from `code(byte index in the codes, rng)`.
@@ -112,15 +72,8 @@ fn q8_rows(n_rows: usize, nb: usize, codes: Codes, rng: &mut Rng) -> Vec<u8> {
 fn acts(n: usize, mode: Acts, rng: &mut Rng) -> Vec<BlockQ8_0> {
     (0..n)
         .map(|i| {
-            let d = if i == 2 { 0.0 } else { (1 + rng.next() % 4000) as f32 * 3.1e-5 };
-            let qs = core::array::from_fn(|k| match mode {
-                Acts::Random => rng.byte() as i8,
-                Acts::Quantized => ((rng.next() % 255) as i16 - 127) as i8,
-                Acts::Max => 127,
-                Acts::Min => -128,
-                Acts::Extremes => [127, -128][(i + k) % 2],
-            });
-            BlockQ8_0 { d, qs }
+            let d = Acts::scale(i, rng);
+            BlockQ8_0 { d, qs: core::array::from_fn(|k| mode.byte(i, k, rng)) }
         })
         .collect()
 }
@@ -222,7 +175,7 @@ pub(super) fn assert_decode_rows_match_reference(k: &Kernels) {
     let name = k.level.name();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for bits in [Bits::Random, Bits::AllOnes, Bits::AllZeros, Bits::Alternating] {
-        for mode in ACTS {
+        for mode in Acts::ALL {
             for nb in [1, 3, 16] {
                 for n_rows in ROW_COUNTS {
                     let w = rows(n_rows, nb, bits, &mut rng);
@@ -245,7 +198,7 @@ pub(super) fn assert_q8_0_decode_rows_match_reference(k: &Kernels) {
     let name = k.level.name();
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     for codes in [Codes::Random, Codes::Max, Codes::Min, Codes::Zero, Codes::Extremes] {
-        for mode in ACTS {
+        for mode in Acts::ALL {
             for nb in [1, 5, 40] {
                 for n_rows in ROW_COUNTS {
                     let w = q8_rows(n_rows, nb, codes, &mut rng);

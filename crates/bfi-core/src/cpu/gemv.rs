@@ -50,8 +50,8 @@ pub(crate) struct Job<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Kernel<'a> {
     /// A type with an integer tile over quantized activations (`Q8_K` or `Q8_0`, the
-    /// [`QuantTile`]'s kind). With a multi-row decode kernel (`simd::decode_rows`, any
-    /// activation kind) [`Kernel::dots`] runs that over many rows per call; a single row
+    /// [`QuantTile`]'s kind). With a multi-row decode kernel (`simd::decode_rows`, over
+    /// `Q8_0` activations) [`Kernel::dots`] runs that over many rows per call; a single row
     /// ([`Kernel::dot`]) keeps the type's tile. Both give the same bits.
     Tile(QuantTile, Option<&'static DecodeRows>, &'a [u8], usize),
     Row(RowKernel, &'a [u8], usize),

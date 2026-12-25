@@ -41,8 +41,17 @@ fn f(bits: &[u32]) -> impl Iterator<Item = f32> + '_ {
 }
 
 /// Every weight format the decode path meets: the integer tiles (`Q4_K`, `Q6_K`,
-/// `Q8_0`, `Q1_0`), a row kernel / registry `vec_dot` type (`Q5_K`, `PQ2_0`) and F32.
-const DTYPES: [DType; 7] = [DType::Q4_K, DType::Q6_K, DType::Q8_0, DType::Q1_0, DType::Q5_K, DType::PQ2_0, DType::F32];
+/// `Q8_0`, `Q1_0`, `Q5_K`, `PQ2_0`, `PTQ1_0`) and F32.
+const DTYPES: [DType; 8] = [
+    DType::Q4_K,
+    DType::Q6_K,
+    DType::Q8_0,
+    DType::Q1_0,
+    DType::Q5_K,
+    DType::PQ2_0,
+    DType::PTQ1_0,
+    DType::F32,
+];
 
 #[test]
 fn regression_fused_qkv_equals_one_matmul_per_weight_bit_for_bit() {
@@ -174,8 +183,8 @@ fn regression_q5_k_decode_equals_the_multi_token_path_bit_for_bit() {
 #[test]
 fn regression_a_call_mixing_k_quant_and_q8_0_decode_rows_equals_the_multi_token_path() {
     // regression: Q4_K_M layers mix Q4_K and Q6_K (Q8_K activations) with Q8_0 / Q1_0
-    // (Q8_0 activations, Q1_0 with sums) in one call: every weight's decode rows read
-    // their own activation kind, and each must keep the multi-token bits.
+    // (Q8_0 activations, Q1_0 with sums) in one call: every weight's kernel (tile or
+    // decode rows) reads its own activation kind, and each must keep the multi-token bits.
     let n_in = 1024;
     let xs = synthetic_floats(n_in, 37);
     let x = Tensor::f32(vec![1, n_in], xs.clone());
