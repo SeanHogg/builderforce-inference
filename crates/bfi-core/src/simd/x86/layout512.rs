@@ -11,6 +11,7 @@
 
 use core::arch::x86_64::*;
 
+use super::layout512_write;
 use super::load32;
 use super::q8::hsum_i32;
 use super::vnni::avx512_vnni;
@@ -27,16 +28,19 @@ pub(crate) fn layouts() -> &'static [LayoutKernel] {
     static LAYOUTS: [LayoutKernel; 3] = [
         LayoutKernel {
             layout: &fmt::Q4_K,
+            write: |rows, b, out| unsafe { layout512_write::q4_k(rows, b, out) },
             dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Off>(g, x, out) }),
             dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Near>(g, x, out) }),
         },
         LayoutKernel {
             layout: &fmt::Q6_K,
+            write: |rows, b, out| unsafe { layout512_write::q6_k(rows, b, out) },
             dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Off>(g, x, out) }),
             dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Near>(g, x, out) }),
         },
         LayoutKernel {
             layout: &fmt::Q8_0,
+            write: fmt::Q8_0.write,
             dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Off>(g, x, out) }),
             dot_ahead: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Near>(g, x, out) }),
         },

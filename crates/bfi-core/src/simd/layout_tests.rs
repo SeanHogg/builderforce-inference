@@ -24,7 +24,7 @@ fn noise(n: usize, seed: u32) -> Vec<u8> {
 fn group_of(l: &Layout, bytes: &[u8]) -> Vec<u8> {
     let row = bytes.len() / LAYOUT_ROWS;
     let mut out = vec![0xaa; bytes.len()];
-    l.write_group(&core::array::from_fn(|r| &bytes[r * row..(r + 1) * row]), &mut out);
+    l.write_group(l.write, &core::array::from_fn(|r| &bytes[r * row..(r + 1) * row]), &mut out);
     out
 }
 
@@ -41,6 +41,21 @@ fn a_group_gives_every_row_back_byte_for_byte() {
                 l.read_row(&g, r, &mut back);
                 assert_eq!(back, &bytes[r * row..(r + 1) * row], "type {} row {r}", l.type_id);
             }
+        }
+    }
+}
+
+#[test]
+fn regression_this_cpus_writers_give_the_scalar_bytes() {
+    // regression: the scalar writer made a load on two AVX-512 cores half as long again.
+    for k in best() {
+        let l = k.layout;
+        for seed in 0..8 {
+            let row = 3 * l.block_bytes;
+            let bytes = noise(LAYOUT_ROWS * row, l.type_id + 100 + seed);
+            let mut got = vec![0xaa; bytes.len()];
+            l.write_group(k.write, &core::array::from_fn(|r| &bytes[r * row..(r + 1) * row]), &mut got);
+            assert_eq!(got, group_of(l, &bytes), "type {} seed {seed}", l.type_id);
         }
     }
 }

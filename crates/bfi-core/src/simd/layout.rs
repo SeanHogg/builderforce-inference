@@ -36,6 +36,9 @@ const SIX: u32 = 0x3f3f_3f3f;
 /// The 16 GGUF rows of a group.
 pub(crate) type GroupRows<'a> = [&'a [u8]; LAYOUT_ROWS];
 
+/// Block `b` of the 16 rows into its group block.
+pub(crate) type WriteFn = fn(rows: &GroupRows<'_>, b: usize, out: &mut [u8]);
+
 /// One weight type's interleaved form.
 pub(crate) struct Layout {
     pub type_id: u32,
@@ -43,7 +46,7 @@ pub(crate) struct Layout {
     pub block_elems: usize,
     pub block_bytes: usize,
     /// Block `b` of the 16 rows into its `16 · block_bytes` group bytes.
-    pub write: fn(rows: &GroupRows<'_>, b: usize, out: &mut [u8]),
+    pub write: WriteFn,
     /// Row `r`'s GGUF block back out of a group block.
     pub read: fn(group: &[u8], r: usize, out: &mut [u8]),
 }
@@ -61,10 +64,10 @@ impl Layout {
         assert!(len == blocks * self.group_bytes(), "layout kernel: {len} B of weights, {blocks} activation blocks");
     }
 
-    /// 16 rows of whole blocks into one group.
-    pub(crate) fn write_group(&self, rows: &GroupRows<'_>, out: &mut [u8]) {
+    /// 16 rows of whole blocks into one group, each block with `write` ([`Self::write`]'s bytes).
+    pub(crate) fn write_group(&self, write: WriteFn, rows: &GroupRows<'_>, out: &mut [u8]) {
         for (b, g) in out.chunks_exact_mut(self.group_bytes()).enumerate() {
-            (self.write)(rows, b, g);
+            write(rows, b, g);
         }
     }
 
@@ -111,6 +114,8 @@ impl LayoutBlock for BlockQ8_0 {
 /// A layout and this CPU's one-token kernel over it.
 pub(crate) struct LayoutKernel {
     pub layout: &'static Layout,
+    /// `layout.write`'s bytes, the fastest way this CPU has.
+    pub write: WriteFn,
     pub dot: LayoutDot,
     /// [`Self::dot`] hinting the bytes ahead (`super::ahead::StreamHint`): the same bits.
     pub dot_ahead: LayoutDot,

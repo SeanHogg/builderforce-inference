@@ -30,16 +30,19 @@ pub(super) static LAYOUTS: [LayoutKernel; 3] = [
     // faster without (`docs/bench/weight-layout-2026-12-25.md`), so a decode times both.
     LayoutKernel {
         layout: &fmt::Q4_K,
+        write: fmt::Q4_K.write,
         dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Off>(g, x, out) }),
         dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Near>(g, x, out) }),
     },
     LayoutKernel {
         layout: &fmt::Q6_K,
+        write: fmt::Q6_K.write,
         dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Off>(g, x, out) }),
         dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Near>(g, x, out) }),
     },
     LayoutKernel {
         layout: &fmt::Q8_0,
+        write: fmt::Q8_0.write,
         dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Off>(g, x, out) }),
         dot_ahead: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Far>(g, x, out) }),
     },

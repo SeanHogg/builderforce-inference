@@ -37,7 +37,7 @@ fn each_block(rows: &[&[u8]], block_bytes: usize, out_bytes: usize, out: &mut [u
 /// SAFETY (caller): 4 readable bytes there in each.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dwords(blocks: &Blocks, at: usize) -> __m512i {
+pub(super) unsafe fn dwords(blocks: &Blocks, at: usize) -> __m512i {
     // SAFETY: the caller's.
     let v: [u32; WIDE_ROWS] = core::array::from_fn(|r| unsafe { blocks[r].add(at).cast::<u32>().read_unaligned() });
     // SAFETY: `v` is 64 bytes.
@@ -58,7 +58,7 @@ unsafe fn f16s(blocks: &Blocks, at: usize) -> __m512 {
 /// dword `k`. SAFETY (caller): 32 readable bytes there in each block.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
+pub(super) unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
     // Rows r and r + 8 in one vector: an 8×8 transpose in each 256-bit half.
     let v: [__m512i; 8] = core::array::from_fn(|r| {
         // SAFETY: the caller's.

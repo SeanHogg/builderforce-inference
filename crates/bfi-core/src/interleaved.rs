@@ -49,7 +49,7 @@ impl Interleaved {
                 r if r < n_rows => &bytes[r * row..(r + 1) * row],
                 _ => &zero[..],
             });
-            l.write_group(&rows, dst);
+            l.write_group(kernel.write, &rows, dst);
         });
         out.pin = Pin::new(bfi_gguf::lock_if_requested(out.groups()));
         out

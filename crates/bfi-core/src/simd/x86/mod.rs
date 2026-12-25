@@ -38,6 +38,7 @@ mod group;
 mod k_row;
 mod kquant;
 pub(super) mod layout512;
+mod layout512_write;
 mod q8;
 mod q8_seq;
 mod repack512;

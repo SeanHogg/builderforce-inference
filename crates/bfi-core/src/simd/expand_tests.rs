@@ -19,7 +19,7 @@ fn stored_and_packed(g: &WideGroup, l: &Layout, bytes: &[u8]) -> (Vec<u8>, Vec<u
     let row = bytes.len() / LAYOUT_ROWS;
     let rows: [&[u8]; LAYOUT_ROWS] = core::array::from_fn(|r| &bytes[r * row..(r + 1) * row]);
     let (mut stored, mut packed) = (vec![0; bytes.len()], vec![0xAA; row / l.block_bytes * l.block_elems / act_elems(g) * g.group_bytes]);
-    l.write_group(&rows, &mut stored);
+    l.write_group(l.write, &rows, &mut stored);
     (g.repack)(&rows, &mut packed);
     (stored, packed)
 }
