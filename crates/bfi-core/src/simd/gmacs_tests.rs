@@ -19,7 +19,7 @@ use crate::{Backend, CpuBackend, DType, Tensor};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 /// Weights per row of the L1 case.
-const L1_IN: usize = 256;
+const L1_IN: usize = 1024;
 
 /// Median GMAC/s of 9 samples of `calls` calls of `f`, each `macs` multiply-adds.
 pub(super) fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {

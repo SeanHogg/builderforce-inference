@@ -12,6 +12,10 @@
 //!   planes of signed bytes. Whole 256-weight blocks then need no scale until the end,
 //!   `Σ a·u·y = 64 · Σ h·y + Σ l·y`. `Q6_K` codes go in as `u − 32`, so that sum is
 //!   already `k_fold_merged`'s `S + M`.
+//!
+//! A block's products are started before the previous block's epilogue ([`ahead`]): 16
+//! tokens' epilogues are more instructions than the core looks ahead, so in plain order the
+//! tile unit would wait for them and they for it.
 
 use core::arch::x86_64::*;
 
@@ -81,26 +85,44 @@ fn planes<const ZERO: i8>(rows: &[&[u8]], block_bytes: usize, one: fn(&[&[u8]], 
     });
 }
 
+/// `fold(b, sums of b)` for every block in order, `tile(b + 1, ..)` started before it.
+#[inline(always)]
+fn ahead<S: Copy>(nb: usize, zero: S, mut tile: impl FnMut(usize, &mut S), mut fold: impl FnMut(usize, &S)) {
+    let mut sums = [zero; 2];
+    if nb > 0 {
+        tile(0, &mut sums[0]);
+    }
+    for b in 0..nb {
+        if b + 1 < nb {
+            tile(b + 1, &mut sums[(b + 1) % 2]);
+        }
+        fold(b, &sums[b % 2]);
+    }
+}
+
 /// The q8 kernel (see the module doc). SAFETY (caller): `amx::amx_int8()` held.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn q8(packed: &[u8], acts: &[u32], out: &mut [[f32; WIDE_ROWS]]) {
     let (n, words) = (out.len(), block_words::<BlockQ8_0>());
     let nb = checked_blocks(packed, Q8_BYTES, acts, words, n, TILE_ROWS);
     let mut acc = [_mm512_setzero_ps(); TILE_ROWS];
-    let mut s = Cells([[0; 16]; TILE_ROWS]);
     // SAFETY (whole body): the caller's; `checked_blocks` checked both slices: group block
     // b is Q8_BYTES at p, token t's activation block b (the scale, then 32 codes) is at
     // word (t · nb + b) · words.
     unsafe {
         let _tiles = Tiles::configure(n, QK8_0 / 4);
-        for b in 0..nb {
-            let (p, y) = (packed.as_ptr().add(b * Q8_BYTES), acts.as_ptr().add(b * words));
-            product(y.add(1).cast(), 4 * nb * words, p.add(64), &mut s);
+        let at = |b: usize| (packed.as_ptr().add(b * Q8_BYTES), acts.as_ptr().add(b * words));
+        let tile = |b: usize, s: &mut Cells| {
+            let (p, y) = at(b);
+            product(y.add(1).cast(), 4 * nb * words, p.add(64), s);
+        };
+        ahead(nb, Cells([[0; 16]; TILE_ROWS]), tile, |b, s| {
+            let (p, y) = at(b);
             let d = _mm512_loadu_ps(p.cast());
             for (t, acc) in acc.iter_mut().enumerate().take(n) {
                 fold_q8(acc, d, *y.add(t * nb * words), _mm512_load_si512(s.0[t].as_ptr().cast()));
             }
-        }
+        });
     }
     store_q8(out, &acc);
 }
@@ -111,14 +133,17 @@ unsafe fn k<const MERGE: bool>(packed: &[u8], acts: &[u32], out: &mut [[f32; WID
     let (n, words) = (out.len(), block_words::<BlockQ8K>());
     let nb = checked_blocks(packed, K_BYTES, acts, words, n, TILE_ROWS);
     let mut acc = [[_mm512_setzero_pd(); 2]; TILE_ROWS];
-    let mut s = [Cells([[0; 16]; TILE_ROWS]); 2];
     // SAFETY (whole body): as `q8`; an activation block is the scale, 256 codes, then the
     // 16 sums as 8 words.
     unsafe {
         let _tiles = Tiles::configure(n, 16);
-        for b in 0..nb {
-            let (g, y) = (packed.as_ptr().add(b * K_BYTES), acts.as_ptr().add(b * words));
-            plane_products(y.add(1).cast(), 4 * nb * words, [g.add(H), g.add(L)], &mut s);
+        let at = |b: usize| (packed.as_ptr().add(b * K_BYTES), acts.as_ptr().add(b * words));
+        let tile = |b: usize, s: &mut [Cells; 2]| {
+            let (g, y) = at(b);
+            plane_products(y.add(1).cast(), 4 * nb * words, [g.add(H), g.add(L)], s);
+        };
+        ahead(nb, [Cells([[0; 16]; TILE_ROWS]); 2], tile, |b, s| {
+            let (g, y) = at(b);
             let (d, m) = (wide_ps(_mm512_loadu_ps(g.cast())), wide_ps(_mm512_loadu_ps(g.add(k_m(WIDE_ROWS)).cast())));
             for (t, acc) in acc.iter_mut().enumerate().take(n) {
                 let y = y.add(t * nb * words);
@@ -132,7 +157,7 @@ unsafe fn k<const MERGE: bool>(packed: &[u8], acts: &[u32], out: &mut [[f32; WID
                 }
                 fold_k::<MERGE>(acc, (&d, &m), *y, sum, offsets);
             }
-        }
+        });
     }
     store_k(out, &acc);
 }
