@@ -8,6 +8,7 @@ use crate::{compose, par};
 use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, unary};
 
 mod attention;
+mod attention_dequant;
 mod elementwise;
 mod gemv;
 pub use gemv::row_gemv;
@@ -112,35 +113,7 @@ impl Backend for CpuBackend {
     }
 
     fn rms_norm(&self, x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let w = weight.as_f32()?;
-        let d = last_dim(&x.shape)?;
-        if w.len() != d && w.len() != x_f.len() {
-            return Err(shape_err(
-                "rms_norm",
-                format!("weight len {} != last dim {d}", w.len()),
-            ));
-        }
-        if x_f.len() % d != 0 {
-            return Err(shape_err("rms_norm", "n_elems not divisible by last dim"));
-        }
-        let n_rows = x_f.len() / d;
-        let mut out = vec![0.0f32; x_f.len()];
-        let w_per_row = w.len() == d;
-        for r in 0..n_rows {
-            let xs = &x_f[r * d..(r + 1) * d];
-            let mean_sq = xs.iter().map(|v| v * v).sum::<f32>() / d as f32;
-            let scale = (mean_sq + eps).sqrt().recip();
-            let ws = if w_per_row {
-                w
-            } else {
-                &w[r * d..(r + 1) * d]
-            };
-            for i in 0..d {
-                out[r * d + i] = xs[i] * scale * ws[i];
-            }
-        }
-        Ok(Tensor::f32(x.shape.clone(), out))
+        elementwise::rms_norm(x, weight, eps)
     }
 
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
@@ -191,23 +164,7 @@ impl Backend for CpuBackend {
     }
 
     fn l2_norm(&self, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
-        let x_f = x.as_f32()?;
-        let d = last_dim(&x.shape)?;
-        if d == 0 {
-            return Ok(Tensor::f32(x.shape.clone(), x_f.to_vec()));
-        }
-        if x_f.len() % d != 0 {
-            return Err(shape_err("l2_norm", "n_elems not divisible by last dim"));
-        }
-        let mut out = vec![0.0f32; x_f.len()];
-        for (src, dst) in x_f.chunks(d).zip(out.chunks_mut(d)) {
-            let n2: f32 = src.iter().map(|v| v * v).sum();
-            let inv = (n2 + eps).sqrt().recip();
-            for i in 0..d {
-                dst[i] = src[i] * inv;
-            }
-        }
-        Ok(Tensor::f32(x.shape.clone(), out))
+        elementwise::l2_norm(x, eps)
     }
 
     fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor> {

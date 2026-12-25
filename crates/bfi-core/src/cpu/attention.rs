@@ -45,7 +45,7 @@ thread_local! {
 /// query tokens one unit batches at a long context.
 const UNIT_SCORES: usize = 1 << 17;
 /// Most query tokens one unit batches.
-const MAX_UNIT_TOKENS: usize = 16;
+pub(super) const MAX_UNIT_TOKENS: usize = 16;
 /// Units per thread a multi-token step of K/V read in place (F32) is cut into. One
 /// unit per thread lost to the former per-token split at ctx 512, t = 5..8 (1.3-1.5x),
 /// because a single slow thread sets the step's time; 4 a thread matched it.
@@ -133,6 +133,12 @@ pub(super) fn attend(
     (tk, hkv): (usize, usize),
     causal: bool,
 ) -> Vec<f32> {
+    // A prefill reads its packed K/V rows from an F32 copy made once (same bits).
+    if let Some(un) = super::attention_dequant::once(keys, values, (tq, tk * hkv, d), MAX_UNIT_TOKENS) {
+        let keys = un.k.as_deref().map_or(keys, |k| Kernel::F32(k, d));
+        let values = un.v.as_deref().map_or(values, Values::F32);
+        return attend(q, keys, values, (tq, hq, d), (tk, hkv), causal);
+    }
     let mut out = vec![0.0f32; tq * hq * d];
     if d == 0 || tq * hq == 0 {
         return out;

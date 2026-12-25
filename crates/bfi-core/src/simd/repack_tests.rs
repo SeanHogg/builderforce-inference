@@ -94,6 +94,37 @@ fn k_layout_rows_hold_the_dequantized_weights() {
 }
 
 #[test]
+fn the_mm_layout_holds_the_step_layouts_scales_and_codes() {
+    // The `smmla` layout only moves bytes: each row's scale and 32 codes per block are
+    // the step layout's, at `(4c + r/2) · 16 + (r % 2) · 8` per 8-byte chunk `c`.
+    for (id, step_fn, mm_fn) in [
+        (TYPE_Q8_0, repack_q8_0 as RepackFn, repack_q8_0_mm as RepackFn),
+        (TYPE_Q1_0, repack_q1_0, repack_q1_0_mm),
+        (TYPE_PQ2_0, repack_pq2_0, repack_pq2_0_mm),
+        (TYPE_PTQ1_0, repack_ptq1_0, repack_ptq1_0_mm),
+    ] {
+        let ty = lookup_type(id).unwrap();
+        let nb = 2;
+        let w = synthetic_blocks(id, GROUP_ROWS * nb, 17).unwrap();
+        let rows: Vec<&[u8]> = w.chunks_exact(nb * ty.block_bytes).collect();
+        let len = nb * ty.block_elems / GROUP_ELEMS * GROUP_BLOCK_BYTES;
+        let (mut step, mut mm) = (vec![0u8; len], vec![0u8; len]);
+        step_fn(&rows, &mut step);
+        mm_fn(&rows, &mut mm);
+        for (gs, gm) in step.chunks_exact(GROUP_BLOCK_BYTES).zip(mm.chunks_exact(GROUP_BLOCK_BYTES)) {
+            assert_eq!(gs[..GROUP_ROWS * 4], gm[..GROUP_ROWS * 4], "{} scales", ty.name);
+            for r in 0..GROUP_ROWS {
+                for i in 0..GROUP_ELEMS {
+                    let (c, k) = (i / MM_CHUNK, i % MM_CHUNK);
+                    let at = GROUP_ROWS * 4 + (c * GROUP_ROWS / 2 + r / 2) * 2 * MM_CHUNK + (r % 2) * MM_CHUNK + k;
+                    assert_eq!(gm[at], step_byte(gs, GROUP_ROWS * 4, r, i), "{} row {r} code {i}", ty.name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_k_layout_offsets_tile_the_block() {
     assert_eq!(K_A, 64);
     assert_eq!(K_B, K_A + 16 * 32);

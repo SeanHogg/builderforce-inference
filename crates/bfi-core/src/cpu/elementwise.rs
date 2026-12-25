@@ -1,6 +1,7 @@
-//! The scalar activations and the broadcasting binary op of the CPU backend.
+//! The scalar activations, the row norms and the broadcasting binary op of the CPU
+//! backend.
 
-use super::{shape_err, tokens};
+use super::{last_dim, shape_err, tokens};
 use crate::par;
 use crate::tensor::Tensor;
 
@@ -68,6 +69,68 @@ pub(super) fn softmax_row(row: &mut [f32]) {
     }
 }
 
+/// Fewest elements one [`map_rows`] task covers: a decode step's rows (a hidden row,
+/// one token's heads) stay one inline task; a prefill's are split across the pool.
+const MIN_ROWS_TASK_ELEMS: usize = 1 << 14;
+
+/// `f(r, x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
+/// rows split over the token pool in whole rows. Each row runs the same `f` alone, so
+/// the bits never depend on the thread count (they are the former serial loop's).
+fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+    let x_f = x.as_f32()?;
+    let mut out = vec![0.0f32; x_f.len()];
+    let rows_per_task = (MIN_ROWS_TASK_ELEMS / d).max(1);
+    par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(x)), &mut out, rows_per_task * d, |c, part| {
+        for (j, dst) in part.chunks_mut(d).enumerate() {
+            let r = c * rows_per_task + j;
+            f(r, &x_f[r * d..(r + 1) * d], dst);
+        }
+    });
+    Ok(Tensor::f32(x.shape.clone(), out))
+}
+
+/// `Backend::rms_norm`: each row of the last dim `d` times `(mean(x²) + eps)^-½` and
+/// `weight` (one row of `d`, or one per row).
+pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
+    let x_f = x.as_f32()?;
+    let w = weight.as_f32()?;
+    let d = last_dim(&x.shape)?;
+    if w.len() != d && w.len() != x_f.len() {
+        return Err(shape_err("rms_norm", format!("weight len {} != last dim {d}", w.len())));
+    }
+    if d == 0 || x_f.len() % d != 0 {
+        return Err(shape_err("rms_norm", "n_elems not divisible by last dim"));
+    }
+    let w_per_row = w.len() == d;
+    map_rows(x, d, |r, xs, dst| {
+        let mean_sq = xs.iter().map(|v| v * v).sum::<f32>() / d as f32;
+        let scale = (mean_sq + eps).sqrt().recip();
+        let ws = if w_per_row { w } else { &w[r * d..(r + 1) * d] };
+        for i in 0..d {
+            dst[i] = xs[i] * scale * ws[i];
+        }
+    })
+}
+
+/// `Backend::l2_norm`: each row of the last dim times `(Σx² + eps)^-½`.
+pub(super) fn l2_norm(x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
+    let x_f = x.as_f32()?;
+    let d = last_dim(&x.shape)?;
+    if d == 0 {
+        return Ok(Tensor::f32(x.shape.clone(), x_f.to_vec()));
+    }
+    if x_f.len() % d != 0 {
+        return Err(shape_err("l2_norm", "n_elems not divisible by last dim"));
+    }
+    map_rows(x, d, |_, src, dst| {
+        let n2: f32 = src.iter().map(|v| v * v).sum();
+        let inv = (n2 + eps).sqrt().recip();
+        for i in 0..d {
+            dst[i] = src[i] * inv;
+        }
+    })
+}
+
 pub(super) fn binary(
     a: &Tensor,
     b: &Tensor,
@@ -114,6 +177,46 @@ mod tests {
             let want: Vec<u32> = vals.iter().map(|&v| f(v).to_bits()).collect();
             let got: Vec<u32> = got.as_f32().unwrap().iter().map(|v| v.to_bits()).collect();
             assert_eq!(got, want);
+        }
+    }
+
+    /// The former serial `rms_norm` / `l2_norm` loops of `cpu.rs`, verbatim.
+    fn serial_norm(x: &[f32], w: Option<&[f32]>, d: usize, eps: f32) -> Vec<f32> {
+        let mut out = vec![0.0f32; x.len()];
+        for r in 0..x.len() / d {
+            let xs = &x[r * d..(r + 1) * d];
+            let scale = match w {
+                Some(_) => (xs.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt().recip(),
+                None => (xs.iter().map(|v| v * v).sum::<f32>() + eps).sqrt().recip(),
+            };
+            for i in 0..d {
+                out[r * d + i] = match w {
+                    Some(w) if w.len() == d => xs[i] * scale * w[i],
+                    Some(w) => xs[i] * scale * w[r * d + i],
+                    None => xs[i] * scale,
+                };
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn regression_row_parallel_norms_keep_the_serial_bits() {
+        // regression: rms_norm and l2_norm ran every row on one thread; rows now split
+        // over the pool (a prefill's [512, 1024] is 32 tasks) and must keep the bits.
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (t, h, d) in [(1, 1, 1024), (3, 16, 128), (64, 1, 1024), (40, 8, 128), (5, 3, 7)] {
+            let xs = bfi_gguf::synthetic_floats(t * h * d, 11);
+            let x = Tensor::f32(vec![t, h, d], xs.clone());
+            let w_row = bfi_gguf::synthetic_floats(d, 12);
+            let w_all = bfi_gguf::synthetic_floats(t * h * d, 13);
+            let got = super::rms_norm(&x, &Tensor::f32(vec![d], w_row.clone()), 1e-6).unwrap();
+            assert_eq!(got.shape, vec![t, h, d]);
+            assert_eq!(bits(got.as_f32().unwrap()), bits(&serial_norm(&xs, Some(&w_row), d, 1e-6)), "{t}x{h}x{d}");
+            let got = super::rms_norm(&x, &Tensor::f32(vec![t, h, d], w_all.clone()), 1e-5).unwrap();
+            assert_eq!(bits(got.as_f32().unwrap()), bits(&serial_norm(&xs, Some(&w_all), d, 1e-5)), "{t}x{h}x{d} per-row weight");
+            let got = super::l2_norm(&x, 1e-6).unwrap();
+            assert_eq!(bits(got.as_f32().unwrap()), bits(&serial_norm(&xs, None, d, 1e-6)), "{t}x{h}x{d} l2");
         }
     }
 
