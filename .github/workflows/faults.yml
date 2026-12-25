@@ -1,0 +1,47 @@
+# Throwaway (branch bench/ai15-prefill-faults only): what fresh pages cost a prefill. The same
+# bfi binary with glibc told to keep freed memory (keep), and to back it with huge pages as well.
+name: Page faults
+on:
+  push:
+    branches: [bench/ai15-prefill-faults]
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_RELEASE_STRIP: none
+jobs:
+  faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | thp $(cat /sys/kernel/mm/transparent_hugepage/enabled) | $(ldd --version | head -1)"
+          sudo apt-get update -qq; sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common > /dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cargo build -q --release -p bfi-models --example decode_profile; cp target/release/examples/decode_profile prof
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+      - name: Interleaved rounds
+        run: |
+          export RAYON_NUM_THREADS=2 BFI_THREADS=2
+          K=glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=2147483648:glibc.malloc.top_pad=67108864
+          run() { case $1 in base) "${@:2}";; keep) GLIBC_TUNABLES=$K "${@:2}";; huge) GLIBC_TUNABLES=$K:glibc.malloc.hugetlb=1 "${@:2}";; esac; }
+          vs=(base keep huge)
+          for r in $(seq 1 12); do for q in Q4_K_M Q8_0; do for i in 0 1 2; do v=${vs[$(((i + r) % 3))]}
+            run $v ./prof $q.gguf 0 512 > o.txt; echo "AB $v $q $(grep -oE '\([0-9.]+ tok/s' o.txt | head -1 | tr -dc '0-9.')"
+          done; done; done > ab.txt
+          python3 - <<'PY'
+          import collections,statistics as s
+          d=collections.defaultdict(list)
+          for l in open('ab.txt'):
+              p=l.split()
+              if len(p)==4: d[(p[2],p[1])].append(float(p[3]))
+          for k,x in sorted(d.items()): print(f"RES pp512 {k[0]} {k[1]} | {s.median(x):.1f} ({min(x):.1f}-{max(x):.1f}) n={len(x)}")
+          PY
+          for q in Q4_K_M Q8_0; do for v in base keep huge; do
+            run $v perf stat -e task-clock,page-faults,context-switches,cpu-migrations ./prof $q.gguf 0 512 2>&1 > /dev/null | grep -E 'task-clock|page-faults|context|elapsed|user|sys' | sed "s/  */ /g;s/^/RES stat $q $v /"
+            run $v /usr/bin/time -f "RES peak $q $v %M KB" ./prof $q.gguf 0 512 > /dev/null || true
+            run $v perf record -q -F 997 -e cpu-clock -o p.data ./prof $q.gguf 0 512 > /dev/null 2>&1; perf report -i p.data --stdio --no-children -s dso 2>/dev/null | grep -E '%' | head -5 | sed "s/  */ /g;s/^/RES dso $q $v /"
+          done; done
+          run base ./prof Q4_K_M.gguf 0 512 | grep -E '^\|' | sed 's/^/RES prof base /'; run keep ./prof Q4_K_M.gguf 0 512 | grep -E '^\|' | sed 's/^/RES prof keep /'
