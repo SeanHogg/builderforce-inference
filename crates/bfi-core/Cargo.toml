@@ -27,7 +27,7 @@ vulkan = ["cube", "cubecl/vulkan"]
 # `wgpu` (same 29.x CubeCL uses) is only for KV allocation probes in an
 # out-of-memory error scope, which CubeCL does not expose.
 webgpu = ["cube", "cubecl/webgpu", "dep:wgpu"]
-# Tests only, never in a shipped build: `Gpu::destroy_device`.
+# Tests only, never in a shipped build: `Gpu::destroy_device`, `Gpu::run_out_of_memory`.
 test-hooks = ["webgpu"]
 
 # Its own process: it destroys the device every other test shares.

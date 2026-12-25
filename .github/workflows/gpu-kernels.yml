@@ -75,7 +75,7 @@ jobs:
       # Kernels, busy scope (its interval union and launch gate included), memory ledger,
       # adapter identity and device health.
       - name: Resident engine
-        run: 'bash scripts/cargo-test-at-least.sh 77 -p bfi-core --features webgpu --lib -- --nocapture resident::'
+        run: 'bash scripts/cargo-test-at-least.sh 79 -p bfi-core --features webgpu --lib -- --nocapture resident::'
       # A real loss (wgpu's Device::destroy). Each needs a process of its own; the engine's
       # test also writes the toy model the addon's test loads.
       - name: Lost device, engine
@@ -84,6 +84,12 @@ jobs:
           bash scripts/cargo-test-at-least.sh 1 -p bfi-core --features test-hooks --test device_lost
           bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test device_lost
           bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test lost_beside_cpu
+      # Injected out-of-memory errors, each load's memory measured before and after.
+      - name: A full GPU, engine
+        if: always()
+        run: |
+          bash scripts/cargo-test-at-least.sh 4 -p bfi-engine --features webgpu --lib -- errors::
+          bash scripts/cargo-test-at-least.sh 2 -p bfi-engine --features test-hooks --test gpu_out_of_memory
       # Also writes the Q4_0 toy the addon's test loads.
       - name: The backend of an auto engine, file by file
         if: always()

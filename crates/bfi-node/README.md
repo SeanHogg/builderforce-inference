@@ -46,6 +46,12 @@ RAM, and its default KV budget is a quarter of that share (512 MiB–2 GiB) rath
 wasm's 512 MiB. A panic inside the engine is the native twin of a wasm trap: the call
 rejects with a `RuntimeError` and the engine is poisoned — create a new one.
 
+A GPU with no memory left for the weights or the smallest KV cache rejects `load` with
+`gpu_out_of_memory:`, and what the load had placed is freed: load the file on a `cpu` engine now
+and try the GPU again later. Any other refusal is about the file. When the driver ends the device
+instead, the error is `webgpu_unavailable:` and the engine must be created anew. The other
+prefixes are in `bfi-web`'s README.
+
 ## License
 
 MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must

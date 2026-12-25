@@ -22,6 +22,7 @@ mod memory;
 #[cfg(not(target_family = "wasm"))]
 mod opening;
 mod ops;
+mod raised;
 #[cfg(test)]
 mod tests;
 mod wait;
@@ -78,8 +79,12 @@ pub enum ResidentError {
     BadShape { tensor: String, msg: String },
     #[error("GPU readback failed: {0}")]
     Readback(String),
-    /// An allocation (upload, KV cache) hit a WebGPU out-of-memory or
-    /// validation error; the buffers it made are invalid.
+    /// An allocation (upload, KV cache) found the GPU's memory full; the buffers it made
+    /// are invalid. It may fit once other work gives memory back.
+    #[error("the GPU ran out of memory: {0}")]
+    OutOfMemory(String),
+    /// An allocation hit any other device error (a buffer over the device's limit, a
+    /// validation error); the buffers it made are invalid.
     #[error("GPU allocation failed: {0}")]
     Allocation(String),
     /// `device.lost` fired; nothing on this device works any more.

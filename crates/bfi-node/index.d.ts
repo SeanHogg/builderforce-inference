@@ -48,7 +48,8 @@ export interface BfiLoraAdapter {
 }
 
 /** A `draftModel`'s outcome: loaded, or refused (`refused` starts `draft_vocab_mismatch:` when its
- *  vocabulary is not the target's, `load_failed:` when its stream was bad). Never a failed load. */
+ *  vocabulary is not the target's, `gpu_out_of_memory:` when the GPU had no room left for it,
+ *  `load_failed:` when its stream was bad). Never a failed load. */
 export type BfiDraftModelInfo =
   | { loaded: true; arch: string; params: number }
   | { loaded: false; refused: string };
@@ -173,6 +174,10 @@ export declare class BfiEngine {
    *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read
    *  it after the load, not once. */
   readonly backend: BfiBackend;
+  /** Rejects with `gpu_out_of_memory:` when the GPU has no memory left for the weights or
+   *  the smallest KV cache: the file may load on the GPU later, and on the CPU now (an `auto`
+   *  engine does not do that itself). What the load had placed is freed. A file the GPU cannot
+   *  run at all has another prefix or, under `auto`, a `fallback`. */
   load(
     chunks: ReadableStream<Uint8Array>,
     totalBytes: number,

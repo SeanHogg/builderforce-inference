@@ -22,6 +22,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 
+use super::raised::Raised;
 use super::{Gpu, ResidentError};
 
 /// Why the device was lost, and who to wake when it is.
@@ -39,7 +40,9 @@ struct Loss {
 pub(crate) struct DeviceHealth {
     loss: Arc<Mutex<Loss>>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    error: Arc<Mutex<Option<String>>>,
+    error: Arc<Mutex<Option<Raised>>>,
+    #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+    pub(super) starved: super::raised::starved::Starved,
 }
 
 impl DeviceHealth {
@@ -96,13 +99,13 @@ impl DeviceHealth {
 
     /// Record a device error (the first one wins until it is read).
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn record(&self, why: String) {
-        self.error.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
+    pub(super) fn record(&self, error: Raised) {
+        self.error.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(error);
     }
 
     /// The error recorded since the last read, clearing it.
     #[cfg(not(target_family = "wasm"))]
-    fn take_error(&self) -> Option<String> {
+    fn take_error(&self) -> Option<Raised> {
         self.error.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
@@ -110,7 +113,7 @@ impl DeviceHealth {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn capture(&self, device: &wgpu::Device) {
         let health = self.clone();
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| health.record(e.to_string())));
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| health.record(e.into())));
     }
 
     /// Subscribe to `device.lost`; the reason lands in this flag.
@@ -119,6 +122,14 @@ impl DeviceHealth {
         device.set_device_lost_callback(move |reason, msg| {
             health.mark_lost(format!("{reason:?}: {msg}"));
         });
+    }
+}
+
+/// The error of a step called `what`: what the device raised, else the kernel launch that failed.
+fn raised_or_settled(raised: Option<Raised>, settled: Result<(), String>, what: &str) -> Result<(), ResidentError> {
+    match raised.or_else(|| settled.err().map(|e| e.as_str().into())) {
+        Some(e) => Err(e.during(what)),
+        None => Ok(()),
     }
 }
 
@@ -137,9 +148,9 @@ impl Gpu {
     }
 
     /// Run `f` (uploads, KV allocation, …) and report the device errors it
-    /// caused (see the module docs for how, per target). `Err(Allocation)` when
-    /// it caused one (the buffers `f` made are invalid: drop them),
-    /// `Err(DeviceLost)` when the device is gone.
+    /// caused (see the module docs for how, per target). `Err(OutOfMemory)` or
+    /// `Err(Allocation)` when it caused one (the buffers `f` made are invalid: drop
+    /// them), `Err(DeviceLost)` when the device is gone.
     #[cfg(not(target_family = "wasm"))]
     pub async fn checked<T>(&self, what: &str, f: impl FnOnce() -> T) -> Result<T, ResidentError> {
         self.ensure_alive()?;
@@ -159,9 +170,10 @@ impl Gpu {
         self.ensure_alive()?;
         // Before the errors: a step that ran out of memory is a peak too.
         self.sample_memory();
-        if let Some(e) = self.health.take_error().or(settled.err()) {
-            return Err(ResidentError::Allocation(format!("{what}: {e}")));
-        }
+        let raised = self.health.take_error();
+        #[cfg(feature = "test-hooks")]
+        let raised = raised.or_else(|| self.health.starved.next(what));
+        raised_or_settled(raised, settled, what)?;
         flushed
             .and(synced)
             .map_err(|e| self.lost_or(ResidentError::Allocation(format!("{what}: sync failed: {e:?}"))))?;
@@ -183,17 +195,20 @@ impl Gpu {
         let raised = self.scoped_error(oom, invalid).await?;
         self.ensure_alive()?;
         self.sample_memory();
-        if let Some(e) = raised.map(|e| e.to_string()).or(settled.err()) {
-            return Err(ResidentError::Allocation(format!("{what}: {e}")));
-        }
+        raised_or_settled(raised.map(Raised::from), settled, what)?;
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
         Ok(out)
     }
 
-    /// Whether `count` storage buffers of `buffer_bytes` each can be allocated
-    /// right now. Allocates them inside WebGPU out-of-memory + validation error
-    /// scopes, awaits the scopes, then destroys them.
+    /// Whether [`Gpu::probe_kv`] succeeds.
     pub async fn kv_fits(&self, buffer_bytes: u64, count: usize) -> bool {
+        self.probe_kv(buffer_bytes, count).await.is_ok()
+    }
+
+    /// Why `count` storage buffers of `buffer_bytes` each cannot be allocated right now,
+    /// if they cannot. Allocates them inside WebGPU out-of-memory + validation error
+    /// scopes, awaits the scopes, then destroys them.
+    pub async fn probe_kv(&self, buffer_bytes: u64, count: usize) -> Result<(), ResidentError> {
         let device = &self.probe_device;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -211,7 +226,10 @@ impl Gpu {
         for b in &buffers {
             b.destroy();
         }
-        matches!(raised, Ok(None))
+        match raised? {
+            Some(e) => Err(Raised::from(e).during("KV cache probe")),
+            None => Ok(()),
+        }
     }
 
     /// Close both scopes (the inner one, `invalid`, first) and await what they caught.
@@ -239,7 +257,7 @@ impl Gpu {
         // Natively a device error during the work drained is recorded, not raised.
         #[cfg(not(target_family = "wasm"))]
         if let Some(e) = self.health.take_error() {
-            return Err(ResidentError::Allocation(format!("device error: {e}")));
+            return Err(e.during("device error"));
         }
         Ok(())
     }

@@ -236,6 +236,7 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
 | Prefix | When |
 |---|---|
 | `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the device was lost (create a new engine) |
+| `gpu_out_of_memory:` | the GPU has no memory left for the weights, the smallest KV cache or a turn. The file is not at fault: load it on a `cpu` engine now, try the GPU again later. A failed `load` has freed what it placed. A lost device stays `webgpu_unavailable:`, a buffer over the device's limit `adapter_refused:` or `load_failed:` |
 | `cpu_memory_exceeded:` | CPU backend: packed weights + KV cache + working set exceed wasm32's 4 GiB (lower `kvBudgetBytes`) |
 | `unsupported_type:` | a tensor type the WebGPU engine cannot run (names the tensor); WebGPU runs `Q1_0`, `Q8_0`, `F16`, `F32` matrices |
 | `context_exceeded:` | the prompt does not fit the loaded context |
@@ -249,7 +250,8 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
 Weights stay packed on the GPU, one buffer per tensor (Bonsai 8B ≈ 1.15 GB,
 1.7B ≈ 0.25 GB). The KV cache is f16 when the adapter has `shader-f16`
 (else f32), budgeted at `kvBudgetBytes` total (default 2 GiB). If allocation
-fails, `load` halves the context down to 2048 tokens. `contextTokens` reports
+fails, `load` halves the context down to 2048 tokens, then rejects with
+`gpu_out_of_memory:` if the memory is full. `contextTokens` reports
 what was allocated: at the default budget with f16, Bonsai 8B / 4B ≈ 14 336
 tokens and 1.7B ≈ 18 688 (f32: 7 168 / 9 216). The formula is in
 `docs/PRD-bfi-web.md` §6. The host streams the file;

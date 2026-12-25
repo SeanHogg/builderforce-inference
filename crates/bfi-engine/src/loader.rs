@@ -311,6 +311,9 @@ pub async fn load(
             Ok(draft) => loaded.attach_draft(draft),
             Err(e) => loaded.draft_status = Some(DraftStatus::Refused(e)),
         }
+        if loaded.draft.is_none() {
+            beside.release_unused();
+        }
     }
     Ok(loaded)
 }
