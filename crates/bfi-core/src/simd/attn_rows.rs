@@ -3,8 +3,9 @@
 //! ([`RowKernels`]).
 //!
 //! A prefill's attention is one `dot_f32` and one `axpy` of a head row per (query, key)
-//! pair. Per pair, the call, the reduction and the reload / store of the output row cost
-//! more than the arithmetic. Here a key row meets [`RowKernels::DOT_ROWS`] queries at once
+//! pair. Per pair that is also a call, a reduction and a reload and store of the output
+//! row, by an instruction count (an estimate, not a measurement) more work than the
+//! multiply-adds of a 128-float head; `cpu::prefill_sizes_tests` times both ways. Here a key row meets [`RowKernels::DOT_ROWS`] queries at once
 //! and their reductions share one tree, and an output strip stays in registers over all
 //! its keys. The bits are the level's per-pair kernels': each query keeps that kernel's own
 //! accumulators, and an element's keys are added in the same order whether it is reloaded

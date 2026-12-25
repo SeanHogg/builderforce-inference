@@ -1,54 +1,16 @@
-//! Timings behind the size constants of the prefill paths, printed by the CPU kernels
+//! Timings behind the size constants of a prefill's attention, printed by the CPU kernels
 //! workflow (`cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture`):
-//! the tokens from which repacking a group pays (each type's `min_tokens`), and an attention
-//! unit's fewest rows and key block (`attention_blocks::{MIN_ROWS, KEY_BLOCK}`).
+//! a unit's fewest rows and its key block (`attention_blocks::{MIN_ROWS, KEY_BLOCK}`). The
+//! tokens from which repacking a group pays come from `bench/group-thresholds.sh`.
 
 use std::hint::black_box;
 
 use super::attention::Piece;
 use super::attention_blocks::{accumulate, score};
-use super::qmatmul::matmul_tiled;
-use crate::simd::gmacs_tests::{gmacs, seconds};
+use crate::simd::gmacs_tests::seconds;
 use crate::simd::prefill::{self, AttnRows};
-use crate::simd::{axpy, dot_f32, quant_dot, GroupDot, QuantDot, QuantTile};
-use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
-
-/// `q` repacking from `min` tokens on.
-fn repacking_from(q: &QuantDot, min: usize) -> QuantDot {
-    let tile = match q.tile {
-        QuantTile::Q8K(t, g) => QuantTile::Q8K(t, GroupDot { min_tokens: min, ..g }),
-        QuantTile::Q8_0(t, g) => QuantTile::Q8_0(t, GroupDot { min_tokens: min, ..g }),
-    };
-    QuantDot { type_id: q.type_id, tile, max_tokens: q.max_tokens }
-}
-
-#[test]
-#[ignore]
-fn time_prefill_gmacs_by_prompt_tokens() {
-    let tokens = [4, 8, 12, 16, 24, 32, 48, 64];
-    println!("matmul 1024 rows of 1024, GMAC/s on one thread, repacked groups / 1-row tiles\n| type (repacks from) | {} |", tokens.map(|t| t.to_string()).join(" | "));
-    println!("|---|{}", "---|".repeat(tokens.len()));
-    let n = 1024;
-    for id in [TYPE_Q8_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K] {
-        let Some(q) = quant_dot(id) else { continue };
-        let ty = lookup_type(id).unwrap();
-        let w = synthetic_blocks(id, n * n / ty.block_elems, 7).unwrap();
-        let from = match &q.tile {
-            QuantTile::Q8K(_, g) => g.min_tokens,
-            QuantTile::Q8_0(_, g) => g.min_tokens,
-        };
-        let cells = tokens.map(|t| {
-            let x = synthetic_floats(t * n, 8);
-            let mut out = vec![0.0f32; t * n];
-            let speed = [1, usize::MAX].map(|min| {
-                let q = repacking_from(q, min);
-                crate::with_sequential(|| gmacs(n * n * t, 3, || matmul_tiled(&q, black_box(&w), black_box(&x), &mut out, (t, n, n, w.len() / n))))
-            });
-            format!("{:.0} / {:.0}", speed[0], speed[1])
-        });
-        println!("| {} ({from}) | {} |", ty.name, cells.join(" | "));
-    }
-}
+use crate::simd::{axpy, dot_f32};
+use bfi_gguf::synthetic_floats;
 
 /// A unit of `rows` queries, each seeing all `keys` keys of one of `HKV` K/V heads.
 const HKV: usize = 4;

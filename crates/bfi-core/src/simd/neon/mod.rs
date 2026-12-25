@@ -92,6 +92,14 @@ const GROUP_TOKENS: usize = 4;
 /// The vmull table shares them; it was not measured separately.
 const GROUP_MIN_TOKENS: [usize; 7] = [12, 48, 64, 64, 32, 24, 12];
 
+/// The same for the i8mm table, whose tasks run 16-row `smmla` groups (`mm_wide`): the
+/// smallest measured batch above 8 tokens (spec-decode verifies stay on the tiles) where
+/// they beat the tiles on Neoverse N2, CPU kernels run 51745503243, group / tile time at
+/// 8, 12, 16, 32 and 48 tokens: `Q8_0` .72 .56 .51 .44 .39, `Q1_0` .65 .50 .48 .40 .36,
+/// `PQ2_0` 1.48 1.04 .91 .61 .60, `PTQ1_0` 3.63 2.29 1.96 1.10 .83, `Q4_K` .80 .63 .55 .45
+/// .39, `Q5_K` .67 .54 .46 .37 .33, `Q6_K` .58 .47 .40 .33 .29.
+const I8MM_GROUP_MIN_TOKENS: [usize; 7] = [12, 12, 16, 48, 12, 12, 12];
+
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Neon,
     dot_f32,
@@ -140,7 +148,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
         tiles: [sdot_q8_0, sdot_q1_0, sdot_pq2_0, sdot_ptq1_0, sdot_q4_k, sdot_q5_k, sdot_q6_k],
         groups: [i8mm_gq8, i8mm_gq8, i8mm_gq8, i8mm_gq8, sdot_gk, sdot_gk, sdot_gk6],
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
-        min_tokens: GROUP_MIN_TOKENS,
+        min_tokens: I8MM_GROUP_MIN_TOKENS,
         q8_repacks: [
             super::repack::repack_q8_0_mm,
             super::repack::repack_q1_0_mm,

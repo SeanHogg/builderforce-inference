@@ -28,7 +28,7 @@ fn reference(q: &[f32], k: &[f32], v: &[f32], (tq, hq, d): (usize, usize, usize)
         let mut sum = 0.0f32;
         for sc in scores.iter_mut() {
             if sc.is_finite() {
-                *sc = (*sc - max).exp();
+                *sc = simd::expf::exp(*sc - max);
                 sum += *sc;
             } else {
                 *sc = 0.0;
