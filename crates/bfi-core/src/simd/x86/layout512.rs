@@ -11,13 +11,12 @@
 
 use core::arch::x86_64::*;
 
-use super::k_row::with_high;
 use super::load32;
 use super::q8::hsum_i32;
 use super::vnni::avx512_vnni;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::layout::{
-    self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP2, Q8_0_CODES,
+    self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP, Q8_0_CODES,
 };
 
 /// The interleaved layouts this CPU has kernels for (`simd::layout`).
@@ -167,31 +166,20 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     fmt::Q6_K.check(g, x);
-    // The two bits above rows 0..8's nibbles, and above rows 8..16's, rotated to bit 4 in
-    // the first and in the second step.
-    let (to_low, to_high) = (_mm512_setr_epi64(E4, E4, E4, E4, 0, 0, 0, 0), _mm512_setr_epi64(E2, E2, E2, E2, E30, E30, E30, E30));
-    const E4: i64 = 4 << 32 | 4;
-    const E2: i64 = 2 << 32 | 2;
-    const E30: i64 = 30 << 32 | 30;
     let mut acc = [_mm512_setzero_pd(); 2];
     for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
-        let g = g.as_ptr();
+        let (g, y) = (g.as_ptr(), x.qs.as_ptr());
         // SAFETY (whole block): `check` gives a whole 3360-byte block per activation block,
         // and every offset below is inside it.
         unsafe {
             let mut s = _mm512_setzero_si512();
             for j in 0..16 {
-                let y = _mm512_castsi128_si512(_mm_loadu_si128(x.qs.as_ptr().add(16 * j).cast()));
-                let (mut low, mut high) = (_mm512_setzero_si512(), _mm512_setzero_si512());
-                for c in 0..2 {
-                    let q = g.add(Q6_K_CODES + Q6_K_STEP2 * (2 * j + c));
-                    let (v, y) = (_mm512_loadu_si512(q.cast()), two_steps(c, y));
-                    let top = _mm512_broadcast_i64x4(load32(q.add(64)));
-                    low = _mm512_dpbusd_epi32(low, with_high(v, _mm512_rolv_epi32(top, to_low), 63), y);
-                    high = _mm512_dpbusd_epi32(high, with_high(_mm512_srli_epi16::<4>(v), _mm512_rolv_epi32(top, to_high), 63), y);
-                }
                 // The code is `u − 32`: the exact `Σ (u − 32)·y`.
-                let t = _mm512_add_epi32(add_halves(low, high), _mm512_set1_epi32(-32 * i32::from(x.bsums[j])));
+                let mut t = _mm512_set1_epi32(-32 * i32::from(x.bsums[j]));
+                for c in 0..4 {
+                    let y = _mm512_set1_epi32(y.add(16 * j + 4 * c).cast::<i32>().read_unaligned());
+                    t = _mm512_dpbusd_epi32(t, six_joined(g.add(Q6_K_CODES + Q6_K_STEP * (4 * j + c))), y);
+                }
                 let a = _mm512_cvtepi8_epi32(_mm_loadu_si128(g.add(Q6_K_SCALES + 16 * j).cast()));
                 s = _mm512_add_epi32(s, _mm512_mullo_epi32(t, a));
             }

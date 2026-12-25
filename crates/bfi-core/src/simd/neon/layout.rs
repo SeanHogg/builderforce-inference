@@ -16,7 +16,7 @@ use super::decode_rows::f16x4;
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::layout::{
-    self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP2, Q8_0_CODES,
+    self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP, Q8_0_CODES,
 };
 
 /// Vectors of one 32-bit lane per row.
@@ -185,7 +185,6 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     // SAFETY (whole body): `check` gives a whole 3360-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
     unsafe {
-        let (m4, m6) = (vdupq_n_u8(15), vdupq_n_u8(63));
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
             let g = g.as_ptr();
@@ -195,24 +194,18 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
                 // the exact `Σ (u − 32)·y`.
                 let mut t = [vdupq_n_s32(-32 * i32::from(x.bsums[j])); LANES];
                 let y = ld(x.qs.as_ptr().add(16 * j));
-                // Two steps: rows 0..8 in `t[0..2]`, rows 8..16 in `t[2..4]`.
-                macro_rules! two {
-                    ($c:literal, $even:literal, $odd:literal) => {
-                        let q = g.add(Q6_K_CODES + Q6_K_STEP2 * (2 * j + $c));
-                        for h in 0..2 {
-                            let (v0, v1, top) = (vld1q_u8(q.add(16 * h)), vld1q_u8(q.add(32 + 16 * h)), vld1q_u8(q.add(64 + 16 * h)));
-                            // The nibble under two bits of `top` shifted to bits 4..6.
-                            let e0 = vandq_u8(vbslq_u8(m4, v0, vshlq_n_u8::<4>(top)), m6);
-                            let e1 = vandq_u8(vsriq_n_u8::<4>(vshlq_n_u8::<2>(top), v0), m6);
-                            let o0 = vandq_u8(vbslq_u8(m4, v1, top), m6);
-                            let o1 = vsriq_n_u8::<4>(vshrq_n_u8::<2>(top), v1);
-                            t[h] = sdot_lane::<$odd>(sdot_lane::<$even>(t[h], vreinterpretq_s8_u8(e0), y), vreinterpretq_s8_u8(o0), y);
-                            t[2 + h] = sdot_lane::<$odd>(sdot_lane::<$even>(t[2 + h], vreinterpretq_s8_u8(e1), y), vreinterpretq_s8_u8(o1), y);
+                macro_rules! step {
+                    ($c:literal) => {
+                        let v = six(g.add(Q6_K_CODES + Q6_K_STEP * (4 * j + $c)));
+                        for i in 0..LANES {
+                            t[i] = sdot_lane::<$c>(t[i], vreinterpretq_s8_u8(v[i]), y);
                         }
                     };
                 }
-                two!(0, 0, 1);
-                two!(1, 2, 3);
+                step!(0);
+                step!(1);
+                step!(2);
+                step!(3);
                 let a = ld(g.add(Q6_K_SCALES + 16 * j).cast());
                 let (a0, a1) = (vmovl_s8(vget_low_s8(a)), vmovl_high_s8(a));
                 s[0] = vmlaq_s32(s[0], t[0], vmovl_s16(vget_low_s16(a0)));

@@ -55,10 +55,8 @@ fn the_steps_hold_the_columns_where_the_kernels_read_them() {
         for w in 0..256 {
             let (s, c) = (w / 4, w % 4);
             assert_eq!(g4[Q4_K_CODES + 32 * s + at + c] >> (4 * second) & 15, k4.u[w], "Q4_K row {r} weight {w}");
-            let two = &g6[Q6_K_CODES + Q6_K_STEP2 * (s / 2)..];
-            let low = two[32 * (s % 2) + at + c] >> (4 * second) & 15;
-            let high = two[64 + at + c] >> (4 * (s % 2) + 2 * second) & 3;
-            assert_eq!(low | high << 4, k6.u[w], "Q6_K row {r} weight {w}");
+            let code = six(&g6[Q6_K_CODES + Q6_K_STEP * s..], r / 4, 4 * (r % 4) + c);
+            assert_eq!(code, k6.u[w], "Q6_K row {r} weight {w}");
         }
     }
 }

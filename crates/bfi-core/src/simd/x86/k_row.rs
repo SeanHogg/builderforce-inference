@@ -41,7 +41,7 @@ unsafe fn act64(y: &BlockQ8K, k: usize) -> __m512i {
 /// The low nibbles of `v`'s bytes with the bits of `high` that `keep` holds above them.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn with_high(v: __m512i, high: __m512i, keep: i8) -> __m512i {
+fn with_high(v: __m512i, high: __m512i, keep: i8) -> __m512i {
     // 0xCA: the first operand selects the second (1) or the third (0).
     let joined = _mm512_ternarylogic_epi64::<0xCA>(_mm512_set1_epi8(0x0F), v, high);
     _mm512_and_si512(joined, _mm512_set1_epi8(keep))

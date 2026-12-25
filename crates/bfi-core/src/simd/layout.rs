@@ -12,10 +12,9 @@
 //!   ([`put_six`]): the scales of sub-blocks 0..4 and 4..8 (row order), then the mins of
 //!   sub-blocks 0..4 and 4..8 (vector `i` = rows `4i..4i + 4`, four sub-blocks each); 64
 //!   steps of 32 B, byte `4r + c` = row `r` low, row `r + 8` high.
-//! - **`Q6_K`** (3360 B): `d` f16[16]; i8 scale[16 sub-blocks][16 rows]; 32 double steps of
-//!   96 B: the two steps' low nibbles as above (32 B each), then their high bits, byte
-//!   `4r + c`: bits 0..2 row `r`, 2..4 row `r + 8` of the first step, 4..6 and 6..8 of the
-//!   second.
+//! - **`Q6_K`** (3360 B): `d` f16[16]; i8 scale[16 sub-blocks][16 rows]; 64 steps of 48 B, each
+//!   one [`put_six`] triple of the 6-bit codes: vector `i` = rows `4i..4i + 4`, byte
+//!   `4(r % 4) + c` = row `r`.
 //! - **`Q8_0`** (544 B): `d` f16[16]; 8 steps of 64 B, row `r`'s codes at `4r`.
 #![cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 
@@ -32,6 +31,7 @@ pub(crate) const LAYOUT_ROWS: usize = 16;
 const HALF: usize = LAYOUT_ROWS / 2;
 const LOW: u32 = 0x0f0f_0f0f;
 const TWO: u32 = 0x0303_0303;
+const SIX: u32 = 0x3f3f_3f3f;
 
 /// The 16 GGUF rows of a group.
 pub(crate) type GroupRows<'a> = [&'a [u8]; LAYOUT_ROWS];
@@ -169,20 +169,26 @@ fn nibbles(w: u32, hi: usize) -> u32 {
 
 /// Four vectors of 16 six-bit values in 48 bytes: `v[0..3]` whole, with two bits of `v[3]`
 /// in the top of each.
+#[inline(always)]
 fn put_six(v: &[[u8; 16]], out: &mut [u8]) {
     for i in 0..3 {
-        for e in 0..16 {
-            out[16 * i + e] = v[i][e] | (((v[3][e] >> (2 * i)) & 3) << 6);
+        for at in (0..16).step_by(4) {
+            put(out, 16 * i + at, word(&v[i], at) | ((word(&v[3], at) >> (2 * i)) & TWO) << 6);
         }
+    }
+}
+/// Values `4q..4q + 4` of vector `i` of [`put_six`]'s bytes, one per byte.
+#[inline(always)]
+fn six_word(p: &[u8], i: usize, q: usize) -> u32 {
+    if i < 3 {
+        word(p, 16 * i + 4 * q) & SIX
+    } else {
+        (0..3).fold(0, |w, k| w | ((word(p, 16 * k + 4 * q) >> 6) & TWO) << (2 * k))
     }
 }
 /// Value `e` of vector `i` of [`put_six`]'s bytes.
 fn six(p: &[u8], i: usize, e: usize) -> u8 {
-    if i < 3 {
-        p[16 * i + e] & 63
-    } else {
-        (p[e] >> 6) | ((p[16 + e] >> 6) << 2) | ((p[32 + e] >> 6) << 4)
-    }
+    six_word(p, i, e / 4).to_le_bytes()[e % 4]
 }
 
 /// `Q4_K` group offsets: the scale triples, the min triples, the steps.
@@ -237,11 +243,10 @@ fn q4_k_read(g: &[u8], r: usize, out: &mut [u8]) {
     }
 }
 
-/// `Q6_K` group offsets: the scales, the double steps; bytes of a double step, and of its
-/// nibbles.
+/// `Q6_K` group offsets: the scales, the steps; bytes of a step.
 pub(crate) const Q6_K_SCALES: usize = 2 * LAYOUT_ROWS;
 pub(crate) const Q6_K_CODES: usize = Q6_K_SCALES + 256;
-pub(crate) const Q6_K_STEP2: usize = 96;
+pub(crate) const Q6_K_STEP: usize = 48;
 
 /// Where step `s` of a `Q6_K` block is: its low bits' word and which nibble, its high bits'
 /// word and shift.
@@ -259,18 +264,13 @@ fn q6_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
             out[Q6_K_SCALES + 16 * j + r] = q[192 + j];
         }
     }
-    for (c, o) in out[Q6_K_CODES..].chunks_exact_mut(Q6_K_STEP2).enumerate() {
-        let (codes, high) = o.split_at_mut(64);
-        for r in 0..HALF {
-            let mut top = 0;
-            for odd in 0..2 {
-                let (lo, hi, qh, shift) = q6_k_step(2 * c + odd);
-                let (a, b) = (blk[r], blk[r + HALF]);
-                put(codes, 32 * odd + 4 * r, nibbles(word(a, lo), hi) | nibbles(word(b, lo), hi) << 4);
-                top |= (((word(a, qh) >> shift) & TWO) | ((word(b, qh) >> shift) & TWO) << 2) << (4 * odd);
-            }
-            put(high, 4 * r, top);
+    for (s, o) in out[Q6_K_CODES..].chunks_exact_mut(Q6_K_STEP).enumerate() {
+        let (lo, hi, qh, shift) = q6_k_step(s);
+        let mut v = [[0u8; 16]; 4];
+        for (r, q) in blk.iter().enumerate() {
+            put(&mut v[r / 4], 4 * (r % 4), nibbles(word(q, lo), hi) | ((word(q, qh) >> shift) & TWO) << 4);
         }
+        put_six(&v, o);
     }
 }
 
@@ -280,15 +280,12 @@ fn q6_k_read(g: &[u8], r: usize, out: &mut [u8]) {
     for j in 0..16 {
         out[192 + j] = g[Q6_K_SCALES + 16 * j + r];
     }
-    let (at, second) = (4 * (r % HALF), r / HALF);
-    for (c, o) in g[Q6_K_CODES..].chunks_exact(Q6_K_STEP2).enumerate() {
-        for odd in 0..2 {
-            let (lo, hi, qh, shift) = q6_k_step(2 * c + odd);
-            let low = word(out, lo) | nibbles(word(o, 32 * odd + at), second) << (4 * hi);
-            put(out, lo, low);
-            let high = word(out, qh) | ((word(o, 64 + at) >> (4 * odd + 2 * second)) & TWO) << shift;
-            put(out, qh, high);
-        }
+    for (s, o) in g[Q6_K_CODES..].chunks_exact(Q6_K_STEP).enumerate() {
+        let (lo, hi, qh, shift) = q6_k_step(s);
+        let w = six_word(o, r / 4, r % 4);
+        let (low, high) = (word(out, lo) | (w & LOW) << (4 * hi), word(out, qh) | ((w >> 4) & TWO) << shift);
+        put(out, lo, low);
+        put(out, qh, high);
     }
 }
 
