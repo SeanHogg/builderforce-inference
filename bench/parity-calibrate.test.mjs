@@ -6,7 +6,6 @@ import { detectable, detectionTable, pooledRatios, supportLines, tailProbability
 import { compareRun } from './arch-parity.mjs';
 import { ERROR_FACTORS, ratiosOf, selfRatios } from './parity-verdict.mjs';
 import { PROMPTS, contextFor, promptsFor } from './parity-prompts.mjs';
-import { MODELS } from './models.mjs';
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
 
@@ -101,10 +100,10 @@ test('every prompt has a unique name, a reason, and a text or a chat', () => {
   assert.ok(PROMPTS.some((p) => /[^\x00-\x7f]/.test(p.text ?? '')), 'one with multi-byte characters');
 });
 
-test('a prompt for some models runs on those only, in a context that holds it', () => {
-  const [yarn, other] = [promptsFor('qwen3-bonsai-1.7b'), promptsFor('llama')];
-  const longest = yarn.find((p) => p.name === 'past-8k');
-  assert.ok(longest.minTokens > 8192 && longest.minTokens < contextFor(yarn));
-  assert.deepEqual([other.includes(longest), other.length, contextFor(other)], [false, yarn.length - 1, 2048]);
-  for (const name of PROMPTS.flatMap((p) => p.models ?? [])) assert.ok(MODELS.some((m) => m.name === name), name);
+test('a separate prompt runs only when asked for, in a context that holds it', () => {
+  const [longest] = promptsFor(['past-8k']);
+  assert.ok(longest.separate && longest.minTokens > 8192 && longest.minTokens < contextFor([longest]));
+  const usual = promptsFor();
+  assert.deepEqual([usual.includes(longest), usual.length, contextFor(usual)], [false, PROMPTS.length - 1, 2048]);
+  assert.throws(() => promptsFor(['nope']), /no prompt nope; known: prose/);
 });

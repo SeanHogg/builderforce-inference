@@ -16,7 +16,11 @@
 // one). So is its rendering of a chat prompt with the GGUF's own template (TEMPLATE_GAPS).
 //
 // Run: node bench/arch-parity.mjs --server <llama-server> --bfi <greedy_ids> --threads 4
-//        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--n 32] [--out parity-out]
+//        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--prompts past-8k] [--n 32]
+//        [--out parity-out]
+// A row that could not be measured (a server that died, a time limit, runs that cannot be judged
+// by) is NO RESULT: neither a pass nor a difference. It fails the run too. Every row is printed
+// and saved when it is done, so what follows cannot lose it.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +34,8 @@ import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt,
 export { firstDivergence, topOf };
 
 export const N_TOKENS = 32;
+/** The most greedy_ids may take for one prompt. */
+const BFI_LIMIT_MS = 60 * 60_000;
 
 /**
  * Models whose chat bfi is known to render unlike llama.cpp, and why. Such a row warns; it fails
@@ -54,7 +60,7 @@ export function templateCheck(name, llama, bfi, gaps = TEMPLATE_GAPS) {
 }
 
 export function parseParityArgs(argv) {
-  const o = { server: '', bfi: '', model: [], threads: 4, n: N_TOKENS, out: 'parity-out' };
+  const o = { server: '', bfi: '', model: [], threads: 4, n: N_TOKENS, out: 'parity-out', prompts: [] };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (!k.startsWith('--')) throw new Error(`unexpected argument ${k}`);
@@ -62,6 +68,7 @@ export function parseParityArgs(argv) {
     if (v === undefined) throw new Error(`missing value for ${k}`);
     const key = k.slice(2);
     if (key === 'model') o.model.push(kv(v));
+    else if (key === 'prompts') o.prompts = v.split(/\s+/).filter(Boolean);
     else if (key === 'threads' || key === 'n') o[key] = Number(v);
     else if (key === 'server' || key === 'bfi' || key === 'out') o[key] = v;
     else throw new Error(`unknown option ${k}`);
@@ -106,7 +113,7 @@ const VERDICT = {
   unmeasured: { label: 'UNMEASURED', passes: false },
 };
 
-/** A run fails on an error, a verdict that does not pass, or another prompt: other ids, or a chat rendering that templateCheck refuses. */
+/** A run fails without a result, on a verdict that does not pass, or another prompt: other ids, or a chat rendering that templateCheck refuses. */
 export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual || !r.template.ok;
 
 /** One line per step of `r` that is over the warning factor, and its known template gap; neither changes the verdict. */
@@ -131,7 +138,7 @@ export function toMarkdown(results, meta) {
   const notes = [];
   for (const r of results) {
     if (r.error) {
-      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/').replace(/\s*[\r\n]+\s*/g, ' ')} |${' |'.repeat(12)}`);
+      lines.push(`| ${r.name} | NO RESULT: ${r.error.replace(/\|/g, '/').replace(/\s*[\r\n]+\s*/g, ' ')} |${' |'.repeat(12)}`);
       continue;
     }
     const c = r.closeness;
@@ -166,35 +173,46 @@ async function bfiRun(o, gguf, llama) {
   const args = [gguf, '--prompt', llama.text, '--ids', llama.prompt.join(','), '-n', String(o.n)];
   args.push('--force', llama.generated.join(','), '--candidates', candidates.join(';'));
   if (llama.messages) args.push('--messages', JSON.stringify(llama.messages));
-  const r = await spawnCapture(o.bfi, args);
+  const r = await spawnCapture(o.bfi, args, process.env, BFI_LIMIT_MS);
+  if (r.code === null) throw new Error(`greedy_ids was killed after ${Math.round(r.seconds)} s (at most ${BFI_LIMIT_MS / 1000})`);
   if (r.code !== 0) throw new Error(`greedy_ids exited ${r.code}: ${r.err.trim().slice(-400)}`);
   return JSON.parse(r.out.trim().split('\n').pop());
 }
 
-/** One model over every prompt, a result each: `{ name, error }` for a prompt that failed. */
-async function modelResults(options, model, gguf, scratch) {
-  const prompts = promptsFor(model);
+/** One model over `prompts`, a result each as it is done: `{ name, error }` for a prompt without one. */
+async function* modelResults(options, model, gguf, prompts, scratch) {
   const o = { ...options, context: contextFor(prompts) };
   const llamas = await llamaRuns(o, gguf, prompts);
   const controls = await controlRuns(o, gguf, llamas);
   const reference = await referenceRun(o, gguf, llamas, scratch);
-  const results = [];
   for (const [i, llama] of llamas.entries()) {
     const name = `${model}/${llama.name}`;
     const own = { controls: controls.map((c) => ({ name: c.name, steps: c.steps[i] })), reference: { type: reference.type, steps: reference.steps[i] } };
     try {
       const bfi = await bfiRun(o, gguf, llama);
-      results.push({ ...compareRun(name, llama, bfi, own.controls, own.reference), ...own });
+      yield { ...compareRun(name, llama, bfi, own.controls, own.reference), ...own };
     } catch (e) {
-      results.push({ name, error: e.message });
+      yield { name, error: e.message };
     }
   }
-  return results;
+}
+
+/** The results of `rows`, and `{ name, error }` for each of `names` that had none when it threw. */
+export async function* withEveryRow(names, rows) {
+  const left = new Set(names);
+  try {
+    for await (const r of rows) {
+      left.delete(r.name);
+      yield r;
+    }
+  } catch (e) {
+    for (const name of left) yield { name, error: e.message };
+  }
 }
 
 /** One result on the console, its ids too where the engines differ. */
 function print(r) {
-  if (r.error) return console.error(`${r.name}: ${r.error}`);
+  if (r.error) return console.error(`${r.name}: NO RESULT: ${r.error}`);
   console.log(`${r.name}: generated ${r.verdict}${r.generatedEqual ? '' : ` (differ at ${r.divergesAt})`}; tokenizer ${r.tokenizerEqual ? 'identical' : `differs at ${r.tokenizerDivergesAt}`}`);
   console.log(describe(r).join('\n'));
   for (const w of warningsOf(r)) console.log(`::warning title=arch-parity::${w}`); // an annotation on the CI run
@@ -202,32 +220,39 @@ function print(r) {
   if (!r.tokenizerEqual) console.log(`  llama.cpp prompt ${JSON.stringify(r.llama.prompt)}\n  bfi prompt       ${JSON.stringify(r.bfi.tokenized)}`);
 }
 
+/** Write what is known so far. */
+function save(o, results, seconds) {
+  const meta = { cpu: cpus()[0]?.model, prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
+  const measured = results.filter((r) => r.closeness);
+  writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
+  // What a calibration reads (parity-calibrate.mjs), without the log-probs that make results.json large.
+  writeFileSync(join(o.out, 'ratios.json'), JSON.stringify({ meta, ratios: measured.map(ratiosOf) }));
+  const detection = detectionTable(measured, (r) => r.name.split('/')[0]);
+  writeFileSync(join(o.out, 'results.md'), `${toMarkdown(results, meta)}\n${detection}\n`);
+}
+
 async function main() {
   const o = parseParityArgs(process.argv.slice(2));
+  const prompts = promptsFor(o.prompts);
   mkdirSync(o.out, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'arch-parity-'));
   const results = [];
   const seconds = {};
   for (const [model, gguf] of o.model) {
     const t0 = Date.now();
-    const of = await modelResults(o, model, gguf, scratch).catch((e) => [{ name: model, error: e.message }]);
-    seconds[model] = Math.round((Date.now() - t0) / 1000);
-    of.forEach(print);
+    for await (const r of withEveryRow(prompts.map((p) => `${model}/${p.name}`), modelResults(o, model, gguf, prompts, scratch))) {
+      seconds[model] = Math.round((Date.now() - t0) / 1000);
+      print(r);
+      results.push(r);
+      save(o, results, seconds);
+    }
     console.log(`${model}: ${seconds[model]} s`);
-    results.push(...of);
   }
   rmSync(scratch, { recursive: true, force: true });
-  const meta = { cpu: cpus()[0]?.model, prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
-  writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
-  // What a calibration reads (parity-calibrate.mjs), without the log-probs that make results.json large.
-  writeFileSync(join(o.out, 'ratios.json'), JSON.stringify({ meta, ratios: results.filter((r) => r.closeness).map(ratiosOf) }));
-  const detection = detectionTable(results.filter((r) => r.closeness), (r) => r.name.split('/')[0]);
-  writeFileSync(join(o.out, 'results.md'), `${toMarkdown(results, meta)}\n${detection}\n`);
-  const bad = results.filter(failed);
-  if (bad.length) {
-    console.error(`parity failed: ${bad.map((r) => r.name).join(', ')}`);
-    process.exit(1);
-  }
+  const [none, bad] = [results.filter((r) => r.error), results.filter((r) => !r.error && failed(r))];
+  if (none.length) console.error(`no result: ${none.map((r) => r.name).join(', ')}`);
+  if (bad.length) console.error(`parity failed: ${bad.map((r) => r.name).join(', ')}`);
+  if (none.length + bad.length) process.exit(1);
 }
 
 if (process.argv[1]?.endsWith('arch-parity.mjs')) {

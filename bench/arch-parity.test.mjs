@@ -1,16 +1,30 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, templateCheck, warningsOf, N_TOKENS, TEMPLATE_GAPS } from './arch-parity.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, templateCheck, warningsOf, withEveryRow, N_TOKENS, TEMPLATE_GAPS } from './arch-parity.mjs';
 import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_FLIP_MARGIN, MAX_REFERENCE_DISTANCE, STEP_SUPPORT, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
   const o = parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', '--model', 'phi3=/m/b=c.gguf', '--threads', '2']);
-  assert.deepEqual(o, { server: '/s', bfi: '/b', model: [['llama', '/m/a.gguf'], ['phi3', '/m/b=c.gguf']], threads: 2, n: N_TOKENS, out: 'parity-out' });
+  assert.deepEqual(o, { server: '/s', bfi: '/b', model: [['llama', '/m/a.gguf'], ['phi3', '/m/b=c.gguf']], threads: 2, n: N_TOKENS, out: 'parity-out', prompts: [] });
+  assert.deepEqual(parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'a=b', '--prompts', 'past-8k long']).prompts, ['past-8k', 'long']);
   assert.throws(() => parseParityArgs(['--server', '/s', '--bfi', '/b']), /required/);
   assert.throws(() => parseParityArgs(['--engine', 'x']), /unknown option --engine/);
   assert.throws(() => parseParityArgs(['--n']), /missing value/);
   assert.throws(() => parseParityArgs(['stray']), /unexpected argument/);
+});
+
+test('regression: rows that were done stay when a later step fails, and the rest have no result', async () => {
+  // regression: a request that timed out on one long prompt lost the model's other prompts.
+  const rows = async function* () {
+    yield { name: 'm/prose', verdict: 'identical' };
+    throw new Error('/completion: no answer within 2700 s');
+  };
+  const got = [];
+  for await (const r of withEveryRow(['m/prose', 'm/long', 'm/chat'], rows())) got.push(r);
+  const none = (name) => ({ name, error: '/completion: no answer within 2700 s' });
+  assert.deepEqual(got, [{ name: 'm/prose', verdict: 'identical' }, none('m/long'), none('m/chat')]);
+  assert.ok(failed(none('m/long')), 'no result is not a pass');
 });
 
 test('firstDivergence is the first differing index, a length difference included', () => {
@@ -66,8 +80,8 @@ test('toMarkdown lists every model, errors included', () => {
   const ok = compareRun('llama', base(0.02), sameIds(0.05), [], reference(base(0.02), 0.05));
   const md = toMarkdown([ok, { name: 'phi3', error: 'a|b' }, { name: 'gemma3', error: 'first\n  second' }], { prompt: 'hi', n: 32, llamaTag: 'b13628' });
   assert.match(md, /\| llama \| identical \| - \| identical \|/);
-  assert.match(md, /\| phi3 \| ERROR: a\/b \|/);
-  assert.match(md, /\| gemma3 \| ERROR: first second \|/);
+  assert.match(md, /\| phi3 \| NO RESULT: a\/b \|/);
+  assert.match(md, /\| gemma3 \| NO RESULT: first second \|/);
   assert.match(md, /llama\.cpp b13628/);
 });
 
