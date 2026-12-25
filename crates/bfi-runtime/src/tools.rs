@@ -8,6 +8,15 @@ use serde_json::{json, Value};
 use crate::chat::ChatMessage;
 use crate::sample::SampleParams;
 
+mod parse;
+mod watch;
+#[cfg(test)]
+mod watch_tests;
+
+pub use parse::parse_tool_calls;
+pub(crate) use parse::{FENCE, TOOL_CALL_OPEN};
+pub(crate) use watch::ToolCallWatch;
+
 /// One function the model may call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
@@ -234,8 +243,12 @@ pub fn apply_tools(
     if params.tool_choice.constrains() {
         params.json_object = true;
     }
-    let tools_on = !params.tool_names.is_empty() && !matches!(params.tool_choice, ToolChoice::None);
-    Ok((tools, tools_on))
+    Ok((tools, tools_on(params)))
+}
+
+/// Whether a reply under `params` may call a tool (and ends once it has).
+pub(crate) fn tools_on(params: &SampleParams) -> bool {
+    !params.tool_names.is_empty() && !matches!(params.tool_choice, ToolChoice::None)
 }
 
 /// Prepend the [`tools_system_block`] as a system message (templates that do
@@ -250,148 +263,6 @@ pub fn prepend_tools_block(messages: &mut Vec<ChatMessage>, tools: &[ToolSpec], 
             },
         );
     }
-}
-
-/// Parse a complete tool call from decoded text. `None` if not (yet) a call.
-pub fn parse_tool_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
-    let t = strip_fence(text.trim());
-    if t.is_empty() {
-        return None;
-    }
-    if let Some(calls) = from_xml_tool_calls(t) {
-        return Some(calls);
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(t) {
-        return calls_from_value(&v);
-    }
-    if let Some(obj) = first_json_object(t) {
-        if let Ok(v) = serde_json::from_str::<Value>(obj) {
-            return calls_from_value(&v);
-        }
-    }
-    None
-}
-
-fn strip_fence(s: &str) -> &str {
-    let s = s.trim();
-    let s = s
-        .strip_prefix("```json")
-        .or_else(|| s.strip_prefix("```"))
-        .unwrap_or(s)
-        .trim();
-    s.strip_suffix("```").unwrap_or(s).trim()
-}
-
-fn first_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut escape = false;
-    for (i, &c) in bytes.iter().enumerate().skip(start) {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if c == b'\\' {
-                escape = true;
-            } else if c == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&s[start..=i]);
-                }
-                if depth < 0 {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn from_xml_tool_calls(t: &str) -> Option<Vec<ParsedToolCall>> {
-    let mut out = Vec::new();
-    let mut rest = t;
-    while let Some(start) = rest.find("<tool_call>") {
-        let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
-            break;
-        };
-        let inner = after[..end].trim();
-        if let Ok(v) = serde_json::from_str::<Value>(inner) {
-            if let Some(c) = call_from_obj(&v, out.len()) {
-                out.push(c);
-            }
-        }
-        rest = &after[end + "</tool_call>".len()..];
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
-}
-
-fn calls_from_value(v: &Value) -> Option<Vec<ParsedToolCall>> {
-    if let Some(arr) = v.as_array() {
-        let mut out = Vec::new();
-        for item in arr {
-            if let Some(c) = call_from_obj(item, out.len()) {
-                out.push(c);
-            }
-        }
-        return if out.is_empty() { None } else { Some(out) };
-    }
-    if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
-        let mut out = Vec::new();
-        for item in arr {
-            if let Some(c) = call_from_obj(item, out.len()) {
-                out.push(c);
-            }
-        }
-        return if out.is_empty() { None } else { Some(out) };
-    }
-    call_from_obj(v, 0).map(|c| vec![c])
-}
-
-fn call_from_obj(v: &Value, idx: usize) -> Option<ParsedToolCall> {
-    let name = v
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            v.get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-        })?
-        .trim();
-    if name.is_empty() {
-        return None;
-    }
-    let args = v
-        .get("arguments")
-        .or_else(|| v.get("input"))
-        .or_else(|| {
-            v.get("function")
-                .and_then(|f| f.get("arguments"))
-        });
-    let arguments = match args {
-        None => "{}".into(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-    };
-    Some(ParsedToolCall {
-        id: format!("call_bfi_{idx}"),
-        name: name.to_string(),
-        arguments,
-    })
 }
 
 #[cfg(test)]

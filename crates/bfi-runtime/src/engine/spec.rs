@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::options::SpecLookup;
-use super::{Engine, GenSlot, Pushed};
+use super::{Engine, GenSlot, LookupIndex, Pushed};
 use crate::sample::{draw, target, Rng, SampleParams, Target};
 
 /// Where a speculative step's draft comes from.
@@ -84,32 +84,6 @@ impl SpecStats {
     }
 }
 
-/// Up to `k` tokens that followed the most recent earlier occurrence of `ctx`'s last
-/// n-gram, trying `n = ngram_max` down to `ngram_min`. Empty when nothing matches.
-pub fn lookup_draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u32> {
-    if k == 0 {
-        return Vec::new();
-    }
-    let len = ctx.len();
-    for n in (ngram_min.max(1)..=ngram_max).rev() {
-        if len < n + 1 {
-            continue;
-        }
-        let tail = &ctx[len - n..];
-        // Most recent occurrence first; it must end before the tail itself starts.
-        for start in (0..len - n).rev() {
-            if &ctx[start..start + n] == tail {
-                let from = start + n;
-                let to = (from + k).min(len);
-                if from < to {
-                    return ctx[from..to].to_vec();
-                }
-            }
-        }
-    }
-    Vec::new()
-}
-
 /// The target's judgement of one drafted token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -150,7 +124,7 @@ impl Engine {
             Some(t) => t,
             None => self.pick(&slot.logits.values, slot, params),
         };
-        if self.push_token(slot, t0, params) != Pushed::Continue {
+        if self.push_token(slot, t0) != Pushed::Continue {
             return Ok(());
         }
         let n0 = slot.state.n;
@@ -158,7 +132,7 @@ impl Engine {
         let room = self.model.n_ctx().saturating_sub(n0 + 1);
         let k = how.draft_len().min(remaining).min(room);
         let clock = Instant::now();
-        let drafted = self.propose(&slot.all_ids, k, how)?;
+        let drafted = self.propose(&slot.all_ids, &mut slot.lookup, k, how)?;
         // A proposal that found nothing still cost its time (a draft model's resync).
         self.spec_stats.note_proposal(clock.elapsed());
         if drafted.is_empty() {
@@ -195,7 +169,7 @@ impl Engine {
                     correction = Some(t);
                     break;
                 }
-                Verdict::Accept => match self.push_token(slot, d, params) {
+                Verdict::Accept => match self.push_token(slot, d) {
                     Pushed::Eos => break,
                     Pushed::Stopped => {
                         accepted += 1;
@@ -236,10 +210,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Up to `k` drafted tokens to follow `ctx`.
-    fn propose(&mut self, ctx: &[u32], k: usize, how: Proposer) -> Result<Vec<u32>> {
+    /// Up to `k` drafted tokens to follow `ctx`, whose prompt-lookup index is `lookup`.
+    fn propose(&mut self, ctx: &[u32], lookup: &mut LookupIndex, k: usize, how: Proposer) -> Result<Vec<u32>> {
         match (how, self.draft.as_mut()) {
-            (Proposer::Lookup(s), _) => Ok(lookup_draft(ctx, k, s.ngram_max, s.ngram_min)),
+            (Proposer::Lookup(s), _) => Ok(lookup.draft(ctx, k, s.ngram_max, s.ngram_min)),
             (Proposer::Draft(_), Some(d)) => {
                 let k = k.min(d.n_ctx().saturating_sub(ctx.len()));
                 d.propose(ctx, k)
@@ -252,6 +226,12 @@ impl Engine {
 /// A fresh per-sequence RNG for acceptance tests (distinct from the sampler's fixed draw).
 pub(crate) fn slot_rng(params: &SampleParams, prompt_len: usize) -> Rng {
     Rng(params.seed ^ 0xa076_1d64_78bd_642f ^ (prompt_len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// One proposal over a whole context.
+#[cfg(test)]
+fn lookup_draft(ctx: &[u32], k: usize, ngram_max: usize, ngram_min: usize) -> Vec<u32> {
+    LookupIndex::default().draft(ctx, k, ngram_max, ngram_min)
 }
 
 #[cfg(test)]

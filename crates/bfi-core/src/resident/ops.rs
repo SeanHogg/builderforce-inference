@@ -1,5 +1,9 @@
 //! Kernel launches for resident tensors. Every op only *enqueues* work; nothing
 //! here waits on the GPU.
+//!
+//! Every launch goes through [`Gpu::launch`], which an open busy scope may hold back
+//! for a moment (`busy.rs`). A launch therefore owns clones of its tensors, so their
+//! device memory cannot be reused before the kernel is enqueued.
 
 use cubecl::prelude::*;
 use cubecl::wgpu::WgpuRuntime;
@@ -27,71 +31,76 @@ impl Gpu {
         debug_assert_eq!(x.len, n_tokens * w.n_in as usize);
         let y = self.empty_f32(n_tokens * w.n_out as usize);
         let (count, row_stride) = gemm_cubes(w.n_out, n_tokens as u32);
-        let c = &self.client;
-        macro_rules! launch {
-            ($k:path) => {
-                unsafe {
-                    $k(
-                        c,
-                        count,
-                        lanes(),
-                        warr(w),
-                        arr(x),
-                        arr(&y),
-                        w.n_out,
-                        w.n_in,
-                        n_tokens as u32,
-                        row_stride,
-                    )
-                }
+        let (w, x, out) = (w.clone(), x.clone(), y.clone());
+        self.launch(move |c| {
+            macro_rules! launch {
+                ($k:path) => {
+                    unsafe {
+                        $k(
+                            c,
+                            count,
+                            lanes(),
+                            warr(&w),
+                            arr(&x),
+                            arr(&out),
+                            w.n_out,
+                            w.n_in,
+                            n_tokens as u32,
+                            row_stride,
+                        )
+                    }
+                };
+            }
+            match w.ggml_type {
+                TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>),
+                TYPE_Q8_0 => launch!(gemm::gemm_elems::launch_unchecked::<Q8_0Words, R>),
+                TYPE_F16 => launch!(gemm::gemm_elems::launch_unchecked::<F16Words, R>),
+                TYPE_F32 => launch!(gemm::gemm_elems::launch_unchecked::<F32Words, R>),
+                other => unreachable!("upload_weight rejects GGML type {other}"),
             };
-        }
-        match w.ggml_type {
-            TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>),
-            TYPE_Q8_0 => launch!(gemm::gemm_elems::launch_unchecked::<Q8_0Words, R>),
-            TYPE_F16 => launch!(gemm::gemm_elems::launch_unchecked::<F16Words, R>),
-            TYPE_F32 => launch!(gemm::gemm_elems::launch_unchecked::<F32Words, R>),
-            other => unreachable!("upload_weight rejects GGML type {other}"),
-        };
+        });
         y
     }
 
     /// `out[t, :] = W[ids[t], :]` (W is `[n_vocab, n_embd]`, i.e. `n_out` rows of `n_in`).
     pub fn get_rows(&self, w: &Weight, ids: &DeviceTensor) -> DeviceTensor {
         let total = ids.len * w.n_in as usize;
-        let out = self.empty_f32(total);
+        let y = self.empty_f32(total);
         let count = elementwise_cubes(total as u32);
-        let c = &self.client;
-        macro_rules! launch {
-            ($k:path) => {
-                unsafe { $k(c, count, lanes(), warr(w), arr(ids), arr(&out), w.n_in, total as u32) }
+        let (w, ids, out) = (w.clone(), ids.clone(), y.clone());
+        self.launch(move |c| {
+            macro_rules! launch {
+                ($k:path) => {
+                    unsafe { $k(c, count, lanes(), warr(&w), arr(&ids), arr(&out), w.n_in, total as u32) }
+                };
+            }
+            match w.ggml_type {
+                TYPE_Q1_0 => launch!(rows::get_rows::launch_unchecked::<Q1_0Words, R>),
+                TYPE_Q8_0 => launch!(rows::get_rows::launch_unchecked::<Q8_0Words, R>),
+                TYPE_F16 => launch!(rows::get_rows::launch_unchecked::<F16Words, R>),
+                TYPE_F32 => launch!(rows::get_rows::launch_unchecked::<F32Words, R>),
+                other => unreachable!("upload_weight rejects GGML type {other}"),
             };
-        }
-        match w.ggml_type {
-            TYPE_Q1_0 => launch!(rows::get_rows::launch_unchecked::<Q1_0Words, R>),
-            TYPE_Q8_0 => launch!(rows::get_rows::launch_unchecked::<Q8_0Words, R>),
-            TYPE_F16 => launch!(rows::get_rows::launch_unchecked::<F16Words, R>),
-            TYPE_F32 => launch!(rows::get_rows::launch_unchecked::<F32Words, R>),
-            other => unreachable!("upload_weight rejects GGML type {other}"),
-        };
-        out
+        });
+        y
     }
 
     /// RMSNorm over `rows` rows of width `d`; `w` has `d` elements.
     pub fn rms_norm(&self, x: &DeviceTensor, w: &DeviceTensor, rows: usize, d: usize, eps: f32) -> DeviceTensor {
         let y = self.empty_f32(rows * d);
-        unsafe {
+        let (x, w, out) = (x.clone(), w.clone(), y.clone());
+        self.launch(move |c| unsafe {
             ops::rms_norm_rows::launch_unchecked::<R>(
-                &self.client,
+                c,
                 CubeCount::Static(rows.max(1) as u32, 1, 1),
                 lanes(),
-                arr(x),
-                arr(w),
-                arr(&y),
+                arr(&x),
+                arr(&w),
+                arr(&out),
                 d as u32,
                 eps,
             );
-        }
+        });
         y
     }
 
@@ -108,36 +117,38 @@ impl Gpu {
     ) {
         let half = inv_freq.len;
         let total = (n_tokens * n_heads * half) as u32;
-        unsafe {
+        let (x, pos, inv_freq) = (x.clone(), pos.clone(), inv_freq.clone());
+        self.launch(move |c| unsafe {
             ops::rope_neox::launch_unchecked::<R>(
-                &self.client,
+                c,
                 elementwise_cubes(total),
                 lanes(),
-                arr(x),
-                arr(pos),
-                arr(inv_freq),
+                arr(&x),
+                arr(&pos),
+                arr(&inv_freq),
                 n_heads as u32,
                 head_dim as u32,
                 half as u32,
                 total,
             );
-        }
+        });
     }
 
     /// `dst[dst_off..dst_off + n] = src[src_off..src_off + n]`.
     pub fn copy(&self, src: &DeviceTensor, src_off: usize, dst: &DeviceTensor, dst_off: usize, n: usize) {
-        unsafe {
+        let (src, dst) = (src.clone(), dst.clone());
+        self.launch(move |c| unsafe {
             ops::copy_f32::launch_unchecked::<R>(
-                &self.client,
+                c,
                 elementwise_cubes(n as u32),
                 lanes(),
-                arr(src),
-                arr(dst),
+                arr(&src),
+                arr(&dst),
                 src_off as u32,
                 dst_off as u32,
                 n as u32,
             );
-        }
+        });
     }
 
     /// Append `n` f32 elements of `src` to `kv` at logical element `dst_off`
@@ -149,17 +160,18 @@ impl Gpu {
         }
         debug_assert!(dst_off.is_multiple_of(2) && n.is_multiple_of(2), "f16 KV rows must be even");
         let n_words = (n / 2) as u32;
-        unsafe {
+        let (src, words) = (src.clone(), kv.words.clone());
+        self.launch(move |c| unsafe {
             ops::pack_f16::launch_unchecked::<R>(
-                &self.client,
+                c,
                 elementwise_cubes(n_words),
                 lanes(),
-                arr(src),
-                arr(&kv.words),
+                arr(&src),
+                arr(&words),
                 (dst_off / 2) as u32,
                 n_words,
             );
-        }
+        });
     }
 
     /// Causal GQA attention of `q` (`[n_tokens, hq, d]`, positions
@@ -182,98 +194,107 @@ impl Gpu {
         let scores = self.empty_f32(rows * s_len);
         let scale = 1.0 / (d as f32).sqrt();
         let score_cubes = CubeCount::Static((s_len as u32).div_ceil(64).max(1), rows as u32, 1);
-        macro_rules! scores {
-            ($k:path) => {
-                unsafe {
-                    $k(
-                        &self.client,
-                        score_cubes,
-                        lanes(),
-                        arr(q),
-                        arr(&k.words),
-                        arr(&scores),
-                        hq as u32,
-                        hkv as u32,
-                        d as u32,
-                        s_len as u32,
-                        n_past as u32,
-                        scale,
-                    )
-                }
-            };
-        }
-        if k.f16 {
-            scores!(ops::attn_scores::launch_unchecked::<F16Words, R>);
-        } else {
-            scores!(ops::attn_scores::launch_unchecked::<F32Words, R>);
-        }
-        unsafe {
+        let (q, k, s) = (q.clone(), k.clone(), scores.clone());
+        self.launch(move |c| {
+            macro_rules! scores {
+                ($k:path) => {
+                    unsafe {
+                        $k(
+                            c,
+                            score_cubes,
+                            lanes(),
+                            arr(&q),
+                            arr(&k.words),
+                            arr(&s),
+                            hq as u32,
+                            hkv as u32,
+                            d as u32,
+                            s_len as u32,
+                            n_past as u32,
+                            scale,
+                        )
+                    }
+                };
+            }
+            if k.f16 {
+                scores!(ops::attn_scores::launch_unchecked::<F16Words, R>);
+            } else {
+                scores!(ops::attn_scores::launch_unchecked::<F32Words, R>);
+            }
+        });
+        let s = scores.clone();
+        self.launch(move |c| unsafe {
             ops::softmax_rows::launch_unchecked::<R>(
-                &self.client,
+                c,
                 CubeCount::Static(rows as u32, 1, 1),
                 lanes(),
-                arr(&scores),
+                arr(&s),
                 s_len as u32,
             );
-        }
+        });
         let total = rows * d;
-        let out = self.empty_f32(total);
-        macro_rules! values {
-            ($k:path) => {
-                unsafe {
-                    $k(
-                        &self.client,
-                        elementwise_cubes(total as u32),
-                        lanes(),
-                        arr(&scores),
-                        arr(&v.words),
-                        arr(&out),
-                        hq as u32,
-                        hkv as u32,
-                        d as u32,
-                        s_len as u32,
-                        n_past as u32,
-                        total as u32,
-                    )
-                }
-            };
-        }
-        if v.f16 {
-            values!(ops::attn_values::launch_unchecked::<F16Words, R>);
-        } else {
-            values!(ops::attn_values::launch_unchecked::<F32Words, R>);
-        }
-        out
+        let y = self.empty_f32(total);
+        let (v, out) = (v.clone(), y.clone());
+        self.launch(move |c| {
+            macro_rules! values {
+                ($k:path) => {
+                    unsafe {
+                        $k(
+                            c,
+                            elementwise_cubes(total as u32),
+                            lanes(),
+                            arr(&scores),
+                            arr(&v.words),
+                            arr(&out),
+                            hq as u32,
+                            hkv as u32,
+                            d as u32,
+                            s_len as u32,
+                            n_past as u32,
+                            total as u32,
+                        )
+                    }
+                };
+            }
+            if v.f16 {
+                values!(ops::attn_values::launch_unchecked::<F16Words, R>);
+            } else {
+                values!(ops::attn_values::launch_unchecked::<F32Words, R>);
+            }
+        });
+        y
     }
 
     /// `silu(g) · up`.
     pub fn swiglu(&self, g: &DeviceTensor, up: &DeviceTensor) -> DeviceTensor {
         let y = self.empty_f32(g.len);
-        unsafe {
+        let (g, up, out) = (g.clone(), up.clone(), y.clone());
+        self.launch(move |c| unsafe {
             ops::swiglu::launch_unchecked::<R>(
-                &self.client,
+                c,
                 elementwise_cubes(g.len as u32),
                 lanes(),
-                arr(g),
-                arr(up),
-                arr(&y),
+                arr(&g),
+                arr(&up),
+                arr(&out),
                 g.len as u32,
             );
-        }
+        });
         y
     }
 
     /// `a += b`.
     pub fn add_inplace(&self, a: &DeviceTensor, b: &DeviceTensor) {
-        unsafe {
+        let (a, b) = (a.clone(), b.clone());
+        self.launch(move |c| unsafe {
             ops::add_inplace::launch_unchecked::<R>(
-                &self.client,
+                c,
                 elementwise_cubes(a.len as u32),
                 lanes(),
-                arr(a),
-                arr(b),
+                arr(&a),
+                arr(&b),
                 a.len as u32,
             );
-        }
+        });
     }
 }

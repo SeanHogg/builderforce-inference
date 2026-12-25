@@ -4,6 +4,7 @@
 //! what is on disk. Field names match `@builderforce/model-artifact` (`manifest.ts`)
 //! exactly, so one JSON file is read by both.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,13 +14,18 @@ use crate::digest::DigestAlg;
 
 mod numbers;
 mod path;
+pub(crate) mod tally;
 mod validate;
 
 pub use numbers::MAX_SAFE_INTEGER;
+pub(crate) use path::ArtifactDir;
 pub use path::{is_blank, MAX_ARTIFACT_PATH_LENGTH};
 
 /// The sidecar's file name in an artifact directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
+/// The longest manifest read: tens of thousands of listed files, and never a model file put
+/// in its place (a scan would read it into memory at every listing).
+const MAX_MANIFEST_BYTES: u64 = 16 << 20;
 /// The store subdirectory tenant artifacts live under, and the prefix of their model names.
 pub const TENANT_DIR: &str = "tenant";
 
@@ -190,6 +196,22 @@ impl ArtifactManifest {
         let m = Self::from_json(bytes)?;
         validate::stored(folder, &m).map_err(|why| format!("{MANIFEST_FILE}: {why}"))?;
         Ok(m)
+    }
+
+    /// The manifest of the artifact folder `dir` ([`Self::from_json_in`]), read whole up to
+    /// [`MAX_MANIFEST_BYTES`]: what the store scan and `bfi verify` both read.
+    pub fn read_in(dir: &Path) -> Result<Self, String> {
+        // A folder whose name is not UTF-8 names no artifact id: refused, never read as "".
+        let folder = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("folder name {:?} is not UTF-8", dir.file_name()))?;
+        let mut bytes = Vec::new();
+        tally::fs_call();
+        std::fs::File::open(dir.join(MANIFEST_FILE))
+            .and_then(|f| f.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(format!("{MANIFEST_FILE}: is over {MAX_MANIFEST_BYTES} bytes"));
+        }
+        Self::from_json_in(folder, &bytes)
     }
 
     /// The store name a tenant artifact is served under: `tenant/<artifactId>`.

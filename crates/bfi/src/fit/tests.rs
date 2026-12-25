@@ -237,6 +237,18 @@ fn bonsai_27b_fit_json_ctx_32768_budget_36gib() {
 }
 
 #[test]
+fn regression_a_local_header_past_the_first_range_is_read_whole() {
+    // regression: one 2 MiB read was all of it, so a large vocabulary (Qwen3's header is
+    // over 5 MB) failed as "unexpected end of GGUF data".
+    let vocab = MetaValue::String("v".repeat(bfi_gguf::HEADER_HINT_BYTES + 1));
+    let bytes = write_gguf(&BTreeMap::from([("tokenizer.vocab".to_string(), vocab)]), &[f32_tensor("w", 8)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(header_from_local(&path).unwrap().tensors[0].name, "w");
+}
+
+#[test]
 fn header_from_local_prefix() {
     let h = tiny_header();
     let dir = tempfile::tempdir().unwrap();

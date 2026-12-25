@@ -10,14 +10,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::serve_metrics::timed_load;
 
+mod source;
 mod spans;
+pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
     list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
     TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
-use crate::engine_port::stop_if;
+use crate::engine_port::{stop_if, ServeEngine};
 use crate::streaming::{Prompt, Usage};
 use crate::{AppState, Inner, Loaded};
 
@@ -203,24 +205,38 @@ pub(super) async fn embed_texts(
 }
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
+    ensure_loaded_by(slot, inner, model, resolve_model, |path, options| {
+        timed_load(path, options).map(|(engine, load_ms)| (Box::new(engine) as Box<dyn ServeEngine>, load_ms))
+    })
+}
+
+/// [`ensure_loaded`] over `resolve` ([`resolve_model`]) and `load` ([`timed_load`]). A name
+/// the engine does not answer to is resolved; one that comes to the file and adapter already
+/// loaded keeps the engine ([`Loaded::keep_for`]).
+fn ensure_loaded_by(
+    slot: &mut Option<Loaded>,
+    inner: &Inner,
+    model: &str,
+    resolve: impl FnOnce(&str, &EngineOptions) -> Result<ToLoad, ApiError>,
+    load: impl FnOnce(&Path, EngineOptions) -> anyhow::Result<(Box<dyn ServeEngine>, f64)>,
+) -> Result<(), ApiError> {
     let configured = inner.model_path.as_deref();
-    if let Some(loaded) = slot.as_ref() {
-        if configured.is_some() {
-            return Ok(());
-        }
-        if model.is_empty() || loaded.name == model {
-            return Ok(());
-        }
+    if slot.as_ref().is_some_and(|loaded| configured.is_some() || model.is_empty() || loaded.answers_to(model)) {
+        return Ok(());
     }
 
     let (path, options, trace_id) = match configured {
         Some(p) => (p.to_path_buf(), inner.engine_options.clone(), None),
-        None if !model.is_empty() => resolve_model(model, &named_model_options(&inner.engine_options))?,
+        None if !model.is_empty() => resolve(model, &named_model_options(&inner.engine_options))?,
         None => return Err(ApiError::NoModel),
     };
+    let source = Source::of(model, &path, options.lora_adapter.as_ref());
+    if slot.as_mut().is_some_and(|loaded| loaded.keep_for(model, source.as_ref())) {
+        return Ok(());
+    }
 
     let start = std::time::Instant::now();
-    match timed_load(&path, options) {
+    match load(&path, options) {
         Ok((engine, load_ms)) => {
             let name = if model.is_empty() {
                 path.file_stem()
@@ -230,7 +246,7 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
             } else {
                 model.to_string()
             };
-            inner.install(slot, Loaded { trace_id, name, engine: Box::new(engine), unreported_load_ms: load_ms });
+            inner.install(slot, Loaded { trace_id, name, engine, unreported_load_ms: load_ms, source });
             Ok(())
         }
         Err(e) => {
@@ -263,9 +279,12 @@ fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
     }
 }
 
+/// What a name resolves to: its GGUF, the options it loads under, its journey trace.
+type ToLoad = (PathBuf, EngineOptions, Option<String>);
+
 /// The GGUF `name` loads and the options it loads under, from the store's one scan. A scan
 /// that fails is written to the server log (as [`load_error`] does) and reads as empty.
-fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
+fn resolve_model(name: &str, options: &EngineOptions) -> Result<ToLoad, ApiError> {
     let scan = scan_store(&models_dir()).unwrap_or_else(|e| {
         eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
         StoreScan::default()
@@ -274,7 +293,7 @@ fn resolve_model(name: &str, options: &EngineOptions) -> Result<(PathBuf, Engine
 }
 
 /// [`resolve_in_at`] in the store, [`models_dir`].
-fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
+fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<ToLoad, ApiError> {
     resolve_in_at(scan, &models_dir(), name, options)
 }
 
@@ -286,7 +305,7 @@ fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<(
 /// file of an artifact loaded by its path; any other name that resolves to nothing is "no
 /// model loaded", logged, and never loaded. (`bfi run` keeps loading an explicit local
 /// file path: that is the operator's own.)
-fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOptions) -> Result<(PathBuf, EngineOptions, Option<String>), ApiError> {
+fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOptions) -> Result<ToLoad, ApiError> {
     if let Some(problem) = request_name_problem(name) {
         return Err(ApiError::BadRequest(format!("model '{name}' {problem}")));
     }

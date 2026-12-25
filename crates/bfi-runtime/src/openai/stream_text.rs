@@ -15,6 +15,8 @@ pub(crate) struct StreamText {
     tail: Vec<u8>,
     /// Bytes at the end of `text` that render `tail` (its U+FFFD placeholder).
     tail_text_len: usize,
+    /// An id the tokenizer cannot decode was appended.
+    undecodable: bool,
 }
 
 impl StreamText {
@@ -28,6 +30,11 @@ impl StreamText {
         self.text.len() - self.tail_text_len
     }
 
+    /// Whether [`Tokenizer::decode`] would succeed on the tokens appended so far.
+    pub(crate) fn all_decoded(&self) -> bool {
+        !self.undecodable
+    }
+
     /// Append token `id`. Returns the byte offset in [`Self::as_str`] from
     /// which the text changed (earlier bytes are untouched). An id the
     /// tokenizer cannot decode renders as U+FFFD (it used to blank the text).
@@ -37,6 +44,7 @@ impl StreamText {
         let mut bytes = std::mem::take(&mut self.tail);
         if tok.decode_bytes_into(id, &mut bytes).is_err() {
             bytes.extend_from_slice("\u{FFFD}".as_bytes());
+            self.undecodable = true;
         }
         let mut rest: &[u8] = &bytes;
         loop {

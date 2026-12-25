@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
 use bfi_prefix::PrefixCache;
-use bfi_runtime::Tokenizer;
+use bfi_runtime::{token_pieces, Tokenizer};
 use serde_json::{json, Value};
 
 use bfi_models::LoraAdapter;
@@ -239,17 +239,12 @@ impl Loaded {
         });
     }
 
-    /// `tokenizer.decode(&[id])` for every id; built on first constrained request.
+    /// [`token_pieces`] of the tokenizer; built on first constrained request.
     pub fn pieces(&mut self) -> Arc<Vec<String>> {
         if let Some(p) = &self.pieces {
             return p.clone();
         }
-        let n = self.model.n_vocab();
-        let p: Arc<Vec<String>> = Arc::new(
-            (0..n as u32)
-                .map(|id| self.tokenizer.decode(&[id]).unwrap_or_default())
-                .collect(),
-        );
+        let p = Arc::new(token_pieces(&self.tokenizer));
         self.pieces = Some(p.clone());
         p
     }

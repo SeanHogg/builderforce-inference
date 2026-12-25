@@ -43,6 +43,8 @@ pub(crate) struct Loaded {
     /// The load time no response has reported yet: the first generation after a load
     /// reports it as `loadMs` and leaves 0 (the model is resident) for the next.
     pub unreported_load_ms: f64,
+    /// What it was loaded from; `None` is never shared with another name.
+    pub source: Option<handlers::Source>,
 }
 
 pub(crate) struct Inner {

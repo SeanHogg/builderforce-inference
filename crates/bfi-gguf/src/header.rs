@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use crate::error::{GgufError, Result};
-use crate::types::{lookup_type, require_type};
+use crate::error::{length, GgufError, Result};
+use crate::header_buf::HeaderBuf;
+use crate::tensor_index::TensorIndex;
+use crate::types::require_type;
 
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 pub const GGUF_VERSION_MIN: u32 = 2;
 pub const GGUF_VERSION_MAX: u32 = 3;
 pub const DEFAULT_ALIGNMENT: u64 = 32;
-/// Bytes we fetch on an HTTP range request before deciding we have the whole header.
+/// Bytes one HTTP range request fetches of a remote header (as many ranges as it needs).
 pub const HEADER_HINT_BYTES: usize = 2 * 1024 * 1024;
+/// How deep metadata arrays may nest (no supported model nests them at all): the parser
+/// recurses into each, and a file must not choose how much stack that takes.
+const MAX_ARRAY_DEPTH: usize = 4;
+/// The most items a list reserves room for before they are read ([`Cursor::list`]).
+const RESERVE_ITEMS: usize = 1024;
 
 const VT_UINT8: u32 = 0;
 const VT_INT8: u32 = 1;
@@ -95,13 +102,20 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// The product of the dims; `u64::MAX` when it overflows, which a parsed header never
+    /// holds ([`Self::checked_elems`]).
     pub fn n_elems(&self) -> u64 {
-        self.dims.iter().copied().product()
+        self.checked_elems().unwrap_or(u64::MAX)
+    }
+
+    fn checked_elems(&self) -> Result<u64> {
+        let product = self.dims.iter().try_fold(1u64, |n, d| n.checked_mul(*d));
+        product.ok_or_else(|| GgufError::Corrupt(format!("tensor {} has dims {:?}", self.name, self.dims)))
     }
 
     pub fn nbytes(&self) -> Result<u64> {
         let ty = require_type(self.ggml_type, &self.name)?;
-        ty.bytes_for_elems(self.n_elems()).ok_or_else(|| GgufError::UnevenBlocks {
+        ty.bytes_for_elems(self.checked_elems()?).ok_or_else(|| GgufError::UnevenBlocks {
             tensor: self.name.clone(),
             ty: ty.name.to_string(),
             block_bytes: ty.block_bytes,
@@ -118,6 +132,8 @@ pub struct ModelHeader {
     pub tensors: Vec<TensorInfo>,
     /// Absolute file offset where tensor bytes begin.
     pub tensor_data_offset: u64,
+    /// Finds `tensors` by name; `Default::default()` (none) in a header made by hand.
+    pub index: TensorIndex,
 }
 
 impl ModelHeader {
@@ -133,22 +149,22 @@ impl ModelHeader {
 
     /// Parse from a reader. Stops after the tensor-info table; does not pull weights.
     ///
-    /// Reads in 32 KiB chunks and re-parses until the header is complete, so `bfi fit`
-    /// can size a file from the first range request without mapping the tensors.
+    /// Reads in 32 KiB chunks and parses at growing sizes ([`HeaderBuf`]), so `bfi fit`
+    /// can size a file from its first bytes without mapping the tensors.
     pub fn from_reader(mut r: impl Read) -> Result<Self> {
-        let mut buf = Vec::new();
+        let mut head = HeaderBuf::default();
         let mut tmp = [0u8; 32 * 1024];
         loop {
-            match Self::from_bytes(&buf) {
-                Ok(h) => return Ok(h),
-                Err(GgufError::Truncated) => {
-                    let n = r.read(&mut tmp)?;
-                    if n == 0 {
-                        return Err(GgufError::Truncated);
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                }
-                Err(e) => return Err(e),
+            let n = match r.read(&mut tmp) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let header = if n == 0 { head.flush()? } else { head.push(&tmp[..n])? };
+            match header {
+                Some(header) => return Ok(header),
+                None if n == 0 => return Err(GgufError::Truncated),
+                None => {}
             }
         }
     }
@@ -201,14 +217,21 @@ impl ModelHeader {
     }
 
     pub fn weight_bytes(&self) -> Result<u64> {
-        Ok(self.bytes_by_tensor()?.into_iter().map(|(_, n)| n).sum())
+        let total = self.bytes_by_tensor()?.into_iter().try_fold(0u64, |sum, (_, n)| sum.checked_add(n));
+        total.ok_or_else(|| GgufError::Corrupt("the tensors' sizes do not add up in 64 bits".into()))
     }
 
+    /// Where `tensor`'s bytes start and end in the file.
+    pub(crate) fn span(&self, tensor: &TensorInfo) -> Result<(u64, u64)> {
+        let start = self.tensor_data_offset.checked_add(tensor.offset);
+        let end = start.zip(Some(tensor.nbytes()?)).and_then(|(start, n)| start.checked_add(n));
+        start.zip(end).ok_or_else(|| GgufError::Corrupt(format!("tensor {} is at offset {}", tensor.name, tensor.offset)))
+    }
+
+    /// The first tensor named `name`; without a scan in the header a [`crate::GgufFile`] or a
+    /// [`crate::TensorStream`] lends out ([`TensorIndex`]).
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
-        self.tensors
-            .iter()
-            .find(|t| t.name == name)
-            .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
+        self.find_tensor(name).ok_or_else(|| GgufError::MissingTensor(name.to_string()))
     }
 }
 
@@ -266,13 +289,24 @@ impl<'a> Cursor<'a> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
+    /// A list of `n` items, reserved for at most [`RESERVE_ITEMS`]: the count is only a
+    /// claim until the items behind it are read, so the rest grows as they are.
+    fn list<T>(&mut self, n: usize, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = Vec::with_capacity(n.min(RESERVE_ITEMS));
+        for _ in 0..n {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
     fn string(&mut self) -> Result<String> {
-        let len = self.u64()? as usize;
+        let len = length(self.u64()?)?;
         let bytes = self.take(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn value(&mut self, ty: u32) -> Result<MetaValue> {
+    /// A value inside `depth` arrays.
+    fn value(&mut self, ty: u32, depth: usize) -> Result<MetaValue> {
         Ok(match ty {
             VT_UINT8 => MetaValue::U8(self.u8()?),
             VT_INT8 => MetaValue::I8(self.i8()?),
@@ -284,19 +318,28 @@ impl<'a> Cursor<'a> {
             VT_BOOL => MetaValue::Bool(self.u8()? != 0),
             VT_STRING => MetaValue::String(self.string()?),
             VT_ARRAY => {
-                let elem = self.u32()?;
-                let n = self.u64()? as usize;
-                let mut items = Vec::with_capacity(n);
-                for _ in 0..n {
-                    items.push(self.value(elem)?);
+                if depth == MAX_ARRAY_DEPTH {
+                    return Err(GgufError::Corrupt(format!("metadata arrays nested over {MAX_ARRAY_DEPTH} deep")));
                 }
-                MetaValue::Array(items)
+                let elem = self.u32()?;
+                let n = length(self.u64()?)?;
+                MetaValue::Array(self.list(n, |c| c.value(elem, depth + 1))?)
             }
             VT_UINT64 => MetaValue::U64(self.u64()?),
             VT_INT64 => MetaValue::I64(self.i64()?),
             VT_FLOAT64 => MetaValue::F64(self.f64()?),
             other => return Err(GgufError::UnknownValueType(other)),
         })
+    }
+
+    fn tensor(&mut self) -> Result<TensorInfo> {
+        let name = self.string()?;
+        let n_dims = self.u32()? as usize;
+        let dims = self.list(n_dims, Self::u64)?;
+        let info = TensorInfo { name, dims, ggml_type: self.u32()?, offset: self.u64()? };
+        require_type(info.ggml_type, &info.name)?;
+        info.checked_elems()?;
+        Ok(info)
     }
 
     fn parse(&mut self) -> Result<ModelHeader> {
@@ -308,40 +351,17 @@ impl<'a> Cursor<'a> {
         if !(GGUF_VERSION_MIN..=GGUF_VERSION_MAX).contains(&version) {
             return Err(GgufError::UnsupportedVersion(version));
         }
-        let tensor_count = self.u64()? as usize;
-        let kv_count = self.u64()? as usize;
+        let tensor_count = length(self.u64()?)?;
+        let kv_count = self.u64()?;
 
         let mut metadata = BTreeMap::new();
         for _ in 0..kv_count {
             let key = self.string()?;
             let ty = self.u32()?;
-            let val = self.value(ty)?;
+            let val = self.value(ty, 0)?;
             metadata.insert(key, val);
         }
-
-        let mut tensors = Vec::with_capacity(tensor_count);
-        for _ in 0..tensor_count {
-            let name = self.string()?;
-            let n_dims = self.u32()? as usize;
-            let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims {
-                dims.push(self.u64()?);
-            }
-            let ggml_type = self.u32()?;
-            let offset = self.u64()?;
-            if lookup_type(ggml_type).is_none() {
-                return Err(GgufError::UnknownGgmlType {
-                    id: ggml_type,
-                    tensor: name,
-                });
-            }
-            tensors.push(TensorInfo {
-                name,
-                dims,
-                ggml_type,
-                offset,
-            });
-        }
+        let tensors = self.list(tensor_count, Self::tensor)?;
 
         let alignment = metadata
             .get("general.alignment")
@@ -356,6 +376,7 @@ impl<'a> Cursor<'a> {
             metadata,
             tensors,
             tensor_data_offset,
+            index: TensorIndex::default(),
         })
     }
 }

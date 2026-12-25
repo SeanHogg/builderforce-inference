@@ -9,6 +9,7 @@ mod draft_sync;
 mod engine;
 mod fit;
 mod jinja_compat;
+mod json_scan;
 pub mod openai;
 mod sample;
 // The model store is the filesystem (`~/.builderforce/models`); browsers have none.
@@ -23,6 +24,8 @@ pub mod digest;
 // `own_model.serve` metrics: native timers around a load and a generation.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve_metrics;
+#[cfg(test)]
+mod test_work;
 mod tokenize;
 mod tools;
 
@@ -36,10 +39,11 @@ pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 /// A refused LoRA adapter, typed, for hosts of the engine (`bfi serve`).
 pub use bfi_models::LoraError;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
-pub use sample::{apply_constraint, sample, SampleParams};
+pub use sample::{apply_constraint, sample, token_pieces, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
-    aliases, list_models, list_models_in, model_path, models_dir, options_with_adapter, scan_store, AliasMap,
+    aliases, list_models, list_models_in, model_path, model_path_with, models_dir, options_with_adapter, reported_aliases,
+    scan_store, AliasMap,
     InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
 pub use tokenize::Tokenizer;

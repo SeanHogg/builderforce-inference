@@ -11,10 +11,14 @@ mod error;
 mod f16;
 mod file;
 mod header;
+mod header_buf;
+#[cfg(test)]
+mod hostile_tests;
 mod le;
 mod mlock;
 mod source;
 mod stream;
+mod tensor_index;
 mod types;
 pub mod writer;
 
@@ -27,6 +31,7 @@ pub use mlock::{
 };
 pub use source::ByteSource;
 pub use stream::{StreamedTensor, TensorStream};
+pub use tensor_index::TensorIndex;
 pub use header::{
     align_up, MetaValue, ModelHeader, TensorInfo, DEFAULT_ALIGNMENT, GGUF_MAGIC, HEADER_HINT_BYTES,
 };

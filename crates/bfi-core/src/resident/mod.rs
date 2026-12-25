@@ -13,22 +13,29 @@
 //! Supported weight types are [`RESIDENT_WEIGHT_TYPES`]; anything else is a
 //! [`ResidentError::UnsupportedType`] naming the tensor.
 
+mod busy;
 mod device;
 mod health;
+mod memory;
 mod ops;
 
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 use cubecl::client::ComputeClient;
 use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
+use parking_lot::Mutex;
 
+pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
 pub use device::{native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use memory::GpuMemory;
 
 /// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
 /// on wasm32 the browser cannot block, so callers `.await` instead.
@@ -113,18 +120,20 @@ pub struct Gpu {
     probe_device: wgpu::Device,
     /// Set by the device-lost callback.
     health: health::DeviceHealth,
+    /// Every kernel launch passes here ([`Gpu::busy_scope`] times them).
+    gate: Arc<busy::LaunchGate>,
+    memory: Arc<Mutex<memory::MemoryLedger>>,
 }
 
 impl Gpu {
-    #[cfg(target_family = "wasm")]
-    pub(crate) fn with_probe_device(client: ResidentClient, device: wgpu::Device) -> Self {
-        let health = health::DeviceHealth::default();
-        health.watch(&device);
-        Self {
-            client,
-            probe_device: device,
-            health,
-        }
+    fn new(
+        client: ResidentClient,
+        probe_device: wgpu::Device,
+        health: health::DeviceHealth,
+        epoch: busy::DeviceEpoch,
+    ) -> Self {
+        let gate = Arc::new(epoch.gate(&client));
+        Self { client, probe_device, health, gate, memory: Arc::default() }
     }
 
     /// Uninitialised KV buffer of `elems` logical elements (`elems` even for f16).
@@ -140,7 +149,9 @@ impl Gpu {
         }
     }
 
+    /// The raw client, with every launch so far already enqueued on it.
     pub fn client(&self) -> &ResidentClient {
+        self.gate.settle(&self.client);
         &self.client
     }
 
@@ -227,11 +238,15 @@ impl Gpu {
 
     /// Await the buffer's contents. The only host sync point in a decode step.
     pub async fn read_f32(&self, x: &DeviceTensor) -> Result<Vec<f32>, ResidentError> {
+        self.gate.settle_checked(&self.client).map_err(ResidentError::Readback)?;
         let mut out = self
             .client
             .read_async(vec![x.handle.clone()])
             .await
             .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
+        if self.gate.is_open() {
+            self.sample_memory();
+        }
         let bytes = out.remove(0);
         let n = (x.len * 4).min(bytes.len());
         Ok(f32s_from_le(&bytes[..n]))

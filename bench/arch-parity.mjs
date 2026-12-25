@@ -1,11 +1,11 @@
 // Greedy-equivalence check of bfi against llama.cpp, one GGUF per architecture family
 // (.github/workflows/arch-parity.yml, COM-G042).
 //
-// Per model: start llama.cpp's prebuilt `llama-server` on it, tokenize the fixed prompt there
-// (`/tokenize`, BOS per the GGUF) and decode N tokens greedily, one `/completion` per token,
-// reading the most likely tokens' log-probabilities (`n_probs`). The next id is the most
-// likely token of those RAW logits, not the sampler's pick, which is forced to a harmless
-// token (parity-llama.mjs). Then:
+// Per model and prompt (parity-prompts.mjs): start llama.cpp's prebuilt `llama-server`, tokenize
+// the prompt there (`/tokenize`, BOS per the GGUF) and decode N tokens greedily, one
+// `/completion` per token, reading the most likely tokens' log-probabilities (`n_probs`). The
+// next id is the most likely token of those RAW logits, not the sampler's pick, which is forced
+// to a harmless token (parity-llama.mjs). Then:
 //   - `greedy_ids` runs on the SAME prompt ids, greedily, and again teacher-forced on
 //     llama.cpp's ids, printing its log-probs of llama.cpp's candidates at every step;
 //   - llama.cpp runs teacher-forced on its own ids under each CONTROLS configuration, and once
@@ -22,12 +22,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
-import { controlRuns, llamaRun, referenceRun, topOf } from './parity-llama.mjs';
-import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, referenceFault } from './parity-verdict.mjs';
+import { controlRuns, llamaRuns, referenceRun, topOf } from './parity-llama.mjs';
+import { PROMPTS } from './parity-prompts.mjs';
+import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, runsFault } from './parity-verdict.mjs';
 
 export { firstDivergence, topOf };
 
-export const PROMPT = 'The capital of France is';
 export const N_TOKENS = 32;
 
 export function parseParityArgs(argv) {
@@ -49,7 +49,7 @@ export function parseParityArgs(argv) {
 
 /**
  * One model's verdicts. With `llama.steps`, `bfi.forced` and `reference` the log-probs are
- * judged; without them the verdict is `unmeasured`. A reference that cannot be judged by throws.
+ * judged; without them the verdict is `unmeasured`. Runs that cannot be judged by throw.
  */
 export function compareRun(name, llama, bfi, controls = [], reference = null) {
   const gen = firstDivergence(llama.generated, bfi.generated);
@@ -59,7 +59,7 @@ export function compareRun(name, llama, bfi, controls = [], reference = null) {
   const unstable = (bfi.forced ?? []).slice(0, upTo).findIndex((f, i) => f.argmax !== bfi.generated[i]);
   if (unstable !== -1) throw new Error(`bfi's two passes disagree at token ${unstable}: ${bfi.generated[unstable]} vs ${bfi.forced[unstable].argmax}`);
   const numbers = llama.steps && bfi.forced && reference ? closeness(llama, bfi, controls, reference) : null;
-  const fault = numbers && referenceFault(numbers);
+  const fault = numbers && runsFault(llama, controls, reference, numbers);
   if (fault) throw new Error(fault);
   return {
     name,
@@ -85,27 +85,34 @@ const VERDICT = {
 /** A run fails on an error, a verdict that does not pass, or a tokenization difference. */
 export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual;
 
+/** bfi's largest error on one candidate, marked when no llama.cpp run has one as large. */
+function maxCell(c) {
+  if (!c) return '-';
+  const worst = Math.max(...c.llama.map((e) => e.max));
+  return c.bfi.max > worst ? `WARNING ${fmt(c.bfi.max)} > llama.cpp's ${fmt(worst)}` : fmt(c.bfi.max);
+}
+
 export function toMarkdown(results, meta) {
   const yes = (b) => (b ? 'identical' : 'DIFFERENT');
   const lines = [
     '## bfi vs llama.cpp greedy equivalence',
     '',
-    `prompt ${JSON.stringify(meta.prompt)}, ${meta.n} greedy tokens, llama.cpp ${meta.llamaTag ?? '?'}`,
+    `${meta.n} greedy tokens per prompt, llama.cpp ${meta.llamaTag ?? '?'}`,
     '',
     `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, and ${ERROR_FACTORS.step} × at any step. The step shown is bfi's nearest to its limit.`,
     '',
-    '| model | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit |',
-    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| model/prompt | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit | bfi max error (not judged) |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   const notes = [];
   for (const r of results) {
     if (r.error) {
-      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/')} |${' |'.repeat(9)}`);
+      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/').replace(/\s*[\r\n]+\s*/g, ' ')} |${' |'.repeat(10)}`);
       continue;
     }
     const c = r.closeness;
     const near = c?.steps.reduce((a, b) => (b.error / b.limit > a.error / a.limit ? b : a));
-    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit)];
+    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), maxCell(c)];
     lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${yes(r.tokenizerEqual)} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
@@ -125,16 +132,44 @@ export function describe(r) {
     out.push(`at token ${at} llama.cpp picks ${llama}, bfi picks ${bfi}; the reference agrees with ${agrees}. ${llama} over ${bfi} by: ${margins.map((m) => `${m.name} ${fmt(m.margin)}`).join(', ')}`);
   }
   out.push(...r.reasons.map((why) => `${VERDICT[r.verdict].label}: ${why}`));
-  return out.map((line) => `- ${r.name}: ${line}`);
+  return [`${r.llama.prompt.length} prompt tokens`, ...out].map((line) => `- ${r.name}: ${line}`);
 }
 
 async function bfiRun(o, gguf, llama) {
   const candidates = candidatesOf(llama.steps).map((step) => step.map((t) => t.id).join(','));
-  const args = [gguf, '--prompt', PROMPT, '--ids', llama.prompt.join(','), '-n', String(o.n)];
+  const args = [gguf, '--prompt', llama.text, '--ids', llama.prompt.join(','), '-n', String(o.n)];
   args.push('--force', llama.generated.join(','), '--candidates', candidates.join(';'));
   const r = await spawnCapture(o.bfi, args);
   if (r.code !== 0) throw new Error(`greedy_ids exited ${r.code}: ${r.err.trim().slice(-400)}`);
   return JSON.parse(r.out.trim().split('\n').pop());
+}
+
+/** One model over every prompt, a result each: `{ name, error }` for a prompt that failed. */
+async function modelResults(o, model, gguf, scratch) {
+  const llamas = await llamaRuns(o, gguf, PROMPTS);
+  const controls = await controlRuns(o, gguf, llamas);
+  const reference = await referenceRun(o, gguf, llamas, scratch);
+  const results = [];
+  for (const [i, llama] of llamas.entries()) {
+    const name = `${model}/${llama.name}`;
+    const own = { controls: controls.map((c) => ({ name: c.name, steps: c.steps[i] })), reference: { type: reference.type, steps: reference.steps[i] } };
+    try {
+      const bfi = await bfiRun(o, gguf, llama);
+      results.push({ ...compareRun(name, llama, bfi, own.controls, own.reference), ...own });
+    } catch (e) {
+      results.push({ name, error: e.message });
+    }
+  }
+  return results;
+}
+
+/** One result on the console, its ids too where the engines differ. */
+function print(r) {
+  if (r.error) return console.error(`${r.name}: ${r.error}`);
+  console.log(`${r.name}: generated ${r.verdict}${r.generatedEqual ? '' : ` (differ at ${r.divergesAt})`}; tokenizer ${r.tokenizerEqual ? 'identical' : `differs at ${r.tokenizerDivergesAt}`}`);
+  console.log(describe(r).join('\n'));
+  if (!r.generatedEqual) console.log(`  llama.cpp ${JSON.stringify(r.llama.generated)}\n  bfi       ${JSON.stringify(r.bfi.generated)}`);
+  if (!r.tokenizerEqual) console.log(`  llama.cpp prompt ${JSON.stringify(r.llama.prompt)}\n  bfi prompt       ${JSON.stringify(r.bfi.tokenized)}`);
 }
 
 async function main() {
@@ -142,25 +177,17 @@ async function main() {
   mkdirSync(o.out, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'arch-parity-'));
   const results = [];
-  for (const [name, gguf] of o.model) {
-    try {
-      const llama = await llamaRun(o, gguf, PROMPT);
-      const bfi = await bfiRun(o, gguf, llama);
-      const controls = await controlRuns(o, gguf, llama);
-      const reference = await referenceRun(o, gguf, llama, scratch);
-      const r = { ...compareRun(name, llama, bfi, controls, reference), controls, reference };
-      results.push(r);
-      console.log(`${name}: generated ${r.verdict}${r.generatedEqual ? '' : ` (differ at ${r.divergesAt})`}; tokenizer ${r.tokenizerEqual ? 'identical' : `differs at ${r.tokenizerDivergesAt}`}`);
-      console.log(describe(r).join('\n'));
-      if (!r.generatedEqual) console.log(`  llama.cpp ${JSON.stringify(llama.generated)}\n  bfi       ${JSON.stringify(bfi.generated)}`);
-      if (!r.tokenizerEqual) console.log(`  llama.cpp prompt ${JSON.stringify(llama.prompt)}\n  bfi prompt       ${JSON.stringify(bfi.tokenized)}`);
-    } catch (e) {
-      console.error(`${name}: ${e.message}`);
-      results.push({ name, error: e.message });
-    }
+  const seconds = {};
+  for (const [model, gguf] of o.model) {
+    const t0 = Date.now();
+    const of = await modelResults(o, model, gguf, scratch).catch((e) => [{ name: model, error: e.message }]);
+    seconds[model] = Math.round((Date.now() - t0) / 1000);
+    of.forEach(print);
+    console.log(`${model}: ${seconds[model]} s`);
+    results.push(...of);
   }
   rmSync(scratch, { recursive: true, force: true });
-  const meta = { prompt: PROMPT, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
+  const meta = { prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
   writeFileSync(join(o.out, 'results.md'), toMarkdown(results, meta));
   const bad = results.filter(failed);

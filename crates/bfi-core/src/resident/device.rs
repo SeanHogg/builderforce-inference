@@ -22,19 +22,20 @@
 use cubecl::prelude::Runtime;
 use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
+use super::busy::DeviceEpoch;
 use super::Gpu;
 
 #[cfg(target_family = "wasm")]
 pub async fn open_webgpu() -> Gpu {
     let device = WgpuDevice::DefaultDevice;
-    let setup = cubecl::wgpu::init_setup_async::<cubecl::wgpu::WebGpu>(
-        &device,
-        cubecl::wgpu::RuntimeOptions::default(),
-    )
-    .await;
+    let options = cubecl::wgpu::RuntimeOptions::default();
+    let epoch = DeviceEpoch::now(&options);
+    let setup = cubecl::wgpu::init_setup_async::<cubecl::wgpu::WebGpu>(&device, options).await;
     // Keep the raw device for error-scoped allocations and `device.lost`
     // (health.rs); CubeCL exposes neither.
-    Gpu::with_probe_device(WgpuRuntime::client(&device), setup.device)
+    let health = super::health::DeviceHealth::default();
+    health.watch(&setup.device);
+    Gpu::new(WgpuRuntime::client(&device), setup.device, health, epoch)
 }
 
 /// What a native GPU offers the engine: the limits and `shader-f16` that size its KV
@@ -56,6 +57,7 @@ struct NativeDevice {
     device: wgpu::Device,
     limits: NativeLimits,
     health: super::health::DeviceHealth,
+    epoch: DeviceEpoch,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -73,9 +75,11 @@ fn native_device() -> Option<&'static NativeDevice> {
     NATIVE
         .get_or_init(|| {
             std::panic::catch_unwind(|| {
+                let options = cubecl::wgpu::RuntimeOptions::default();
+                let epoch = DeviceEpoch::now(&options);
                 let setup = cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(
                     &WgpuDevice::DefaultDevice,
-                    cubecl::wgpu::RuntimeOptions::default(),
+                    options,
                 );
                 let limits = setup.device.limits();
                 let health = super::health::DeviceHealth::default();
@@ -91,6 +95,7 @@ fn native_device() -> Option<&'static NativeDevice> {
                     },
                     device: setup.device,
                     health,
+                    epoch,
                 }
             })
             .ok()
@@ -109,11 +114,7 @@ pub fn open_native() -> Option<Gpu> {
         return None;
     }
     let client = WgpuRuntime::client(&WgpuDevice::DefaultDevice);
-    Some(Gpu {
-        client,
-        probe_device: native.device.clone(),
-        health: native.health.clone(),
-    })
+    Some(Gpu::new(client, native.device.clone(), native.health.clone(), native.epoch))
 }
 
 /// The opened native device's limits (opening it if needed).

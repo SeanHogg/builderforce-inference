@@ -18,7 +18,7 @@ use bfi_models::LoraError;
 
 use super::{InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::LoraDir;
-use crate::manifest::{tenant_model_name, ArtifactFile, ArtifactFormat, ArtifactManifest, Provenance, MANIFEST_FILE};
+use crate::manifest::{tally, tenant_model_name, ArtifactDir, ArtifactFile, ArtifactFormat, ArtifactManifest, Provenance, MANIFEST_FILE};
 
 /// Store directory names a Hugging Face repo's GGUF may be pulled under: the repo itself,
 /// or the conventional `-GGUF` repo beside a transformers one (compared case-insensitively).
@@ -27,46 +27,36 @@ const GGUF_REPO_SUFFIXES: &[&str] = &["", "-gguf"];
 /// `plain` and `artifact_dirs` sorted by path.
 pub(super) fn resolve(store: &Path, plain: Vec<InstalledModel>, artifact_dirs: Vec<PathBuf>) -> StoreScan {
     let mut refused = Vec::new();
-    let mut manifests = Vec::new();
+    let (mut ggufs, mut others) = (Vec::new(), Vec::new());
     for dir in artifact_dirs {
-        // A folder whose name is not UTF-8 names no artifact id: refused, never read as "".
-        let folder = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("folder name {:?} is not UTF-8", dir.file_name()));
-        let read = folder.and_then(|folder| {
-            let bytes = std::fs::read(dir.join(MANIFEST_FILE)).map_err(|e| format!("{MANIFEST_FILE}: {e}"))?;
-            ArtifactManifest::from_json_in(folder, &bytes)
-        });
-        match read {
-            Ok(m) => manifests.push((dir, m)),
+        match ArtifactManifest::read_in(&dir) {
+            Ok(m) if m.format == ArtifactFormat::Gguf => ggufs.push((dir, m)),
+            Ok(m) => others.push((dir, m)),
             Err(reason) => refused.push(StoreRefusal { path: dir, reason, model: None }),
         }
     }
 
-    let mut tenant_ggufs: HashMap<String, InstalledModel> = HashMap::new();
+    // Every base an adapter may name, by the name it is looked up by.
+    let mut bases = Bases { tenant: HashMap::new(), pulled: PulledRepos::of(store, &plain) };
     let mut tenant = Vec::new();
-    for (dir, m) in manifests.iter().filter(|(_, m)| m.format == ArtifactFormat::Gguf) {
-        match gguf_in(dir, m) {
+    for (dir, m) in ggufs {
+        match gguf_in(&dir, &m) {
             Ok((path, size)) => {
-                let model = InstalledModel {
-                    name: m.model_name(),
-                    path,
-                    size,
-                    provenance: Some(Provenance { manifest: m.clone(), dir: dir.clone() }),
-                    adapter: None,
-                };
-                tenant_ggufs.insert(m.id.clone(), model.clone());
-                tenant.push(model);
+                bases.tenant.insert(m.id.clone(), Base { path: path.clone(), size });
+                let name = m.model_name();
+                tenant.push(InstalledModel { name, path, size, provenance: Some(Provenance { manifest: m, dir }), adapter: None });
             }
-            Err(reason) => refused.push(StoreRefusal { path: dir.clone(), reason, model: Some(m.model_name()) }),
+            Err(reason) => refused.push(StoreRefusal { path: dir, reason, model: Some(m.model_name()) }),
         }
     }
-    for (dir, m) in manifests.into_iter().filter(|(_, m)| m.format != ArtifactFormat::Gguf) {
+    for (dir, m) in others {
         let model = Some(m.model_name());
         if !m.format.served_by_bfi() {
             let reason = format!("format {} is not served by bfi (gguf and lora-adapter are)", m.format.id());
             refused.push(StoreRefusal { path: dir, reason, model });
             continue;
         }
-        match adapter_model(store, &dir, m, &plain, &tenant_ggufs) {
+        match adapter_model(&dir, m, &bases) {
             Ok(served) => tenant.push(served),
             Err(reason) => refused.push(StoreRefusal { path: dir, reason, model }),
         }
@@ -80,13 +70,8 @@ pub(super) fn resolve(store: &Path, plain: Vec<InstalledModel>, artifact_dirs: V
 /// (`adapter_config.json`, `adapter_model.safetensors`) must be listed in the manifest in
 /// one directory, and be on disk inside it with their listed sizes ([`listed_on_disk`]):
 /// the engine reads exactly those two paths of the directory.
-fn adapter_model(
-    store: &Path,
-    dir: &Path,
-    m: ArtifactManifest,
-    plain: &[InstalledModel],
-    tenant_ggufs: &HashMap<String, InstalledModel>,
-) -> Result<InstalledModel, String> {
+fn adapter_model(dir: &Path, m: ArtifactManifest, bases: &Bases) -> Result<InstalledModel, String> {
+    let artifact = ArtifactDir::open(dir)?;
     let mut weights = 0;
     let mut folder = None;
     for name in [ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE] {
@@ -97,7 +82,7 @@ fn adapter_model(
             return Err(format!("lora-adapter artifact does not list a unique {name} beside its other members"));
         }
         folder = Some(parent);
-        let (_, size) = listed_on_disk(dir, file)?.ok_or_else(|| format!("lora-adapter artifact has no {name}"))?;
+        let (_, size) = listed_on_disk(&artifact, file)?.ok_or_else(|| format!("lora-adapter artifact has no {name}"))?;
         if name == ADAPTER_WEIGHTS_FILE {
             weights = size;
         }
@@ -108,10 +93,10 @@ fn adapter_model(
     // `bfi ls`, `bfi run` and the `bfi serve` log, never put in the coded message.
     let missing = |base_ref: String| LoraError::BaseMissing(base_ref).to_string();
     let base = match m.base_artifact() {
-        Some(id) => tenant_ggufs.get(id).ok_or_else(|| missing(tenant_model_name(id)))?,
+        Some(id) => bases.tenant.get(id).ok_or_else(|| missing(tenant_model_name(id)))?,
         None => {
             let repo = m.base.as_ref().and_then(|b| b.hf_repo.as_deref()).ok_or("the manifest names no base")?;
-            pulled_gguf(store, repo, plain).ok_or_else(|| missing(repo.to_string()))?
+            bases.pulled.get(repo).ok_or_else(|| missing(repo.to_string()))?
         }
     };
     Ok(InstalledModel {
@@ -125,15 +110,17 @@ fn adapter_model(
 
 /// The listed file `f` on disk inside the artifact directory `dir`: its resolved path and
 /// size, `None` when it is not on disk. Refused when it resolves outside `dir` (by its path
-/// or through a symlink, [`ArtifactFile::path_in`]) or its size is not the manifest's
-/// ([`ArtifactFile::size_on_disk`]).
-fn listed_on_disk(dir: &Path, f: &ArtifactFile) -> Result<Option<(PathBuf, u64)>, String> {
-    let path = f.path_in(dir)?;
-    if !path.is_file() {
-        return Ok(None);
+/// or through a symlink, [`ArtifactFile::path_in`]), cannot be read, or its size is not the
+/// manifest's ([`ArtifactFile::size_on_disk`]).
+fn listed_on_disk(dir: &ArtifactDir, f: &ArtifactFile) -> Result<Option<(PathBuf, u64)>, String> {
+    let path = dir.path_of(f)?;
+    tally::fs_call();
+    match std::fs::metadata(&path) {
+        Ok(md) if md.is_file() => Ok(Some((path, f.checked_size(md.len())?))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", f.path)),
     }
-    let size = f.size_on_disk(&path)?;
-    Ok(Some((path, size)))
 }
 
 /// The artifact's GGUF: the first file its manifest lists with a `.gguf` extension (any
@@ -141,27 +128,59 @@ fn listed_on_disk(dir: &Path, f: &ArtifactFile) -> Result<Option<(PathBuf, u64)>
 /// ([`listed_on_disk`]). A `.gguf` the manifest does not list is never loaded. Else the
 /// refusal reason.
 fn gguf_in(dir: &Path, m: &ArtifactManifest) -> Result<(PathBuf, u64), String> {
+    let artifact = ArtifactDir::open(dir)?;
     for f in m.files.iter().filter(|f| f.is_gguf()) {
-        if let Some(found) = listed_on_disk(dir, f)? {
+        if let Some(found) = listed_on_disk(&artifact, f)? {
             return Ok(found);
         }
     }
     Err("gguf artifact has no listed .gguf file on disk".into())
 }
 
-/// The first pulled GGUF (by path) under the store directory of `repo` or its `-GGUF` twin.
-fn pulled_gguf<'a>(store: &Path, repo: &str, plain: &'a [InstalledModel]) -> Option<&'a InstalledModel> {
-    let stem = repo.replace('/', "--").to_ascii_lowercase();
-    let wanted: Vec<String> = GGUF_REPO_SUFFIXES.iter().map(|s| format!("{stem}{s}")).collect();
-    plain.iter().find(|model| {
-        model
-            .path
-            .strip_prefix(store)
-            .ok()
-            .and_then(|rel| rel.components().next())
-            .and_then(|c| c.as_os_str().to_str())
-            .is_some_and(|top| wanted.contains(&top.to_ascii_lowercase()))
-    })
+/// A GGUF an adapter applies over.
+pub(super) struct Base {
+    path: PathBuf,
+    size: u64,
+}
+
+/// The installed GGUFs an adapter's base ref may name.
+struct Bases {
+    /// Tenant GGUFs, by artifact id.
+    tenant: HashMap<String, Base>,
+    pulled: PulledRepos,
+}
+
+/// The first pulled GGUF (by path) of each store folder, found by its repo's name: one pass
+/// over the store's models for all the adapters, not one for each.
+pub(super) struct PulledRepos {
+    /// By the folder's name in lowercase: the model's place in path order, and its file.
+    by_folder: HashMap<String, (usize, Base)>,
+}
+
+impl PulledRepos {
+    /// `plain` sorted by path.
+    pub(super) fn of(store: &Path, plain: &[InstalledModel]) -> Self {
+        let mut by_folder = HashMap::new();
+        for (place, model) in plain.iter().enumerate() {
+            tally::model_name();
+            let top = model.path.strip_prefix(store).ok().and_then(|rel| rel.components().next());
+            if let Some(top) = top.and_then(|c| c.as_os_str().to_str()) {
+                let base = || (place, Base { path: model.path.clone(), size: model.size });
+                by_folder.entry(top.to_ascii_lowercase()).or_insert_with(base);
+            }
+        }
+        Self { by_folder }
+    }
+
+    /// The first pulled GGUF (by path) under the store directory of `repo` or its `-GGUF` twin.
+    pub(super) fn get(&self, repo: &str) -> Option<&Base> {
+        let stem = repo.replace('/', "--").to_ascii_lowercase();
+        let found = GGUF_REPO_SUFFIXES.iter().filter_map(|suffix| {
+            tally::model_name();
+            self.by_folder.get(&format!("{stem}{suffix}"))
+        });
+        found.min_by_key(|(place, _)| *place).map(|(_, base)| base)
+    }
 }
 
 #[cfg(test)]

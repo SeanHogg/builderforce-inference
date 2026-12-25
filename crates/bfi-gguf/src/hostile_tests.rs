@@ -1,0 +1,129 @@
+//! Hand-written files of many tensors, placed in one pass; and files that lie about their
+//! counts, lengths, nesting and tensor places: each is an error, never an abort, an endless
+//! read or a wrong tensor.
+
+use crate::error::length;
+use crate::{GgufError, GgufFile, MetaValue, ModelHeader, TensorStream, TYPE_F32};
+
+/// A GGUF of F32 tensors `(name, dims, offset)`, then `data` zero bytes.
+pub(crate) fn file(tensors: &[(&str, &[u64], u64)], data: usize) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend([tensors.len() as u64, 0].map(u64::to_le_bytes).concat());
+    for (name, dims, offset) in tensors {
+        out.extend((name.len() as u64).to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend((dims.len() as u32).to_le_bytes());
+        out.extend(dims.iter().flat_map(|d| d.to_le_bytes()));
+        out.extend(TYPE_F32.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+    }
+    out.resize(out.len().next_multiple_of(32) + data, 0);
+    out
+}
+
+/// What a stream says of `bytes`, arriving at once.
+fn stream(bytes: &[u8]) -> Result<Vec<String>, GgufError> {
+    Ok(TensorStream::new().push(bytes)?.into_iter().map(|t| t.info.name).collect())
+}
+
+/// `n` tensors of one float each, back to back, and their names.
+pub(crate) fn floats(n: usize) -> (Vec<String>, Vec<u8>) {
+    let names: Vec<String> = (0..n).map(|i| format!("blk.{i}.w")).collect();
+    let tensors: Vec<(&str, &[u64], u64)> = names.iter().enumerate().map(|(i, name)| (name.as_str(), [1].as_slice(), 4 * i as u64)).collect();
+    let bytes = file(&tensors, 4 * n);
+    (names, bytes)
+}
+
+#[test]
+fn placing_streamed_tensors_takes_a_step_for_each_and_one_for_each_chunk() {
+    for n in [100, 1_000, 10_000] {
+        let (names, bytes) = floats(n);
+        let mut s = TensorStream::new();
+        let mut out = Vec::new();
+        let chunks = bytes.chunks(4096);
+        // Every chunk may end inside a tensor, which then takes one more step.
+        let most = n + 2 * chunks.len();
+        for chunk in chunks {
+            out.extend(s.push(chunk).unwrap().into_iter().map(|t| t.info.name));
+        }
+        out.extend(s.flush_header().unwrap().into_iter().map(|t| t.info.name));
+        assert_eq!(out, names);
+        assert!(s.steps <= most, "{n} tensors: {} steps, at most {most}", s.steps);
+    }
+}
+
+/// A header whose one value is an array nested `depth` deep.
+fn nested(depth: usize) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend([0u64, 1, 1].map(u64::to_le_bytes).concat());
+    out.push(b'k');
+    out.extend(9u32.to_le_bytes()); // the value is an array:
+    for level in 1..=depth {
+        let elem = if level == depth { 0u32 } else { 9 }; // of one u8, or of one array
+        out.extend(elem.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+    }
+    out.push(7);
+    out
+}
+
+#[test]
+fn regression_deeply_nested_metadata_arrays_are_refused_not_a_stack_overflow() {
+    // regression: 20,000 levels (240 KB) overflowed the stack, which aborts the process.
+    let err = ModelHeader::from_bytes(&nested(20_000)).unwrap_err();
+    assert!(matches!(&err, GgufError::Corrupt(why) if why.contains("nested")), "{err}");
+    let mut four = ModelHeader::from_bytes(&nested(4)).unwrap().metadata.remove("k").unwrap();
+    for _ in 0..4 {
+        let MetaValue::Array(items) = four else { panic!("{four:?}") };
+        four = items.into_iter().next().unwrap();
+    }
+    assert_eq!(four, MetaValue::U8(7));
+    assert!(matches!(ModelHeader::from_bytes(&nested(5)), Err(GgufError::Corrupt(_))));
+}
+
+#[test]
+fn a_huge_count_reserves_nothing_and_is_truncated() {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend([u64::MAX >> 1, 0].map(u64::to_le_bytes).concat());
+    assert!(matches!(ModelHeader::from_bytes(&bytes), Err(GgufError::Truncated)));
+}
+
+#[test]
+fn regression_a_length_past_the_platform_is_an_error_not_its_low_bits() {
+    // regression: `as usize` on wasm32 read a length of 2^32 + 5 as 5.
+    assert_eq!(length::<u32>(5).unwrap(), 5);
+    assert!(matches!(length::<u32>((1 << 32) + 5), Err(GgufError::Corrupt(_))));
+}
+
+#[test]
+fn regression_a_tensor_of_impossible_size_is_an_error() {
+    // 2^60 floats are 2^62 bytes: a length that adds up, and memory nothing has.
+    let huge = file(&[("w", &[1 << 60], 0)], 64);
+    assert!(matches!(stream(&huge), Err(GgufError::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory));
+    assert!(matches!(GgufFile::from_bytes("m", huge).unwrap().tensor_bytes("w"), Err(GgufError::Truncated)));
+    // A product past 64 bits (it wrapped to 0) does not parse.
+    let wraps = file(&[("w", &[1 << 32, 1 << 32], 0)], 64);
+    assert!(matches!(ModelHeader::from_bytes(&wraps), Err(GgufError::Corrupt(_))));
+    assert!(ModelHeader::from_bytes(&file(&[("w", &[1 << 63], 0)], 64)).unwrap().weight_bytes().is_err(), "bytes past 64 bits");
+}
+
+#[test]
+fn regression_a_tensor_past_the_end_of_any_file_is_an_error() {
+    let far = file(&[("w", &[4], u64::MAX - 8)], 64);
+    assert!(matches!(stream(&far), Err(GgufError::Corrupt(_))));
+    assert!(matches!(GgufFile::from_bytes("m", far).unwrap().tensor_bytes("w"), Err(GgufError::Corrupt(_))));
+}
+
+#[test]
+fn regression_tensors_that_share_bytes_are_refused_by_name() {
+    // regression: the second one's `end - pos` went below zero.
+    for second in [0, 8] {
+        let err = stream(&file(&[("a", &[4], 0), ("b", &[4], second)], 64)).unwrap_err().to_string();
+        assert!(err.contains("a and b overlap") || err.contains("b and a overlap"), "{err}");
+    }
+    assert_eq!(stream(&file(&[("b", &[4], 16), ("a", &[4], 0)], 64)).unwrap(), ["a", "b"], "touching is not sharing");
+    assert_eq!(stream(&file(&[("a", &[4], 0), ("none", &[0], 0)], 64)).unwrap(), ["none", "a"], "nor is an empty tensor");
+}

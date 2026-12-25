@@ -4,29 +4,32 @@ mod batch;
 mod draft;
 mod forward_only;
 mod generate;
+mod lookup;
 mod options;
 mod prefill;
 mod spec;
+mod tool_stop;
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Result};
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
-use crate::sample::{apply_constraint, constrains, sample, Rng, SampleParams};
+use crate::sample::{masked, sample, token_pieces, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
-use crate::tools::{parse_tool_calls, ToolChoice};
 use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 use self::draft::{DraftModel, DraftTarget};
+use self::lookup::LookupIndex;
 pub use self::forward_only::ForwardOnlyRun;
 pub use self::generate::{TextEvent, TokenEvent};
 pub use self::options::{EngineOptions, LoraDir, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
 use self::spec::Proposer;
+use self::tool_stop::ToolStop;
 pub use self::spec::{SpecStats, Verdict};
 pub(crate) use self::spec::{judge, slot_rng};
 
@@ -42,6 +45,8 @@ pub struct GreedyTrace {
 pub struct Engine {
     model: Box<dyn bfi_models::Model>,
     tokenizer: Tokenizer,
+    /// [`token_pieces`], built by the first request whose constraint reads text.
+    pieces: OnceLock<Vec<String>>,
     _backend: Arc<dyn Backend>,
     prefix_cache: PrefixCache,
     /// Shared decode steps used by the last [`Engine::generate_batch`].
@@ -93,6 +98,7 @@ impl Engine {
         Ok(Self {
             model,
             tokenizer,
+            pieces: OnceLock::new(),
             _backend: backend,
             prefix_cache: PrefixCache::new(options.prefix_cache_bytes),
             last_batch_decode_steps: 0,
@@ -214,7 +220,7 @@ impl Engine {
             Some(t) => t,
             None => self.pick(&slot.logits.values, slot, params),
         };
-        if self.push_token(slot, next, params) != Pushed::Continue {
+        if self.push_token(slot, next) != Pushed::Continue {
             return Ok(());
         }
         let pos = [slot.state.n as i32];
@@ -235,17 +241,9 @@ impl Engine {
     /// logits themselves, uncopied, when the request has no constraint (every token of a
     /// plain request), else a masked copy (the slot's logits stay what the model produced).
     fn masked<'a>(&self, logits: &'a [f32], slot: &GenSlot, params: &SampleParams) -> Cow<'a, [f32]> {
-        if !constrains(params) {
-            return Cow::Borrowed(logits);
-        }
-        let mut masked = logits.to_vec();
-        apply_constraint(
-            &mut masked,
-            &slot.all_ids[slot.prompt_len..],
-            params,
-            |id| self.tokenizer.decode(&[id]).unwrap_or_default(),
-        );
-        Cow::Owned(masked)
+        masked(logits, &slot.all_ids[slot.prompt_len..], params, || {
+            self.pieces.get_or_init(|| token_pieces(&self.tokenizer))
+        })
     }
 
     /// The next token plain decode would emit from `logits`.
@@ -255,13 +253,13 @@ impl Engine {
 
     /// Append a chosen token under the stop rules. EOS is never appended; a completed
     /// tool call is appended and ends the sequence without forwarding the token.
-    fn push_token(&self, slot: &mut GenSlot, tok: u32, params: &SampleParams) -> Pushed {
+    fn push_token(&self, slot: &mut GenSlot, tok: u32) -> Pushed {
         if self.tokenizer.eos() == Some(tok) {
             slot.done = true;
             return Pushed::Eos;
         }
         slot.all_ids.push(tok);
-        if should_stop_tool(params, &self.tokenizer, &slot.all_ids[slot.prompt_len..]) {
+        if slot.tool_stop.as_mut().is_some_and(|t| t.push(&self.tokenizer, tok)) {
             slot.done = true;
             return Pushed::Stopped;
         }
@@ -355,6 +353,10 @@ struct GenSlot {
     /// The logits after the prompt when nothing caches it until `finish`: the error path
     /// caches the prompt with them ([`Engine::finish_after`]).
     prompt_logits: Option<bfi_models::Logits>,
+    /// Watches the reply for a completed tool call (`None` = the request has no tools).
+    tool_stop: Option<ToolStop>,
+    /// Prompt lookup's index of `all_ids`.
+    lookup: LookupIndex,
     /// Speculative acceptance draws (sampling mode only).
     rng: Rng,
 }
@@ -368,17 +370,11 @@ enum Pushed {
     Continue,
 }
 
-fn should_stop_tool(params: &SampleParams, tokenizer: &Tokenizer, generated: &[u32]) -> bool {
-    if params.tool_names.is_empty() || matches!(params.tool_choice, ToolChoice::None) {
-        return false;
-    }
-    let text = tokenizer.decode(generated).unwrap_or_default();
-    parse_tool_calls(&text).is_some()
-}
-
 #[cfg(test)]
 mod decode_tests;
 #[cfg(test)]
 mod draft_tests;
 #[cfg(test)]
 mod event_tests;
+#[cfg(test)]
+mod step_cost_tests;

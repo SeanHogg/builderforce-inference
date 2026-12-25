@@ -32,7 +32,7 @@ impl GgufFile {
     }
 
     fn from_source(path: PathBuf, bytes: ByteSource) -> Result<Self> {
-        let header = ModelHeader::from_bytes(&bytes)?;
+        let header = ModelHeader::from_bytes(&bytes)?.sealed();
         Ok(Self {
             path,
             header,
@@ -55,13 +55,11 @@ impl GgufFile {
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.header.tensor(name)?;
-        let nbytes = t.nbytes()? as usize;
-        let start = (self.header.tensor_data_offset + t.offset) as usize;
-        let end = start.checked_add(nbytes).ok_or(GgufError::Truncated)?;
-        if end > self.bytes.len() {
+        let (start, end) = self.header.span(t)?;
+        if end > self.bytes.len() as u64 {
             return Err(GgufError::Truncated);
         }
-        Ok(&self.bytes[start..end])
+        Ok(&self.bytes[start as usize..end as usize]) // both fit: they are within `bytes`
     }
 
     pub fn dequant_f32(&self, name: &str) -> Result<Vec<f32>> {

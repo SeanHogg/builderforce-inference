@@ -1,17 +1,19 @@
 //! [`ChatTurn`]: one assistant turn's per-token state (sampling, stop strings,
 //! tool-call detection, chunk JSON).
 
+use std::borrow::Cow;
+
 use serde_json::{json, Value};
 
+use super::holdback::Holdback;
 use super::stream_text::StreamText;
 use super::{
     chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish, END_OF_TURN_PIECES,
-    TOOL_CALL_OPEN,
 };
 use crate::engine::{judge, slot_rng, Verdict};
-use crate::sample::{apply_constraint, sample, target, Rng, SampleParams};
+use crate::sample::{constrains, masked, sample, target, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
-use crate::tools::{parse_tool_calls, ParsedToolCall};
+use crate::tools::{ParsedToolCall, ToolCallWatch};
 
 /// What the caller does after [`ChatTurn::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub struct ChatTurn {
     generated: Vec<u32>,
     /// Decoded `generated`, grown one token at a time (never re-decoded).
     text: StreamText,
+    /// Finds the token of `text` that completes a tool call.
+    watch: ToolCallWatch,
+    holdback: Holdback,
     /// Longest stop string (bytes): how far back a new token can complete one.
     max_stop_len: usize,
     emitted: usize,
@@ -82,6 +87,8 @@ impl ChatTurn {
             history: prompt_ids.to_vec(),
             generated: Vec::new(),
             text: StreamText::default(),
+            watch: ToolCallWatch::default(),
+            holdback: Holdback::default(),
             emitted: 0,
             sent_role: false,
             finish: None,
@@ -105,12 +112,12 @@ impl ChatTurn {
 
     /// Whether [`ChatTurn::step`] needs every token's decoded piece (constrained decode).
     pub fn needs_pieces(&self) -> bool {
-        self.params.grammar.is_some() || self.params.json_object || self.params.tool_choice.constrains()
+        constrains(&self.params)
     }
 
     /// Decide the next token from the logits of the last fed token. Returns the
     /// next action and the chunk JSON strings to emit (empty unless streaming).
-    /// `pieces[id]` is `tok.decode(&[id])`, required when [`Self::needs_pieces`].
+    /// `pieces` is [`crate::token_pieces`], required when [`Self::needs_pieces`].
     pub fn step(&mut self, logits: &[f32], tok: &Tokenizer, pieces: &[String]) -> (Step, Vec<String>) {
         if self.finish.is_some() {
             return (Step::Done, Vec::new());
@@ -121,14 +128,8 @@ impl ChatTurn {
     }
 
     /// `logits` with the output constraint (grammar / JSON / tool call) applied.
-    fn masked(&self, logits: &[f32], pieces: &[String]) -> Vec<f32> {
-        let mut masked = logits.to_vec();
-        if self.needs_pieces() {
-            apply_constraint(&mut masked, &self.generated, &self.params, |id| {
-                pieces.get(id as usize).cloned().unwrap_or_default()
-            });
-        }
-        masked
+    fn masked<'a>(&self, logits: &'a [f32], pieces: &[String]) -> Cow<'a, [f32]> {
+        masked(logits, &self.generated, &self.params, || pieces)
     }
 
     /// Speculative decoding: judge the draft model's token `draft` against the distribution
@@ -163,7 +164,7 @@ impl ChatTurn {
             self.history.push(next);
             let changed_from = self.text.push(tok, next);
             if self.tools_on {
-                if let Some(calls) = parse_tool_calls(self.text.as_str()) {
+                if let Some(calls) = self.watch.poll(&self.text, changed_from) {
                     self.tool_calls = Some(calls);
                     self.finish = Some(Finish::ToolCalls);
                 }
@@ -228,48 +229,15 @@ impl ChatTurn {
             return None;
         }
         let text = self.text();
-        let mut from = changed_from.saturating_sub(self.max_stop_len).min(text.len());
-        while !text.is_char_boundary(from) {
-            from -= 1;
-        }
+        let from = text.floor_char_boundary(changed_from.saturating_sub(self.max_stop_len));
         let window = &text[from..];
         self.stop.iter().filter_map(|s| window.find(s.as_str())).min().map(|at| from + at)
     }
 
-    /// Byte length of `text` that is safe to stream now.
-    fn streamable_end(&self) -> usize {
-        let text = self.text();
-        let mut end = text.len();
-        if self.tools_on {
-            let t = text.trim_start();
-            let lead = text.len() - t.len();
-            // A reply that may still turn into a JSON / fenced tool call is held whole.
-            if t.is_empty() || t.starts_with('{') || t.starts_with("```") || "```".starts_with(t) {
-                return lead;
-            }
-            if let Some(at) = text.find(TOOL_CALL_OPEN) {
-                end = end.min(at);
-            }
-        }
-        if self.finish.is_some() {
-            return end;
-        }
-        let mut markers: Vec<&str> = self.stop.iter().map(String::as_str).collect();
-        if self.tools_on {
-            markers.push(TOOL_CALL_OPEN);
-        }
-        let held = partial_marker_suffix(&text[..end], &markers);
-        end -= held;
-        // A trailing U+FFFD is usually half a multi-byte character; the next token completes it.
-        while text[..end].ends_with('\u{FFFD}') {
-            end -= '\u{FFFD}'.len_utf8();
-        }
-        end
-    }
-
     fn drain_chunks(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        let end = self.streamable_end().max(self.emitted);
+        let end = self.holdback.streamable_end(&self.text, &self.stop, self.tools_on, self.finish.is_some());
+        let end = end.max(self.emitted);
         if end > self.emitted && self.tool_calls.is_none() {
             let delta = self.text()[self.emitted..end].to_string();
             if self.stream {

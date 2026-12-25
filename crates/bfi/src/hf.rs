@@ -1,17 +1,21 @@
-//! Hugging Face resolve + resumable ranged download + sha256. The repo listing (tree pages
-//! and their types) is [`tree`]; `Link` header paging and its origin check are [`link`].
+//! Hugging Face resolve. The resumable, hashed download is [`download`]; reading part of a
+//! remote file is [`range`]; the repo listing (tree pages and their types) is [`tree`];
+//! `Link` header paging and its origin check are [`link`].
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::digest::{digest_file, DigestAlg};
+use anyhow::{anyhow, Result};
 use bfi_runtime::AliasMap;
 
+mod download;
 mod link;
+mod range;
+#[cfg(test)]
+mod test_server;
 mod tree;
 
+pub use download::download_resumable;
+pub(crate) use range::ranged_reader;
 pub use tree::{list_repo_files, RemoteFile};
 
 const UA: &str = concat!("bfi/", env!("CARGO_PKG_VERSION"));
@@ -85,28 +89,13 @@ fn apply_auth(mut req: ureq::Request) -> ureq::Request {
 
 /// Pick a GGUF in the repo matching `quant` (case-insensitive substring).
 pub fn match_quant_file<'a>(paths: &'a [String], quant: Option<&str>) -> Option<&'a str> {
-    let ggufs: Vec<&str> = paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| p.to_ascii_lowercase().ends_with(".gguf"))
-        .collect();
-    if ggufs.is_empty() {
-        return None;
-    }
-    let Some(q) = quant.filter(|s| !s.is_empty()) else {
-        return ggufs.into_iter().min_by_key(|p| p.len());
+    // No quant is the empty string, which every name contains.
+    let quant = quant.unwrap_or_default().to_ascii_lowercase();
+    let matches = |path: &&str| {
+        let path = path.to_ascii_lowercase();
+        path.ends_with(".gguf") && path.contains(&quant)
     };
-    let q = q.to_ascii_lowercase();
-    let mut hits: Vec<&str> = ggufs
-        .iter()
-        .copied()
-        .filter(|p| p.to_ascii_lowercase().contains(&q))
-        .collect();
-    if hits.is_empty() {
-        return None;
-    }
-    hits.sort_by_key(|p| p.len());
-    hits.first().copied()
+    paths.iter().map(String::as_str).filter(matches).min_by_key(|path| path.len())
 }
 
 pub fn dest_path(models_dir: &Path, spec: &ModelSpec, filename: &str) -> PathBuf {
@@ -147,138 +136,6 @@ pub fn resolve_remote(spec: &ModelSpec) -> Result<RemoteFile> {
         .into_iter()
         .find(|f| f.path == picked)
         .ok_or_else(|| anyhow!("internal: lost picked file"))
-}
-
-/// GET `Range: bytes=start-end` (inclusive). Returns body bytes.
-pub fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
-    let resp = apply_auth(ureq::get(url))
-        .set("Range", &format!("bytes={start}-{end}"))
-        .call()
-        .map_err(|e| anyhow!("range GET {url}: {e}"))?;
-    let mut buf = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut buf)
-        .context("read range body")?;
-    Ok(buf)
-}
-
-/// Resumable download into `dest`. Uses `.partial` + `Range` and verifies sha256 when known.
-pub fn download_resumable(remote: &RemoteFile, dest: &Path) -> Result<PathBuf> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if dest.exists() {
-        if let Some(expected) = remote.size {
-            if dest.metadata()?.len() == expected {
-                if let Some(want) = remote.sha256.as_deref() {
-                    let got = sha256_file(dest)?;
-                    if hashes_equal(&got, want) {
-                        eprintln!("already present {}", dest.display());
-                        return Ok(dest.to_path_buf());
-                    }
-                } else {
-                    eprintln!("already present {}", dest.display());
-                    return Ok(dest.to_path_buf());
-                }
-            }
-        }
-    }
-
-    let partial = dest.with_extension("gguf.partial");
-    let mut start = if partial.exists() {
-        partial.metadata()?.len()
-    } else {
-        0
-    };
-    if let Some(total) = remote.size {
-        if start > total {
-            let _ = fs::remove_file(&partial);
-            start = 0;
-        }
-        if start == total {
-            verify_and_promote(&partial, dest, remote.sha256.as_deref())?;
-            return Ok(dest.to_path_buf());
-        }
-    }
-
-    let mut req = apply_auth(ureq::get(&remote.url));
-    if start > 0 {
-        req = req.set("Range", &format!("bytes={start}-"));
-        eprintln!("resuming {} at byte {start}", remote.path);
-    } else {
-        eprintln!("downloading {}", remote.path);
-    }
-
-    let resp = req.call().map_err(|e| anyhow!("download {}: {e}", remote.url))?;
-    let status = resp.status();
-    if start > 0 && status == 200 {
-        // Server ignored Range — restart.
-        let _ = fs::remove_file(&partial);
-        start = 0;
-    }
-
-    let mut file = if start > 0 {
-        OpenOptions::new().append(true).open(&partial)?
-    } else {
-        if let Some(parent) = partial.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        File::create(&partial)?
-    };
-
-    let mut reader = resp.into_reader();
-    let mut buf = [0u8; 64 * 1024];
-    let mut written = start;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        written += n as u64;
-        if let Some(total) = remote.size {
-            if total > 0 && written % (8 * 1024 * 1024) < 64 * 1024 {
-                let pct = (written as f64 / total as f64) * 100.0;
-                eprint!("\r{:.1}%  {} / {}", pct, written, total);
-            }
-        }
-    }
-    file.flush()?;
-    eprintln!();
-
-    verify_and_promote(&partial, dest, remote.sha256.as_deref())?;
-    Ok(dest.to_path_buf())
-}
-
-fn verify_and_promote(partial: &Path, dest: &Path, want: Option<&str>) -> Result<()> {
-    if let Some(want) = want {
-        let got = sha256_file(partial)?;
-        if !hashes_equal(&got, want) {
-            bail!(
-                "sha256 mismatch for {}: got {got}, expected {want}",
-                dest.display()
-            );
-        }
-    }
-    if dest.exists() {
-        fs::remove_file(dest)?;
-    }
-    fs::rename(partial, dest).with_context(|| format!("rename {}", dest.display()))?;
-    Ok(())
-}
-
-/// The plain sha256 of a pulled file, by the one streaming digest (`bfi_runtime::digest`).
-pub fn sha256_file(path: &Path) -> Result<String> {
-    digest_file(path, &DigestAlg::Sha256).with_context(|| format!("sha256 {}", path.display()))
-}
-
-fn hashes_equal(got: &str, want: &str) -> bool {
-    let want = want
-        .strip_prefix("sha256:")
-        .unwrap_or(want)
-        .trim()
-        .to_ascii_lowercase();
-    got.eq_ignore_ascii_case(&want)
 }
 
 #[cfg(test)]

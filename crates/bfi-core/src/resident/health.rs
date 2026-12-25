@@ -91,14 +91,16 @@ impl Gpu {
         // An error from before this call is not this call's.
         let _ = self.health.take_error();
         let out = f();
+        let settled = self.gate.settle_checked(&self.client);
         let flushed = self.client.flush();
         let synced = self.client.sync().await;
         self.ensure_alive()?;
-        if let Some(e) = self.health.take_error() {
+        if let Some(e) = self.health.take_error().or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
         synced.map_err(|e| ResidentError::Allocation(format!("{what}: sync failed: {e:?}")))?;
+        self.sample_memory();
         Ok(out)
     }
 
@@ -109,14 +111,16 @@ impl Gpu {
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let out = f();
+        let settled = self.gate.settle_checked(&self.client);
         let flushed = self.client.flush();
         let invalid_err = invalid.pop().await;
         let oom_err = oom.pop().await;
         self.ensure_alive()?;
-        if let Some(e) = oom_err.or(invalid_err) {
+        if let Some(e) = oom_err.or(invalid_err).map(|e| e.to_string()).or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
+        self.sample_memory();
         Ok(out)
     }
 

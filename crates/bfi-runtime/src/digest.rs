@@ -18,7 +18,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{ArtifactFile, ArtifactManifest};
+use crate::manifest::{ArtifactDir, ArtifactFile, ArtifactManifest};
 
 /// The fixed part size `sha256-parts-32MiB` is defined over (`ARTIFACT_DIGEST_PART_BYTES`).
 pub const DIGEST_PART_BYTES: u64 = 32 * 1024 * 1024;
@@ -127,6 +127,22 @@ impl Digester {
         }
     }
 
+    /// [`update`](Self::update) with everything `reader` yields, streamed: how many bytes.
+    pub fn update_from(&mut self, mut reader: impl Read) -> io::Result<u64> {
+        let mut buf = vec![0u8; READ_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => return Ok(total),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            self.update(&buf[..n]);
+            total += n as u64;
+        }
+    }
+
     fn close_part(&mut self) {
         let part = std::mem::take(&mut self.current).finalize();
         self.over_parts.update(part);
@@ -149,20 +165,9 @@ impl Digester {
 
 /// The digest of everything `reader` yields under `alg`, and how many bytes that was. An
 /// unknown `alg` is an `InvalidInput` error before anything is read.
-pub fn digest_reader(mut reader: impl Read, alg: &DigestAlg) -> io::Result<(String, u64)> {
+pub fn digest_reader(reader: impl Read, alg: &DigestAlg) -> io::Result<(String, u64)> {
     let mut digester = Digester::new(alg)?;
-    let mut buf = vec![0u8; READ_BYTES];
-    let mut total = 0u64;
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        digester.update(&buf[..n]);
-        total += n as u64;
-    }
+    let total = digester.update_from(reader)?;
     Ok((digester.finish(), total))
 }
 
@@ -193,10 +198,12 @@ pub fn verify_file(path: &Path, file: &ArtifactFile) -> Result<(), String> {
 /// outside it, by its path or through a symlink, is refused, never read
 /// ([`ArtifactFile::path_in`]): one result per file, in manifest order.
 pub fn verify_artifact(dir: &Path, m: &ArtifactManifest) -> Vec<(String, Result<(), String>)> {
+    let artifact = ArtifactDir::open(dir);
     m.files
         .iter()
         .map(|file| {
-            let result = file.path_in(dir).and_then(|path| verify_file(&path, file));
+            let path = artifact.as_ref().map_err(Clone::clone).and_then(|a| a.path_of(file));
+            let result = path.and_then(|path| verify_file(&path, file));
             (file.path.clone(), result)
         })
         .collect()

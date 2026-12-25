@@ -21,9 +21,9 @@
 //   unmeasured    there were no log-probs to judge by, whatever the ids. Does not pass.
 // Two errors have a limit: the mean over the whole run, and the mean over each single step. A
 // limit is ERROR_FACTORS x the largest such error among llama.cpp's own runs (the plain one and
-// the CONTROLS), measured per model and per run; a step's is never below the run's mean, since
-// all of llama.cpp's runs can be lucky at one step. Before that, referenceFault rejects a
-// reference that cannot be judged by.
+// the CONTROLS), measured per model, prompt and run; a step's is never below the largest
+// whole-run mean of any of them, since all of llama.cpp's runs can be lucky at one step. Before
+// that, runsFault rejects llama.cpp runs and a reference that cannot be judged by.
 
 /**
  * llama.cpp configurations that compute the same function by other kernels or another graph:
@@ -62,6 +62,12 @@ export const ERROR_FACTORS = { mean: 1.5, step: 4 };
  * and a limit scaled from it would pass anything. Activation rounding gives below 0.5.
  */
 export const MAX_REFERENCE_DISTANCE = 1;
+
+/**
+ * The largest mean error of a control over the plain run's. They compute the same function, so
+ * one much further off is broken, and would widen every limit of bfi's.
+ */
+export const MAX_CONTROL_SPREAD = 2.5;
 
 /** Tokens asked of llama.cpp per step: enough to find the other engine's choice among them. */
 export const N_PROBS = 64;
@@ -140,6 +146,35 @@ function judgedIds(asked, bfi, base) {
 /** Per step, the mean error of `lookup` over its candidates. */
 const stepErrors = (exact, lookup) => exact.map((step, i) => logprobDiff([step], (_, id) => lookup(i, id)).mean);
 
+/** The candidates `ids` with the reference's log-prob, those it has a measured one for. */
+const withExact = (ids, ref) => ids.map((step, i) => step.map((id) => ({ id, logprob: ref(i, id) })).filter((t) => measured(t.logprob)));
+
+/** What one run's errors are, and what they are held to: its mean and its per-step errors. */
+const errorsOf = (exact, lookup) => ({ mean: logprobDiff(exact, lookup).mean, steps: stepErrors(exact, lookup) });
+
+/** The errors a limit is a multiple of, from the `errorsOf` of the runs that set it. */
+const scaleOf = (runs) => {
+  const mean = Math.max(...runs.map((r) => r.mean));
+  return { mean, steps: runs[0].steps.map((_, at) => Math.max(mean, ...runs.map((r) => r.steps[at]))) };
+};
+
+/**
+ * Each distinct llama.cpp run judged as bfi is, against its other runs: `{ run, mean, steps }`,
+ * its errors over what the limits are multiples of. What ERROR_FACTORS are read off
+ * (parity-calibrate.mjs); bfi has no part in it.
+ */
+export function selfRatios({ llama, controls, reference }) {
+  const exact = withExact(candidatesOf(llama.steps).map((s) => s.map((t) => t.id)), stepLookup(reference.steps));
+  const runs = [{ name: 'plain', steps: llama.steps }, ...controls]
+    .map(({ name, steps }) => ({ run: name, ...errorsOf(exact, stepLookup(steps)) }))
+    .filter((r, i, all) => all.findIndex((q) => q.mean === r.mean && q.steps.every((e, at) => e === r.steps[at])) === i);
+  if (runs.length < 2) return [];
+  return runs.map((r) => {
+    const scale = scaleOf(runs.filter((q) => q !== r));
+    return { run: r.run, mean: r.mean / scale.mean, steps: r.steps.map((e, at) => e / scale.steps[at]) };
+  });
+}
+
 /**
  * Every number the verdict and the report read. `llama.steps` is the plain run, `bfi.forced`
  * greedy_ids' teacher-forced pass over its ids, `controls` `[{ name, steps }]` and `reference`
@@ -152,21 +187,22 @@ export function closeness(llama, bfi, controls, reference) {
   const asked = candidatesOf(llama.steps);
   const [base, own, ref] = [stepLookup(llama.steps), forcedLookup(bfi.forced, asked), stepLookup(reference.steps)];
   const ids = judgedIds(asked, bfi, base);
-  const exact = ids.map((step, i) => step.map((id) => ({ id, logprob: ref(i, id) })).filter((t) => measured(t.logprob)));
+  const exact = withExact(ids, ref);
+  const listed = withExact(asked.map((step) => step.map((t) => t.id)), ref);
   const count = (steps) => steps.reduce((n, s) => n + s.length, 0);
   const runs = [{ name: 'llama.cpp', lookup: base }, ...controls.map((c) => ({ name: `llama.cpp ${c.name}`, lookup: stepLookup(c.steps) }))];
   const errors = runs.map(({ name, lookup }) => ({ name, exercised: lookup === base || logprobDiff(asked, lookup).max > 0, ...logprobDiff(exact, lookup) }));
-  const worstMean = Math.max(...errors.map((e) => e.mean));
-  const perStep = runs.map(({ lookup }) => stepErrors(exact, lookup));
+  const scale = scaleOf(runs.map(({ lookup }) => errorsOf(exact, lookup)));
   const everyRun = [...runs, { name: 'bfi', lookup: own }, { name: 'reference', lookup: ref }];
   return {
     referenceType: reference.type,
-    unreferenced: count(ids) - count(exact),
+    unreferenced: count(asked) - count(listed),
+    incomplete: runs.filter(({ lookup }) => logprobDiff(listed, lookup).missing > 0).map((r) => r.name),
     bfi: logprobDiff(exact, own),
     llama: errors,
-    worstMean,
-    meanLimit: ERROR_FACTORS.mean * worstMean,
-    steps: stepErrors(exact, own).map((error, at) => ({ at, error, limit: ERROR_FACTORS.step * Math.max(worstMean, ...perStep.map((e) => e[at])) })),
+    worstMean: scale.mean,
+    meanLimit: ERROR_FACTORS.mean * scale.mean,
+    steps: stepErrors(exact, own).map((error, at) => ({ at, error, limit: ERROR_FACTORS.step * scale.steps[at] })),
     disagreements: bfi.forced.flatMap(({ argmax }, at) => {
       const theirs = llama.generated[at];
       if (argmax === theirs) return [];
@@ -175,11 +211,23 @@ export function closeness(llama, bfi, controls, reference) {
   };
 }
 
-/** Why nothing can be judged by this reference, or null. */
-export function referenceFault(c) {
-  const [plain] = c.llama;
+/**
+ * Why nothing can be judged by these runs, or null. `c` is their closeness. A fault here is in
+ * llama.cpp's runs or the harness, never in bfi.
+ */
+export function runsFault(llama, controls, reference, c) {
+  for (const { name, steps } of [...controls, { name: 'reference', steps: reference.steps }]) {
+    if (steps.length !== llama.generated.length) return `${name} has ${steps.length} steps, the plain run ${llama.generated.length}`;
+    const at = steps.findIndex((s, i) => s.id !== llama.generated[i]);
+    if (at !== -1) return `${name} was fed ${steps[at].id} at step ${at}, the plain run ${llama.generated[at]}`;
+  }
+  if (c.unreferenced > 0) return `the reference gave no usable log-prob for ${c.unreferenced} of llama.cpp's candidates`;
+  if (c.incomplete.length) return `no usable log-prob for some of llama.cpp's candidates in: ${c.incomplete.join(', ')}`;
+  const [plain, ...others] = c.llama;
   if (!(plain.mean > 0)) return 'llama.cpp has no error against the reference: it ran the same weights, or none';
   if (!(c.worstMean <= MAX_REFERENCE_DISTANCE)) return `llama.cpp's mean error against the reference is ${fmt(c.worstMean)} > ${MAX_REFERENCE_DISTANCE}: it is not the same model`;
+  const off = others.find((e) => !(e.mean <= MAX_CONTROL_SPREAD * plain.mean));
+  if (off) return `${off.name}'s mean error ${fmt(off.mean)} > ${MAX_CONTROL_SPREAD} x the plain run's ${fmt(plain.mean)}: that control is broken`;
   return null;
 }
 
@@ -188,7 +236,6 @@ export function judge(divergesAt, c) {
   const same = divergesAt === -1;
   if (!c) return { verdict: 'unmeasured', reasons: ['log-probabilities were not measured'] };
   const reasons = [];
-  if (c.unreferenced > 0) reasons.push(`the reference gave no usable log-prob for ${c.unreferenced} candidates`);
   if (c.bfi.compared === 0 || c.bfi.missing > 0) reasons.push(`bfi gave no usable log-prob for ${c.bfi.missing} candidates`);
   for (const { at, bfi, margins } of c.disagreements) {
     const unmeasured = ['llama.cpp', 'bfi', 'reference'].filter((run) => margins.find((m) => m.name === run).margin === null);

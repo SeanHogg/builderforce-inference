@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{model_path, models_dir, options_with_adapter, store_path, InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::{EngineOptions, LoraDir};
-use crate::manifest::{tenant_artifact_id, under_store_tenant};
+use crate::manifest::{tally, tenant_artifact_id, under_store_tenant};
 
 /// A model a name resolved to: its GGUF, the adapter it brings (a tenant `lora-adapter`
 /// artifact's), and the journey trace of the tenant artifact it is (its manifest's
@@ -86,8 +86,9 @@ impl StoreScan {
     /// unknown tenant name, not found; then `path_of` (a file that loads, or where it would
     /// be); then an installed model's listed name.
     fn resolve_with(&self, name: &str, store: &Path, path_of: impl FnOnce() -> Result<PathBuf, PathBuf>) -> Result<Resolved, Unresolved> {
-        let by_name = || self.models.iter().find(|m| m.name == name);
-        if let Some(tenant) = by_name().filter(|m| m.provenance.is_some()) {
+        // The one pass over the listed names, for the tenant check and the last resort alike.
+        let listed = self.models.iter().inspect(|_| tally::model_name()).find(|m| m.name == name);
+        if let Some(tenant) = listed.filter(|m| m.provenance.is_some()) {
             return Ok(Resolved::of(tenant));
         }
         if let Some(refusal) = self.refusal_of(name) {
@@ -100,7 +101,7 @@ impl StoreScan {
         }
         match path_of() {
             Ok(path) => Ok(Resolved::plain(path)),
-            Err(path) => by_name().map(Resolved::of).ok_or(Unresolved::NotFound(path)),
+            Err(path) => listed.map(Resolved::of).ok_or(Unresolved::NotFound(path)),
         }
     }
 }

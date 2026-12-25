@@ -4,13 +4,11 @@
 //! CLI JSON shape, local/remote header fetch (HTTP Range, no weights), and
 //! human/JSON printers.
 
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use bfi_gguf::{ModelHeader, HEADER_HINT_BYTES};
-use bfi_runtime::FitReport;
+use bfi_runtime::{FitReport, FitShape};
 use serde::Serialize;
 
 use crate::hf::{self, looks_like_path, parse_spec, RemoteFile};
@@ -82,27 +80,26 @@ pub fn fit_with_draft(
     device: &str,
 ) -> Result<FitJson> {
     let trained = draft.arch_u64("context_length").map_or(usize::MAX, |n| n as usize);
-    let draft_at = |c: usize| -> Result<u64> {
-        let b = FitReport::from_header(draft, c.min(trained).max(1), budget_bytes, device)?.breakdown;
-        Ok(b.weights + b.kv_cache)
+    let (target_shape, draft_shape) = (FitShape::from_header(target, ctx)?, FitShape::from_header(draft, 1)?);
+    let draft_at = |c: usize| {
+        let b = FitShape { n_ctx: c.min(trained).max(1), ..draft_shape }.breakdown();
+        b.weights + b.kv_cache
     };
     anyhow::ensure!(
-        FitReport::from_header(draft, 1, budget_bytes, device)?.breakdown.recurrent_state == 0,
+        draft_shape.recurrent_bytes() == 0,
         "draft architecture '{}' has recurrent state and cannot roll back a rejected draft",
         draft.architecture().unwrap_or("?")
     );
-    let need_at = |c: usize| -> Result<u64> {
-        Ok(FitReport::from_header(target, c, budget_bytes, device)?.need_bytes + draft_at(c)?)
-    };
+    let need_at = |c: usize| FitShape { n_ctx: c, ..target_shape }.rss_bytes() + draft_at(c);
     let mut out = fit_from_header(target, ctx, budget_bytes, device)?;
-    out.breakdown.draft = draft_at(ctx)?;
+    out.breakdown.draft = draft_at(ctx);
     out.need_bytes += out.breakdown.draft;
     out.fits = out.need_bytes <= budget_bytes;
     // The largest context both fit at: never past the target's own, and need grows with ctx.
     let (mut lo, mut hi) = (0usize, out.max_ctx_that_fits);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if need_at(mid)? <= budget_bytes {
+        if need_at(mid) <= budget_bytes {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -125,31 +122,26 @@ pub fn device_label() -> String {
         .unwrap_or_else(|| "cpu".into())
 }
 
-/// Read only the GGUF header prefix of a local file (not the weights).
+/// Read only the GGUF header of a local file, whatever its size (not the weights).
 pub fn header_from_local(path: &Path) -> Result<ModelHeader> {
-    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut buf = vec![0u8; HEADER_HINT_BYTES];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
-    ModelHeader::from_bytes(&buf).map_err(|e| anyhow::anyhow!("GGUF header {}: {e}", path.display()))
+    ModelHeader::open(path).with_context(|| format!("GGUF header {}", path.display()))
 }
 
-/// Header-only HTTP range (`HEADER_HINT_BYTES`) so fit works before `pull`.
+/// The header alone, by HTTP ranges of [`HEADER_HINT_BYTES`], so fit works before `pull`.
 pub fn header_from_remote(remote: &RemoteFile) -> Result<ModelHeader> {
-    let end = HEADER_HINT_BYTES.saturating_sub(1) as u64;
-    let bytes = hf::http_range(&remote.url, 0, end)?;
-    ModelHeader::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("GGUF header from {}: {e}", remote.url))
+    let ranges = hf::ranged_reader(&remote.url, remote.size, HEADER_HINT_BYTES);
+    ModelHeader::from_reader(ranges).with_context(|| format!("GGUF header from {}", remote.url))
 }
 
 pub fn resolve_header(model: &str) -> Result<ModelHeader> {
     if looks_like_path(model) {
         return header_from_local(Path::new(model));
     }
-    let local = bfi_runtime::model_path(model);
+    let aliases = bfi_runtime::reported_aliases();
+    let local = bfi_runtime::model_path_with(model, &aliases);
     if local.exists() {
         return header_from_local(&local);
     }
-    let aliases = bfi_runtime::aliases().unwrap_or_default();
     let spec = parse_spec(model, &aliases);
     if looks_like_path(&spec.repo) {
         return header_from_local(Path::new(&spec.repo));

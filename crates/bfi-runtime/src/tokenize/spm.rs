@@ -8,16 +8,16 @@
 //! A final symbol that is not a token falls back to `<0xXX>` byte tokens.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 use anyhow::Result;
 use bfi_gguf::ModelHeader;
 
+use super::merge::Merger;
 use super::meta::{meta_bool, token_scores, NORMAL_TOKEN_TYPE as TYPE_NORMAL};
 use super::Tokenizer;
 
 /// SentencePiece word-boundary marker.
-const SPACE: &str = "\u{2581}";
+const SPACE: char = '\u{2581}';
 
 /// GGUF `tokenizer.ggml.token_type` values.
 const TYPE_USER_DEFINED: i64 = 4;
@@ -57,51 +57,35 @@ impl Spm {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Symbol {
-    start: usize,
-    /// Byte length; 0 once merged into its left neighbour.
-    n: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
-}
+/// A merge's score (none in a vocab is NaN; one would tie with every other).
+struct Score(f32);
 
-/// A candidate merge. The heap's top is the highest score, then the leftmost.
-struct Bigram {
-    left: usize,
-    right: usize,
-    score: f32,
-    size: usize,
-}
-
-impl Ord for Bigram {
+impl Ord for Score {
     fn cmp(&self, o: &Self) -> Ordering {
-        self.score
-            .partial_cmp(&o.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| o.left.cmp(&self.left))
+        self.0.partial_cmp(&o.0).unwrap_or(Ordering::Equal)
     }
 }
 
-impl PartialOrd for Bigram {
+impl PartialOrd for Score {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
 }
 
-impl PartialEq for Bigram {
+impl PartialEq for Score {
     fn eq(&self, o: &Self) -> bool {
         self.cmp(o) == Ordering::Equal
     }
 }
 
-impl Eq for Bigram {}
+impl Eq for Score {}
 
 impl Tokenizer {
     /// Encode the special-token split of a text (llama.cpp `tokenize_impl`, SPM case;
     /// BOS/EOS are added by the caller).
     pub(super) fn spm_encode(&self, spm: &Spm, fragments: &[(&str, Option<u32>)], ids: &mut Vec<u32>) -> Result<()> {
         let mut prev_special = true;
+        let mut merger = Merger::new();
         for &(segment, special) in fragments {
             if let Some(id) = special {
                 ids.push(id);
@@ -111,75 +95,32 @@ impl Tokenizer {
             if segment.is_empty() {
                 continue;
             }
-            let mut text = String::with_capacity(segment.len() + 1);
-            if spm.add_space_prefix && prev_special {
-                text.push(' ');
+            merger.clear();
+            let prefix = (spm.add_space_prefix && prev_special).then_some(' ');
+            for ch in prefix.into_iter().chain(segment.chars()) {
+                merger.push_char(if ch == ' ' { SPACE } else { ch });
             }
-            text.push_str(segment);
-            self.spm_session(spm, &text.replace(' ', SPACE), ids)?;
+            self.spm_merge(spm, &mut merger, ids)?;
             prev_special = false;
         }
         Ok(())
     }
 
-    /// llama.cpp `llm_tokenizer_spm_session::tokenize` on already-escaped text.
-    fn spm_session(&self, spm: &Spm, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        let mut symbols: Vec<Symbol> = Vec::new();
-        for (start, ch) in text.char_indices() {
-            let i = symbols.len();
-            let n = ch.len_utf8();
-            symbols.push(Symbol {
-                start,
-                n,
-                prev: i.checked_sub(1),
-                next: (start + n < text.len()).then_some(i + 1),
-            });
-        }
-
-        let mut queue = BinaryHeap::new();
-        let try_add = |queue: &mut BinaryHeap<Bigram>, symbols: &[Symbol], left: Option<usize>, right: Option<usize>| {
-            let (Some(left), Some(right)) = (left, right) else { return };
-            let (l, r) = (symbols[left], symbols[right]);
-            let size = l.n + r.n;
-            if let Some(&id) = self.token_to_id.get(&text[l.start..l.start + size]) {
-                queue.push(Bigram { left, right, score: spm.score(id), size });
-            }
-        };
-        for i in 1..symbols.len() {
-            try_add(&mut queue, &symbols, Some(i - 1), Some(i));
-        }
-
-        while let Some(b) = queue.pop() {
-            let (l, r) = (symbols[b.left], symbols[b.right]);
-            // Stale: one side was already merged away since this pair was queued.
-            if l.n == 0 || r.n == 0 || l.n + r.n != b.size {
-                continue;
-            }
-            symbols[b.left].n += r.n;
-            symbols[b.right].n = 0;
-            symbols[b.left].next = r.next;
-            if let Some(next) = r.next {
-                symbols[next].prev = Some(b.left);
-            }
-            try_add(&mut queue, &symbols, l.prev, Some(b.left));
-            try_add(&mut queue, &symbols, Some(b.left), r.next);
-        }
+    /// llama.cpp `llm_tokenizer_spm_session::tokenize` on already-escaped characters.
+    fn spm_merge(&self, spm: &Spm, merger: &mut Merger<Score>, out: &mut Vec<u32>) -> Result<()> {
+        merger.merge(|pair, _| self.token_to_id.get(pair).map(|&id| Score(spm.score(id))));
 
         // Resegment. llama.cpp also keeps a `rev_merge` map to split a merged symbol
         // that is not a token, but a merge only ever forms a token, so every symbol is
         // either a token or an unmerged character that falls back to bytes.
-        let mut i = (!symbols.is_empty()).then_some(0);
-        while let Some(at) = i {
-            let s = symbols[at];
-            let piece = &text[s.start..s.start + s.n];
-            if let Some(&id) = self.token_to_id.get(piece) {
+        for symbol in merger.symbols() {
+            if let Some(&id) = self.token_to_id.get(symbol) {
                 out.push(id);
             } else {
-                for &b in piece.as_bytes() {
+                for b in symbol.bytes() {
                     out.push(self.byte_token_id(b)?);
                 }
             }
-            i = s.next;
         }
         Ok(())
     }

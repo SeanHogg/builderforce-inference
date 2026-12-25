@@ -102,7 +102,7 @@ impl GgmlType {
         if !n.is_multiple_of(be) {
             return None;
         }
-        Some((n / be) * self.block_bytes as u64)
+        (n / be).checked_mul(self.block_bytes as u64)
     }
 }
 

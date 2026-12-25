@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, N_TOKENS } from './arch-parity.mjs';
-import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
+import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
   const o = parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', '--model', 'phi3=/m/b=c.gguf', '--threads', '2']);
@@ -64,9 +64,10 @@ const md = (r) => toMarkdown([r], { prompt: 'hi', n: 2 });
 
 test('toMarkdown lists every model, errors included', () => {
   const ok = compareRun('llama', base(0.02), sameIds(0.05), [], reference(base(0.02), 0.05));
-  const md = toMarkdown([ok, { name: 'phi3', error: 'a|b' }], { prompt: 'hi', n: 32, llamaTag: 'b13628' });
+  const md = toMarkdown([ok, { name: 'phi3', error: 'a|b' }, { name: 'gemma3', error: 'first\n  second' }], { prompt: 'hi', n: 32, llamaTag: 'b13628' });
   assert.match(md, /\| llama \| identical \| - \| identical \|/);
   assert.match(md, /\| phi3 \| ERROR: a\/b \|/);
+  assert.match(md, /\| gemma3 \| ERROR: first second \|/);
   assert.match(md, /llama\.cpp b13628/);
 });
 
@@ -110,6 +111,42 @@ test('regression: a reference that cannot be judged by is an error, not a verdic
   assert.throws(() => judged(llama, bfi, MAX_REFERENCE_DISTANCE + 0.1), /mean error against the reference is 1\.1000 > 1: it is not the same model/);
 });
 
+test('regression: llama.cpp runs that cannot be judged by are an error, whatever bfi did', () => {
+  const [llama, bfi] = [base(0.02), sameIds(0.05)];
+  const control = (change) => {
+    const steps = moved(llama, 0.01);
+    change(steps);
+    return [{ name: 'fa-off', steps }];
+  };
+  const withReference = (change) => {
+    const ref = reference(llama, 0.05);
+    change(ref.steps);
+    return () => compareRun('m', llama, bfi, [], ref);
+  };
+  const withControl = (change) => () => judged(llama, bfi, 0.05, control(change));
+  withControl(() => {})(); // the unchanged runs are judged
+  // fed other ids, or not all of them
+  assert.throws(withControl((steps) => (steps[1].id = 4)), /fa-off was fed 4 at step 1, the plain run 3/);
+  assert.throws(withReference((steps) => (steps[0].id = 8)), /reference was fed 8 at step 0, the plain run 7/);
+  assert.throws(withControl((steps) => steps.pop()), /fa-off has 1 steps, the plain run 2/);
+  // a candidate of llama.cpp's own without a log-prob
+  assert.throws(withControl((steps) => steps[0].top.pop()), /no usable log-prob for some of llama\.cpp's candidates in: llama\.cpp fa-off/);
+  assert.throws(withReference((steps) => steps[0].top.pop()), /the reference gave no usable log-prob for 1 of llama\.cpp's candidates/);
+});
+
+test('regression: a control far further off than the plain run is an error, not a wide limit', () => {
+  // regression: plain 0.1, control 0.95, bfi 1.3 off everywhere was 'identical'
+  const llama = base(0.02);
+  const off = (d) => [{ name: 'fa-off', steps: moved(llama, 0.1 + d) }];
+  assert.throws(() => judged(llama, sameIds(1.4), 0.1, off(0.95)), /fa-off's mean error 0\.9500 > 2\.5 x the plain run's 0\.1000: that control is broken/);
+  assert.equal(judged(llama, sameIds(0.1), 0.1, off(0.1 * MAX_CONTROL_SPREAD - 0.01)).verdict, 'identical');
+});
+
+test("bfi's largest single error is shown, as a warning when llama.cpp has none as large", () => {
+  assert.match(md(judged(base(0.02), sameIds(0.01), 0.05)), /\| 0\.0400 \|\n/);
+  assert.match(md(judged(base(0.02), sameIds(-0.01), 0.05)), /\| WARNING 0\.0600 > llama\.cpp's 0\.0500 \|\n/);
+});
+
 test('regression: a control bit-identical to the plain run is reported as not exercised', () => {
   const llama = base(0.02);
   const r = judged(llama, sameIds(0.05), 0.05, [{ name: 'no-repack', steps: moved(llama, 0) }, { name: 'fa-off', steps: moved(llama, 0.01) }]);
@@ -125,18 +162,18 @@ test('regression: equal ids without log-probs are unmeasured, never identical', 
 
 test('regression: one outlier of llama.cpp does not excuse an error everywhere', () => {
   const llama = base(0.02);
-  const outlier = { name: 'fa-off', steps: moved(llama, 0.01) };
+  const outlier = { name: 'fa-off', steps: moved(llama, 0.05) };
   outlier.steps[0].top[1].logprob += 0.5; // mean 0.1
-  const r = judged(llama, sameIds(0.31), 0.01, [outlier]);
+  const r = judged(llama, sameIds(0.35), 0.05, [outlier]);
   assert.equal(r.verdict, 'drift');
   assert.match(r.reasons.join('; '), /^bfi's mean error 0\.3000 > 1\.5 x llama\.cpp's 0\.1000$/);
 });
 
 test('the limit comes from the worst llama.cpp run, and every run is reported', () => {
   const llama = base(0.02);
-  const r = judged(llama, sameIds(0.25), 0.01, [{ name: 'fa-off', steps: moved(llama, 0.21) }]);
+  const r = judged(llama, sameIds(0.34), 0.1, [{ name: 'fa-off', steps: moved(llama, 0.3) }]);
   assert.equal(r.verdict, 'identical');
-  assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.0100/);
+  assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.1000/);
   assert.match(md(r), /m: llama\.cpp fa-off vs reference: max error 0\.2000/);
   assert.match(md(r), /m: bfi vs reference: max error 0\.2400/);
 });
@@ -172,10 +209,6 @@ test('missing numbers never pass', () => {
   const nan = sameIds(0);
   nan.forced[0].logprobs[1] = null; // serde_json writes NaN as null
   assert.match(judged(base(0.02), nan, 0.05).reasons.join(), /bfi gave no usable log-prob for 1/);
-  const llama = base(0.02);
-  const ref = reference(llama, 0.05);
-  ref.steps[0].top.pop();
-  assert.match(compareRun('m', llama, sameIds(0), [], ref).reasons.join(), /reference gave no usable log-prob for 1/);
   assert.match(compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [4] }).reasons[0], /not measured/);
 });
 

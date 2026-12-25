@@ -9,6 +9,11 @@ pub enum GgufError {
     UnsupportedVersion(u32),
     #[error("unexpected end of GGUF data")]
     Truncated,
+    #[error("the GGUF header does not end within {limit} bytes")]
+    HeaderTooLarge { limit: usize },
+    /// The bytes are all there, and cannot be right (or not on this platform).
+    #[error("corrupt GGUF: {0}")]
+    Corrupt(String),
     #[error("unknown metadata value type {0}")]
     UnknownValueType(u32),
     #[error("unknown GGML type id {id} on tensor {tensor}")]
@@ -29,3 +34,9 @@ pub enum GgufError {
 }
 
 pub type Result<T> = std::result::Result<T, GgufError>;
+
+/// A 64-bit GGUF length as this platform's `T`: one that does not fit (over 4 GiB on
+/// wasm32) is an error, never cut to its low bits.
+pub(crate) fn length<T: TryFrom<u64>>(n: u64) -> Result<T> {
+    T::try_from(n).map_err(|_| GgufError::Corrupt(format!("a length of {n} does not fit this platform")))
+}

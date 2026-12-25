@@ -13,6 +13,7 @@ use crate::chat::{chatml_prompt, is_chatml, naive_prompt, render_template, ChatM
 use crate::sample::SampleParams;
 use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
 
+mod holdback;
 pub(crate) mod stream_text;
 mod turn;
 
@@ -24,9 +25,6 @@ pub const DEFAULT_TEMPERATURE: f32 = 0.8;
 /// Decoded single-token pieces that end the assistant turn even when they are
 /// not `tokenizer.ggml.eos_token_id` (ChatML / Llama-3 / SentencePiece).
 pub const END_OF_TURN_PIECES: &[&str] = &["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"];
-
-/// Content after this marker is a tool call, never streamed as text.
-const TOOL_CALL_OPEN: &str = "<tool_call>";
 
 /// One OpenAI / Anthropic-style message as clients send it.
 #[derive(Debug, Clone, Default, Deserialize)]

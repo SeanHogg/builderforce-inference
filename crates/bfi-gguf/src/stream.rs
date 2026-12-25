@@ -5,12 +5,11 @@
 //! whole file. The browser engine hands each finished tensor straight to its
 //! GPU buffer and drops the host copy.
 
-use crate::error::{GgufError, Result};
-use crate::header::{ModelHeader, TensorInfo};
+use std::io;
 
-/// Smallest growth between header parse attempts. Re-parsing a multi-MB
-/// tokenizer header on every 64 KiB chunk would be quadratic.
-const HEADER_RETRY_MIN_GROWTH: usize = if cfg!(test) { 16 } else { 256 * 1024 };
+use crate::error::{length, GgufError, Result};
+use crate::header::{ModelHeader, TensorInfo};
+use crate::header_buf::HeaderBuf;
 
 /// One tensor's raw (still packed) bytes, exactly `info.nbytes()` long.
 #[derive(Debug)]
@@ -19,18 +18,29 @@ pub struct StreamedTensor {
     pub bytes: Vec<u8>,
 }
 
+/// Where a tensor's bytes sit in the file.
+#[derive(Clone, Copy)]
+struct Placed {
+    /// Its index in the header.
+    tensor: usize,
+    start: u64,
+    end: u64,
+}
+
 /// Incremental GGUF reader. Feed chunks with [`TensorStream::push`].
 #[derive(Default)]
 pub struct TensorStream {
     header: Option<ModelHeader>,
-    head_buf: Vec<u8>,
-    next_header_try: usize,
-    /// Tensor indices sorted by data offset.
-    order: Vec<usize>,
+    head: HeaderBuf,
+    /// The tensors in file order; none starts before the previous one ends.
+    order: Vec<Placed>,
     next: usize,
     /// Absolute file position of the next byte `push` will see.
     pos: u64,
     cur: Vec<u8>,
+    /// Turns of the placing loop, over all chunks.
+    #[cfg(test)]
+    pub(crate) steps: usize,
 }
 
 impl TensorStream {
@@ -45,7 +55,7 @@ impl TensorStream {
 
     /// Bytes consumed so far (header + tensor data + padding).
     pub fn consumed(&self) -> u64 {
-        self.pos + self.head_buf.len() as u64
+        self.pos + self.head.len() as u64
     }
 
     /// Every tensor in the header has been emitted.
@@ -69,20 +79,8 @@ impl TensorStream {
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<StreamedTensor>> {
         let mut done = Vec::new();
         if self.header.is_none() {
-            self.head_buf.extend_from_slice(chunk);
-            if self.head_buf.len() < self.next_header_try {
-                return Ok(done);
-            }
-            match ModelHeader::from_bytes(&self.head_buf) {
-                Ok(h) => {
-                    let buf = std::mem::take(&mut self.head_buf);
-                    self.start(h)?;
-                    self.consume(&buf, &mut done)?;
-                }
-                Err(GgufError::Truncated) => {
-                    self.next_header_try = self.head_buf.len() + HEADER_RETRY_MIN_GROWTH;
-                }
-                Err(e) => return Err(e),
+            if let Some(header) = self.head.push(chunk)? {
+                self.begin(header, &mut done)?;
             }
             return Ok(done);
         }
@@ -90,42 +88,68 @@ impl TensorStream {
         Ok(done)
     }
 
-    /// Parse whatever is buffered even if under the retry threshold (end of source).
+    /// Parse whatever is buffered even if under the next attempt's size (end of source).
     pub fn flush_header(&mut self) -> Result<Vec<StreamedTensor>> {
-        self.next_header_try = 0;
-        self.push(&[])
+        let mut done = Vec::new();
+        if self.header.is_none() {
+            if let Some(header) = self.head.flush()? {
+                self.begin(header, &mut done)?;
+            }
+        }
+        Ok(done)
+    }
+
+    /// The header is known: place the tensor bytes that arrived behind it.
+    fn begin(&mut self, header: ModelHeader, done: &mut Vec<StreamedTensor>) -> Result<()> {
+        let held = self.head.take();
+        self.start(header)?;
+        self.consume(&held, done)
     }
 
     fn start(&mut self, h: ModelHeader) -> Result<()> {
-        for t in &h.tensors {
-            t.nbytes()?; // every type must be known before any byte is placed
+        // Every type and place must be known, and sound, before any byte is placed.
+        let mut order = Vec::with_capacity(h.tensors.len());
+        for (tensor, info) in h.tensors.iter().enumerate() {
+            let (start, end) = h.span(info)?;
+            order.push(Placed { tensor, start, end });
         }
-        let mut order: Vec<usize> = (0..h.tensors.len()).collect();
-        order.sort_by_key(|&i| h.tensors[i].offset);
+        order.sort_by_key(|p| (p.start, p.end));
+        if let Some(two) = order.windows(2).find(|two| two[1].start < two[0].end) {
+            let name = |p: &Placed| &h.tensors[p.tensor].name;
+            return Err(GgufError::Corrupt(format!("tensors {} and {} overlap", name(&two[0]), name(&two[1]))));
+        }
         self.order = order;
         self.next = 0;
         self.pos = 0;
-        self.header = Some(h);
+        self.header = Some(h.sealed());
         Ok(())
     }
 
     fn consume(&mut self, mut chunk: &[u8], done: &mut Vec<StreamedTensor>) -> Result<()> {
         let h = self.header.as_ref().expect("header parsed");
         while !chunk.is_empty() && self.next < self.order.len() {
-            let info = &h.tensors[self.order[self.next]];
-            let start = h.tensor_data_offset + info.offset;
-            let end = start + info.nbytes()?;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+            let Placed { tensor, start, end } = self.order[self.next];
+            let info = &h.tensors[tensor];
+            // How much of `chunk` lies before the file position `to`.
+            let until = |to: u64| usize::try_from(to - self.pos).unwrap_or(usize::MAX).min(chunk.len());
             if self.pos < start {
                 // Header tail / alignment padding before this tensor.
-                let skip = ((start - self.pos) as usize).min(chunk.len());
+                let skip = until(start);
                 chunk = &chunk[skip..];
                 self.pos += skip as u64;
                 continue;
             }
             if self.cur.is_empty() {
-                self.cur.reserve_exact((end - start) as usize);
+                let bytes = length(end - start)?;
+                self.cur.try_reserve_exact(bytes).map_err(|e| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, format!("tensor {} of {bytes} bytes: {e}", info.name))
+                })?;
             }
-            let take = ((end - self.pos) as usize).min(chunk.len());
+            let take = until(end);
             self.cur.extend_from_slice(&chunk[..take]);
             chunk = &chunk[take..];
             self.pos += take as u64;

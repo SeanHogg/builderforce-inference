@@ -97,6 +97,14 @@ pub struct FitShape {
 }
 
 impl FitShape {
+    /// The shape of the model `header` describes at `n_ctx`, its KV cache in the type a
+    /// load uses without an explicit one. Its sizes at another context are this shape with
+    /// another `n_ctx`: the header is read once, not once for each context tried.
+    pub fn from_header(header: &ModelHeader, n_ctx: usize) -> Result<Self> {
+        let (layout, weights) = measure(header, kv_cache::kv_dtype())?;
+        Ok(as_shape(&layout, weights, n_ctx))
+    }
+
     pub fn kv_cache_bytes(&self) -> u64 {
         (self.full_attn_layers as u64)
             .saturating_mul(2)
@@ -175,10 +183,7 @@ impl FitReport {
         device: &str,
         kv_dtype: DType,
     ) -> Result<Self> {
-        let weights = header
-            .weight_bytes()
-            .map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
-        let layout = ModelLayout { kv_dtype, ..model_layout(header)? };
+        let (layout, weights) = measure(header, kv_dtype)?;
         let breakdown = breakdown_at(&layout, weights, ctx);
         let need_bytes = breakdown.total();
         Ok(Self {
@@ -211,6 +216,12 @@ struct ModelLayout {
     #[allow(dead_code)]
     n_layer: usize,
     kv_dtype: DType,
+}
+
+/// What `header` says of the model whatever its context: its layout and its weights' bytes.
+fn measure(header: &ModelHeader, kv_dtype: DType) -> Result<(ModelLayout, u64)> {
+    let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
+    Ok((ModelLayout { kv_dtype, ..model_layout(header)? }, weights))
 }
 
 fn model_layout(header: &ModelHeader) -> Result<ModelLayout> {

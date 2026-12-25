@@ -45,6 +45,26 @@ fn real(path: PathBuf) -> PathBuf {
 }
 
 #[test]
+fn regression_a_scan_resolves_each_artifact_directory_once_and_sees_every_change() {
+    // regression: the directory was resolved again for every file it lists (twice for an
+    // adapter). A scan holds nothing over, so an add, a swap and a removal all show.
+    let store = tempfile::tempdir().unwrap();
+    let s = store.path();
+    let base = s.join("tenant").join("art_base1");
+    write(&base.join(MANIFEST_FILE), gguf_manifest("art_base1").to_string().as_bytes());
+    write(&base.join("model.gguf"), b"GGUF");
+    let lora = adapter_dir(s, &adapter_manifest());
+    let (scan, resolved) = crate::test_work::count(crate::test_work::Work::ArtifactDir, || scan_store(s).unwrap());
+    assert_eq!((resolved, scan.models.len()), (2, 2), "one per artifact");
+
+    write(&base.join("model.gguf"), b"another size");
+    assert_eq!(scan_store(s).unwrap().models.len(), 0, "the swapped base, and the adapter over it");
+    write(&base.join("model.gguf"), b"GGUF");
+    fs::remove_dir_all(&lora).unwrap();
+    assert_eq!(scan_store(s).unwrap().models.len(), 1);
+}
+
+#[test]
 fn a_tenant_gguf_and_an_adapter_over_it_are_listed_with_provenance() {
     let store = tempfile::tempdir().unwrap();
     let s = store.path();

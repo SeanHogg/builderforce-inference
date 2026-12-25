@@ -6,7 +6,7 @@
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use super::{ArtifactFile, MANIFEST_FILE};
+use super::{tally, ArtifactFile, MANIFEST_FILE};
 
 /// The longest artifact file path, in UTF-16 code units (`MAX_ARTIFACT_PATH_LENGTH` in
 /// `artifactPath.ts`, which measures a JS string's `length`): the API's R2-key bound.
@@ -61,38 +61,68 @@ impl ArtifactFile {
     /// `dir`'s canonical path. A file not on disk (or `dir` not on disk) is its joined path:
     /// the caller reports it missing. Any other I/O failure is a refusal.
     pub fn path_in(&self, dir: &Path) -> Result<PathBuf, String> {
-        let path = dir.join(self.relative_path()?);
-        let io = |what: &Path, e: std::io::Error| format!("{MANIFEST_FILE}: {}: {e}", what.display());
-        match std::fs::symlink_metadata(dir) {
-            Ok(md) if md.file_type().is_symlink() => {
-                return Err(format!("{MANIFEST_FILE}: artifact directory {} is a symlink", dir.display()));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
-            Err(e) => return Err(io(dir, e)),
-        }
-        let real = match bf_home::canonicalize(&path) {
-            Ok(real) => real,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
-            Err(e) => return Err(io(&path, e)),
-        };
-        let root = bf_home::canonicalize(dir).map_err(|e| io(dir, e))?;
-        if !real.starts_with(&root) {
-            return Err(format!("{MANIFEST_FILE}: file path {:?} resolves outside the artifact directory", self.path));
-        }
-        Ok(real)
+        ArtifactDir::open(dir)?.path_of(self)
     }
 
     /// The size of this file at `path` on disk, refused when it is not the manifest's
     /// `bytes` (a partial, truncated or swapped file). A size check only, never a hash.
     pub fn size_on_disk(&self, path: &Path) -> Result<u64, String> {
-        let name = &self.path;
-        let len = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
+        let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", self.path))?.len();
+        self.checked_size(len)
+    }
+
+    /// [`Self::size_on_disk`]'s check, for a size already read.
+    pub(crate) fn checked_size(&self, len: u64) -> Result<u64, String> {
         if len != self.bytes {
-            return Err(format!("{name}: {len} bytes on disk, the manifest says {}", self.bytes));
+            return Err(format!("{}: {len} bytes on disk, the manifest says {}", self.path, self.bytes));
         }
         Ok(len)
     }
+}
+
+/// An artifact directory resolved ONCE, for every file its manifest lists: the containment
+/// rule of [`ArtifactFile::path_in`].
+pub(crate) struct ArtifactDir<'a> {
+    dir: &'a Path,
+    /// `dir`'s canonical path; `None` when it is not on disk.
+    root: Option<PathBuf>,
+}
+
+impl<'a> ArtifactDir<'a> {
+    /// Refused when `dir` is itself a symlink, or cannot be read.
+    pub(crate) fn open(dir: &'a Path) -> Result<Self, String> {
+        tally::artifact_dir();
+        tally::fs_call();
+        let root = match std::fs::symlink_metadata(dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!("{MANIFEST_FILE}: artifact directory {} is a symlink", dir.display()));
+            }
+            Ok(_) => {
+                tally::fs_call();
+                Some(bf_home::canonicalize(dir).map_err(|e| io_refusal(dir, &e))?)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(io_refusal(dir, &e)),
+        };
+        Ok(Self { dir, root })
+    }
+
+    /// Where `file` sits in this directory ([`ArtifactFile::path_in`]).
+    pub(crate) fn path_of(&self, file: &ArtifactFile) -> Result<PathBuf, String> {
+        let path = self.dir.join(file.relative_path()?);
+        let Some(root) = &self.root else { return Ok(path) };
+        tally::fs_call();
+        match bf_home::canonicalize(&path) {
+            Ok(real) if real.starts_with(root) => Ok(real),
+            Ok(_) => Err(format!("{MANIFEST_FILE}: file path {:?} resolves outside the artifact directory", file.path)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(path),
+            Err(e) => Err(io_refusal(&path, &e)),
+        }
+    }
+}
+
+fn io_refusal(what: &Path, e: &std::io::Error) -> String {
+    format!("{MANIFEST_FILE}: {}: {e}", what.display())
 }
 
 /// Whether a path (or one of its segments) is blank: empty, or every char whitespace, where

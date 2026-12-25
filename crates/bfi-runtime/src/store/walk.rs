@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::{InstalledModel, StoreRefusal};
-use crate::manifest::{is_tenant_dir_name, under_store_tenant, TENANT_DIR};
+use crate::manifest::{is_tenant_dir_name, tally, under_store_tenant, TENANT_DIR};
 
 /// Why a symlinked folder in the store is reported, never walked.
 pub(super) const SYMLINKED_FOLDER: &str = "symlinked folder is not walked; link the .gguf files instead";
@@ -41,8 +41,10 @@ pub(super) struct Walked {
 /// - An entry removed while the walk runs (`NotFound`) is skipped; any other failure to
 ///   read one is reported, and the walk goes on ([`readable`]).
 pub(super) fn plain_models(store: &Path) -> Result<Walked> {
+    tally::fs_call();
     let root = bf_home::canonicalize(store).with_context(|| format!("read {}", store.display()))?;
     let tenant_dir = store.join(TENANT_DIR);
+    tally::fs_call();
     let tenant = match bf_home::canonicalize(&tenant_dir) {
         Ok(real) => Some(real),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -64,6 +66,7 @@ struct Walk {
 
 impl Walk {
     fn entries(&mut self, dir: &Path, entries: std::fs::ReadDir, at_root: bool) -> Result<()> {
+        tally::fs_call();
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", dir.display()))?;
             let path = entry.path();
@@ -77,6 +80,7 @@ impl Walk {
                     self.entries(&path, sub, false)?;
                 }
             } else if kind.is_file() && is_gguf(&path) {
+                tally::fs_call();
                 if let Some(md) = readable(entry.metadata(), &path, &mut self.found.refused) {
                     self.push(path, md.len());
                 }
@@ -110,7 +114,10 @@ impl Walk {
     /// apart) is refused ([`RESERVED_FOLDER`]), so `bfi ls` names it.
     fn tenant_area(&mut self, path: PathBuf) -> Result<()> {
         let the_tenant_dir = match &self.tenant {
-            Some(tenant) => bf_home::same_file(&path, tenant).with_context(|| format!("read {}", path.display()))?,
+            Some(tenant) => {
+                tally::fs_call();
+                bf_home::same_file(&path, tenant).with_context(|| format!("read {}", path.display()))?
+            }
             None => false,
         };
         if !the_tenant_dir {

@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 
-use super::{spec, Engine, GenSlot};
+use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
 use crate::sample::SampleParams;
 
 impl Engine {
@@ -73,6 +73,8 @@ impl Engine {
             max_tokens,
             pending: None,
             prompt_logits,
+            tool_stop: ToolStop::new(params),
+            lookup: LookupIndex::default(),
             rng: spec::slot_rng(params, prompt_len),
         })
     }

@@ -10,6 +10,8 @@ import { spawnCapture } from './engines-bench.mjs';
 import { CONTROLS, N_PROBS } from './parity-verdict.mjs';
 
 const PORT = 18080;
+/** Room for the longest prompt in any of the tokenizers, plus the decoded tokens. */
+const CONTEXT = 2048;
 
 /**
  * What the reference's weights may be stored as, best first. `growth` bounds the float file's
@@ -95,7 +97,7 @@ async function post(path, body) {
 
 /** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
 async function withServer(server, gguf, threads, extra, fn) {
-  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', '512', '-np', '1', '--no-warmup', ...extra];
+  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(CONTEXT), '-np', '1', '--no-warmup', ...extra];
   const proc = spawn(server, args, { stdio: ['ignore', 'inherit', 'inherit'] });
   const exited = { why: '' };
   const gone = new Promise((resolve) => {
@@ -115,12 +117,12 @@ async function withServer(server, gguf, threads, extra, fn) {
   }
 }
 
-/** Decode `n` steps after `prompt`, feeding `forced` ids, or the most likely ones without it. */
-async function decodeSteps({ prompt, sampled }, n, forced) {
+/** Decode `n` steps after `prompt`, feeding `forced` ids, or the most likely ones without it. `send` posts a request. */
+export async function decodeSteps({ prompt, sampled }, n, forced, send = post) {
   const steps = [];
   const ids = [...prompt];
   for (let i = 0; i < n; i++) {
-    const top = topOf(await post('/completion', stepRequest(ids, sampled)), i);
+    const top = topOf(await send('/completion', stepRequest([...ids], sampled)), i);
     const id = forced ? forced[i] : top[0].id;
     steps.push({ id, top });
     ids.push(id);
@@ -128,22 +130,42 @@ async function decodeSteps({ prompt, sampled }, n, forced) {
   return steps;
 }
 
-/** llama.cpp's ids of `text` and its raw-argmax greedy continuation, with each step's top tokens. */
-export const llamaRun = (o, gguf, text) =>
+/** llama.cpp's ids of `text`, special tokens in it included, as `{ id, piece }`. */
+const tokenize = async (text) => (await post('/tokenize', { content: text, add_special: true, parse_special: true, with_pieces: true })).tokens;
+
+/** `prompt` (PROMPTS) as text and as this model's ids. */
+async function readPrompt({ name, text, messages, minTokens = 1 }) {
+  const rendered = messages ? (await post('/apply-template', { messages })).prompt : text;
+  const ids = (await tokenize(rendered)).map((t) => t.id);
+  if (ids.length < minTokens) throw new Error(`prompt ${name} has ${ids.length} tokens in this model, ${minTokens} needed`);
+  return { name, text: rendered, prompt: ids };
+}
+
+/** Per prompt, its text, llama.cpp's ids of it and its raw-argmax greedy continuation with each step's top tokens. */
+export const llamaRuns = (o, gguf, prompts) =>
   withServer(o.server, gguf, o.threads, [], async () => {
-    const { tokens } = await post('/tokenize', { content: text, add_special: true, with_pieces: true });
-    const input = { prompt: tokens.map((t) => t.id), sampled: plainToken(tokens) };
-    const steps = await decodeSteps(input, o.n);
-    return { ...input, generated: steps.map((s) => s.id), steps };
+    const sampled = plainToken(await tokenize('The answer is'));
+    const runs = [];
+    for (const p of prompts) {
+      const input = { ...(await readPrompt(p)), sampled };
+      const steps = await decodeSteps(input, o.n);
+      runs.push({ ...input, generated: steps.map((s) => s.id), steps });
+    }
+    return runs;
   });
 
-/** Every control configuration, teacher-forced on the plain run's ids. */
-export async function controlRuns(o, gguf, llama) {
+/** The steps of every plain run's prompt on one server, teacher-forced on that run's ids. */
+const forcedSteps = (o, gguf, args, llamas) =>
+  withServer(o.server, gguf, o.threads, args, async () => {
+    const all = [];
+    for (const llama of llamas) all.push(await decodeSteps(llama, o.n, llama.generated));
+    return all;
+  });
+
+/** Every control configuration over the plain runs' prompts: `{ name, steps }`, steps per prompt. */
+export async function controlRuns(o, gguf, llamas) {
   const runs = [];
-  for (const { name, args } of CONTROLS) {
-    const steps = await withServer(o.server, gguf, o.threads, args, () => decodeSteps(llama, o.n, llama.generated));
-    runs.push({ name, steps });
-  }
+  for (const { name, args } of CONTROLS) runs.push({ name, steps: await forcedSteps(o, gguf, args, llamas) });
   return runs;
 }
 
@@ -162,15 +184,15 @@ export function checkConverted(source, converted, type) {
   if (wrong.length) throw new Error(`${wrong.length} of ${quantized.length} quantized tensors are not ${type} in the reference: ${wrong[0]} is ${converted[wrong[0]] ?? 'missing'}`);
 }
 
-/** llama.cpp on the float file at `file`, KV cache in f32 too, teacher-forced on the plain run's ids. */
-const floatSteps = (o, file, llama) =>
-  withServer(o.server, file, o.threads, ['-ctk', 'f32', '-ctv', 'f32'], () => decodeSteps(llama, o.n, llama.generated));
+/** llama.cpp on the float file at `file`, KV cache in f32 too. */
+const floatSteps = (o, file, llamas) => forcedSteps(o, file, ['-ctk', 'f32', '-ctv', 'f32'], llamas);
 
 /**
  * The reference: `gguf` converted to float by the release's llama-quantize into `dir` (deleted
- * afterwards), checked, and run by llama.cpp. `run` and `decode` are what executes the tools.
+ * afterwards), checked, and run by llama.cpp on every plain run's prompt: `{ type, steps }`,
+ * steps per prompt. `run` and `decode` are what executes the tools.
  */
-export async function referenceRun(o, gguf, llama, dir, { run = spawnCapture, decode = floatSteps } = {}) {
+export async function referenceRun(o, gguf, llamas, dir, { run = spawnCapture, decode = floatSteps } = {}) {
   const { bavail, bsize } = statfsSync(dir);
   const type = referenceType(statSync(gguf).size, Math.min(freemem(), bavail * bsize));
   const file = join(dir, 'reference.gguf');
@@ -178,7 +200,7 @@ export async function referenceRun(o, gguf, llama, dir, { run = spawnCapture, de
     const r = await run(join(dirname(o.server), 'llama-quantize'), ['--allow-requantize', gguf, file, type, String(o.threads)]);
     if (r.code !== 0) throw new Error(`llama-quantize to ${type} exited ${r.code}: ${r.err.trim().slice(-400)}`);
     checkConverted(await tensorTypes(o, gguf, run), await tensorTypes(o, file, run), type);
-    return { type, steps: await decode(o, file, llama) };
+    return { type, steps: await decode(o, file, llamas) };
   } finally {
     rmSync(file, { force: true });
   }

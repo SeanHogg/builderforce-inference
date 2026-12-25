@@ -7,12 +7,11 @@
 //! which serves only files the manifest lists, inside the artifact directory, at the size the
 //! manifest says (`ArtifactFile::size_on_disk`), and never re-hashes gigabytes.
 
-use std::fs;
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use bfi_runtime::digest::verify_artifact;
-use bfi_runtime::manifest::{tenant_model_name, ArtifactManifest, MANIFEST_FILE};
+use bfi_runtime::manifest::{tenant_model_name, ArtifactManifest};
 use bfi_runtime::{models_dir, scan_store};
 
 /// One manifest file's result: its manifest path, and why it failed (`Err`).
@@ -50,20 +49,18 @@ pub fn verify_in_store(store: &Path, model: &str) -> Result<Vec<FileCheck>> {
     let dir = scan
         .artifact_dir(name)
         .ok_or_else(|| anyhow!("no tenant artifact named {model} in {} (bfi ls lists them)", store.display()))?;
-    let path = dir.join(MANIFEST_FILE);
-    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    // The store scan's own check (`from_json_in`): a manifest that lists no files is refused,
-    // never a silent pass.
-    let folder = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("{model}: folder name {:?} is not UTF-8 ({})", dir.file_name(), dir.display()))?;
-    let manifest = ArtifactManifest::from_json_in(folder, &bytes).map_err(|reason| anyhow!("{model}: {reason} ({})", dir.display()))?;
+    // The store scan's own read and check: a manifest that lists no files is refused, never
+    // a silent pass.
+    let manifest = ArtifactManifest::read_in(dir).map_err(|reason| anyhow!("{model}: {reason} ({})", dir.display()))?;
     Ok(verify_artifact(dir, &manifest))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use bfi_runtime::manifest::MANIFEST_FILE;
+
     use super::*;
 
     /// A well-formed digest no file here has.

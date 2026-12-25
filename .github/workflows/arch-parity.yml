@@ -19,9 +19,13 @@ on:
   push:
     branches: [main]
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'crates/bfi-core/**'
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-runtime/Cargo.toml'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
       - 'crates/bfi-runtime/examples/greedy_ids.rs'
@@ -63,7 +67,7 @@ jobs:
           toolchain: 1.100.1
 
       - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs
+        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |

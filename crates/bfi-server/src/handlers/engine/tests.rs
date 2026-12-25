@@ -86,6 +86,18 @@ fn regression_a_request_whose_client_is_gone_does_no_prefill() {
 }
 
 #[test]
+fn a_request_for_the_loaded_model_never_resolves_it_in_the_store_again() {
+    // The loaded model is in no store, so a request that scanned for it would get NoModel.
+    let name = "loaded_bfi_no_scan_test";
+    let state = AppState::new(ServerConfig::default());
+    crate::test_support::install(&state, name, Scripted::saying(&["a"], 3));
+    for asked in [name, "", name] {
+        assert!(with_loaded(&state, asked, || false, |loaded| Ok(assert_eq!(loaded.name, name))).is_ok(), "{asked:?}");
+    }
+    assert!(matches!(with_loaded(&state, "another_bfi_no_scan_test", || false, |_| Ok(())), Err(ApiError::NoModel)));
+}
+
+#[test]
 fn regression_a_refused_adapter_is_a_422_adapter_refused_not_no_model() {
     let refusal = LoraError::ArchitectureMismatch { adapter: "qwen35".into(), base: "qwen3".into() };
     let e = anyhow::Error::from(refusal).context("load tenant/l1");
@@ -209,7 +221,7 @@ fn regression_the_serve_level_adapter_never_reaches_a_model_a_request_names() {
 
 #[test]
 fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
-    let mut loaded = Loaded { trace_id: None, name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5 };
+    let mut loaded = Loaded { trace_id: None, name: "m".into(), engine: Box::new(Scripted::saying(&["a"], 3)), unreported_load_ms: 12.5, source: None };
     let failed = loaded.timed(|_, _| -> anyhow::Result<()> { anyhow::bail!("boom") });
     assert!(matches!(failed, Err(ApiError::Generate(m)) if m == "boom"));
     assert_eq!(loaded.unreported_load_ms, 12.5, "not reported, so not dropped");

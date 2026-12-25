@@ -244,6 +244,25 @@ fn regression_an_entry_gone_mid_walk_is_skipped_and_any_other_read_failure_is_re
 }
 
 #[test]
+fn regression_a_caller_with_the_aliases_in_hand_never_reads_them_again() {
+    // regression: `bfi pull` and `bfi fit` dropped the error of an unreadable aliases.toml;
+    // reporting it must not print it twice, once for the aliases and once for the path.
+    let store = tempfile::tempdir().unwrap();
+    write(&store.path().join("org--m").join("Q4.gguf"), b"GGUF");
+    let asked = std::cell::Cell::new(0);
+    let path = |name: &str| {
+        store_path_with(name, store.path(), |_| {
+            asked.set(asked.get() + 1);
+            Some("org--m/Q4.gguf".into())
+        })
+    };
+    assert_eq!(path("q"), store.path().join("org--m/Q4.gguf"), "by the alias given");
+    assert_eq!(asked.get(), 1, "the aliases come from the caller alone");
+    assert_eq!(path("org--m/Q4.gguf"), store.path().join("org--m/Q4.gguf"));
+    assert_eq!(asked.get(), 1, "a name the store holds needs none");
+}
+
+#[test]
 fn regression_an_unreadable_aliases_file_is_reported_and_resolution_goes_on() {
     // regression: an aliases.toml read error was swallowed (`if let Ok`), so a broken alias
     // file silently resolved nothing by alias.

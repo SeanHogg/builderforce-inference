@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { checkConverted, plainToken, referenceRun, referenceType, stepRequest } from './parity-llama.mjs';
+import { checkConverted, decodeSteps, plainToken, referenceRun, referenceType, stepRequest } from './parity-llama.mjs';
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave
@@ -22,6 +22,20 @@ test('a step biases only the sampler, to the plain token, and bans no end token'
   assert.deepEqual([body.prompt, body.n_predict], [[1, 2], 1]);
   assert.equal('ignore_eos' in body, false);
   assert.equal('post_sampling_probs' in body, false, 'the reported log-probs stay raw');
+});
+
+test('regression: forced decoding feeds the forced ids, free decoding the most likely ones', async () => {
+  const decode = async (forced) => {
+    const prompts = [];
+    const send = async (_, body) => {
+      prompts.push(body.prompt);
+      return { completion_probabilities: [{ top_logprobs: [{ id: 50 + prompts.length, logprob: -0.1 }, { id: 9, logprob: -3 }] }] };
+    };
+    const steps = await decodeSteps({ prompt: [1, 2], sampled: 5 }, 3, forced, send);
+    return { prompts, ids: steps.map((s) => s.id) };
+  };
+  assert.deepEqual(await decode([7, 8, 9]), { prompts: [[1, 2], [1, 2, 7], [1, 2, 7, 8]], ids: [7, 8, 9] });
+  assert.deepEqual(await decode(), { prompts: [[1, 2], [1, 2, 51], [1, 2, 51, 52]], ids: [51, 52, 53] });
 });
 
 test('the reference is F32 when that fits, else F16, else an error', () => {

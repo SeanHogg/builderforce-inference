@@ -11,7 +11,7 @@ use bfi_models::lora::ADAPTER_BASE_MISSING;
 use bfi_models::LoraError;
 
 use crate::engine::{EngineOptions, LoraDir};
-use crate::manifest::{is_tenant_dir_name, tenant_artifact_id, Provenance, MANIFEST_FILE, TENANT_DIR};
+use crate::manifest::{is_tenant_dir_name, tally, tenant_artifact_id, Provenance, MANIFEST_FILE, TENANT_DIR};
 
 mod resolve;
 mod tenant;
@@ -32,11 +32,18 @@ pub fn models_dir() -> PathBuf {
 /// Path to a model by name or alias: an existing local path first (the CLI's explicit
 /// `bfi run ./model.gguf`), then [`store_path`] in [`models_dir`].
 pub fn model_path(name: &str) -> PathBuf {
+    local_or(name, || store_path(name, &models_dir()))
+}
+
+/// [`model_path`] with the aliases already read ([`reported_aliases`]), for a caller that
+/// needs both: an alias file that cannot be read is reported once, not by each.
+pub fn model_path_with(name: &str, aliases: &AliasMap) -> PathBuf {
+    local_or(name, || store_path_with(name, &models_dir(), |name| aliases.get(name).cloned()))
+}
+
+fn local_or(name: &str, in_store: impl FnOnce() -> PathBuf) -> PathBuf {
     let p = PathBuf::from(name);
-    if p.exists() {
-        return p;
-    }
-    store_path(name, &models_dir())
+    if p.exists() { p } else { in_store() }
 }
 
 /// Where `name` sits in the store `store`, never read as a local path: the name in the
@@ -44,15 +51,21 @@ pub fn model_path(name: &str) -> PathBuf {
 /// store (where it would be). What a server request name resolves through; the caller
 /// still holds the result to the store ([`StoreScan::resolve_in_store`]).
 pub(crate) fn store_path(name: &str, store: &Path) -> PathBuf {
+    store_path_with(name, store, |name| aliases_for_resolve(store, |line| eprintln!("{line}")).remove(name))
+}
+
+/// [`store_path`] with the alias of a name the store does not hold looked up by `alias`.
+fn store_path_with(name: &str, store: &Path, alias: impl FnOnce(&str) -> Option<String>) -> PathBuf {
     let in_store = store.join(name);
+    tally::fs_call();
     if in_store.exists() {
         return in_store;
     }
 
     // Try resolving alias
-    let aliases = aliases_for_resolve(store, |line| eprintln!("{line}"));
-    if let Some(resolved) = aliases.get(name) {
+    if let Some(resolved) = alias(name) {
         let resolved_path = store.join(resolved);
+        tally::fs_call();
         if resolved_path.exists() {
             return resolved_path;
         }
@@ -205,9 +218,11 @@ fn tenant_artifact_dirs(tenant: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut dirs = Vec::new();
+    tally::fs_call();
     for entry in std::fs::read_dir(tenant).with_context(|| format!("read {}", tenant.display()))? {
         let path = entry?.path();
-        if path.is_dir() && path.join(MANIFEST_FILE).is_file() {
+        tally::fs_call();
+        if path.join(MANIFEST_FILE).is_file() {
             dirs.push(path);
         }
     }
@@ -221,6 +236,13 @@ pub type AliasMap = std::collections::HashMap<String, String>;
 /// Returns an empty map if the file doesn't exist.
 pub fn aliases() -> Result<AliasMap> {
     aliases_in(&models_dir())
+}
+
+/// The aliases of the model store ([`models_dir`]) for a command that goes on without them:
+/// a file that cannot be read is reported on stderr, by the rule every resolution follows
+/// ([`aliases_for_resolve`]), and reads as no aliases.
+pub fn reported_aliases() -> AliasMap {
+    aliases_for_resolve(&models_dir(), |line| eprintln!("{line}"))
 }
 
 /// The alias file's name in the store.
@@ -239,11 +261,12 @@ fn aliases_for_resolve(store: &Path, report: impl FnOnce(String)) -> AliasMap {
 /// Load `aliases.toml` from the store `store`; an empty map if the file doesn't exist.
 fn aliases_in(store: &Path) -> Result<AliasMap> {
     let path = store.join(ALIASES_FILE);
-    if !path.exists() {
-        return Ok(AliasMap::new());
-    }
-
-    let content = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    tally::fs_call();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AliasMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
     let mut map = AliasMap::new();
 
     // Simple TOML parser for aliases section
@@ -280,5 +303,7 @@ fn aliases_in(store: &Path) -> Result<AliasMap> {
     Ok(map)
 }
 
+#[cfg(test)]
+mod growth_tests;
 #[cfg(test)]
 mod tests;

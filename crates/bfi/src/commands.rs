@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use bfi_runtime::serve_metrics::{timed_generate, timed_load, ServeMetrics};
 use bfi_runtime::{
-    aliases, models_dir, scan_store, Engine, EngineOptions, LoraDir, LoraError, SampleParams, SpecDraft, SpecLookup,
+    models_dir, reported_aliases, scan_store, Engine, EngineOptions, LoraDir, LoraError, SampleParams, SpecDraft, SpecLookup,
 };
 use bfi_server::ServerConfig;
 
@@ -65,8 +65,7 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
 }
 
 fn cmd_pull(spec_raw: &str) -> Result<()> {
-    let aliases = aliases().unwrap_or_default();
-    let spec = parse_spec(spec_raw, &aliases);
+    let spec = parse_spec(spec_raw, &reported_aliases());
     if hf::looks_like_path(&spec.repo) {
         bail!("pull expects a Hugging Face repo[:quant] or alias, got {}", spec.repo);
     }
