@@ -20,7 +20,7 @@ use std::cell::Cell;
 
 use anyhow::{bail, ensure};
 
-use super::decode_pick::{self, Shape};
+use super::decode_pick::{self, Part, Shape};
 pub(super) use super::gemv_kernel::{Acts, Kernel};
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
@@ -73,7 +73,7 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
         kernels.push(ks);
     }
     let n_steps = kernels.iter().flatten().flatten().map(Kernel::n_steps).max().unwrap_or(1);
-    let parts = kernels.iter().flatten().flatten().map(Kernel::part);
+    let parts = kernels.iter().enumerate().flat_map(|(job, ks)| ks.iter().flatten().map(move |k| Part { job, ..k.part() }));
     let choice = decode_pick::choose(Shape::of(parts, par::region_threads()), n_steps);
     for k in kernels.iter_mut().flatten().flatten() {
         *k = k.on_candidate(choice.candidate);
@@ -83,7 +83,7 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
     let n_q8_0 = if needs(|k| k.reads_q8_0()) { n_in / BlockQ8_0::ELEMS } else { 0 };
     // Only a format whose decode pass reads `Σy` (`Format::sums`) has them computed.
     let n_sums = if needs(|k| k.reads_q8_0_sums()) { n_q8_0 } else { 0 };
-    scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
+    let clean = scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
         scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
             scratch::with(rows_decode::sums_scratch(), n_sums, 0, |q8_0_sums| {
                 if n_q8k > 0 {
@@ -97,11 +97,11 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
                     rows_decode::act_sums(q8_0, q8_0_sums);
                 }
                 let acts = Acts { x, q8k, q8_0, q8_0_sums };
-                run_tasks(&acts, &kernels, jobs);
+                run_tasks(&acts, &kernels, jobs)
             })
         })
     });
-    choice.finish();
+    choice.finish(clean);
     Ok(true)
 }
 
@@ -141,12 +141,12 @@ unsafe impl Sync for Task {}
 
 /// Split every job's rows into tasks and run them all in one parallel region. The tasks
 /// (the same split and order as before) are descriptors in a reused per-thread buffer,
-/// each run by its index.
-fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) {
+/// each run by its index. Returns [`par::for_each_index`]'s answer.
+fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) -> bool {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
     let rows = par::task_len(total, MIN_TASK_ROWS);
     let n: usize = jobs.iter().map(|j| j.out.len().div_ceil(rows)).sum();
-    scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
+    let clean = scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
         let mut i = 0;
         for (j, job) in jobs.iter_mut().enumerate() {
             let tail = match job.epilogue {
@@ -171,9 +171,10 @@ fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec
                 Tail::SwiGlu => Epilogue::SwiGlu,
             };
             run_task(acts, &kernels[t.job], t.r0, epilogue, out);
-        });
+        })
     });
     drop(jobs);
+    clean
 }
 
 /// One task: rows `r0..r0 + out.len()` of a job's dots, through its epilogue, into `out`.

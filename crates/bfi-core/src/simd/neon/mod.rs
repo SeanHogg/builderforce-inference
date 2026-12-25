@@ -13,11 +13,11 @@
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
 
-use bfi_gguf::{f16_to_f32, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
+use bfi_gguf::f16_to_f32;
 
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
-use super::decode_step::DecodeStep;
+use super::decode_step::DECODE_STEPS;
 use super::repack::GROUP_ROWS;
 use super::{Kernels, SimdLevel};
 
@@ -72,16 +72,6 @@ const GROUP_TOKENS: usize = 4;
 /// `BFI_GROUP_MIN_TOKENS`, 3072x1024, see docs/bench/cpu-kernels-phase3-2026-12-23.md).
 /// The vmull table shares them; it was not measured separately.
 const GROUP_MIN_TOKENS: [usize; 7] = [12, 48, 64, 64, 32, 24, 12];
-
-/// The ways a decode may run each type (`simd::decode_step`), the default first: what
-/// `cpu::decode_pick` times on this CPU.
-const DECODE_STEPS: &[(u32, &[DecodeStep])] = &[
-    (TYPE_Q1_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
-    (TYPE_Q8_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
-    (TYPE_Q4_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-    (TYPE_Q5_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-    (TYPE_Q6_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-];
 
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Neon,

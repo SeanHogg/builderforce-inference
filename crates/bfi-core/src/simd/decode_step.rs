@@ -5,6 +5,7 @@
 
 use super::decode_rows::{AheadFn, RowsFn};
 use super::Kernels;
+use bfi_gguf::{TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 /// One way to run a type's decode rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,20 @@ pub(crate) enum StepKernel {
     Rows { rows: RowsFn, sums: bool },
     RowsAhead { rows: AheadFn, sums: bool },
 }
+
+/// The ways a decode may run each type in every native table, the default first: what
+/// `cpu::decode_pick` times. (The lists are equal on x86_64 and aarch64; the kernels
+/// behind them are each table's.)
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) const DECODE_STEPS: &[(u32, &[DecodeStep])] = &[
+    (TYPE_Q1_0, PASSES),
+    (TYPE_Q8_0, PASSES),
+    (TYPE_Q4_K, TILES),
+    (TYPE_Q5_K, TILES),
+    (TYPE_Q6_K, TILES),
+];
+const TILES: &[DecodeStep] = &[DecodeStep::Tile, DecodeStep::TileAhead];
+const PASSES: &[DecodeStep] = &[DecodeStep::Rows, DecodeStep::RowsAhead];
 
 impl Kernels {
     /// `type_id`'s candidates, the default first (a type the table does not list has only

@@ -257,6 +257,38 @@ fn every_decode_step_of_every_type_gives_the_multi_token_bits() {
     }
 }
 
+#[test]
+fn a_repeated_region_settles_on_samples_of_every_candidate() {
+    // The timing reaches the kernels: `run` hands out each candidate of a shape no other
+    // test has, on one thread (so no other test's region can hold the team), and every
+    // region gives the multi-token bits.
+    use super::decode_pick::{samples_of, Part, Shape};
+    use super::{run, Epilogue, Job, Kernel};
+    use crate::simd::decode_step::StepKernel;
+    let (n_out, n_in) = (43, 768);
+    let (w, xs) = (weight(DType::Q4_K, n_out, n_in, 71), synthetic_floats(n_in, 72));
+    let want = unfused(&w, &xs);
+    let k = Kernel::of(&w, n_in).unwrap().expect("whole blocks");
+    let n = k.n_steps();
+    if n < 2 || std::env::var_os("BFI_DECODE_STEP").is_some() {
+        return;
+    }
+    let ahead: Vec<bool> = (0..n).map(|c| matches!(k.on_candidate(c), Kernel::Tile(_, StepKernel::Tile { ahead: true }, ..))).collect();
+    assert_eq!(ahead, [false, true], "the K-quant candidates: the tile, and the tile with hints");
+    crate::par::with_sequential(|| {
+        for _ in 0..5 * n + 1 {
+            let mut out = vec![0.0f32; n_out];
+            let ws = [&w];
+            assert!(run(&xs, n_in, vec![Job { weights: &ws, epilogue: Epilogue::Store, out: &mut out }]).unwrap());
+            assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+        }
+    });
+    let shape = Shape::of([Part { job: 0, ..k.part() }].into_iter(), 1).unwrap();
+    let (settled, seen) = samples_of(&shape).expect("the shape was timed");
+    assert!(settled, "{seen:?}");
+    assert!(seen.len() == n && seen.iter().all(|&s| s >= 2), "{seen:?}");
+}
+
 /// Shapes whose rows are whole K-quant super-blocks, with row counts off the 8-row pass.
 const K_SHAPES: [(usize, usize); 6] = [(256, 1), (768, 7), (512, 9), (2048, 33), (1024, 150), (3072, 17)];
 

@@ -55,10 +55,14 @@ impl Hint for Off {
 /// one call per row.
 #[inline]
 pub(crate) fn fetch_row(row: *const u8, len: usize, end: *const u8) {
+    row_hints(row, len, end).for_each(prefetch_line);
+}
+
+/// The addresses [`fetch_row`] hints: none past `end`'s last byte.
+#[inline(always)]
+fn row_hints(row: *const u8, len: usize, end: *const u8) -> impl Iterator<Item = *const u8> {
     let last = end.wrapping_sub(1);
-    for l in (0..len).step_by(LINE) {
-        prefetch_line(row.wrapping_add(LEAD + l).min(last));
-    }
+    (0..len).step_by(LINE).map(move |l| row.wrapping_add(LEAD + l).min(last))
 }
 
 /// The run of bytes the passes after the current one read ([`Hint::fetch`]).
@@ -105,12 +109,15 @@ mod tests {
 
     #[test]
     fn a_row_hint_covers_one_row_and_stops_at_the_end() {
-        // Hints read and write nothing, also past the buffer's end.
-        let buf = vec![7u8; 3 * 576];
-        for r in 0..3 {
-            fetch_row(buf[r * 576..].as_ptr(), 576, buf.as_ptr_range().end);
-        }
-        assert!(buf.iter().all(|&v| v == 7));
+        let buf = vec![7u8; 8 * 576];
+        let end = buf.as_ptr_range().end;
+        let at = |r: usize| row_hints(buf[r * 576..].as_ptr(), 576, end).map(|p| p as usize - buf.as_ptr() as usize).collect::<Vec<_>>();
+        assert_eq!(at(0), (0..9).map(|l| LEAD + l * LINE).collect::<Vec<_>>(), "one row, a line at a time");
+        // Row 4's hints start at 4352 and cross the end (4608); row 7's all lie past it.
+        assert_eq!(at(4), [4352, 4416, 4480, 4544, 4607, 4607, 4607, 4607, 4607]);
+        assert_eq!(at(7), [4607; 9]);
+        fetch_row(buf[7 * 576..].as_ptr(), 576, end);
+        assert!(buf.iter().all(|&v| v == 7), "a hint writes nothing");
     }
 
     #[test]

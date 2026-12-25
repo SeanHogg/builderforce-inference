@@ -18,11 +18,9 @@
 
 use core::arch::x86_64::*;
 
-use bfi_gguf::{TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
-
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
-use super::decode_step::DecodeStep;
+use super::decode_step::DECODE_STEPS;
 use super::{Kernels, QuantDot, SimdLevel};
 
 mod decode_rows;
@@ -92,16 +90,6 @@ macro_rules! x86_tiles {
 /// The AVX2 tiles and group kernels (AVX2 + FMA + F16C only).
 const TILES: &[QuantDot] =
     x86_tiles!(group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
-
-/// The ways a decode may run each type (`simd::decode_step`), the default first: what
-/// `cpu::decode_pick` times on this CPU.
-const DECODE_STEPS: &[(u32, &[DecodeStep])] = &[
-    (TYPE_Q1_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
-    (TYPE_Q8_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
-    (TYPE_Q4_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-    (TYPE_Q5_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-    (TYPE_Q6_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
-];
 
 /// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
 /// own group kernels).

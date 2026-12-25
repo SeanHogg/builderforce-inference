@@ -2,18 +2,22 @@
 //! regions themselves.
 //!
 //! Every candidate gives the same bits, but which is fastest depends on the CPU's memory
-//! system: 8-row passes with prefetch win on one server CPU and lose on another that runs
-//! the same kernel table, and software prefetch helps one row length and hurts another. So
+//! system: software prefetch makes every type faster on a Xeon 6975P-C, and on a
+//! Neoverse-N2 `Q1_0` faster but Qwen3-0.6B's `Q4_K` and `Q8_0` slower (bench-engines run
+//! 51746051569, docs/bench/decode-steps-2026-12-25.md). So
 //! there is no CPU list: the first regions of each shape run the candidates in turn, timed,
 //! and the shape keeps the fastest.
 //!
-//! - **Key**: the region's shape ([`Shape`]): each job's weight types, row bytes and row
-//!   counts, and the thread count. Two samples of one key read the same number of bytes in
+//! - **Key**: the region's shape ([`Shape`]): each weight's type, row bytes, row count and
+//!   job, and the thread count. Two samples of one key read the same number of bytes in
 //!   the same split, so their times compare directly. A region that mixes types
 //!   (`Q4_K` with `Q6_K`) runs candidate `i` of each.
 //! - **Settling**: [`WINDOW`] samples per candidate, interleaved; one that is
 //!   [`DROP_RATIO`] slower after [`DROP_AFTER`] samples is dropped early. The first listed
 //!   step stays unless another's median is lower by [`MARGIN`].
+//! - **Concurrent sessions**: a shape has at most one sample out at a time; a region that
+//!   starts meanwhile runs the current choice untimed. A region that ran on rayon because
+//!   another session held the team is not a sample, nor is one that panicked.
 //! - **Recovery**: every [`RECHECK`] regions of the shape, each candidate runs once more.
 //!   The medians cover the last [`WINDOW`] samples, so a choice made in a noisy moment is
 //!   outvoted by later rechecks.
@@ -80,8 +84,12 @@ struct Picker {
     /// Candidates.
     n: usize,
     best: usize,
-    /// Timed regions left in the current round; 0 = running `best` untimed.
+    /// Turns not yet handed out in the current round; 0 = running `best` untimed.
     left: usize,
+    /// Whether a turn is handed out and not yet back ([`Picker::record`] / [`Picker::miss`]).
+    out: bool,
+    /// Turns of the current round that came back without a sample and were given again.
+    missed: usize,
     /// Whether the first round is still running (only it drops candidates).
     settling: bool,
     idle: u32,
@@ -97,6 +105,8 @@ impl Picker {
             n,
             best: 0,
             left: if n > 1 { n * WINDOW } else { 0 },
+            out: false,
+            missed: 0,
             settling: true,
             idle: 0,
             tracks: [Track::default(); MAX_STEPS],
@@ -105,20 +115,28 @@ impl Picker {
         }
     }
 
-    /// The next region's candidate, and whether to time it.
+    /// The next region's candidate, and whether it is a sample: then the caller owes one
+    /// [`Picker::record`] or [`Picker::miss`], and until it comes every other region runs
+    /// `best` untimed.
     fn next(&mut self) -> (usize, bool) {
+        if self.out {
+            return (self.best, false);
+        }
         while self.left > 0 {
-            let c = (self.left - 1) % self.n;
+            self.left -= 1;
+            let c = self.left % self.n;
             if !self.dropped(c) {
+                self.out = true;
                 return (c, true);
             }
-            self.step_round();
+            self.close_round();
         }
         if self.n > 1 {
             self.idle += 1;
             if self.idle >= RECHECK {
                 self.idle = 0;
                 self.left = self.n;
+                self.missed = 0;
             }
         }
         (self.best, false)
@@ -128,14 +146,23 @@ impl Picker {
         self.tracks[c].push(ns);
         self.timed += 1;
         self.timed_ns += ns;
-        if self.left > 0 {
-            self.step_round();
-        }
+        self.out = false;
+        self.close_round();
     }
 
-    /// One turn of the round is over; the last one decides.
-    fn step_round(&mut self) {
-        self.left -= 1;
+    /// The turn gave no sample. It is given again, up to [`WINDOW`] times per candidate a
+    /// round, so a shape that never gets a clean sample still leaves the round.
+    fn miss(&mut self) {
+        self.out = false;
+        if self.missed < self.n * WINDOW {
+            self.missed += 1;
+            self.left += 1;
+        }
+        self.close_round();
+    }
+
+    /// Decide once every turn of the round is back.
+    fn close_round(&mut self) {
         if self.left == 0 {
             self.settling = false;
             self.decide();
@@ -172,12 +199,15 @@ impl Picker {
 /// One weight of a region, as its key holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct Part {
+    /// The region's job that reads it: gate and up in one SwiGLU job are split over the
+    /// tasks unlike the same two weights in two jobs.
+    pub job: usize,
     pub type_id: u32,
     pub row_bytes: usize,
     pub rows: usize,
 }
 
-/// Most weights of a region that is timed (`Q`, `K`, `V`; gate and up).
+/// Most weights of a region that is timed: `Q`, `K`, `V` and a gate in a qwen35 layer.
 const MAX_PARTS: usize = 4;
 
 /// A region's key: its weights, and the threads it is split over.
@@ -204,7 +234,8 @@ impl Shape {
 
 static PICKERS: Mutex<Vec<(Shape, Picker)>> = Mutex::new(Vec::new());
 
-/// One region's choice; [`Choice::finish`] after the region ran.
+/// One region's choice; [`Choice::finish`] after the region ran. Dropped without it (the
+/// region panicked), a sample is given back as missed.
 pub(super) struct Choice {
     /// The candidate's index; a type with fewer candidates runs its first.
     pub candidate: usize,
@@ -228,18 +259,43 @@ pub(super) fn choose(shape: Option<Shape>, n: usize) -> Choice {
 }
 
 impl Choice {
-    pub(super) fn finish(self) {
-        let Some((shape, start)) = self.timed else { return };
-        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Some((_, p)) = PICKERS.lock().iter_mut().find(|(s, _)| *s == shape) {
-            p.record(self.candidate, ns);
+    /// The region ran; `clean` = on the threads its shape normally runs on
+    /// (`par::for_each_index`).
+    pub(super) fn finish(mut self, clean: bool) {
+        let candidate = self.candidate;
+        if let Some((shape, start)) = self.timed.take() {
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            with_picker(&shape, |p| if clean { p.record(candidate, ns) } else { p.miss() });
         }
     }
 }
 
-/// The step `steps[candidate]` a type runs, or the forced one where the type lists it.
+impl Drop for Choice {
+    fn drop(&mut self) {
+        if let Some((shape, _)) = self.timed.take() {
+            with_picker(&shape, Picker::miss);
+        }
+    }
+}
+
+fn with_picker<R>(shape: &Shape, f: impl FnOnce(&mut Picker) -> R) -> Option<R> {
+    PICKERS.lock().iter_mut().find(|(s, _)| s == shape).map(|(_, p)| f(p))
+}
+
+/// Whether `shape` left its first round, and how many samples each candidate has.
+#[cfg(test)]
+pub(super) fn samples_of(shape: &Shape) -> Option<(bool, Vec<usize>)> {
+    with_picker(shape, |p| (!p.settling, p.tracks[..p.n].iter().map(|t| t.seen).collect()))
+}
+
+/// The step a type runs as candidate `candidate` of its `steps`, under `BFI_DECODE_STEP`.
 pub(super) fn step_of(steps: &'static [DecodeStep], candidate: usize) -> DecodeStep {
-    match forced() {
+    step_under(forced(), steps, candidate)
+}
+
+/// `steps[candidate]`, or the `forced` step where the type lists it (else its first).
+fn step_under(forced: Option<DecodeStep>, steps: &'static [DecodeStep], candidate: usize) -> DecodeStep {
+    match forced {
         Some(f) if steps.contains(&f) => f,
         Some(_) => steps[0],
         None => steps.get(candidate).copied().unwrap_or(steps[0]),
@@ -250,7 +306,8 @@ pub(super) fn step_of(steps: &'static [DecodeStep], candidate: usize) -> DecodeS
 fn forced() -> Option<DecodeStep> {
     static FORCED: OnceLock<Option<DecodeStep>> = OnceLock::new();
     *FORCED.get_or_init(|| {
-        let value = std::env::var("BFI_DECODE_STEP").ok()?;
+        // A value that is not Unicode is reported as an unknown name, not taken as unset.
+        let value = std::env::var_os("BFI_DECODE_STEP")?.to_string_lossy().into_owned();
         parse_step(&value).unwrap_or_else(|| {
             let names = DecodeStep::ALL.map(DecodeStep::name).join(", ");
             eprintln!("bfi: BFI_DECODE_STEP={value:?} is not one of auto, {names}; ignored");

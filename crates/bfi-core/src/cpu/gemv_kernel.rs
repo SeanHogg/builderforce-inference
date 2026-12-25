@@ -121,7 +121,7 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    /// The weight as a region key holds it; only tile types choose a step, so any other
+    /// The weight as a region key holds it (in job 0); only tile types choose a step, so any other
     /// has type id 0 (F32) and its bytes per row.
     pub(super) fn part(&self) -> Part {
         let (type_id, bytes, row_bytes) = match *self {
@@ -129,7 +129,7 @@ impl<'a> Kernel<'a> {
             Kernel::Row(_, w, rb) => (0, w.len(), rb),
             Kernel::F32(w, n_in) => (0, 4 * w.len(), 4 * n_in),
         };
-        Part { type_id, row_bytes, rows: bytes / row_bytes.max(1) }
+        Part { job: 0, type_id, row_bytes, rows: bytes / row_bytes.max(1) }
     }
 
     /// The kernel `matmul_q` would run for one token of `w`, or `None` when that path

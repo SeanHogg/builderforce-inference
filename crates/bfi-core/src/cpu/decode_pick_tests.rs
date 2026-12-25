@@ -87,6 +87,76 @@ fn a_settled_shape_times_one_round_per_recheck_only() {
 }
 
 #[test]
+fn regression_two_interleaved_sessions_time_every_candidate() {
+    // regression: a turn was used up by its record, so two sessions that both started a
+    // region before either ended ran one candidate twice and skipped the next.
+    for n in 2..=MAX_STEPS {
+        let mut p = Picker::new(n);
+        for _ in 0..n * WINDOW {
+            let (a, b) = (p.next(), p.next());
+            assert!(!b.1, "one sample out at a time");
+            assert!(b.0 == p.best);
+            assert!(a.1);
+            p.record(a.0, 1000);
+        }
+        assert!(!p.settling);
+        assert!(p.tracks[..n].iter().all(|t| t.seen == WINDOW), "{n} candidates");
+    }
+}
+
+#[test]
+fn a_turn_without_a_sample_is_given_again_and_never_blocks_the_shape() {
+    let mut p = Picker::new(2);
+    // Every second turn is lost (a busy team, a panicked region).
+    for r in 0..4 * WINDOW {
+        let (c, timed) = p.next();
+        assert!(timed);
+        if r % 2 == 0 { p.miss() } else { p.record(c, [1000, 900][c]) }
+    }
+    assert!(!p.settling);
+    assert_eq!((p.best, p.tracks[0].seen, p.tracks[1].seen), (1, WINDOW, WINDOW));
+    // No turn ever gives a sample: the round still ends, on the default.
+    let mut p = Picker::new(2);
+    let mut turns = 0;
+    while p.next().1 {
+        turns += 1;
+        p.miss();
+    }
+    assert_eq!((turns, p.best, p.settling, p.out), (4 * WINDOW, 0, false, false));
+}
+
+#[test]
+fn a_dropped_or_unclean_choice_gives_its_turn_back() {
+    let shape = Shape::of([Part { job: 0, type_id: 1, row_bytes: 1, rows: 7_654_321 }].into_iter(), 1);
+    let Some(key) = shape.filter(|_| forced().is_none()) else { return };
+    let choice = choose(shape, 2);
+    let first = choice.candidate;
+    drop(choice);
+    for clean in [false, true] {
+        let choice = choose(shape, 2);
+        assert_eq!(choice.candidate, first, "the lost turn comes again");
+        assert!(choice.timed.is_some());
+        choice.finish(clean);
+    }
+    let (settled, seen) = samples_of(&key).unwrap();
+    assert!(!settled);
+    assert_eq!((seen[first], seen.iter().sum::<usize>()), (1, 1), "only the clean region is a sample");
+}
+
+#[test]
+fn a_forced_step_runs_where_the_type_lists_it_and_the_first_elsewhere() {
+    use DecodeStep::{Rows, RowsAhead, Tile, TileAhead};
+    const TILES: &[DecodeStep] = &[Tile, TileAhead];
+    const PASSES: &[DecodeStep] = &[Rows, RowsAhead];
+    for c in 0..2 {
+        assert_eq!(step_under(Some(TileAhead), TILES, c), TileAhead);
+        assert_eq!(step_under(Some(TileAhead), PASSES, c), Rows);
+        assert_eq!(step_under(None, PASSES, c), PASSES[c]);
+    }
+    assert_eq!(step_under(None, TILES, 2), Tile, "a type with fewer candidates runs its first");
+}
+
+#[test]
 fn one_candidate_is_never_timed() {
     let mut p = Picker::new(1);
     for _ in 0..2 * RECHECK {
@@ -115,12 +185,13 @@ fn the_settling_cost_does_not_grow_with_the_regions_per_token() {
 
 #[test]
 fn a_shape_is_its_weights_in_order_and_the_threads() {
-    let (a, b) = (Part { type_id: 12, row_bytes: 576, rows: 2048 }, Part { type_id: 14, row_bytes: 840, rows: 1024 });
+    let (a, b) = (Part { job: 0, type_id: 12, row_bytes: 576, rows: 2048 }, Part { job: 0, type_id: 14, row_bytes: 840, rows: 1024 });
     let of = |v: &[Part], t| Shape::of(v.iter().copied(), t);
     assert_eq!(of(&[a, b], 4), of(&[a, b], 4));
     assert_ne!(of(&[a, b], 4), of(&[b, a], 4));
     assert_ne!(of(&[a, b], 4), of(&[a, b], 2));
     assert_ne!(of(&[a], 4), of(&[a, a], 4));
+    assert_ne!(of(&[a, a], 4), of(&[a, Part { job: 1, ..a }], 4), "one SwiGLU job is not two store jobs");
     assert!(of(&[a; MAX_PARTS + 1], 4).is_none(), "too many weights to key");
 }
 
@@ -137,7 +208,7 @@ fn every_step_name_parses_back_and_an_unknown_one_does_not() {
 fn the_report_line_names_the_weights_the_choice_and_the_cost() {
     let mut p = Picker::new(1);
     p.record(0, 2_000_000);
-    let shape = Shape::of([Part { type_id: bfi_gguf::TYPE_Q8_0, row_bytes: 1088, rows: 3072 }].into_iter(), 4).unwrap();
+    let shape = Shape::of([Part { job: 0, type_id: bfi_gguf::TYPE_Q8_0, row_bytes: 1088, rows: 3072 }].into_iter(), 4).unwrap();
     let l = line(&shape, &p);
     assert!(l.contains("3072 rows x 1088 B; 4 threads]"), "{l}");
     assert!(l.contains("1 regions timed, 0.00 ms extra"), "{l}");
