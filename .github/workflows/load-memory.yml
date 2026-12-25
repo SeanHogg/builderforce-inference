@@ -1,0 +1,29 @@
+# Measurement only: a qwen3 load's peak memory before and after the family table.
+name: load-memory
+on:
+  push:
+    branches: ['bench/load-memory']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -euo pipefail
+          curl -fL --retry 5 -o "$RUNNER_TEMP/m.gguf" https://huggingface.co/prism-ml/Bonsai-4B-gguf/resolve/78f2c2bacd0904ffaba24b4873ed975e5818354a/Bonsai-4B-Q1_0.gguf
+          echo "4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168  $RUNNER_TEMP/m.gguf" | sha256sum -c
+          cp crates/bfi-engine/examples/load_memory.rs "$RUNNER_TEMP/"
+          for sha in da0ee0b835395be94cba574cc822e6c9d8479437 110cbeab320f45902376226232f29cf17e1e1c37; do
+            git checkout -q -f "$sha"
+            mkdir -p crates/bfi-engine/examples
+            cp "$RUNNER_TEMP/load_memory.rs" crates/bfi-engine/examples/
+            cargo build --release -p bfi-engine --example load_memory
+            cp target/release/examples/load_memory "$RUNNER_TEMP/load_$sha"
+          done
+          for i in 1 2 3; do for sha in da0ee0b835395be94cba574cc822e6c9d8479437 110cbeab320f45902376226232f29cf17e1e1c37; do echo "$sha"; "$RUNNER_TEMP/load_$sha" "$RUNNER_TEMP/m.gguf"; done; done
