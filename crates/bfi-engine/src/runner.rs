@@ -9,7 +9,7 @@
 
 #[cfg(feature = "webgpu")]
 use bfi_models::Qwen3Resident;
-use bfi_models::{Logits, SeqState, Session};
+use bfi_models::{Logits, Rewind, SeqState, Session, Snapshot, StateCaps};
 use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
@@ -96,14 +96,19 @@ impl Runner {
         }
     }
 
+    /// What the live sequence can do.
+    fn state_caps(&self) -> StateCaps {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(m) => m.state_caps(),
+            Self::Cpu(s) => s.state().caps(),
+        }
+    }
+
     /// Whether the sequence carries recurrent state (qwen35): it cannot roll back a
     /// rejected speculative suffix.
     pub fn is_recurrent(&self) -> bool {
-        match self {
-            #[cfg(feature = "webgpu")]
-            Self::Gpu(_) => false,
-            Self::Cpu(s) => s.state().recurrent.iter().any(Option::is_some),
-        }
+        self.state_caps().rewind == Rewind::No
     }
 
     /// Resume from a prefix-cache state: the sequence becomes exactly `state` (`state.n`
@@ -121,7 +126,7 @@ impl Runner {
 
     /// Whether caching the sequence is a host memcpy (CPU), not a GPU readback.
     pub fn cheap_snapshot(&self) -> bool {
-        matches!(self, Self::Cpu(_))
+        self.state_caps().snapshot == Snapshot::Host
     }
 
     /// Host bytes caching the current `n`-token sequence would copy; `0` where it is a

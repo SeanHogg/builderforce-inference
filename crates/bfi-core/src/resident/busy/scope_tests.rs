@@ -22,8 +22,9 @@ fn gpu() -> Option<Gpu> {
     any_gpu().filter(has_timestamps)
 }
 
+/// Reads a `Gpu` that is only marked lost too: the device itself still answers.
 fn read(g: &Gpu, t: &DeviceTensor) -> Vec<f32> {
-    block_on(g.read_f32(t)).expect("readback")
+    block_on(g.with_own_health().read_f32(t)).expect("readback")
 }
 
 /// `a += 1`, `n` times: fewer than a segment stays held in an open scope.

@@ -143,7 +143,8 @@ impl DeltaAttn {
         let beta = b.sigmoid(&beta)?;
         let g = b.mul(&b.softplus(&b.add(&alpha, &self.dt_bias)?)?, &self.a)?;
 
-        let mixed = b.silu(&b.conv1d_causal(qkv, &self.conv, state.conv_history(i))?)?;
+        let held = state.host_mut()?;
+        let mixed = b.silu(&b.conv1d_causal(qkv, &self.conv, held.conv_history(i))?)?;
         let parts = tutil::split_last(&mixed, &[dims.k_out(), dims.k_out(), dims.v_out()])?;
         let mut parts = parts.into_iter().zip([dims.k_heads, dims.k_heads, dims.v_heads]);
         let mut heads = || {
@@ -152,7 +153,7 @@ impl DeltaAttn {
         };
         let (q, k, v) = (b.l2_norm(&heads()?, eps)?, b.l2_norm(&heads()?, eps)?, heads()?);
 
-        let memory = state.recurrent[i].get_or_insert_with(|| tutil::zeros_f32(dims.state_shape().to_vec()));
+        let memory = held.recurrent[i].get_or_insert_with(|| tutil::zeros_f32(dims.state_shape().to_vec()));
         let y = b.gated_delta_step(GatedDeltaParams { q: &q, k: &k, v: &v, g: &g, beta: &beta, state: memory })?;
         let z = tutil::reshape(z, vec![t, dims.v_heads, dims.head_dim])?;
         let gated = b.swiglu(&z, &b.rms_norm(&y, &self.norm, eps)?)?;

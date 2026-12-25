@@ -6,7 +6,7 @@ use bfi_gguf::GgufFile;
 
 use crate::decoder::{self, Decoder};
 use crate::lora::LoraAdapter;
-use crate::state::{Logits, SeqState, StateLayout};
+use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
@@ -94,6 +94,15 @@ pub trait Model: Send + Sync {
         anyhow::bail!("architecture '{}' has no embedding pass", self.architecture())
     }
     fn state_layout(&self) -> StateLayout;
+    /// An empty sequence with room for `n_ctx` tokens. Fallible, because a device can run
+    /// out of memory; host memory is what the default allocates.
+    fn new_state(&self, n_ctx: usize) -> anyhow::Result<SeqState> {
+        Ok(SeqState::allocate(&StateLayout { n_ctx, ..self.state_layout() }))
+    }
+    /// What a [`Self::new_state`] can do, known before one is allocated.
+    fn state_caps(&self) -> StateCaps {
+        self.state_layout().caps()
+    }
     /// MTP / next-n tensors loaded but not run. Default 0.
     fn mtp_loaded(&self) -> usize {
         0

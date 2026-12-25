@@ -10,6 +10,8 @@ on:
       - 'crates/bfi-core/**'
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-engine/**'
+      - 'crates/bfi-node/**'
       - 'Cargo.lock'
       - '.github/workflows/gpu-kernels.yml'
   workflow_dispatch:
@@ -43,6 +45,22 @@ jobs:
       # adapter identity and device health.
       - name: Resident engine
         run: 'cargo test -p bfi-core --features webgpu --lib -- --nocapture resident::'
+      # A real loss (wgpu's Device::destroy). Each needs a process of its own; the engine's
+      # test also writes the toy model the addon's test loads.
+      - name: Lost device, engine
+        if: always()
+        run: |
+          cargo test -p bfi-core --features test-hooks --test device_lost
+          cargo test -p bfi-engine --features test-hooks --test device_lost
+      - name: Lost device, Node addon
+        if: always()
+        run: |
+          cargo build -p bfi-node --features test-hooks
+          cp target/debug/libbfi_node.so target/tmp/bfi_node_hooks.node
+          node --test crates/bfi-node/test/*.test.mjs
+        env:
+          BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
       - name: Resident qwen3
         if: always()
         run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
