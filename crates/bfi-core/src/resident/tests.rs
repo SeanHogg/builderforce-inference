@@ -61,8 +61,10 @@ fn check_matmul(ggml: u32, dtype: DType, bytes: Vec<u8>, n_out: usize, n_in: usi
     let x = pattern(n_tokens * n_in, 1);
     let w_cpu = if dtype == DType::F32 {
         let f: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         cpu.upload_f32(&[n_out, n_in], &f).unwrap()
     } else {
@@ -153,7 +155,6 @@ fn rms_norm_and_rope_neox_match_cpu() {
         beta_fast: 32.0,
         beta_slow: 1.0,
         n_rot: d,
-        sections: None,
         neox: true,
     };
     let pos = [5i32, 6, 900];

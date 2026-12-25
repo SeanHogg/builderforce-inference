@@ -13,6 +13,8 @@
 //! Supported weight types are [`RESIDENT_WEIGHT_TYPES`]; anything else is a
 //! [`ResidentError::UnsupportedType`] naming the tensor.
 
+#[cfg(not(target_family = "wasm"))]
+mod adapter;
 mod busy;
 mod device;
 mod health;
@@ -30,11 +32,13 @@ use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
 use parking_lot::Mutex;
 
+#[cfg(not(target_family = "wasm"))]
+pub use adapter::{AdapterIdentity, AdapterKind};
 pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
-pub use device::{native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
 pub use memory::GpuMemory;
 
 /// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:

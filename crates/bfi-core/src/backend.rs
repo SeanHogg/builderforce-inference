@@ -1,6 +1,6 @@
 use crate::cpu::CpuBackend;
 use crate::gpu::GpuBackend;
-use crate::{compose, DType, Tensor};
+use crate::{compose, CoreError, DType, Tensor};
 
 #[derive(Clone, Debug)]
 pub struct RopeParams {
@@ -202,31 +202,50 @@ pub fn open_backend(kind: DeviceKind) -> Option<Box<dyn Backend>> {
     }
 }
 
-/// Resolve an optional `BFI_BACKEND` override, then walk the remaining probe
-/// order so a requested GPU with no compiled kernel still lands on CPU.
-pub fn select_backend_from(override_name: Option<&str>) -> Box<dyn Backend> {
-    let requested = override_name.and_then(DeviceKind::parse);
-    let mut order: Vec<DeviceKind> = Vec::with_capacity(DEVICE_PROBE_ORDER.len());
-    if let Some(first) = requested {
-        order.push(first);
-    }
-    for k in DEVICE_PROBE_ORDER {
-        if Some(k) != requested {
-            order.push(k);
-        }
-    }
-    for k in order {
-        if let Some(b) = open_backend(k) {
-            return b;
-        }
-    }
-    Box::new(CpuBackend)
+/// The first backend of [`DEVICE_PROBE_ORDER`] that opens (the CPU always does).
+fn automatic_backend() -> Box<dyn Backend> {
+    DEVICE_PROBE_ORDER.into_iter().find_map(open_backend).unwrap_or_else(|| Box::new(CpuBackend))
 }
 
-/// Automatic device selection. Honors `BFI_BACKEND`; missing GPU features or
-/// devices fall through to CPU.
-pub fn select_backend() -> Box<dyn Backend> {
+/// The backend `requested` names, or the automatic choice for `None`, "" and "auto". A name
+/// that is unknown, or that this build or machine cannot open, is an error listing what is
+/// available: asking for a GPU never silently runs on the CPU.
+pub fn select_backend_from(requested: Option<&str>) -> Result<Box<dyn Backend>, CoreError> {
+    let named = requested.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"));
+    let Some(name) = named else {
+        return Ok(automatic_backend());
+    };
+    let refuse = |why| CoreError::BackendUnavailable {
+        name: name.to_string(),
+        why,
+        available: DEVICE_PROBE_ORDER.into_iter().filter(|k| device_available(*k)).map(DeviceKind::as_str).collect::<Vec<_>>().join(", "),
+    };
+    let kind = named_kind(name).ok_or_else(|| refuse("not a backend bfi knows"))?;
+    open_backend(kind).ok_or_else(|| refuse("not in this build, or no such device opened"))
+}
+
+/// [`DeviceKind::parse`], where the names for "the GPU" mean Metal on macOS.
+fn named_kind(name: &str) -> Option<DeviceKind> {
+    let any_gpu = ["gpu", "wgpu"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    if any_gpu && cfg!(target_os = "macos") {
+        return Some(DeviceKind::Metal);
+    }
+    DeviceKind::parse(name)
+}
+
+/// [`select_backend_from`] the `BFI_BACKEND` environment variable.
+pub fn backend_from_env() -> Result<Box<dyn Backend>, CoreError> {
     select_backend_from(std::env::var("BFI_BACKEND").ok().as_deref())
+}
+
+/// [`backend_from_env`] for a caller that cannot fail: a `BFI_BACKEND` that cannot be
+/// honoured is reported on stderr, then the choice is automatic.
+pub fn select_backend() -> Box<dyn Backend> {
+    backend_from_env().unwrap_or_else(|e| {
+        let backend = automatic_backend();
+        eprintln!("bfi: {e}; using {}", backend.name());
+        backend
+    })
 }
 
 #[cfg(test)]
@@ -284,34 +303,44 @@ mod tests {
     }
 
     #[test]
-    fn select_backend_from_honors_override_and_falls_back() {
-        assert_eq!(select_backend_from(Some("cpu")).name(), "cpu");
+    fn select_backend_from_honors_override_or_says_what_is_available() {
+        assert_eq!(select_backend_from(Some("cpu")).unwrap().name(), "cpu");
         for (name, kind) in [
             ("cuda", DeviceKind::Cuda),
             ("ROCm", DeviceKind::Rocm),
             ("metal", DeviceKind::Metal),
             ("vulkan", DeviceKind::Vulkan),
         ] {
-            let b = select_backend_from(Some(name));
-            if device_available(kind) {
-                assert_eq!(b.name(), kind.as_str(), "{name}");
-            } else {
-                let expected = DEVICE_PROBE_ORDER
-                    .iter()
-                    .find(|k| device_available(**k))
-                    .unwrap();
-                assert_eq!(
-                    b.name(),
-                    expected.as_str(),
-                    "{name} falls through to first available"
-                );
+            match select_backend_from(Some(name)) {
+                Ok(b) => assert_eq!(b.name(), kind.as_str(), "{name}"),
+                Err(e) => {
+                    assert!(!device_available(kind), "{name} is available: {e}");
+                    let e = e.to_string();
+                    assert!(e.contains(&format!("BFI_BACKEND={name}")) && e.contains("cpu"), "{e}");
+                }
             }
         }
         let expected = DEVICE_PROBE_ORDER
             .iter()
             .find(|k| device_available(**k))
             .unwrap();
-        assert_eq!(select_backend_from(Some("garbage")).name(), expected.as_str());
-        assert_eq!(select_backend_from(None).name(), expected.as_str());
+        for automatic in [None, Some(""), Some(" Auto ")] {
+            assert_eq!(select_backend_from(automatic).unwrap().name(), expected.as_str());
+        }
+    }
+
+    /// An unknown name silently ran whatever came first in the probe order.
+    #[test]
+    fn regression_an_unknown_backend_name_is_refused() {
+        let e = select_backend_from(Some("garbage")).err().expect("no such backend").to_string();
+        assert!(e.starts_with("BFI_BACKEND=garbage: not a backend bfi knows; available: "), "{e}");
+        assert!(e.ends_with("cpu"), "{e}");
+    }
+
+    #[test]
+    fn the_names_for_any_gpu_mean_this_platforms_gpu() {
+        let gpu = if cfg!(target_os = "macos") { DeviceKind::Metal } else { DeviceKind::Vulkan };
+        assert_eq!((named_kind("gpu"), named_kind("WGPU")), (Some(gpu), Some(gpu)));
+        assert_eq!(named_kind("vulkan"), Some(DeviceKind::Vulkan));
     }
 }

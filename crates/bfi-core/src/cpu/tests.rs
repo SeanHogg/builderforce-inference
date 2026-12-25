@@ -167,7 +167,7 @@ fn add_mul_get_rows_smoke() {
 fn select_backend_is_cpu() {
     // Explicit CPU override always lands on CPU, even when a GPU feature
     // compiled and a device is present.
-    assert_eq!(select_backend_from(Some("cpu")).name(), "cpu");
+    assert_eq!(select_backend_from(Some("cpu")).unwrap().name(), "cpu");
     let gpu_present = [
         crate::backend::DeviceKind::Cuda,
         crate::backend::DeviceKind::Rocm,
@@ -178,7 +178,7 @@ fn select_backend_is_cpu() {
     .any(crate::backend::device_available);
     if !gpu_present {
         assert_eq!(select_backend().name(), "cpu");
-        assert_eq!(select_backend_from(Some("cuda")).name(), "cpu");
+        assert!(select_backend_from(Some("cuda")).is_err(), "a GPU that is not there is refused");
     }
 }
 
