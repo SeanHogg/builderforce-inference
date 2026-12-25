@@ -18,6 +18,7 @@ mod adapter;
 mod busy;
 mod device;
 mod health;
+mod limited;
 mod memory;
 #[cfg(not(target_family = "wasm"))]
 mod opening;
@@ -45,6 +46,7 @@ pub use device::open_webgpu;
 pub use device::{native_adapter, native_adapter_missing, native_backend, native_limits, open_native, probe_native, NativeLimits};
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub use device::panic_on_open;
+pub use limited::WithinOpenLimit;
 pub use memory::GpuMemory;
 pub use ops::RopeTable;
 pub use crate::resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
