@@ -96,6 +96,13 @@ try {
   await step('a new engine', async () => (second = await BfiEngine.create({ backend: 'webgpu' })).backend);
   await step('its load', () => load(second));
   await step('its chat', () => chat(second, 4));
+  let third;
+  await step('an engine beside it', async () => {
+    third = await BfiEngine.create({ backend: 'webgpu' });
+    await load(third);
+    return Promise.all([chat(second, 4), chat(third, 4)]);
+  });
+  await step('support while a device is open', async () => (await BfiEngine.support()).supported);
   await step('the old engine still', () => chat(first, 4));
   // No readback answers any more, so nothing wakes the turn.
   await step('a chat the GPU never answers', async () => {
@@ -131,6 +138,45 @@ try {
   });
   steps.openIntervalsLeft = timers.size;
   await step('a new engine once the browser answers', () => create('webgpu'));
+  await step('the device that stopped answering', async () => (await devices[1].lost).reason);
+  // The browser answers after the refusal. A create meanwhile works, and what opens late is
+  // given back without harm to it.
+  let kept;
+  const late = async (on, method) => {
+    const answers = on[method];
+    let answer;
+    on[method] = function (...args) {
+      return new Promise((resolve) => (answer = () => resolve(answers.apply(this, args))));
+    };
+    const refused = await hurried(() => create('webgpu')).catch((e) => e.message);
+    on[method] = answers;
+    kept = await BfiEngine.create({ backend: 'webgpu' });
+    await load(kept);
+    const before = devices.length;
+    answer();
+    await new Promise((next) => setTimeout(next, 1000));
+    const opened = await Promise.all(devices.slice(before).map(async (d) => (await d.lost).reason));
+    return [refused, ...opened, await chat(kept, 4)].join();
+  };
+  devices[2].destroy();
+  await devices[2].lost;
+  await step('a device that opens late', () => late(GPUAdapter.prototype, 'requestDevice'));
+  await step('an adapter found late', () => late(GPU.prototype, 'requestAdapter'));
+  // Dropping an engine leaves the device to the others; losing the device tells them all.
+  await step('an engine whose neighbour is dropped', async () => {
+    const neighbour = await BfiEngine.create({ backend: 'webgpu' });
+    await load(neighbour);
+    neighbour.unload();
+    neighbour.free();
+    return chat(kept, 4);
+  });
+  const other = await BfiEngine.create({ backend: 'webgpu' });
+  await step('its next neighbour', () => load(other));
+  devices[3].destroy();
+  await devices[3].lost;
+  await step('one engine of a lost device', () => chat(kept, 4));
+  await step('the other engine of it', () => chat(other, 4));
+  steps.devicesInAll = devices.length;
 } catch (e) {
   steps.error = String(e?.stack ?? e);
 }
@@ -152,6 +198,8 @@ for (const name of ['chat it is lost under', 'chat after', 'load after', 'the ol
 assert.equal(steps['a new engine'], 'ok webgpu');
 assert.equal(steps['its load'], 'ok webgpu');
 assert.equal(steps['its chat'], 'ok 4');
+assert.equal(steps['an engine beside it'], 'ok 4,4');
+assert.equal(steps['support while a device is open'], 'ok true');
 assert.equal(steps.devices, 2);
 assert.match(steps['a chat the GPU never answers'], /^webgpu_unavailable: .*no answer for 600 s/);
 assert.deepEqual(steps.intervals, [5000], 'one timer for the turn');
@@ -165,3 +213,10 @@ assert.equal(steps['support without an answer'], `ok false,${closed},true`);
 for (const ticks of steps.openTicks) assert.ok(ticks >= 3 && ticks <= 7, `opening ended after ${ticks} ticks of 5 s`);
 assert.equal(steps.openIntervalsLeft, 0, 'cleared when opening ends');
 assert.equal(steps['a new engine once the browser answers'], 'ok webgpu');
+assert.equal(steps['the device that stopped answering'], 'ok destroyed');
+assert.equal(steps['a device that opens late'], `ok webgpu_unavailable: ${closed},destroyed,4`);
+assert.equal(steps['an adapter found late'], `ok webgpu_unavailable: ${closed},4`);
+assert.equal(steps['an engine whose neighbour is dropped'], 'ok 4');
+assert.equal(steps['its next neighbour'], 'ok webgpu');
+for (const name of ['one engine of a lost device', 'the other engine of it']) assert.match(steps[name], unavailable, name);
+assert.equal(steps.devicesInAll, 5);

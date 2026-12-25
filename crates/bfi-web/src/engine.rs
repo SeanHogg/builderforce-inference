@@ -181,24 +181,28 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     if choice == BackendChoice::Cpu {
         return Ok(Device::Cpu);
     }
-    match opened(open_gpu(choice)).await {
-        Ok(device) => device,
+    match opened(find_gpu(choice)).await {
+        Ok(found) => found?(),
         Err(why) => choice.open(|| Err(why)).map_err(js_error),
     }
 }
 
-async fn open_gpu(choice: BackendChoice) -> Result<Device, JsValue> {
+/// Makes the device of what was found. Dropped uncalled when that came too late, which gives
+/// a GPU device back.
+type Found = Box<dyn FnOnce() -> Result<Device, JsValue>>;
+
+async fn find_gpu(choice: BackendChoice) -> Result<Found, JsValue> {
     let adapter = support::probe_webgpu().await;
     if !choice
         .wants_gpu(adapter.supported, adapter.reason.as_deref())
         .map_err(js_error)?
     {
-        return Ok(Device::Cpu);
+        return Ok(Box::new(|| Ok(Device::Cpu)));
     }
     #[cfg(feature = "webgpu")]
     {
-        let opened = open_webgpu().await;
-        choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
+        let found = open_webgpu().await;
+        Ok(Box::new(move || choice.open(|| found.map(|gpu| Device::Gpu { gpu: gpu.take(), adapter })).map_err(js_error)))
     }
     #[cfg(not(feature = "webgpu"))]
     unreachable!("probe_webgpu reports unsupported in a build without WebGPU")

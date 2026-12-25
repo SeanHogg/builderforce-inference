@@ -40,7 +40,7 @@ use parking_lot::Mutex;
 pub use adapter::{AdapterIdentity, AdapterKind};
 pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
-pub use device::open_webgpu;
+pub use device::{open_webgpu, FoundGpu};
 #[cfg(not(target_family = "wasm"))]
 pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
