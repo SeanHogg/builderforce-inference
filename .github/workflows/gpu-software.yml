@@ -1,0 +1,91 @@
+# Branch-only (bench/gpu-*): the resident kernels and the busy scope on the GPUs a hosted
+# runner has (lavapipe, the macOS runner's Metal), the wasm build, and the addon's size
+# with and without the GPU engine. Publishes nothing.
+name: gpu-software
+
+on:
+  push:
+    branches: ['bench/gpu-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-software-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gpu-${{ matrix.os }}
+      - name: Install lavapipe
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+          vulkaninfo --summary
+      - name: Busy scope and memory
+        run: cargo test -p bfi-core --features webgpu --lib -- --nocapture resident::busy resident::memory
+      - name: Resident kernels
+        if: always()
+        run: cargo test -p bfi-core --features webgpu --lib --no-fail-fast -- resident::tests
+      - name: Resident qwen3
+        if: always()
+        run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+      - name: Cost of the launch gate, before and after
+        if: always()
+        run: |
+          git fetch -q --depth 1 origin c350238bd690d99f3e76cc04e59226a37d6131cd
+          bash .github/cost.sh
+      - name: Clippy
+        if: always()
+        run: cargo clippy -p bfi-core --no-deps --features webgpu --all-targets -- -D warnings
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
+
+  size:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: size-${{ matrix.os }}
+      - name: Addon size without and with the GPU engine
+        run: |
+          measure() { find target/release -maxdepth 1 \( -name 'libbfi_node.so' -o -name 'libbfi_node.dylib' -o -name 'bfi_node.dll' \) -exec wc -c {} \; ; }
+          cargo build --release -p bfi-node --no-default-features
+          echo "SIZE cpu-only: $(measure)"
+          cargo build --release -p bfi-node
+          echo "SIZE webgpu: $(measure)"

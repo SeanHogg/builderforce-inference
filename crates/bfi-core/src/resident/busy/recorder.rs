@@ -10,7 +10,6 @@
 //! Generic over the client so all of this is tested without a GPU.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
@@ -75,6 +74,9 @@ pub(crate) struct Recorder<C> {
     /// threads cannot be compared.
     thread: Option<ThreadId>,
     valid: bool,
+    /// The most segments unread at once: what the scope held in readback buffers.
+    #[cfg(test)]
+    pub(crate) peak_unread: usize,
 }
 
 impl<C: SegmentTimer> Recorder<C> {
@@ -85,6 +87,8 @@ impl<C: SegmentTimer> Recorder<C> {
             busy: BusyUnion::new(coarse_clock),
             thread: None,
             valid: true,
+            #[cfg(test)]
+            peak_unread: 0,
         }
     }
 
@@ -129,6 +133,10 @@ impl<C: SegmentTimer> Recorder<C> {
         while let Some(i) = self.pending.front_mut().and_then(Pending::poll) {
             self.pending.pop_front();
             self.busy.add(i);
+        }
+        #[cfg(test)]
+        {
+            self.peak_unread = self.peak_unread.max(self.pending.len());
         }
     }
 
