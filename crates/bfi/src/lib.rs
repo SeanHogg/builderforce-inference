@@ -10,6 +10,7 @@ pub mod cli;
 pub mod commands;
 pub mod fit;
 pub mod hf;
+pub mod licenses;
 pub mod ollama;
 pub mod ps;
 pub mod store;
@@ -20,8 +21,12 @@ pub use cli::{Cli, Commands};
 use anyhow::Result;
 use clap::Parser;
 
-/// Parse argv and run the selected subcommand.
+/// Parse argv and run the selected subcommand. `--licenses` runs none, so clap, which
+/// requires one, never sees it ([`Cli`]'s help names it).
 pub fn run() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--licenses") {
+        return licenses::print_licenses(&mut std::io::stdout().lock());
+    }
     let cli = Cli::parse();
     bfi_core::init_global_pool();
     commands::dispatch(cli.cmd)

@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 /// Builderforce native inference CLI.
 #[derive(Parser, Debug)]
 #[command(name = "bfi", version, about = "Builderforce native inference CLI")]
+#[command(after_help = "bfi --licenses prints bfi's licence and the notices of the projects and crates in it.")]
 pub struct Cli {
     #[command(subcommand)]
     pub cmd: Commands,
