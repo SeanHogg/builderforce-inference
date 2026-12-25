@@ -23,6 +23,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         (TYPE_Q6_K, dequant_dot_q6_k),
     ],
     decode_rows: &[],
+    decode_steps: &[],
 };
 
 fn dequant_dot_q4_k(row: &[u8], x: &[f32]) -> f32 {

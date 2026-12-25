@@ -34,6 +34,11 @@ fn parallel() -> bool {
     cfg!(any(not(target_arch = "wasm32"), target_feature = "atomics")) && !SEQUENTIAL.with(|s| s.get())
 }
 
+/// Threads a region started here is split over: 1 under [`with_sequential`].
+pub(crate) fn region_threads() -> usize {
+    if parallel() { current_threads() } else { 1 }
+}
+
 /// Threads the helpers below spread work over (1 in the default wasm32 build).
 pub fn current_threads() -> usize {
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]

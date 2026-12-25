@@ -18,8 +18,11 @@
 
 use core::arch::x86_64::*;
 
+use bfi_gguf::{TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
+
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
+use super::decode_step::DecodeStep;
 use super::{Kernels, QuantDot, SimdLevel};
 
 mod decode_rows;
@@ -56,6 +59,13 @@ pub(super) fn best() -> &'static Kernels {
     }
 }
 
+/// The tables this CPU can run.
+#[cfg(test)]
+pub(super) fn detected() -> Vec<&'static Kernels> {
+    let tables = [(available(), &KERNELS), (vnni::avx_vnni(), &KERNELS_AVX_VNNI), (vnni::avx512_vnni(), &KERNELS_AVX512_VNNI)];
+    tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
+}
+
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
 const TILE_TOKENS: usize = 8;
@@ -83,9 +93,27 @@ macro_rules! x86_tiles {
 const TILES: &[QuantDot] =
     x86_tiles!(group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
 
+/// The ways a decode may run each type (`simd::decode_step`), the default first: what
+/// `cpu::decode_pick` times on this CPU.
+const DECODE_STEPS: &[(u32, &[DecodeStep])] = &[
+    (TYPE_Q1_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
+    (TYPE_Q8_0, &[DecodeStep::Rows, DecodeStep::RowsAhead]),
+    (TYPE_Q4_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
+    (TYPE_Q5_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
+    (TYPE_Q6_K, &[DecodeStep::Tile, DecodeStep::TileAhead]),
+];
+
 /// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
 /// own group kernels).
-const BASE: Kernels = Kernels { level: SimdLevel::Avx2Fma, dot_f32, axpy, rows: &[], tiles: TILES, decode_rows: &[] };
+const BASE: Kernels = Kernels {
+    level: SimdLevel::Avx2Fma,
+    dot_f32,
+    axpy,
+    rows: &[],
+    tiles: TILES,
+    decode_rows: &[],
+    decode_steps: DECODE_STEPS,
+};
 
 pub(super) static KERNELS: Kernels = Kernels {
     // SAFETY: this table is installed only after `available()` detected AVX2 + FMA + F16C.

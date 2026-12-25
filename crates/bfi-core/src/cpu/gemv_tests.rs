@@ -210,7 +210,7 @@ fn the_k_quant_formats_select_their_tile_for_decode() {
     // The K-quants resolve to their 1-row tile with no multi-row decode entry on the SIMD
     // tables (the scalar and wasm tables have no tiles).
     use super::Kernel;
-    use crate::simd::{level, QuantTile, SimdLevel};
+    use crate::simd::{decode_step::StepKernel, level, QuantDot, QuantTile, SimdLevel};
     let n_in = 512;
     for dtype in [DType::Q4_K, DType::Q5_K, DType::Q6_K] {
         let ty = lookup_type(dtype.ggml_id()).unwrap();
@@ -218,13 +218,41 @@ fn the_k_quant_formats_select_their_tile_for_decode() {
         let k = Kernel::packed(ty.id, &bytes, n_in).unwrap().expect("whole blocks");
         if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
             match k {
-                Kernel::Tile(QuantTile::Q8K(..), None, _, rb) => {
+                Kernel::Tile(QuantDot { tile: QuantTile::Q8K(..), .. }, StepKernel::Tile { .. }, _, rb) => {
                     assert_eq!(rb, n_in / ty.block_elems * ty.block_bytes, "{dtype:?}");
                 }
                 _ => panic!("{}: {dtype:?} does not decode on its tile", level().name()),
             }
         } else {
             assert!(!matches!(k, Kernel::Tile(..)), "{dtype:?}: no tile on {}", level().name());
+        }
+    }
+}
+
+#[test]
+fn every_decode_step_of_every_type_gives_the_multi_token_bits() {
+    // What makes the choice of a step (`cpu::decode_pick`) free: tile or 8-row pass, hints
+    // or none, whole tasks or a SwiGLU chunk (`end` past the call's rows).
+    use super::{quantize_rows_into, rows_decode, ActBlock, Acts, BlockQ8K, BlockQ8_0, Kernel};
+    let n_in = 1024;
+    let xs = synthetic_floats(n_in, 51);
+    let (mut q8k, mut q8_0) = (vec![BlockQ8K::ZERO; n_in / BlockQ8K::ELEMS], vec![BlockQ8_0::ZERO; n_in / BlockQ8_0::ELEMS]);
+    quantize_rows_into(&xs, 1, n_in, &mut q8k);
+    quantize_rows_into(&xs, 1, n_in, &mut q8_0);
+    let mut sums = vec![0; q8_0.len()];
+    rows_decode::act_sums(&q8_0, &mut sums);
+    let acts = Acts { x: &xs, q8k: &q8k, q8_0: &q8_0, q8_0_sums: &sums };
+    for dtype in DTYPES {
+        let w = weight(dtype, 41, n_in, 52);
+        let want = unfused(&w, &xs);
+        let k = Kernel::of(&w, n_in).unwrap().expect("whole blocks");
+        for c in 0..k.n_steps() {
+            let (k, mut got) = (k.on_candidate(c), vec![f32::NAN; 41]);
+            let (head, tail) = got.split_at_mut(24);
+            k.dots(0, 41, &acts, head);
+            k.dots(24, 41, &acts, tail);
+            let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, want, "{dtype:?} candidate {c}");
         }
     }
 }
