@@ -60,7 +60,7 @@ fn cpu_logits(ty: &'static bfi_gguf::GgmlType) -> anyhow::Result<Vec<f32>> {
     for t in tensors {
         loader.accept(t)?;
     }
-    Ok(loader.finish(8, DType::F32)?.forward(&[1, 5, 3])?.as_slice().to_vec())
+    Ok(loader.finish(8, DType::F32)?.forward(&[1, 5, 3])?.to_vec())
 }
 
 #[test]

@@ -39,8 +39,7 @@ impl Engine {
                 (state, logits, h.matched)
             }
             None => {
-                let layout = self.model.state_layout();
-                let mut state = bfi_models::SeqState::allocate(&layout);
+                let mut state = self.model.new_state(self.model.n_ctx())?;
                 let pos: Vec<i32> = (0..ids.len() as i32).collect();
                 self.prefix_cache.note_forward(ids.len());
                 let logits = self.model.forward(&ids, &pos, &mut state)?;

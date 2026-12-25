@@ -251,7 +251,7 @@ bytes are read once, so the host loads the file again on a `cpu` engine.
 
 | Prefix | When |
 |---|---|
-| `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the device was lost (create a new engine) |
+| `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the browser did not open the GPU within about 25 s, or the device was lost (create a new engine) |
 | `gpu_out_of_memory:` | the GPU has no memory left for the weights, the smallest KV cache or a turn. The file is not at fault: load it on a `cpu` engine now, try the GPU again later. A failed `load` has freed what it placed. A lost device stays `webgpu_unavailable:`, a buffer over the device's limit `gpu_buffer_limit:` or `adapter_refused:` |
 | `gpu_buffer_limit:` | a matrix of the file is over the device's largest buffer (names the tensor): this GPU cannot hold it, whatever is free. `auto` loads such a file on the CPU |
 | `cpu_memory_exceeded:` | CPU backend: packed weights + KV cache + working set exceed wasm32's 4 GiB (lower `kvBudgetBytes`) |

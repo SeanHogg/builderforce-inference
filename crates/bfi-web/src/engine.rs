@@ -16,7 +16,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::js::{self, js_error, StreamSource, WebHost};
-use crate::recheck::Rechecked;
+use crate::recheck::{opened, Rechecked};
 use crate::support;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -186,14 +186,25 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     if choice == BackendChoice::Cpu {
         return Ok(Device::Cpu);
     }
+    match opened(find_gpu(choice)).await {
+        Ok(found) => found?(),
+        Err(why) => choice.open(|| Err(why)).map_err(js_error),
+    }
+}
+
+/// Makes the device of what was found. Dropped uncalled when that came too late, which gives
+/// a GPU device back.
+type Found = Box<dyn FnOnce() -> Result<Device, JsValue>>;
+
+async fn find_gpu(choice: BackendChoice) -> Result<Found, JsValue> {
     let adapter = match support::webgpu_adapter().await {
         Ok(adapter) => adapter,
-        Err(why) => return choice.without_gpu(why).map_err(js_error),
+        Err(why) => return Ok(Box::new(move || choice.without_gpu(why).map_err(js_error))),
     };
     #[cfg(feature = "webgpu")]
     {
-        let opened = open_webgpu().await;
-        choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
+        let found = open_webgpu().await;
+        Ok(Box::new(move || choice.open(|| found.map(|gpu| Device::Gpu { gpu: gpu.take(), adapter })).map_err(js_error)))
     }
     #[cfg(not(feature = "webgpu"))]
     unreachable!("a build without WebGPU found {adapter:?}")
