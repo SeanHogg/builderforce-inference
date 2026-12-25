@@ -1,0 +1,48 @@
+# Branch-only checks beside gpu-kernels.yml.
+name: gpu-branch
+on:
+  push:
+    branches: ['bench/gpu-*']
+permissions:
+  contents: read
+concurrency:
+  group: gpu-branch-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: 'bash scripts/cargo-test-at-least.sh 77 -p bfi-core --features webgpu --lib --no-fail-fast -- --nocapture resident::'
+      - if: always()
+        run: bash scripts/cargo-test-at-least.sh 1 -p bfi-core --features test-hooks --test device_lost
+      - if: always()
+        run: bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test device_lost
+      - if: always()
+        run: |
+          cargo build -p bfi-node --features test-hooks
+          cp target/debug/libbfi_node.dylib target/tmp/bfi_node_hooks.node
+          node --test crates/bfi-node/test/*.test.mjs
+        env:
+          BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p bfi-node
+      - name: The addon with no GPU on the machine
+        shell: bash
+        run: |
+          cp target/debug/bfi_node.dll crates/bfi-node/bfi_node.win32-x64.node
+          node crates/bfi-node/smoke.mjs --backend cpu
+      - if: always()
+        run: cargo test -p bfi-core --features webgpu --lib -- resident::wait resident::opening resident::device
