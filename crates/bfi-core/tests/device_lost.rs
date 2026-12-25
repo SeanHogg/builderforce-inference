@@ -61,7 +61,9 @@ fn regression_a_destroyed_device_ends_the_wait_and_refuses_everything_after() {
         drop(kept);
         gpu.release_unused();
         assert!(open_native().is_none(), "a lost device stays lost in this process");
-        assert!(probe_native().unwrap_err().contains("the GPU device was lost"));
+        let why = probe_native().unwrap_err();
+        assert!(why.starts_with("the GPU device was lost ("), "{why}");
+        assert!(why.ends_with("); restart the app to use the GPU again"), "{why}");
         done.send(()).unwrap();
     });
     after.recv_timeout(LONG).expect("a call after the loss hung or panicked");

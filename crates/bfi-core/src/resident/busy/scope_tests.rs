@@ -29,8 +29,7 @@ fn gpu() -> Option<Gpu> {
         return Some(g);
     }
     assert!(std::env::var_os("BFI_REQUIRE_TIMESTAMPS").is_none(), "this device has no timestamp queries");
-    let test = std::thread::current().name().unwrap_or("a busy scope test").to_string();
-    println!("SKIPPED {test}: this device has no timestamp queries");
+    crate::skip_test("this device has no timestamp queries");
     None
 }
 
