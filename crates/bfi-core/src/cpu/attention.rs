@@ -220,7 +220,7 @@ fn attend_unit(
     let n_qb = if keys.reads_q8_0() { d / BlockQ8_0::ELEMS } else { 0 };
     let dequant_k = keys.whole_row_dequant();
     // Several query rows per pass, where the level has it and the unit has the rows.
-    let blocks = attention_blocks::kernels(n_rows);
+    let blocks = attention_blocks::kernels(n_rows, q.len() / (hkv * reps * d));
     scratch::with(&ROWS, n_rows, (0, 0, 0), |rows| {
         let mut i = 0;
         for p in pieces.iter() {

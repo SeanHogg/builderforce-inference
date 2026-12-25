@@ -336,17 +336,18 @@ mod timing {
     fn time_decode_attention() {
         // Qwen3-4B's shape: 32 query heads over 8 K/V heads of 128; tq = 1 is a decode,
         // 2..=8 a spec-decode verify. BFI_ATT_N / BFI_ATT_DT / BFI_ATT_TQ (comma lists)
-        // pick the cells; each sample runs ~50 ms worth of calls.
+        // pick the cells, BFI_ATT_HKV another number of K/V heads; each sample runs ~50 ms worth of calls.
         let list = |key: &str, all: &str| -> Vec<String> {
             std::env::var(key).unwrap_or_else(|_| all.to_string()).split(',').map(str::to_string).collect()
         };
+        let hkv: usize = list("BFI_ATT_HKV", "8")[0].parse().unwrap();
         let dtypes = [("F32", DType::F32), ("F16", DType::F16), ("Q8_0", DType::Q8_0)];
         for n in list("BFI_ATT_N", "70,512,4096").iter().map(|x| x.parse::<usize>().unwrap()) {
             for name in list("BFI_ATT_DT", "F32,F16,Q8_0") {
                 let dtype = dtypes.iter().find(|d| d.0 == name).expect("F32, F16 or Q8_0").1;
-                let mut k = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
-                let mut v = CpuBackend.alloc(&[n, 8, 128], dtype).unwrap();
-                let rows = Tensor::f32(vec![n, 8, 128], bfi_gguf::synthetic_floats(n * 8 * 128, 1));
+                let mut k = CpuBackend.alloc(&[n, hkv, 128], dtype).unwrap();
+                let mut v = CpuBackend.alloc(&[n, hkv, 128], dtype).unwrap();
+                let rows = Tensor::f32(vec![n, hkv, 128], bfi_gguf::synthetic_floats(n * hkv * 128, 1));
                 store(&mut k, 0, &rows).unwrap();
                 store(&mut v, 0, &rows).unwrap();
                 for tq in list("BFI_ATT_TQ", "1,2,5,8").iter().map(|x| x.parse::<usize>().unwrap()) {
@@ -364,7 +365,7 @@ mod timing {
                         })
                         .collect();
                     times.sort_by(f64::total_cmp);
-                    eprintln!("n={n} {dtype:?} tq={tq}: median {:.1} us", times[2]);
+                    eprintln!("n={n} hkv={hkv} {dtype:?} tq={tq}: median {:.1} us", times[2]);
                 }
             }
         }

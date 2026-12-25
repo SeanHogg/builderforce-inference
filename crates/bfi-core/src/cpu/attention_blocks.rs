@@ -11,8 +11,7 @@ use super::attention_prefetch::prefetch_ahead;
 use crate::scratch;
 use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 
-/// Fewest query rows a unit needs to come here: a decode step's units stay on the
-/// per-pair loop. ns per (query, key) of 128 floats over 512 keys, per pair → here (CPU
+/// Fewest query rows a unit of a multi-token step needs to come here. ns per (query, key) of 128 floats over 512 keys, per pair → here (CPU
 /// kernels run 51751211509): EPYC 9V45 (AVX-512) 15.1 → 8.4 at 4 rows, 14.0 → 4.3 at 8;
 /// Neoverse N2 36.2 → 21.5, 35.2 → 21.7.
 const MIN_ROWS: usize = 4;
@@ -30,10 +29,12 @@ thread_local! {
     static DOTS: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
-/// The level's kernels for a unit of `n_rows` query rows, if it has them and the unit is
-/// large enough.
-pub(super) fn kernels(n_rows: usize) -> Option<AttnRows> {
-    prefill::active().attn.filter(|_| n_rows >= MIN_ROWS)
+/// The level's kernels for a unit of `n_rows` query rows of a `tq`-token step, if it has
+/// them and the unit is large enough. A decode step's units never come here, however many
+/// query heads share their K/V head: the per-pair loop prefetches V rows, [`accumulate`]
+/// does not (`super::attention_prefetch`).
+pub(super) fn kernels(n_rows: usize, tq: usize) -> Option<AttnRows> {
+    prefill::active().attn.filter(|_| tq > 1 && n_rows >= MIN_ROWS)
 }
 
 /// `put(r, s, dot_f32(key s, query r))` for every key `s` that row `r` sees. `rows` are
@@ -93,7 +94,7 @@ pub(super) fn accumulate<'w, const BLOCK: usize>(a: AttnRows, pieces: &mut [Piec
 
 #[cfg(test)]
 mod tests {
-    use super::super::attention::{attention_rows, MAX_UNIT_TOKENS};
+    use super::super::attention::{attention_rows, Plan, IN_PLACE_UNITS_PER_THREAD, MAX_UNIT_TOKENS};
     use super::*;
     use bfi_gguf::synthetic_floats;
 
@@ -126,7 +127,20 @@ mod tests {
 
     #[test]
     fn a_decode_unit_keeps_the_per_pair_loop() {
-        assert!(kernels(MIN_ROWS - 1).is_none());
-        assert_eq!(kernels(MIN_ROWS).is_some(), prefill::active().attn.is_some());
+        // regression: 32 query heads over 8 K/V heads give a one-token step units of 4 rows,
+        // which the row count alone sent to the blocked path.
+        for (reps, hkv, rows) in [(4, 8, 4), (8, 8, 8), (32, 1, 4)] {
+            for tk in [512, 4096] {
+                let plan = Plan::new((1, reps, tk, hkv), 8, IN_PLACE_UNITS_PER_THREAD);
+                assert_eq!(plan, Plan { tokens: 1, rows }, "{reps} heads over each of {hkv}");
+                assert!(kernels(plan.rows, 1).is_none(), "{reps} heads over each of {hkv}, {tk} keys");
+            }
+        }
+    }
+
+    #[test]
+    fn a_multi_token_unit_comes_here_from_min_rows() {
+        assert!(kernels(MIN_ROWS - 1, 2).is_none());
+        assert_eq!(kernels(MIN_ROWS, 2).is_some(), prefill::active().attn.is_some());
     }
 }
