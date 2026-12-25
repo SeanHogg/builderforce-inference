@@ -188,7 +188,9 @@ export declare class BfiEngine {
   dispose(): void;
 }
 
-/** `{ BfiEngine }` over the addon at `addonPath` (default: the prebuilt one beside this file). */
+/** `{ BfiEngine }` over the addon at `addonPath` (default: the prebuilt one beside this file).
+ *  Throws an Error with `code` 'addon_mismatch' when that addon is from another build than this
+ *  file; any other error means it cannot load on this machine. */
 export declare function loadBfiNode(addonPath?: string): { BfiEngine: typeof BfiEngine };
 
 /** `bfi_node.<platform>-<arch>.node`. */
