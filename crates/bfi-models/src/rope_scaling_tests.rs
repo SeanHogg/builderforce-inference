@@ -197,6 +197,28 @@ fn a_key_that_asks_for_what_is_computed_anyway_is_accepted() {
 }
 
 #[test]
+fn regression_an_unscaled_model_saved_by_llama_cpp_loads_unscaled() {
+    // regression: its saver writes every key it knows, a yarn_log_multiplier of 0 among
+    // them, which was refused as a key that is not implemented.
+    let saved = |kind| {
+        scaling(&[
+            ("rope.scaling.type", name(kind)),
+            ("rope.scaling.factor", MetaValue::F32(0.0)),
+            ("rope.scaling.attn_factor", MetaValue::F32(1.0)),
+            ("rope.scaling.original_context_length", MetaValue::U32(32_768)),
+            ("rope.scaling.finetuned", MetaValue::Bool(false)),
+            ("rope.scaling.yarn_log_multiplier", MetaValue::F32(0.0)),
+            ("rope.scaling.yarn_ext_factor", MetaValue::F32(-1.0)),
+            ("rope.scaling.yarn_attn_factor", MetaValue::F32(1.0)),
+            ("rope.scaling.yarn_beta_fast", MetaValue::F32(32.0)),
+            ("rope.scaling.yarn_beta_slow", MetaValue::F32(1.0)),
+        ])
+    };
+    assert_eq!(saved("linear").unwrap(), UNSCALED);
+    assert_eq!(saved("none").unwrap(), UNSCALED);
+}
+
+#[test]
 fn a_layer_that_keeps_its_context_is_not_stretched() {
     let mut keys = bonsai();
     keys.push(("attention.sliding_window", MetaValue::U32(512)));

@@ -98,6 +98,33 @@ mod tests {
     }
 
     #[test]
+    fn the_pooling_the_end_token_and_the_norm_belong_to_the_revision() {
+        // When this fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
+        assert_eq!((EMBED_RECIPE_REVISION, EMBED_POOLING, EMBED_NORMALISED), ("r2", "last-token", true));
+        let ids = embed_input_ids(&[1, 5], Some(9), 32);
+        assert_eq!(ids, [1, 5, 9], "one end token, no begin token");
+
+        let file = bfi_gguf::GgufFile::from_bytes("toy.gguf", crate::test_fixtures::bonsai_toy_f32(true)).unwrap();
+        let model = crate::load_model(&file, std::sync::Arc::new(bfi_core::CpuBackend)).unwrap();
+        let mut state = SeqState::allocate(&model.state_layout());
+        let v = embed_ids(model.as_ref(), &ids, &mut state).unwrap();
+        let length = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((length(&v) - 1.0).abs() < 1e-5, "{}", length(&v));
+
+        // A tied head multiplies the last token's state after the output norm by the token
+        // table, so the table times the vector is that token's logits, but for the length.
+        state.rewind_or_clear(0);
+        let mut logits = model.forward(&ids, &[0, 1, 2], &mut state).unwrap().as_slice().to_vec();
+        let table = file.dequant_f32("token_embd.weight").unwrap();
+        let mut scores: Vec<f32> =
+            table.chunks(v.len()).map(|row| row.iter().zip(&v).map(|(a, b)| a * b).sum()).collect();
+        l2_normalise(&mut logits);
+        l2_normalise(&mut scores);
+        assert_eq!(scores.len(), logits.len());
+        assert!(scores.iter().zip(&logits).all(|(a, b)| (a - b).abs() < 1e-4), "{scores:?} {logits:?}");
+    }
+
+    #[test]
     fn input_ids_end_with_the_end_token() {
         assert_eq!(embed_input_ids(&[1, 2, 3], Some(9), 16), vec![1, 2, 3, 9]);
         assert_eq!(embed_input_ids(&[1, 2, 3], None, 16), vec![1, 2, 3]);
