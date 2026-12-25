@@ -133,6 +133,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.vscode-node.outputs.version }}
+      # One leg is enough: the helpers behave the same on every OS.
+      - name: Test the build scripts
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: node --test app/scripts/*.test.mjs
       - name: Linux build dependencies
         if: matrix.platform == 'linux'
         shell: bash
