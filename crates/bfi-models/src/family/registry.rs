@@ -30,7 +30,8 @@ pub(crate) static LLAMA: Family = Family {
 };
 
 /// `gemma3`: GeGLU, Q/K norm, sandwich norms, `√n_embd` embedding scale, 5 local
-/// (sliding-window, RoPE base 10 000) layers per global one. The GGUF norms already
+/// (sliding-window, RoPE base 10 000 unless the header gives one) layers per global one
+/// unless the header has a pattern. The GGUF norms already
 /// carry Gemma's `+1` (the converter adds it). Logits tied to the embedding.
 pub(crate) static GEMMA3: Family = Family {
     name: "gemma3",
