@@ -238,7 +238,6 @@ impl Task {
 // outputs), each task index runs exactly once (`par::for_each_index`), and the
 // residuals are only read; every pointer outlives the region (`jobs` is dropped after).
 unsafe impl Sync for Task {}
-unsafe impl Send for Task {}
 
 /// Split every job's rows into tasks and run them all in one parallel region. The tasks
 /// (the same split and order as before) are descriptors in a reused per-thread buffer,
