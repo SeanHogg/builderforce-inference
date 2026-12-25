@@ -296,8 +296,8 @@ fn attend_unit(
                         }
                     }
                 }
-                // A windowed row's keys before its window were scored too (key runs share
-                // suffixes of rows); they weigh 0, and its window alone is softmaxed.
+                // A windowed row's keys from the unit's first window to its own were scored too
+                // (key runs share suffixes of rows); they weigh 0, and its window alone is softmaxed.
                 for (r, &(_, seen, from)) in rows.iter().enumerate() {
                     let row = &mut scores[r * n_keys..r * n_keys + seen];
                     row[..from].fill(0.0);
@@ -356,9 +356,11 @@ fn add_value<'o>(outs: impl Iterator<Item = &'o mut [f32]>, r0: usize, w: impl F
 
 /// A unit's keys in runs, each with the first row that sees them: the rows are in token
 /// order, so the keys a row sees never shrink along them, and the rows that see key
-/// `s` are a suffix `r0..` that is the same for a whole run of keys.
+/// `s` are a suffix `r0..` that is the same for a whole run of keys. They start at the
+/// first row's window: no later row's starts before it.
 fn key_runs(rows: &[(usize, usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
-    rows.iter().enumerate().scan(0, |from, (r0, &(_, seen, _))| {
+    let first = rows.first().map_or(0, |r| r.2);
+    rows.iter().enumerate().scan(first, |from, (r0, &(_, seen, _))| {
         let keys = *from..seen.max(*from);
         *from = keys.end;
         Some((keys, r0))

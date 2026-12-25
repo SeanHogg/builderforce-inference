@@ -114,7 +114,8 @@ pub trait Backend: Send + Sync {
     }
     /// [`Backend::attention_cached`] with each query row (at position `p`) also blind to
     /// keys before `p + 1 - window.keys` (llama.cpp `LLAMA_SWA_TYPE_STANDARD`), every row equal
-    /// bit for bit to `attention_cached` of that row alone over its window's keys. `None`:
+    /// bit for bit to `attention_cached` of that row alone over its window's keys. The caches
+    /// are whole: a backend reads no row before the first query's window. `None`:
     /// this backend has no windowed attention, and the caller attends row by row.
     fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: KeyWindow) -> anyhow::Result<Option<Tensor>> {
         let _ = (q, k, v, n_kv, window);

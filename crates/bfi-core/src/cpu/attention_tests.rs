@@ -227,6 +227,26 @@ fn regression_a_prefills_short_last_chunk_stays_on_the_steps_pool() {
 }
 
 #[test]
+fn regression_a_windowed_unit_scores_no_key_before_its_first_window() {
+    // regression: a unit scored every key from 0, though none of its rows sees one before
+    // its first row's window: a chunk of w queries, each over its last w keys, scored
+    // w² + w(w - 1)/2 pairs. It now scores each unit's window plus the few keys its rows
+    // are apart (0 + 1 + .. + 15 for 16 rows).
+    let unit = MAX_UNIT_TOKENS;
+    for w in [64, 256, 1024] {
+        let scored: usize = (0..w)
+            .step_by(unit)
+            .map(|t0| {
+                // Query t sees keys t..t + w, as `(first query value, keys seen, first key)`.
+                let rows: Vec<_> = (t0..t0 + unit).map(|t| (0, t + w, t)).collect();
+                key_runs(&rows).map(|(keys, r0)| keys.len() * (rows.len() - r0)).sum::<usize>()
+            })
+            .sum();
+        assert_eq!(scored, w * w + w / unit * (unit * (unit - 1) / 2), "w={w}");
+    }
+}
+
+#[test]
 fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
     // regression: a decode's unit read one K/V head's rows a page apart, which the
     // hardware prefetcher does not follow; `prefetch_ahead` now hints the row

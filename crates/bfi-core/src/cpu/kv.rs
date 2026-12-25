@@ -10,7 +10,7 @@
 //! and one non-finite policy (a block holding NaN / ±inf reads back as NaN).
 
 use anyhow::{bail, ensure};
-use bfi_gguf::{f32_to_f16, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
+use bfi_gguf::{f32_to_f16, GgmlType, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
 
 use super::attention::{attend_window, Values};
 use super::gemv::Kernel;
@@ -57,24 +57,32 @@ pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize
     ensure!(ks[2] == d, "attention_cached: head dim {} != q's {d}", ks[2]);
     ensure!(n_kv <= cap && tq <= n_kv, "attention_cached: {tq} queries over {n_kv} of {cap} rows");
     ensure!(hkv > 0 && hq.is_multiple_of(hkv), "attention_cached: hq {hq} % hkv {hkv} != 0");
-    let used = n_kv * hkv;
+    // No query sees a key before the first query's window: the rows read start there.
+    let first = window.map_or(0, |w| (n_kv - tq + 1).saturating_sub(w.keys)).min(n_kv - tq);
+    let (from, to) = (first * hkv, n_kv * hkv);
     let keys = match &k.storage {
-        Storage::F32(data) => Kernel::F32(&data[..used * d], d),
-        Storage::Quant { ggml_id, bytes, .. } => match Kernel::packed(*ggml_id, bytes, d)? {
+        Storage::F32(data) => Kernel::F32(&data[from * d..to * d], d),
+        Storage::Quant { ggml_id, bytes, .. } => match Kernel::packed(*ggml_id, &bytes[from * row_bytes(ggml_ty(*ggml_id)?, d)..], d)? {
             Some(kernel) => kernel,
             None => bail!("attention_cached: head dim {d} is not whole {:?} blocks", k.dtype),
         },
     };
     let values = match &v.storage {
-        Storage::F32(data) => Values::F32(&data[..used * d]),
+        Storage::F32(data) => Values::F32(&data[from * d..to * d]),
         Storage::Quant { ggml_id, bytes, .. } => {
             let ty = ggml_ty(*ggml_id)?;
             ensure!(d.is_multiple_of(ty.block_elems), "attention_cached: V head dim {d} is not whole {:?} blocks", v.dtype);
-            Values::Packed { ty, bytes, row_bytes: d / ty.block_elems * ty.block_bytes }
+            let row_bytes = row_bytes(ty, d);
+            Values::Packed { ty, bytes: &bytes[from * row_bytes..], row_bytes }
         }
     };
-    let out = attend_window(q.as_f32()?, keys, values, (tq, hq, d), (n_kv, hkv), true, window);
+    let out = attend_window(q.as_f32()?, keys, values, (tq, hq, d), (n_kv - first, hkv), true, window);
     Ok(Tensor::f32(vec![tq, hq, d], out))
+}
+
+/// Bytes of one (position, head) row of `d` values, whole blocks of `ty`.
+fn row_bytes(ty: &GgmlType, d: usize) -> usize {
+    d / ty.block_elems * ty.block_bytes
 }
 
 fn pack_f16(x: &[f32], out: &mut [u8]) {
@@ -166,6 +174,37 @@ mod tests {
             let got = attention(&q, &k, &v, n).unwrap();
             let want = CpuBackend.attention(&q, &ks, &vs, true).unwrap();
             assert_eq!(raw(&got), raw(&want), "tq={tq}");
+        }
+    }
+
+    #[test]
+    fn regression_windowed_attention_reads_a_long_cache_from_its_first_window() {
+        // regression: the model copied the window's K/V rows out of the cache for every
+        // step; the whole cache is now attended in place. Its rows before the first
+        // query's window are unread (NaN here), and the bits are those of a cache that
+        // holds the window's rows alone, however far into the sequence it starts.
+        let (hkv, hq, d, w) = (2, 4, 32, 5);
+        for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            for (n_kv, tq) in [(9, 1), (40, 3), (200, w)] {
+                let len = w + tq - 1;
+                let (mut pair, mut alone) = (Vec::new(), Vec::new());
+                for seed in [21, 22] {
+                    let rows = Tensor::f32(vec![len, hkv, d], synthetic_floats(len * hkv * d, seed));
+                    let unread = Tensor::f32(vec![n_kv - len, hkv, d], vec![f32::NAN; (n_kv - len) * hkv * d]);
+                    let (mut long, mut short) = (cache(dtype, n_kv + 1, hkv, d), cache(dtype, len, hkv, d));
+                    store(&mut long, 0, &unread).unwrap();
+                    store(&mut long, n_kv - len, &rows).unwrap();
+                    store(&mut short, 0, &rows).unwrap();
+                    pair.push(long);
+                    alone.push(short);
+                }
+                let q = Tensor::f32(vec![tq, hq, d], synthetic_floats(tq * hq * d, 23));
+                let window = Some(KeyWindow { keys: w, n_tokens: tq });
+                let got = attention_windowed(&q, &pair[0], &pair[1], n_kv, window).unwrap();
+                let want = attention_windowed(&q, &alone[0], &alone[1], len, window).unwrap();
+                assert!(want.as_f32().unwrap().iter().all(|x| x.is_finite()));
+                assert_eq!(raw(&got), raw(&want), "{dtype:?} n_kv={n_kv} tq={tq}");
+            }
         }
     }
 
