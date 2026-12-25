@@ -35,12 +35,20 @@ pub(crate) struct GpuSink<'a> {
     adapter: &'a AdapterInfo,
     /// Merged on the CPU into its targets before they are uploaded.
     lora: Option<Arc<LoraAdapter>>,
+    /// Which engines take a file with a matrix over this device's limit.
+    advice: &'static str,
     pending: Option<(Qwen3ResidentLoader, (Tokenizer, Option<String>))>,
 }
 
+/// An `auto` engine reads a model's header first and gives such a file to the CPU
+/// ([`GpuSink::refusal`]). A draft has no such choice: it runs where its target does.
+const ADVICE: &str = "an engine created with backend 'cpu' or 'auto' has no such limit";
+const DRAFT_ADVICE: &str = "a draft runs beside its target; an engine created with backend 'cpu' has no such limit";
+
 impl<'a> GpuSink<'a> {
-    pub(crate) fn new(gpu: &'a Gpu, adapter: &'a AdapterInfo, lora: Option<Arc<LoraAdapter>>) -> Self {
-        Self { gpu, adapter, lora, pending: None }
+    pub(crate) fn new(gpu: &'a Gpu, adapter: &'a AdapterInfo, opts: &LoadOptions, lora: Option<Arc<LoraAdapter>>) -> Self {
+        let advice = if opts.is_draft { DRAFT_ADVICE } else { ADVICE };
+        Self { gpu, adapter, lora, advice, pending: None }
     }
 
     /// Why this device would refuse the file `header` opens, by the checks the load itself
@@ -53,6 +61,22 @@ impl<'a> GpuSink<'a> {
         let listed = header.architecture().is_some_and(|a| streamed_architectures(StreamBackend::WebGpu).contains(&a));
         let code = if listed { e.kind.prefix() } else { UNSUPPORTED_ARCHITECTURE };
         Some(Fallback { code, detail: e.detail().to_string() })
+    }
+
+    /// Create the loader + tokenizer once (checking that every matrix fits the device first),
+    /// then upload the tensors this chunk completed.
+    fn place(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
+        if self.pending.is_none() {
+            check_buffers(&self.lora, header, max_buffer_bytes(self.adapter)).map_err(|e| e.noting(self.advice))?;
+            let loader = Qwen3ResidentLoader::new_adapted(self.gpu.clone(), header, self.lora.clone())
+                .map_err(|e| classify(Kind::LoadFailed, &e))?;
+            self.pending = Some((loader, tokenizer_for(header)?));
+        }
+        let (loader, _) = self.pending.as_mut().expect("set above");
+        for t in done {
+            loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
+        }
+        Ok(())
     }
 
     /// The model, once every tensor is uploaded, with the KV cache that fits.
@@ -117,36 +141,11 @@ impl TensorSink for GpuSink<'_> {
         if done.is_empty() && self.pending.is_some() {
             return Ok(());
         }
-        let (gpu, max_buffer_bytes, adapter) = (self.gpu, max_buffer_bytes(self.adapter), &self.lora);
-        let pending = &mut self.pending;
-        gpu.checked("weight upload", || place(gpu, header, (adapter, max_buffer_bytes), pending, done))
+        let gpu = self.gpu;
+        gpu.checked("weight upload", || self.place(header, done))
             .await
             .map_err(|e| gpu_error(Kind::LoadFailed, &e))?
     }
-}
-
-/// Create the loader + tokenizer once (checking that every matrix fits the device first),
-/// then upload the tensors this chunk completed.
-fn place(
-    gpu: &Gpu,
-    header: &ModelHeader,
-    (adapter, max_buffer_bytes): (&Option<Arc<LoraAdapter>>, u64),
-    pending: &mut Option<(Qwen3ResidentLoader, (Tokenizer, Option<String>))>,
-    done: Vec<StreamedTensor>,
-) -> Result<(), EngineError> {
-    if pending.is_none() {
-        // Only an engine that was told to use the GPU gets here with a matrix that does not fit.
-        check_buffers(adapter, header, max_buffer_bytes)
-            .map_err(|e| e.noting("an engine created with backend 'cpu' or 'auto' has no such limit"))?;
-        let loader = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, adapter.clone())
-            .map_err(|e| classify(Kind::LoadFailed, &e))?;
-        *pending = Some((loader, tokenizer_for(header)?));
-    }
-    let (loader, _) = pending.as_mut().expect("set above");
-    for t in done {
-        loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
-    }
-    Ok(())
 }
 
 pub async fn load(
@@ -158,7 +157,7 @@ pub async fn load(
     opts: LoadOptions,
     lora: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
-    let mut sink = GpuSink::new(gpu, adapter, lora);
+    let mut sink = GpuSink::new(gpu, adapter, &opts, lora);
     pump(source, total_bytes, on_progress, &mut sink).await?;
     sink.finish(opts).await
 }

@@ -236,7 +236,7 @@ model on a machine without a GPU. Its `code`:
 
 | Code | Why the model is on the CPU |
 |---|---|
-| `no_gpu` | the machine, the browser or this build offers no GPU. Nothing is wrong |
+| `no_gpu` | no GPU was found: the machine, the browser or this build offers none. That may be normal, but a GPU whose driver is missing or cannot be loaded looks the same (wgpu does not tell them apart) |
 | `gpu_unavailable` | there is a GPU, and it did not open (`detail` is the error) |
 | `unsupported_architecture`, `unsupported_type` | the GPU loader does not run this family, or a matrix of this type |
 | `gpu_buffer_limit`, `adapter_refused` | a matrix, or a merged adapter target, is over the device's largest buffer |

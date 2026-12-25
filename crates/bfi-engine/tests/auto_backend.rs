@@ -4,8 +4,8 @@
 mod common;
 mod toy;
 
-use bfi_engine::{AdapterInfo, BackendChoice, HostProfile};
-use bfi_gguf::{TYPE_F32, TYPE_Q4_0};
+use bfi_engine::{AdapterInfo, BackendChoice, EngineState, HostProfile, NoGpu};
+use bfi_gguf::{TYPE_F32, TYPE_Q4_0, TYPE_Q8_0};
 use bfi_models::lora::write_f32_tensors;
 use common::{chat, engine, gpu, load};
 use serde_json::{json, Value};
@@ -115,6 +115,41 @@ fn regression_a_cpu_that_has_no_room_does_not_advise_the_gpu_that_refused_the_fi
     let file = toy::gguf_of("qwen3", TYPE_Q4_0);
     let refused = load(&mut engine(BackendChoice::Auto, gpu), &small, &[&file], json!({})).0.unwrap_err().to_string();
     assert!(refused.contains("lower kvBudgetBytes") && !refused.contains("use the GPU"), "{refused}");
+}
+
+#[test]
+fn regression_a_cpu_refusal_names_a_gpu_that_did_not_open_and_not_a_missing_one() {
+    // regression: the reason went only into a loaded model's info, so a user whose GPU had
+    // failed was told that the CPU has too little memory and nothing else.
+    let small = HostProfile { cpu_kv_budget_bytes: 1 << 20, cpu_memory_cap: 1 << 20 };
+    let file = toy::gguf();
+    let refused = |why: NoGpu| {
+        let mut auto = EngineState::new(BackendChoice::Auto.without_gpu(why).unwrap());
+        load(&mut auto, &small, &[&file], json!({})).0.unwrap_err().to_string()
+    };
+    let missing = refused(NoGpu::Missing("no adapter".into()));
+    assert!(missing.starts_with("cpu_memory_exceeded: ") && !missing.contains("GPU"), "{missing}");
+    let failed = refused(NoGpu::Failed("the driver said no".into()));
+    assert_eq!(failed, format!("{missing} (the GPU did not open: the driver said no)"));
+}
+
+#[test]
+fn regression_a_draft_over_the_buffer_limit_is_not_advised_an_auto_engine() {
+    // regression: under `auto` too the advice was an engine created with 'cpu' or 'auto'.
+    let Some((gpu, facts)) = gpu() else { return };
+    // The target's packed matrices fit; the draft's largest, 128 x 256 f32, is a byte over.
+    let limit = 128.0 * 256.0 * 4.0 - 1.0;
+    let facts = AdapterInfo { max_buffer_bytes: limit, max_binding_bytes: limit, ..facts };
+    let (target, draft) = (toy::gguf_of("qwen3", TYPE_Q8_0), toy::gguf());
+    for choice in [BackendChoice::Auto, BackendChoice::Webgpu] {
+        let mut on_gpu = engine(choice, (gpu.clone(), facts.clone()));
+        let options = json!({ "draftModel": { "totalBytes": 1 } });
+        let info = load(&mut on_gpu, &PROFILE, &[&target, &draft], options).0.unwrap().to_json();
+        assert_eq!(info["backend"], "webgpu");
+        let why = info["draftModel"]["refused"].as_str().unwrap();
+        assert!(why.starts_with("gpu_buffer_limit: ") && why.contains("backend 'cpu'"), "{why}");
+        assert!(!why.contains("'auto'"), "{why}");
+    }
 }
 
 #[test]

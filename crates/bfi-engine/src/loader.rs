@@ -21,6 +21,7 @@ use crate::draft::{check_vocab, Draft, DraftSpec, DraftStatus};
 use crate::errors::{classify, EngineError, Kind};
 use crate::fallback::Fallback;
 use crate::host::HostProfile;
+use crate::load_host::{self, CpuSink};
 use crate::runner::Runner;
 use crate::stream::ByteSource;
 
@@ -73,6 +74,8 @@ pub struct LoadOptions {
     /// `loraAdapter`: a PEFT LoRA adapter merged into the primary model at load. Its
     /// safetensors bytes come FIRST on the [`ByteSource`]; see [`crate::adapter`].
     pub lora_adapter: Option<LoraSpec>,
+    /// These are a draft's options ([`Self::for_draft`]).
+    pub is_draft: bool,
 }
 
 impl LoadOptions {
@@ -102,6 +105,7 @@ impl LoadOptions {
             kv_page_tokens: bytes("kvPageTokens", true).map_or(0, |v| v.min(u32::MAX as u64) as u32),
             draft_model: DraftSpec::from_options(opts),
             lora_adapter: LoraSpec::from_options(opts),
+            is_draft: false,
         }
     }
 
@@ -114,6 +118,7 @@ impl LoadOptions {
             kv_page_tokens: 0,
             draft_model: None,
             lora_adapter: None,
+            is_draft: true,
             ..self.clone()
         }
     }
@@ -336,12 +341,11 @@ async fn load_one(
         Device::Auto { gpu, adapter: info } => {
             crate::load_auto::load((gpu, info), profile, source, total_bytes, on_progress, opts, adapter).await
         }
-        Device::Cpu | Device::CpuInstead(_) => {
-            let mut loaded = crate::load_host::load(profile, source, total_bytes, on_progress, opts, adapter).await?;
-            if let Device::CpuInstead(why) = device {
-                loaded.fallback = Some(why.clone());
-            }
-            Ok(loaded)
+        Device::Cpu => load_host::load(profile, source, total_bytes, on_progress, opts, adapter).await,
+        Device::CpuInstead(why) => {
+            let mut sink = CpuSink::new(profile, &opts, adapter);
+            sink.instead = Some(why.clone());
+            load_host::load_into(sink, source, total_bytes, on_progress, opts).await
         }
     }
 }
