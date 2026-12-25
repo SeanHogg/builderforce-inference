@@ -243,7 +243,8 @@ impl<F: Features, B: Body> Pass for On<F, B> {
 /// a baseline set) whose whole body is `B::body`, so the loop and every
 /// `#[inline(always)]` helper in it compile with those features on. The one forwarder
 /// per set, written once here: `#[target_feature]` never goes on a trait method, nor
-/// together with `#[inline(always)]`.
+/// together with `#[inline(always)]`. Only the ISAs with a decode-rows table declare sets.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! pass_features {
     ($set:ty => $run:ident $(, $features:literal)?) => {
         /// SAFETY (caller): the CPU has the set's features, plus the pass's shape.
@@ -268,7 +269,7 @@ macro_rules! pass_features {
         }
     };
 }
-#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_imports))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use pass_features;
 
 /// The `decode_rows` registry entry of pass `P`.

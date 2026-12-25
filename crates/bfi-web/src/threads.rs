@@ -38,15 +38,14 @@ pub async fn init_threads(n: u32) -> Result<f64, wasm_bindgen::JsValue> {
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = threadCheck)]
 pub fn thread_check(rows: u32) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
     use bfi_core::{with_sequential, Backend, CpuBackend, DType};
-    use wasm_bindgen::JsValue;
 
     // Waiting on the pool blocks; a browser's main thread may not block (Atomics.wait
     // throws there), so this runs only in a worker — where hosts run bfi anyway.
     if crate::js::present(&crate::js::get(&js_sys::global(), "document")) {
-        return Err(crate::errors::error(
-            crate::errors::Kind::InvalidRequest,
+        return Err(crate::js::js_error(bfi_engine::error(
+            bfi_engine::Kind::InvalidRequest,
             "threadCheck must run in a worker, not on the page's main thread",
-        ));
+        )));
     }
 
     let (n_out, n_in, n_tokens) = ((rows.max(64) as usize) / 64 * 64, 2048usize, 4usize);
@@ -94,12 +93,12 @@ pub fn thread_check(rows: u32) -> Result<wasm_bindgen::JsValue, wasm_bindgen::Js
         .iter()
         .zip(many.as_f32().unwrap())
         .all(|(a, b)| a.to_bits() == b.to_bits());
-    Ok(crate::js::object(&[
-        ("threads", JsValue::from_f64(count() as f64)),
-        ("threadsUsed", JsValue::from_f64(used.into_inner().unwrap().len() as f64)),
-        ("identical", JsValue::from_bool(identical)),
-        ("sequentialMs", JsValue::from_f64(t1 - t0)),
-        ("parallelMs", JsValue::from_f64(t2 - t1)),
-        ("rows", JsValue::from_f64(n_out as f64)),
-    ]))
+    Ok(crate::js::to_js(&serde_json::json!({
+        "threads": count(),
+        "threadsUsed": used.into_inner().unwrap().len(),
+        "identical": identical,
+        "sequentialMs": t1 - t0,
+        "parallelMs": t2 - t1,
+        "rows": n_out,
+    })))
 }
