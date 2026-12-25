@@ -190,7 +190,7 @@ The CPU kernels are chosen from what the CPU has. These variables override a cho
 | Env | What |
 |---|---|
 | `BFI_WEIGHT_LAYOUT=gguf` | Keep every weight in its GGUF rows. By default (`auto`) a CPU with kernels for it stores `Q4_K`, `Q6_K` and `Q8_0` matrices as interleaved groups of 16 rows, in the same number of bytes (a last partial group is padded). |
-| `BFI_DECODE_STEP` | One decode step for every GGUF-row weight (`tile`, `tile+prefetch`, `rows`, `rows+prefetch`, `stream+prefetch`) instead of the one timed fastest (`auto`). Interleaved weights have one kernel and do not read it. |
+| `BFI_DECODE_STEP` | One decode step for every weight that lists it (`tile`, `tile+prefetch`, `rows`, `rows+prefetch`, `stream+prefetch`; for interleaved weights `groups`, `groups+prefetch`) instead of the one timed fastest (`auto`). |
 
 ### `bf-context` commands
 

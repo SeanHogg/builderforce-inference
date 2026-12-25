@@ -112,6 +112,8 @@ impl LayoutBlock for BlockQ8_0 {
 pub(crate) struct LayoutKernel {
     pub layout: &'static Layout,
     pub dot: LayoutDot,
+    /// [`Self::dot`] hinting the bytes ahead (`super::ahead::StreamHint`): the same bits.
+    pub dot_ahead: LayoutDot,
 }
 
 /// The layouts this CPU has kernels for.

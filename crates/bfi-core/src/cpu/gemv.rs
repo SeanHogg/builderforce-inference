@@ -147,7 +147,7 @@ unsafe impl Sync for Task {}
 fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) -> bool {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
     let mut rows = par::task_len(total, MIN_TASK_ROWS);
-    if kernels.iter().flatten().flatten().any(|k| matches!(k, Kernel::Group(_))) {
+    if kernels.iter().flatten().flatten().any(|k| matches!(k, Kernel::Group(..))) {
         // Whole groups: a group split over two tasks would be computed twice.
         rows = rows.next_multiple_of(LAYOUT_ROWS);
     }

@@ -28,9 +28,9 @@ fn bits(v: &[f32]) -> Vec<u32> {
 fn groups_start_on_a_line_and_give_back_any_rows_with_a_padded_last_group() {
     fn no_dot(_: &[u8], _: &[crate::simd::act::BlockQ8K], _: &mut [f32; LAYOUT_ROWS]) {}
     static KERNELS: [LayoutKernel; 3] = [
-        LayoutKernel { layout: &Q4_K, dot: LayoutDot::Q8K(no_dot) },
-        LayoutKernel { layout: &Q6_K, dot: LayoutDot::Q8K(no_dot) },
-        LayoutKernel { layout: &Q8_0, dot: LayoutDot::Q8K(no_dot) },
+        LayoutKernel { layout: &Q4_K, dot: LayoutDot::Q8K(no_dot), dot_ahead: LayoutDot::Q8K(no_dot) },
+        LayoutKernel { layout: &Q6_K, dot: LayoutDot::Q8K(no_dot), dot_ahead: LayoutDot::Q8K(no_dot) },
+        LayoutKernel { layout: &Q8_0, dot: LayoutDot::Q8K(no_dot), dot_ahead: LayoutDot::Q8K(no_dot) },
     ];
     for (kernel, dtype) in KERNELS.iter().zip(TYPES) {
         for n in [16, 17, 31, 48, 49] {

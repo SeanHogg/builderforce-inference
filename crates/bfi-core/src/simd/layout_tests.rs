@@ -69,9 +69,14 @@ fn only_the_word_gguf_keeps_gguf_rows() {
     assert_eq!(keeps_gguf(None), Ok(false));
 }
 
-/// Row by row on the type's 1-row tile against the group kernel, whole rows of `blocks`.
+/// Row by row on the type's 1-row tile against both group kernels, whole rows of `blocks`.
 fn assert_kernel_equals_tile(k: &LayoutKernel, bytes: &[u8], case: &str) {
-    let (l, row) = (k.layout, bytes.len() / LAYOUT_ROWS);
+    assert_dot_equals_tile(k.layout, k.dot, bytes, case);
+    assert_dot_equals_tile(k.layout, k.dot_ahead, bytes, &format!("{case}, hinting ahead"));
+}
+
+fn assert_dot_equals_tile(l: &Layout, dot: LayoutDot, bytes: &[u8], case: &str) {
+    let row = bytes.len() / LAYOUT_ROWS;
     let n_in = row / l.block_bytes * l.block_elems;
     let g = group_of(l, bytes);
     for seed in 0..5 {
@@ -86,7 +91,7 @@ fn assert_kernel_equals_tile(k: &LayoutKernel, bytes: &[u8], case: &str) {
         }
         let (mut got, mut want) = ([f32::NAN; LAYOUT_ROWS], [f32::NAN; LAYOUT_ROWS]);
         let rows = bytes.chunks_exact(row).zip(want.iter_mut().map(std::slice::from_mut));
-        match (k.dot, quant_dot(l.type_id).expect("a layout's type has a tile").tile) {
+        match (dot, quant_dot(l.type_id).expect("a layout's type has a tile").tile) {
             (LayoutDot::Q8K(dot), QuantTile::Q8K(tile, _)) => {
                 let y = quantize_rows::<BlockQ8K>(&x, 1, n_in);
                 dot(&g, &y, &mut got);

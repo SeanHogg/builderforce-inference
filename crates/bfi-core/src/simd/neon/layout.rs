@@ -15,6 +15,7 @@ use core::arch::aarch64::*;
 use super::decode_rows::f16x4;
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
+use crate::simd::ahead::{Far, Near, Off, StreamHint};
 use crate::simd::layout::{
     self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP, Q8_0_CODES,
 };
@@ -25,10 +26,23 @@ const LANES: usize = LAYOUT_ROWS / 4;
 /// SAFETY of the table: `super::layouts` returns it only after it detected `dotprod` and
 /// `i8mm`, the features of every kernel here.
 pub(super) static LAYOUTS: [LayoutKernel; 3] = [
-    // SAFETY (all three): see above.
-    LayoutKernel { layout: &fmt::Q4_K, dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k(g, x, out) }) },
-    LayoutKernel { layout: &fmt::Q6_K, dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k(g, x, out) }) },
-    LayoutKernel { layout: &fmt::Q8_0, dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0(g, x, out) }) },
+    // SAFETY (all): see above. The hints are the ones that were fastest on a Neoverse-V3; an N2 is
+    // faster without (`docs/bench/weight-layout-2026-12-25.md`), so a decode times both.
+    LayoutKernel {
+        layout: &fmt::Q4_K,
+        dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Near>(g, x, out) }),
+    },
+    LayoutKernel {
+        layout: &fmt::Q6_K,
+        dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Near>(g, x, out) }),
+    },
+    LayoutKernel {
+        layout: &fmt::Q8_0,
+        dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Far>(g, x, out) }),
+    },
 ];
 
 /// `acc[i] + Σ_{j<4} a[4i + j] · b[4L + j]`, `a` read as `$a`. (Inline asm: the intrinsic is
@@ -126,7 +140,7 @@ fn round16(acc: &[Acc; LANES], out: &mut [f32; LAYOUT_ROWS]) {
 
 /// SAFETY (caller): the CPU has `dotprod` and `i8mm`.
 #[target_feature(enable = "dotprod,i8mm")]
-unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
+unsafe fn q4_k<H: StreamHint>(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     fmt::Q4_K.check(g, x);
     // SAFETY (whole body): `check` gives a whole 2304-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
@@ -136,6 +150,7 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
         let widen = WIDEN.each_ref().map(|t| vld1q_u8(t.as_ptr()));
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q4_K.group_bytes()).zip(x) {
+            H::hint(g.as_ptr(), g.len());
             let g = g.as_ptr();
             let sc = [six(g.add(Q4_K_SCALES)), six(g.add(Q4_K_SCALES + 48))];
             let mut s = [zero; LANES];
@@ -180,13 +195,14 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
 
 /// SAFETY (caller): the CPU has `dotprod` and `i8mm`.
 #[target_feature(enable = "dotprod,i8mm")]
-unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
+unsafe fn q6_k<H: StreamHint>(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     fmt::Q6_K.check(g, x);
     // SAFETY (whole body): `check` gives a whole 3360-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
     unsafe {
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
+            H::hint(g.as_ptr(), g.len());
             let g = g.as_ptr();
             let mut s = [vdupq_n_s32(0); LANES];
             for j in 0..16 {
@@ -223,13 +239,14 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
 
 /// SAFETY (caller): the CPU has `dotprod`.
 #[target_feature(enable = "dotprod")]
-unsafe fn q8_0(g: &[u8], x: &[BlockQ8_0], out: &mut [f32; LAYOUT_ROWS]) {
+unsafe fn q8_0<H: StreamHint>(g: &[u8], x: &[BlockQ8_0], out: &mut [f32; LAYOUT_ROWS]) {
     fmt::Q8_0.check(g, x);
     // SAFETY (whole body): `check` gives a whole 544-byte block per activation block, and
     // every offset below is inside it; the caller guarantees `dotprod`.
     unsafe {
         let mut acc = [vdupq_n_f32(0.0); LANES];
         for (g, x) in g.chunks_exact(fmt::Q8_0.group_bytes()).zip(x) {
+            H::hint(g.as_ptr(), g.len());
             let g = g.as_ptr();
             let q = g.add(Q8_0_CODES).cast::<i8>();
             let mut s = [vdupq_n_s32(0); LANES];
