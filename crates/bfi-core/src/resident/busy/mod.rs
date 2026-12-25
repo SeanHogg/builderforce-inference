@@ -10,6 +10,8 @@
 //! driver preempted for another program includes that wait.
 
 mod guard;
+#[cfg(test)]
+mod loss_tests;
 mod recorder;
 #[cfg(test)]
 mod scope_tests;
@@ -17,6 +19,7 @@ mod scope_tests;
 mod tests;
 mod union;
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 use cubecl::profile::{Instant, TimingMethod};
@@ -67,10 +70,13 @@ impl SegmentTimer for Gpu {
     fn time(&self, launches: Vec<Launch<ResidentClient>>, epoch: Instant) -> Result<Ticks, String> {
         let mut held = Some(launches);
         let (slot, client) = (&mut held, self.client.clone());
-        let timed = self.client.profile(move || run(slot.take(), &client), "bfi busy segment");
+        let profile = AssertUnwindSafe(|| self.client.profile(move || run(slot.take(), &client), "bfi busy segment"));
+        // On a lost device CubeCL panics here (wasm cannot catch it: `is_lost` came first).
+        let timed = catch_unwind(profile);
         // CubeCL refuses to start a profile (and never calls the closure) when the stream
         // already holds an error; the launches still have to happen.
         run(held.take(), &self.client);
+        let timed = timed.map_err(|panic| self.lost_or_resume(panic).to_string())?;
         let ((), ticks) = timed.map_err(|e| format!("{e:?}"))?;
         let interval = async move { Interval::from_ticks(&ticks.resolve().await, epoch) };
         Ok(guarded(Box::pin(interval), self.health.clone()))
@@ -123,7 +129,7 @@ impl Drop for BusyScope {
         let abandon = || self.gpu.gate.abandon(&self.gpu);
         // Dropped by a panic: another one escaping from a held launch would abort.
         if std::thread::panicking() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(abandon));
+            let _ = catch_unwind(AssertUnwindSafe(abandon));
             return;
         }
         abandon();
@@ -140,6 +146,8 @@ impl Gpu {
     ///   to one batch of temporaries is freed later than usual;
     /// - each batch costs a timestamp query pair, a 16-byte readback, one more queue
     ///   submission, and a wait for CubeCL's device thread to take the batch;
+    /// - each [`Gpu::read_f32`] also asks CubeCL's device thread for the memory in use and
+    ///   waits for the answer;
     /// - natively, CubeCL's poll thread keeps a core busy while a timestamp is unread. They
     ///   are read at every batch and after every readback.
     pub fn busy_scope(&self) -> BusyScope {

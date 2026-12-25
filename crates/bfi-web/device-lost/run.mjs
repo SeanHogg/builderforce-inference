@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+/**
+ * A GPU device lost under `pkg/` in a real browser: `GPUDevice.destroy()` in the middle of
+ * a turn, on Chrome's software WebGPU adapter. The turn and every later call must reject
+ * `webgpu_unavailable:` (what hosts drop a dead GPU engine on), and a new engine in the
+ * same page must work on a new device.
+ *
+ *   npm run build && node device-lost/run.mjs <toy.gguf>
+ *
+ * The toy model is what crates/bfi-engine/tests/device_lost.rs writes to target/tmp.
+ */
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+
+import { inChrome, inCrate } from '../in-chrome.mjs';
+
+const toy = process.argv[2] && resolve(process.argv[2]);
+if (!toy || !existsSync(toy) || !existsSync(inCrate('pkg', 'bfi_web.js'))) {
+  console.error('usage: node device-lost/run.mjs <toy.gguf>, after `npm run build`');
+  process.exit(2);
+}
+
+const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
+const devices = [];
+const request = GPUAdapter.prototype.requestDevice;
+GPUAdapter.prototype.requestDevice = async function (...args) {
+  const device = await request.apply(this, args);
+  devices.push(device);
+  return device;
+};
+const steps = {};
+const step = async (name, run) => {
+  const hung = new Promise((_, reject) => setTimeout(() => reject(new Error('hung')), 60_000));
+  steps[name] = await Promise.race([run(), hung]).then((v) => 'ok ' + v, (e) => String(e?.message ?? e));
+};
+try {
+  const { default: init, BfiEngine } = await import('/pkg/bfi_web.js');
+  await init({ module_or_path: '/pkg/bfi_web_bg.wasm' });
+  const load = async (engine) => {
+    const file = await fetch('/model/${basename(toy)}');
+    return (await engine.load(file.body, Number(file.headers.get('content-length')))).backend;
+  };
+  const chat = async (engine, max_tokens, onChunk = () => {}) => {
+    const request = { stream: true, max_tokens, temperature: 0, messages: [{ role: 'user', content: 'hi' }] };
+    return JSON.parse(await engine.chat(JSON.stringify(request), onChunk)).usage.completion_tokens;
+  };
+  const first = await BfiEngine.create({ backend: 'webgpu' });
+  await step('load', () => load(first));
+  await step('chat', () => chat(first, 4));
+  const lose = () => devices[0].destroy();
+  const timer = setTimeout(lose, 1000);
+  await step('chat it is lost under', () => chat(first, 3000, lose));
+  clearTimeout(timer);
+  await step('chat after', () => chat(first, 4));
+  await step('load after', () => load(first));
+  let second;
+  await step('a new engine', async () => (second = await BfiEngine.create({ backend: 'webgpu' })).backend);
+  await step('its load', () => load(second));
+  await step('its chat', () => chat(second, 4));
+  await step('the old engine still', () => chat(first, 4));
+} catch (e) {
+  steps.error = String(e?.stack ?? e);
+}
+steps.devices = devices.length;
+await fetch('/result', { method: 'POST', body: JSON.stringify(steps) });
+</script>`;
+
+const steps = await inChrome({
+  pages: { '/': PAGE },
+  dirs: { '/pkg/': inCrate('pkg'), '/model/': dirname(toy) },
+  args: ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-swiftshader'],
+  timeoutMs: 400_000,
+});
+console.log(JSON.stringify(steps, null, 2));
+const unavailable = /^webgpu_unavailable: /;
+assert.equal(steps.error, undefined);
+assert.equal(steps.load, 'ok webgpu');
+assert.equal(steps.chat, 'ok 4');
+for (const name of ['chat it is lost under', 'chat after', 'load after', 'the old engine still']) assert.match(steps[name], unavailable, name);
+assert.equal(steps['a new engine'], 'ok webgpu');
+assert.equal(steps['its load'], 'ok webgpu');
+assert.equal(steps['its chat'], 'ok 4');
+assert.equal(steps.devices, 2);
