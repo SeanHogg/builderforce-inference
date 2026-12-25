@@ -37,6 +37,17 @@ impl Index {
         Ok(self.embed_unless_running()?.unwrap_or(0))
     }
 
+    /// [`Index::embed_pending`] for a caller that needs the vectors: it waits for a thread
+    /// that embeds, and then looks for itself. On an error the index is Ready without them.
+    pub fn embed_and_wait(&self) -> Result<usize> {
+        self.embedding.wait_and_run(|| self.embed_all()).inspect_err(|_| self.embedding_unavailable())
+    }
+
+    /// Embed no more than the batch that is running: whoever holds this index lets go soon.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     /// [`Index::embed_pending`]; `None` when another thread embeds.
     fn embed_unless_running(&self) -> Result<Option<usize>> {
         self.embedding.run(|| self.embed_all())
@@ -69,6 +80,9 @@ impl Index {
     fn embed_once(&self, embedder: &dyn embed::Embedder, recipe: &str) -> Result<Option<usize>> {
         let (mut after, mut total) = (i64::MIN, None);
         loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(total);
+            }
             let batch = self.store.lock().unwrap().unembedded(recipe, after, EMBED_BATCH)?;
             let Some(last) = batch.last() else { return Ok(total) };
             after = last.id;

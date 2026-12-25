@@ -12,8 +12,10 @@ use bf_index::{Embedder, Index, IndexStatus, Phase};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+mod removal;
 
 /// The first round after the one on opening: soon, since a clean-up gives space back only
 /// when nobody wrote since the round before, and many sessions are short.
@@ -51,6 +53,8 @@ pub struct Registry {
     data_dir: PathBuf,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
+    /// Indexes of removed workspaces that something in this process still uses.
+    closing: Mutex<Vec<(PathBuf, Weak<Index>)>>,
     /// What outside clients asked of this service — see `api::dispatch_from`.
     pub activity: Activity,
     /// LLMLingua-2 compression, loaded on first use (see `compressor`).
@@ -80,6 +84,7 @@ impl Registry {
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
+            closing: Mutex::default(),
             activity: Activity::default(),
             compressor,
         })
@@ -93,8 +98,9 @@ impl Registry {
         in_background("bf-index-clean-up", move || loop {
             std::thread::sleep(std::mem::replace(&mut pause, CLEAN_UP_EVERY));
             let Some(registry) = registry.upgrade() else { return };
-            let open: Vec<Arc<Index>> = registry.workspaces.lock().unwrap().values().map(|e| e.index.clone()).collect();
-            open.iter().for_each(|index| round(index));
+            // A round can take hours, and holds only the index that it is at.
+            let open: Vec<Weak<Index>> = registry.workspaces.lock().unwrap().values().map(|e| Arc::downgrade(&e.index)).collect();
+            open.iter().filter_map(Weak::upgrade).for_each(|index| round(&index));
         });
         if self.embedder.configured() {
             let e = self.embedder.clone();
@@ -151,16 +157,6 @@ impl Registry {
         drop(ws);
         self.persist();
         Ok(index)
-    }
-
-    pub fn remove(&self, root: &Path) -> Result<bool> {
-        let root = paths::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());
-        let removed = self.workspaces.lock().unwrap().remove(&root).is_some();
-        if removed {
-            self.persist();
-            let _ = std::fs::remove_file(paths::index_db(&self.data_dir, &root));
-        }
-        Ok(removed)
     }
 
     /// Force a full rescan (the watcher normally makes this unnecessary).
@@ -267,23 +263,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn regression_a_round_and_a_change_beside_a_first_embedding_embed_nothing_twice() {
-        // regression: each of them embedded the batch that was not stored yet once more.
-        let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str| std::fs::write(dir.path().join(format!("{name}.ts")), format!("export function {name}() {{}}\n")).unwrap();
-        ["alpha", "beta"].into_iter().for_each(write);
+    /// An index of two files, not embedded yet, whose model is [`Slow`]; the texts it was
+    /// given, and what says that it has started and tells it to go on.
+    fn slow_index(dir: &Path) -> (Index, Arc<Mutex<Vec<String>>>, Receiver<()>, Sender<()>) {
+        ["alpha", "beta"].into_iter().for_each(|name| write(dir, name));
         let (started, has_started) = channel();
         let (go, go_on) = channel();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let slow = Slow { started, go_on: Mutex::new(go_on), seen: seen.clone() };
-        let index = Index::open(dir.path(), &dir.path().join("index.db"), Some(Arc::new(slow))).unwrap();
+        let index = Index::open(dir, &dir.join("index.db"), Some(Arc::new(slow))).unwrap();
         index.scan().unwrap();
+        (index, seen, has_started, go)
+    }
+
+    fn write(dir: &Path, name: &str) {
+        std::fs::write(dir.join(format!("{name}.ts")), format!("export function {name}() {{}}\n")).unwrap();
+    }
+
+    #[test]
+    fn regression_a_call_that_waits_returns_when_everything_is_embedded() {
+        // regression: `bf-context index` was over, with exit code 0, while the thread that
+        // embeds had only begun.
+        let dir = tempfile::tempdir().unwrap();
+        let (index, seen, has_started, go) = slow_index(dir.path());
+        let status = std::thread::scope(|s| {
+            s.spawn(|| index.embed_or_report());
+            has_started.recv().unwrap();
+            let command = s.spawn(|| index.embed_and_wait().map(|_| index.status()));
+            // Time to come back too early, if it does.
+            std::thread::sleep(Duration::from_millis(100));
+            go.send(()).unwrap();
+            command.join().unwrap().unwrap()
+        });
+        assert_eq!((status.embedded, status.chunks, status.phase), (2, 2, Phase::Ready));
+        assert_eq!(seen.lock().unwrap().len(), 2, "each text once");
+    }
+
+    #[test]
+    fn a_call_that_waits_gives_the_error_to_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "alpha");
+        let late = Late(Arc::new(AtomicBool::new(false)));
+        let index = Index::open(dir.path(), &dir.path().join("index.db"), Some(Arc::new(late))).unwrap();
+        index.scan().unwrap();
+        assert!(index.embed_and_wait().unwrap_err().to_string().contains("no model file"));
+        assert_eq!(index.status().phase, Phase::Ready, "it is searched by keywords");
+    }
+
+    #[test]
+    fn regression_a_round_and_a_change_beside_a_first_embedding_embed_nothing_twice() {
+        // regression: each of them embedded the batch that was not stored yet once more.
+        let dir = tempfile::tempdir().unwrap();
+        let (index, seen, has_started, go) = slow_index(dir.path());
         let meanwhile = std::thread::scope(|s| {
             s.spawn(|| index.embed_or_report());
             has_started.recv().unwrap();
             round(&index);
-            write("gamma");
+            write(dir.path(), "gamma");
             index.follow(&[dir.path().join("gamma.ts")]);
             let status = index.status();
             go.send(()).unwrap();

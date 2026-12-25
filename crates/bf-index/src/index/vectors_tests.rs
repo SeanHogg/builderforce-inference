@@ -233,6 +233,15 @@ fn regression_a_text_that_changed_while_it_was_embedded_is_embedded_again() {
 }
 
 #[test]
+fn a_closed_index_embeds_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.ts", "alpha");
+    let index = open(dir.path(), HashEmbedder);
+    index.close();
+    assert_eq!((index.embed_pending().unwrap(), index.status().embedded), (0, 0));
+}
+
+#[test]
 fn regression_a_call_beside_a_running_one_leaves_its_phase_and_complaint_alone() {
     // regression: it said that all was well, or that the index was ready, before that was known.
     let dir = tempfile::tempdir().unwrap();

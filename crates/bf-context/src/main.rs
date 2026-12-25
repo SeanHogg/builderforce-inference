@@ -9,7 +9,7 @@
 //!   bf-context compress [--rate R] < file
 //!                                     LLMLingua-2 compress stdin to stdout (`compress` feature)
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bf_context::{api, api::ops, client::Client, paths, server, Registry};
 use bf_index::Index;
 use serde_json::json;
@@ -113,11 +113,14 @@ fn serve() -> Result<()> {
     }
 }
 
+/// The registry scans and embeds in the background too: this waits for its turn at both, so
+/// that nothing is left to do when the process ends.
 fn index_once(root: PathBuf) -> Result<()> {
     let reg = Registry::new(paths::data_dir());
     let index = reg.ensure(&root)?;
     index.scan()?;
-    index.embed_or_report();
+    let embedded = index.embed_and_wait();
     println!("{}", serde_json::to_string_pretty(&index.status())?);
+    embedded.context("indexed without embeddings")?;
     Ok(())
 }
