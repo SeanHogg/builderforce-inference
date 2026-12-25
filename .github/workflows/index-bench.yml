@@ -58,8 +58,8 @@ jobs:
           cargo build --release -p bf-index --example clean_up_bench --manifest-path "old-$second/Cargo.toml" --target-dir target
           cp target/release/examples/clean_up_bench bin/clean-old
           {
-            echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | asked again ms | status ms | one file changed ms |'
-            echo '|---|---|---|---|---|---|---|---|---|---|---|---|'
+            echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | longest wait for a status meanwhile ms | asked again ms | status ms | one file changed ms |'
+            echo '|---|---|---|---|---|---|---|---|---|---|---|---|---|'
             for n in 500 5000 30000; do
               for round in 1 2; do
                 for b in "$first" "$second" this; do

@@ -7,8 +7,9 @@
 //! one Markdown row. The vectors have the width of Bonsai 4B's and cost next to nothing.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bf_index::{Embedder, Index};
@@ -79,7 +80,21 @@ fn main() -> Result<()> {
         }
     }
     let index = open()?;
-    let check = ms(|| index.embed_pending())?.0;
+    // Another thread asks for the lock that a search takes: how long is it kept waiting?
+    let done = AtomicBool::new(false);
+    let (check, waited) = std::thread::scope(|s| -> Result<(f64, f64)> {
+        let asking = s.spawn(|| {
+            let mut longest = 0f64;
+            while !done.load(Ordering::SeqCst) {
+                let _ = ms(|| Ok(index.status())).map(|(t, _)| longest = longest.max(t));
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            longest
+        });
+        let check = ms(|| index.embed_pending());
+        done.store(true, Ordering::SeqCst);
+        Ok((check?.0, asking.join().expect("the asking thread")))
+    })?;
     let again = ms(|| index.embed_pending())?.0;
     let status = median((0..5).map(|_| ms(|| Ok(index.status())).map(|(t, _)| t)).collect::<Result<_>>()?);
     // One file changes, as the watcher handles it.
@@ -91,7 +106,7 @@ fn main() -> Result<()> {
     })?
     .0;
     println!(
-        "| {} | {embedded} | {:.1} | {fill:.0} | {:.1} | {:.1} | {:.1} | {check:.1} | {again:.1} | {status:.1} | {change:.1} |",
+        "| {} | {embedded} | {:.1} | {fill:.0} | {:.1} | {:.1} | {:.1} | {check:.1} | {waited:.1} | {again:.1} | {status:.1} | {change:.1} |",
         index.status().chunks,
         size as f64 / 1e6,
         median(opened),
