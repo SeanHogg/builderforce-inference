@@ -23,6 +23,7 @@ use std::time::Duration;
 use cubecl::profile::Instant;
 
 use super::health::DeviceHealth;
+use super::waited::Waited;
 use super::{Gpu, ResidentError};
 
 /// How long one wait may last before the device counts as lost. Only a backstop: a driver
@@ -50,23 +51,12 @@ pub(super) struct Watched<F> {
     health: DeviceHealth,
     ticket: Option<u64>,
     limit: Duration,
-    waited: Duration,
-    polled: Instant,
+    waited: Waited,
 }
 
 impl<F> Watched<F> {
     pub(super) fn new(wait: F, health: DeviceHealth) -> Self {
-        Self { wait, health, ticket: None, limit: LIMIT, waited: Duration::ZERO, polled: Instant::now() }
-    }
-
-    /// Time spent waiting. A longer gap than the re-poll interval means the machine slept,
-    /// the host did not run us, or the poll itself was busy (a shader compiling): none of
-    /// them says the GPU stopped answering.
-    fn count(&mut self) -> Duration {
-        let now = Instant::now();
-        self.waited += now.duration_since(self.polled).min(2 * RECHECK);
-        self.polled = now;
-        self.waited
+        Self { wait, health, ticket: None, limit: LIMIT, waited: Waited::new(RECHECK, Instant::now()) }
     }
 }
 
@@ -86,7 +76,7 @@ impl<F: Future + Unpin> Future for Watched<F> {
             Err(panic) => return Poll::Ready(Err(Stopped::Panicked(panic))),
             Ok(Poll::Pending) => {}
         }
-        if me.count() < me.limit {
+        if me.waited.look(Instant::now()) < me.limit {
             return Poll::Pending;
         }
         let why = format!("no answer for {} s", me.limit.as_secs());

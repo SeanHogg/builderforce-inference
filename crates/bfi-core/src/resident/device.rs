@@ -25,8 +25,6 @@
 
 #[cfg(not(target_family = "wasm"))]
 use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::time::Duration;
 
 use cubecl::prelude::Runtime;
 use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
@@ -35,7 +33,7 @@ use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 use super::adapter::AdapterIdentity;
 use super::busy::DeviceEpoch;
 #[cfg(not(target_family = "wasm"))]
-use super::opening::{Opening, Stage};
+use super::opening::{Opening, Stage, ADAPTER_LIMIT, DEVICE_LIMIT};
 use super::Gpu;
 
 /// `Err` with the reason when no device opens.
@@ -128,16 +126,12 @@ struct NativeDevice {
     epoch: DeviceEpoch,
 }
 
-/// A cold driver takes a second or two to open a device, and no shader is compiled yet (that
-/// is the first launch's, under `wait.rs`). A limit hit by mistake costs the user the GPU
-/// for the whole session, so it is as long as it can be: with the adapter's it stays under
-/// the 30 s a host gives `BfiEngine.create`.
 #[cfg(not(target_family = "wasm"))]
-static NATIVE: Opening<Arc<NativeDevice>> = Opening::new("opening the GPU device", Duration::from_secs(18));
+static NATIVE: Opening<Arc<NativeDevice>> = Opening::new("opening the GPU device", DEVICE_LIMIT);
 
-/// The adapter the device will open on; a request takes up to hundreds of milliseconds.
+/// The adapter the device will open on.
 #[cfg(not(target_family = "wasm"))]
-static ADAPTER: Opening<Facts> = Opening::new("the GPU adapter request", Duration::from_secs(10));
+static ADAPTER: Opening<Facts> = Opening::new("the GPU adapter request", ADAPTER_LIMIT);
 
 /// The graphics API CubeCL opens natively: Vulkan, or Metal on macOS (never DX12).
 #[cfg(not(target_family = "wasm"))]
@@ -151,7 +145,8 @@ fn native_device() -> Option<Arc<NativeDevice>> {
     NATIVE.result(open_default).ok()
 }
 
-/// The process's device panics when it opens (it opens once, so call this first).
+/// The process's device panics the next time it opens. Only once, so a second attempt
+/// would succeed: there must be none.
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub fn panic_on_open() {
     PANIC_ON_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -163,7 +158,7 @@ static PANIC_ON_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 #[cfg(not(target_family = "wasm"))]
 fn open_default() -> Result<Arc<NativeDevice>, String> {
     #[cfg(feature = "test-hooks")]
-    assert!(!PANIC_ON_OPEN.load(std::sync::atomic::Ordering::SeqCst), "a test's driver");
+    assert!(!PANIC_ON_OPEN.swap(false, std::sync::atomic::Ordering::SeqCst), "a test's driver");
     let options = cubecl::wgpu::RuntimeOptions::default();
     let epoch = DeviceEpoch::now(&options);
     let setup = cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(&WgpuDevice::DefaultDevice, options);

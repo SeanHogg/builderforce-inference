@@ -1,6 +1,6 @@
 //! Waits on a device that is lost: by its flag, by a panic, by its limit.
 
-use std::future::{pending, poll_fn, ready};
+use std::future::{pending, poll_fn};
 use std::sync::mpsc::channel;
 use std::thread;
 
@@ -54,15 +54,6 @@ fn regression_a_wait_with_no_loss_signalled_ends_at_its_limit_and_loses_the_devi
     });
     assert_eq!(ended, Err("lost: no answer for 0 s".into()));
     assert_eq!(health.lost().as_deref(), Some("no answer for 0 s"), "later calls are refused too");
-}
-
-/// A laptop that slept through the wait: time passed, the GPU was given none of it.
-#[test]
-fn a_long_gap_between_polls_counts_as_two_rechecks_at_most() {
-    let mut wait = Watched::new(ready(()), DeviceHealth::default());
-    let Some(before) = wait.polled.checked_sub(Duration::from_secs(30)) else { return };
-    wait.polled = before;
-    assert_eq!(wait.count(), 2 * RECHECK);
 }
 
 #[test]

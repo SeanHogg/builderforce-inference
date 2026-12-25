@@ -2,6 +2,7 @@
 //! drivers here are closures; `tests/device_lost.rs` loses a real device.
 
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use super::*;
 
@@ -30,6 +31,8 @@ fn regression_a_device_whose_opening_panicked_is_unsupported_for_good() {
     assert_eq!(probe(device, adapter), Ok(2));
     device.result(|| panic!("no server")).unwrap_err();
     for _ in 0..2 {
+        // The driver would work by now, and is not asked again.
+        device.result(|| Ok(())).unwrap_err();
         assert_eq!(probe(device, adapter), Err("opening the GPU device panicked: no server".into()));
     }
 }
@@ -55,7 +58,7 @@ fn regression_a_probe_never_waits_for_a_hanging_open_and_a_late_finish_stays_uns
     // which is not released before both were asked.
     let while_opening = (probe(device, probed), probe(device, unprobed));
     let failed = opener.join().unwrap().unwrap_err();
-    assert_eq!(failed, "opening the GPU device did not finish within 0 s");
+    assert_eq!(failed, "opening the GPU device did not finish within its limit of 0 s; restarting the app tries again");
     // On a stalled machine the limit may already have passed when they were asked.
     if while_opening.0.is_ok() {
         assert_eq!(while_opening.0, Ok(2));
@@ -78,6 +81,6 @@ fn regression_two_probes_of_a_hanging_adapter_both_end_at_its_limit() {
     };
     let probes = [(); 2].map(|()| std::thread::spawn(move || probed_from(device, |()| Ok(1), adapter, hang)));
     for p in probes {
-        assert_eq!(p.join().unwrap(), Err("the GPU adapter request did not finish within 0 s".into()));
+        assert_eq!(p.join().unwrap(), Err("the GPU adapter request did not finish within its limit of 0 s; restarting the app tries again".into()));
     }
 }

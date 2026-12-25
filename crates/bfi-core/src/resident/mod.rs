@@ -25,6 +25,7 @@ mod ops;
 #[cfg(test)]
 mod tests;
 mod wait;
+mod waited;
 
 use std::sync::Arc;
 
