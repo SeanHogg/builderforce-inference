@@ -33,7 +33,6 @@ mod vnni_group;
 mod vnni_k;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
-use decode_rows_k::{Avx2K, KLoop, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
 use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
@@ -96,9 +95,6 @@ pub(super) static KERNELS: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Avx2<RowsQ1>>() },
         unsafe { rows_entry::<Avx2<RowsQ8>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ4K>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ5K>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ6K>>() },
     ],
     ..BASE
 };
@@ -124,9 +120,6 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
         // SAFETY (the rest): installed only after `vnni::avx_vnni()` detected AVX-VNNI on
         // top of AVX2 + FMA + F16C.
         unsafe { rows_entry::<AvxVnni<Q8Vnni<Vex>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ4K<Dp<Vex>>>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ5K<Dp<Vex>>>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ6K<Dp<Vex>>>>>() },
     ],
     ..BASE
 };
@@ -149,9 +142,6 @@ pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Avx512Vnni<Q1Mask>>() },
         unsafe { rows_entry::<Avx512Vnni<Q8Vnni<Evex>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ4K<Dp<Evex>>>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ5K<Dp<Evex>>>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ6K<Dp<Evex>>>>>() },
     ],
     ..BASE
 };

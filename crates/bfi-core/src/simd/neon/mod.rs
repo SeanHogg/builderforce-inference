@@ -31,7 +31,6 @@ mod kquant;
 mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
-use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
 use i8mm::NeonI8mm;
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
@@ -82,9 +81,6 @@ pub(super) static KERNELS: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Mull>>() },
     ],
 };
 
@@ -103,9 +99,6 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
     ],
 };
 
@@ -134,9 +127,6 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<NeonI8mm>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
     ],
 };
 
