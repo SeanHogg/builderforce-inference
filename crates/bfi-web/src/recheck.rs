@@ -54,11 +54,17 @@ impl<F: Future> Future for Rechecked<F> {
 }
 
 /// `open`, which waits for the browser to answer about the GPU, or why not once that took
-/// too long: a browser may never answer.
-pub async fn opened<T>(open: impl Future<Output = T>) -> Result<T, String> {
+/// too long: a browser may never answer. What it opens after that is dropped, and a device
+/// is given back by its drop.
+pub async fn opened<T>(open: impl Future<Output = T> + 'static) -> Result<T, String> {
     #[cfg(feature = "webgpu")]
     {
-        Rechecked::new(bfi_core::resident::WithinOpenLimit::new(open)).await
+        let mut wait = bfi_core::resident::WithinOpenLimit::new(open);
+        let answer = Rechecked::new(&mut wait).await;
+        if answer.is_err() {
+            wasm_bindgen_futures::spawn_local(async move { drop(wait.late().await) });
+        }
+        answer
     }
     #[cfg(not(feature = "webgpu"))]
     Ok(open.await)
