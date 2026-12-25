@@ -99,7 +99,7 @@ fn regression_a_tied_qwen35_head_is_the_embedding_not_a_copy() {
     assert_eq!(logits(&tied), logits(&stored));
 }
 
-pub(super) fn row_bits(l: &Logits) -> Vec<u32> {
+fn row_bits(l: &Logits) -> Vec<u32> {
     l.as_slice().iter().map(|v| v.to_bits()).collect()
 }
 

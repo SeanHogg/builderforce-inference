@@ -11,6 +11,12 @@ use crate::weights::arch_usize;
 /// reserve per block before any tensor is found.
 pub(crate) const MAX_BLOCKS: usize = 512;
 
+/// The most values a header's heads may span together, and the longest context it may
+/// name: far over any known model, and small enough that the size of a KV cache cannot
+/// overflow 64 bits. No tensor's shape bounds a hybrid model without full-attention layers.
+pub(crate) const MAX_ATTENTION_WIDTH: usize = 1 << 20;
+pub(crate) const MAX_CONTEXT: usize = 1 << 30;
+
 /// The attention / RoPE hyperparameters of a qwen-family header under `arch` — the one
 /// parser behind qwen3 (whose config this is), qwen35 (which adds its layer kinds) and the
 /// dense families, so what no loader may accept is refused here.
@@ -37,6 +43,11 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         .map(|v| v as usize)
         .unwrap_or_else(|| n_embd / n_head);
     ensure!(head_dim > 0, "head_dim must be > 0");
+    ensure!(
+        n_head.checked_mul(head_dim).is_some_and(|width| width <= MAX_ATTENTION_WIDTH),
+        "{arch}: {n_head} heads of {head_dim} are wider than {MAX_ATTENTION_WIDTH}"
+    );
+    ensure!(n_ctx <= MAX_CONTEXT, "{arch}.context_length {n_ctx} is over {MAX_CONTEXT}");
     let rms_eps = h
         .arch_f64("attention.layer_norm_rms_epsilon")
         .unwrap_or(1e-6) as f32;

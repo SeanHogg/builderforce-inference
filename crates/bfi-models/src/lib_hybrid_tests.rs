@@ -2,7 +2,7 @@
 //! Hadamard-folded weights against their plain twin, and the headers a load refuses.
 
 use super::hybrid_fixtures::{f32_matrix, plain_values, Hybrid, DELTA, WIDTH};
-use super::qwen35_tests::{logits_in_calls, row_bits};
+use super::qwen35_tests::logits_in_calls;
 use super::*;
 use crate::lora::{write_f32_tensors, LoraAdapter, LoraConfig};
 use crate::test_fixtures::pattern;
@@ -160,6 +160,14 @@ fn regression_headers_the_forward_pass_cannot_run_are_refused() {
         ("rope.dimension_count", Box::new(|t: &mut Hybrid| key(t, "rope.dimension_count", MetaValue::U32(WIDTH as u32)))),
         ("4th position", Box::new(move |t: &mut Hybrid| key(t, "rope.dimension_sections", sections([8, 8, 8, 40])))),
         ("overflow", Box::new(move |t: &mut Hybrid| key(t, "rope.dimension_sections", sections([u64::MAX, 1, 0, 0])))),
+        // Delta layers only: no attention tensor whose shape would contradict the heads.
+        ("are wider than", Box::new(|t: &mut Hybrid| {
+            key(t, "full_attention_interval", MetaValue::U32(4));
+            for field in ["attention.head_count", "attention.head_count_kv", "attention.key_length"] {
+                key(t, field, MetaValue::U32(1 << 31));
+            }
+        })),
+        ("context_length", Box::new(|t: &mut Hybrid| key(t, "context_length", MetaValue::U32(u32::MAX)))),
         ("values a layer", Box::new(|t: &mut Hybrid| key(t, "ssm.conv_kernel", MetaValue::U32(u32::MAX)))),
         ("ssm_conv1d", Box::new(|t: &mut Hybrid| t.tensor("blk.0.ssm_conv1d.weight").dims.insert(1, 1))),
         ("output.weight", Box::new(|t: &mut Hybrid| t.tensor("output.weight").dims = vec![WIDTH as u64 / 2, 32])),

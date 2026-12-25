@@ -96,6 +96,21 @@ fn only_the_listed_weights_are_folded_and_ssm_out_reads_its_heads_grouped() {
 }
 
 #[test]
+fn rows_the_caller_is_done_with_are_folded_in_place_with_the_same_bits() {
+    let folding = parse(&contract(&[]), UNTIED).unwrap().unwrap();
+    for (name, in_place) in [("output.weight", true), ("blk.0.ssm_out.weight", false)] {
+        let fold = folding.of(name, 8).unwrap();
+        let x = row([0.1, -2.3, 3.7, 4.9, 5.3, 6.1, -7.7, 8.9]);
+        let want = folded(&fold, &CpuBackend, &x).unwrap().into_owned();
+        let at = values(&x).as_ptr();
+        let got = fold_owned(&fold, &CpuBackend, x).unwrap();
+        let bits = |t: &Tensor| values(t).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "{name}");
+        assert_eq!(values(&got).as_ptr() == at, in_place, "{name}: regrouping needs a copy, nothing else does");
+    }
+}
+
+#[test]
 fn a_tied_file_folds_the_embedding_as_the_head_too() {
     let v2 = [
         ("version", Some(MetaValue::U32(2))),
@@ -142,6 +157,11 @@ fn regression_a_contract_bfi_does_not_run_whole_is_refused() {
         ("weight_names", Some(names(&["blk.x.ssm_out.weight"]))),
         ("weight_names", Some(names(&["blk.7.ssm_out.weight"]))),
         ("inverse_weight_names", Some(names(&["output.weight"]))),
+        // Read as false, a flag of another type would load a grouped file ungrouped.
+        ("gdn_v_grouped", Some(text("true"))),
+        ("gdn_v_grouped", Some(MetaValue::I32(-1))),
+        ("gdn_v_grouped", Some(MetaValue::U32(1))),
+        ("tied_output", Some(text("true"))),
         ("rotation", Some(text("a key from a later version"))),
     ];
     for (key, value) in refused {

@@ -28,14 +28,15 @@ Q and K RMS norm per head, RoPE, softmax attention, then each head's output time
 one of four positions per pair (interleaved M-RoPE). For text the first three are equal, so this
 is qwen3's RoPE. Sections that give a pair to the fourth position are refused.
 
-**Hadamard-folded weights** (`src/hadamard.rs`, keys `prism.hadamard.*`; every Bonsai 2 and 2.5
-file). A listed weight is stored as `W·D·H`: signs `D`, then the normalized Walsh-Hadamard
+**Hadamard-folded weights** (`src/hadamard.rs`, keys `prism.hadamard.*`; the published Bonsai 2
+and 2.5 files have them). A listed weight is stored as `W·D·H`: signs `D`, then the normalized Walsh-Hadamard
 transform `H` of each `block_size` inputs. Its input is signed and transformed first; projections
 of one input share the result, and `ssm_beta` / `ssm_alpha` keep the plain one. A folded
 `token_embd` row is transformed, then signed, after the lookup, and with `tied_output` the head
 reads it as a folded weight. `gdn_v_grouped` puts the V heads of each K head side by side in
 `ssm_out`'s input. A LoRA delta is folded like the weight it is merged into. An architecture that
-does not apply this refuses the file.
+does not apply this refuses the file. The untied version-1 files (9B, 27B, 2.5-27B) have not been
+run on real weights yet.
 
 **Refused at load**: biases other than `ssm_dt.bias`, a conv kernel that is not a matrix, a
 `rope.dimension_count` wider than a head, over 512 blocks or none to run, and delta layers that

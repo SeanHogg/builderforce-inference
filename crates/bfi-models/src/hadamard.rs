@@ -88,9 +88,20 @@ impl Fold {
     pub(crate) fn apply(&self, b: &dyn Backend, x: &Tensor) -> anyhow::Result<Tensor> {
         let data = tutil::as_f32(x)?;
         let data = self.grouping.map_or_else(|| data.to_vec(), |heads| heads.grouped(data));
-        let mut y = tutil::f32_tensor(x.shape.clone(), data);
-        b.hadamard(&mut y, self.block, self.signs.as_deref(), false)?;
-        Ok(y)
+        self.transform(b, tutil::f32_tensor(x.shape.clone(), data))
+    }
+
+    /// [`Self::apply`] in `x`'s own memory, unless its heads have to be regrouped.
+    fn apply_owned(&self, b: &dyn Backend, x: Tensor) -> anyhow::Result<Tensor> {
+        match self.grouping {
+            None => self.transform(b, x),
+            Some(_) => self.apply(b, &x),
+        }
+    }
+
+    fn transform(&self, b: &dyn Backend, mut x: Tensor) -> anyhow::Result<Tensor> {
+        b.hadamard(&mut x, self.block, self.signs.as_deref(), false)?;
+        Ok(x)
     }
 
     /// The rows looked up in a folded table, back as the model's own.
@@ -107,7 +118,7 @@ pub(crate) fn folded<'a>(fold: &Option<Fold>, b: &dyn Backend, x: &'a Tensor) ->
 /// [`folded`] of rows the caller is done with.
 pub(crate) fn fold_owned(fold: &Option<Fold>, b: &dyn Backend, x: Tensor) -> anyhow::Result<Tensor> {
     match fold {
-        Some(fold) => fold.apply(b, &x),
+        Some(fold) => fold.apply_owned(b, x),
         None => Ok(x),
     }
 }
@@ -138,7 +149,11 @@ impl Folding {
         }
         let get = |key: &str| h.get(&format!("{PREFIX}{key}"));
         let require = |key: &str| get(key).ok_or_else(|| anyhow!("missing {PREFIX}{key}"));
-        let flag = |key: &str| get(key).and_then(MetaValue::as_u64).is_some_and(|v| v != 0);
+        let flag = |key: &str| match get(key) {
+            None => Ok(false),
+            Some(MetaValue::Bool(set)) => Ok(*set),
+            Some(other) => Err(anyhow!("{PREFIX}{key} is not a flag: {other:?}")),
+        };
         let names = |key: &str| match get(key) {
             None => Ok(Vec::new()),
             Some(v) => v.as_string_array().ok_or_else(|| anyhow!("{PREFIX}{key} is not a list of names")),
@@ -146,7 +161,7 @@ impl Folding {
 
         let version = require("version")?.as_u64();
         ensure!(matches!(version, Some(1 | 2)), "unsupported version {version:?}");
-        let tied = flag("tied_output");
+        let (tied, grouped) = (flag("tied_output")?, flag("gdn_v_grouped")?);
         ensure!((version == Some(2)) == tied, "version 2 means tied_output, version 1 forbids it");
         for (key, supported) in [("transform", "normalized-sylvester-walsh-hadamard"), ("axis", "input-last-dimension")] {
             let got = require(key)?.as_str();
@@ -176,7 +191,7 @@ impl Folding {
             weights.insert(EMBEDDING.to_string());
         }
 
-        let folding = Self { block, signs, weights, embedding, grouping: heads.filter(|_| flag("gdn_v_grouped")) };
+        let folding = Self { block, signs, weights, embedding, grouping: heads.filter(|_| grouped) };
         for name in &folding.weights {
             let width = h.tensor(name)?.dims.first().copied().unwrap_or(0);
             folding.of(name, usize::try_from(width)?)?;
