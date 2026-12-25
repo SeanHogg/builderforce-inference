@@ -7,18 +7,28 @@ use crate::chunk::FileChunks;
 use crate::terms;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::cell::Cell;
 use std::path::Path;
+use std::time::Duration;
 
+mod clean_up;
 mod vectors;
-pub use vectors::{TextHash, Vector, KEEP_UNUSED_SECS};
+pub use vectors::{TextHash, Vector};
 
 // 2: `file_imports` (import terms for the repo-map reference graph).
 //    The vectors' tables came later and keep the number: a release that does not know them
 //    shares the rest of the file.
 const SCHEMA_VERSION: &str = "2";
 
+/// How long a write waits for another process, which may be giving free pages back.
+const BUSY_WAIT: Duration = Duration::from_secs(30);
+
 pub struct Store {
     conn: Connection,
+    /// SQLite's count of the changes that other connections made, when last asked for.
+    data_version: Cell<i64>,
+    #[cfg(test)]
+    steps: Cell<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,16 +84,24 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let conn = Connection::open(path)?;
-        let store = Self { conn };
-        store.migrate()?;
-        Ok(store)
+        Self::with(Connection::open(path)?)
     }
 
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {
-        let store = Self { conn: Connection::open_in_memory()? };
+        Self::with(Connection::open_in_memory()?)
+    }
+
+    fn with(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(BUSY_WAIT)?;
+        let store = Self {
+            conn,
+            data_version: Cell::new(0),
+            #[cfg(test)]
+            steps: Cell::new(0),
+        };
         store.migrate()?;
+        store.changed_by_others()?;
         Ok(store)
     }
 
