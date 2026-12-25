@@ -4,8 +4,8 @@ Every number here was measured on GitHub-hosted runners by `cpu-kernels.yml`, on
 figure, so small differences between two CPUs or two runs mean nothing. Synthetic weights and
 activations. The CI logs expire; this page keeps their figures, with run or job id and commit.
 
-**These are kernel timings. The effect on whole-prompt tok/s is not measured yet**; it will be
-added here from `bench-engines.yml` when it is.
+The kernel timings are not prompt speeds; those are in the next section, for the first part of this
+work only.
 
 What the columns mean (`crates/bfi-core/src/simd/gmacs_tests.rs`), all on one thread:
 
@@ -14,6 +14,37 @@ What the columns mean (`crates/bfi-core/src/simd/gmacs_tests.rs`), all on one th
   group is what a prefill ran before; the 16-row group is new. Compare these two with each other.
 - **matmul**: a whole `matmul_q`, 1024×1024 weights × 512 tokens, with quantizing, repacking,
   cache misses and stores. Compare it only with another matmul.
+
+## Whole prompts, 16-row groups (commit 1324441)
+
+`bench-engines.yml` run 51758481025: before (5a078bb) and after in one job per CPU, 5 rounds, tok/s,
+median (min-max). llama.cpp is b13628, the faster of its prebuilt and source builds; ik_llama.cpp is
+4b410dc. 1324441 has the 16-row groups, the vector repack and quantizer, and, on AVX-512 only, the
+multi-row attention, softmax and SwiGLU. The later changes on this page are not in it.
+
+| CPU | model, 512 tokens | before | after | llama.cpp | ik_llama.cpp |
+|---|---|---|---|---|---|
+| EPYC 9V74, 2 threads | Qwen3-0.6B Q4_K_M | 238 (236-239) | 380 (370-383) | 282 (278-283) | 423 (420-424) |
+| | Qwen3-0.6B Q8_0 | 222 (222-223) | 431 (428-433) | 216 (213-216) | 455 (453-456) |
+| | Bonsai-1.7B Q1_0 (before the rope-scaling fix) | 75.1 (74.9-75.3) | 193 (192-193) | 45.4 (45.4-45.4) | 76.2 (76.0-76.3) |
+| Neoverse V3, 4 threads | Qwen3-0.6B Q4_K_M | 218 (216-218) | 370 (368-373) | 151 (151-152) | 319 (318-320) |
+| | Qwen3-0.6B Q8_0 | 327 (324-327) | 374 (372-375) | 186 (179-186) | 337 (335-339) |
+| | Bonsai-1.7B Q1_0 (before the rope-scaling fix) | 148 (143-149) | 180 (177-181) | 105 (105-106) | 77.8 (77.5-78.0) |
+
+At 2048 tokens, where attention weighs more:
+
+| CPU | model | before | after | llama.cpp (source build) | ik_llama.cpp |
+|---|---|---|---|---|---|
+| EPYC 9V74 | Q4_K_M | 113 (112-113) | 215 (213-216) | 183 (182-183) | 298 (297-298) |
+| | Q8_0 | 109 (109-109) | 230 (230-231) | 156 (155-157) | 315 (314-316) |
+| Neoverse V3 | Q4_K_M | 128 (127-129) | 167 (166-169) | 61.3 (61.1-61.4) | 241 (239-241) |
+| | Q8_0 | 158 (157-159) | 166 (164-167) | 65.8 (65.5-66.0) | 250 (248-251) |
+
+On these two CPUs bfi leads llama.cpp at 512 tokens on all three models. (On the 9V74 with
+Q4_K_M, a llama.cpp built without its load-time repack, which is not how it ships, reached 377
+(371-378): level with bfi.) ik_llama.cpp still leads on
+the EPYC 9V74 for Q4_K_M and Q8_0, and on both CPUs at 2048 tokens for those two. No Xeon (AMX) and
+no Neoverse N2 were in this run. 128 generated tokens were no slower than before in any case.
 
 ## GMAC/s
 
