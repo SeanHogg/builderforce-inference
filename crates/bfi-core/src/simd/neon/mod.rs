@@ -8,6 +8,7 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
+//! - [`attn`], [`expf`]: a prefill's attention rows; softmax and SwiGLU.
 //! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
 //!   activation quantizer.
 //! - [`idot`]: the two byte dots; [`i8mm`]: `smmla` and its `Q8_0` decode pass;
@@ -18,13 +19,16 @@
 use bfi_gguf::f16_to_f32;
 
 use super::act::{BlockQ8K, BlockQ8_0};
+use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::repack::GROUP_ROWS;
-use super::prefill::{self, Prefill};
+use super::prefill::{self, AttnRows, Prefill};
 use super::{Kernels, SimdLevel};
 
+mod attn;
 mod decode_rows;
 mod decode_rows_k;
+mod expf;
 mod float;
 mod group;
 mod i8mm;
@@ -62,7 +66,17 @@ pub(super) fn best() -> &'static Kernels {
 
 /// The level's multi-token kernels (`simd::prefill`).
 pub(super) fn prefill() -> &'static Prefill {
-    static NEON: Prefill = Prefill { quantize: Some(quantize::quantize), ..prefill::NONE };
+    // SAFETY (every closure): NEON is baseline on aarch64.
+    static NEON: Prefill = Prefill {
+        attn: Some(AttnRows {
+            dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
+            add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
+        }),
+        softmax: Some(|row| unsafe { expf::softmax(row) }),
+        swiglu: Some(|gate, up| unsafe { expf::swiglu(gate, up) }),
+        quantize: Some(quantize::quantize),
+        ..prefill::NONE
+    };
     static I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
 }
