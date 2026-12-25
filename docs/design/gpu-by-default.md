@@ -354,7 +354,7 @@ A lost device ends every wait with `webgpu_unavailable:`, and a wait that is nev
 - **Opening in a browser has no limit in the engine.** The host's 30 s for `BfiEngine.create` covers it.
 - **The host's 30 s count sleep.** The engine's own limits on opening leave out the time a laptop sleeps, but the host app has a plain 30 s timer around `BfiEngine.create`. A sleep longer than that while the GPU opens can still turn the GPU off there.
 - **Browser devices add up.** Every new engine that replaces a lost one gets a wgpu device of its own, and CubeCL never removes one. A page reload does.
-- **A loss reported late.** After a panic the engine waits about 200 ms for wgpu to report the loss. If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker.
+- **A loss reported late.** After a panic the engine waits about 3 s for wgpu to report the loss (other errors wait 200 ms). If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker. A real bug is reported 3 s late.
 
 ## 7. Packaging
 
