@@ -57,9 +57,32 @@ pub fn row_bytes(dtype: DType, n_head_kv: usize, head_dim: usize) -> u64 {
 
 /// A zeroed cache `[n_ctx, n_head_kv, head_dim]` in [`effective`]`(dtype, head_dim)`.
 pub fn zeroed(shape: [usize; 3], dtype: DType) -> Tensor {
-    CpuBackend
+    let t = CpuBackend
         .alloc(&shape, effective(dtype, shape[2]))
-        .expect("a KV cache of whole blocks allocates")
+        .expect("a KV cache of whole blocks allocates");
+    #[cfg(target_os = "linux")]
+    huge(&t);
+    t
+}
+
+/// Throwaway switch: ask Linux for huge pages over the cache (`PROF_KV_HUGE`).
+#[cfg(target_os = "linux")]
+fn huge(t: &Tensor) {
+    extern "C" {
+        fn madvise(at: *mut u8, len: usize, advice: i32) -> i32;
+    }
+    if std::env::var_os("PROF_KV_HUGE").is_none() {
+        return;
+    }
+    let (at, len) = match &t.storage {
+        bfi_core::Storage::F32(v) => (v.as_ptr() as usize, v.len() * 4),
+        bfi_core::Storage::Quant { bytes, .. } => (bytes.as_ptr() as usize, bytes.len()),
+    };
+    // Rounded outwards to 4 KB pages, so neighbouring mappings stay one mapping.
+    let (from, to) = (at & !4095, (at + len + 4095) & !4095);
+    // SAFETY: MADV_HUGEPAGE (14) changes no contents; the range is mapped heap memory.
+    let r = unsafe { madvise(from as *mut u8, to - from, 14) };
+    assert_eq!(r, 0, "madvise");
 }
 
 #[cfg(test)]

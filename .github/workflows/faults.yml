@@ -1,9 +1,9 @@
-# Throwaway (branch bench/ai15-prefill-reuse only): a prefill into a new KV cache (fresh), into one kept
-# from the run before (reuse), into a new one on huge pages (huge), and ik_llama.cpp.
-name: State reuse
+# Throwaway (branch bench/ai15-prefill-kvhuge only): a prefill into a new KV cache on 4 KB pages (fresh)
+# and on huge pages (kvhuge), in a context of the prompt and of 4096 tokens.
+name: KV huge pages
 on:
   push:
-    branches: [bench/ai15-prefill-reuse]
+    branches: [bench/ai15-prefill-kvhuge]
 env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_RELEASE_STRIP: none
@@ -19,9 +19,6 @@ jobs:
       - name: Build
         run: |
           echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | $(lscpu | grep -oE "avx512_vnni|i8mm" | head -1) | thp $(cat /sys/kernel/mm/transparent_hugepage/enabled) | $(ldd --version | head -1)"
-          git init -q ../ik; git -C ../ik fetch -q --depth 1 https://github.com/ikawrakow/ik_llama.cpp 4b410dc16a0a1a2857d2744f7e29f3e4a2145273; git -C ../ik checkout -q FETCH_HEAD
-          cmake -S ../ik -B ik -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DBUILD_SHARED_LIBS=OFF > /dev/null
-          cmake --build ik --target llama-bench -j"$(nproc)" > /dev/null
           cargo build -q --release -p bfi-models --example decode_profile; cp target/release/examples/decode_profile prof
           u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
           for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
@@ -30,17 +27,17 @@ jobs:
         run: |
           T=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l); export RAYON_NUM_THREADS=$T BFI_THREADS=$T; echo "HOST threads $T"
           K=glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=2147483648:glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1
-          p() { grep -oE '\([0-9.]+ tok/s' | head -1 | tr -dc '0-9.'; }
-          one() { case $1 in fresh) ./prof $2.gguf 0 $3 | p;; reuse) PROF_REUSE=1 ./prof $2.gguf 0 $3 | p;; huge) GLIBC_TUNABLES=$K ./prof $2.gguf 0 $3 | p;;
-            ik) ./ik/bin/llama-bench -m $2.gguf -p $3 -n 0 -t $T -r 4 -o json 2>/dev/null | grep avg_ts | tail -1 | grep -oE '[0-9.]+';; esac; }
-          vs=(fresh reuse huge ik)
-          for r in $(seq 1 10); do for q in Q4_K_M Q8_0; do for n in 128 512; do for i in 0 1 2 3; do v=${vs[$(((i + r) % 4))]}; echo "AB $v $q $n $(one $v $q $n)"; done; done; done; done > ab.txt
+          one() { [ $1 = kvhuge ] && export PROF_KV_HUGE=1 || unset PROF_KV_HUGE; PROF_CTX=$4 ./prof $2.gguf 0 $3 > o.txt; echo "AB $1 $2 $3 $4 $(grep -oE '\([0-9.]+ tok/s' o.txt | head -1 | tr -dc '0-9.') $(grep '^MEM' o.txt | cut -d' ' -f2,3) $(grep '^| kv_store' o.txt | cut -d'|' -f4) $(grep '^| attention' o.txt | cut -d'|' -f4)"; }
+          vs=(fresh kvhuge)
+          for r in $(seq 1 10); do for q in Q4_K_M Q8_0; do for c in "128 4096" "512 520" "512 4096"; do for i in 0 1; do one ${vs[$(((i + r) % 2))]} $q $c; done; done; done; done > ab.txt
           python3 - <<'PY'
           import collections,statistics as s
           d=collections.defaultdict(list)
           for l in open('ab.txt'):
               p=l.split()
-              if len(p)==5: d[(p[2],int(p[3]),p[1])].append(float(p[4]))
-          for k,x in sorted(d.items()): print(f"RES {k[0]} pp{k[1]} {k[2]} | {s.median(x):.1f} ({min(x):.1f}-{max(x):.1f}) n={len(x)}")
+              assert len(p)==10,l
+              d[(p[2],int(p[3]),int(p[4]),p[1])].append([float(x) for x in p[5:]])
+          for k,rows in sorted(d.items()):
+              t,m,h,kv,at=zip(*rows)
+              print(f"RES {k[0]} pp{k[1]} ctx{k[2]} {k[3]} | {s.median(t):.1f} ({min(t):.1f}-{max(t):.1f}) n={len(t)} | peak MB {s.median(m)/1024:.0f} ({min(m)/1024:.0f}-{max(m)/1024:.0f}) | huge MB {s.median(h)/1024:.0f} | kv_store ms {s.median(kv):.1f} | attention ms {s.median(at):.1f}")
           PY
-          for v in fresh reuse; do [ $v = reuse ] && export PROF_REUSE=1; for q in Q4_K_M Q8_0; do ./prof $q.gguf 0 512 | grep -E '^\|' | sed "s/^/RES prof $v $q /"; done; done

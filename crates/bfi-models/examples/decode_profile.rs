@@ -158,7 +158,8 @@ fn main() -> anyhow::Result<()> {
     let file = bfi_gguf::GgufFile::open(&path)?;
     let model = bfi_models::load_model(&file, timed.clone())?;
     let mut layout = model.state_layout();
-    layout.n_ctx = layout.n_ctx.min(n_prompt + n_decode + 8);
+    let ctx = std::env::var("PROF_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(n_prompt + n_decode + 8);
+    layout.n_ctx = layout.n_ctx.min(ctx);
     let mut state = bfi_models::SeqState::allocate(&layout);
 
     let prompt: Vec<u32> = [9707u32, 11, 1879, 0].into_iter().cycle().take(n_prompt.max(1)).collect();
@@ -216,6 +217,10 @@ fn profile_prefill(model: &dyn bfi_models::Model, timed: &Timed, layout: &bfi_mo
             timed.ops.lock().unwrap().clear();
         } else {
             forward += dt;
+        }
+        if rep == PREFILL_REPS {
+            let of = |f: &str, k: &str| std::fs::read_to_string(f).unwrap_or_default().lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1).map(str::to_string)).unwrap_or_default();
+            println!("MEM {} {}", of("/proc/self/status", "VmHWM"), of("/proc/self/smaps_rollup", "AnonHugePages"));
         }
     }
     let secs = forward.as_secs_f64() / PREFILL_REPS as f64;
