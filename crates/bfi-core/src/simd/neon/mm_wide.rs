@@ -41,9 +41,11 @@ const Q8_TOKENS: usize = 8;
 const K_TOKENS: usize = 4;
 
 /// Fewest tokens for which packing a stored group beats its one-token kernel per token, on
-/// both a Neoverse N2 and a V3 (run 51776647377, 3072x1024 and 9728x2560): at 3 tokens
-/// `Q8_0` loses on both, `Q4_K` on the N2. `Q6_K` was timed there on an older step layout.
-const EXPAND_MIN_TOKENS: usize = 4;
+/// two Neoverse N2 hosts and a V3 (run 51780109656, 3072x1024 and 9728x2560). One token less,
+/// `Q8_0` is slower on both CPUs, and `Q4_K` and `Q6_K` on the N2.
+const Q8_EXPAND_MIN_TOKENS: usize = 4;
+const Q4_K_EXPAND_MIN_TOKENS: usize = 4;
+const Q6_K_EXPAND_MIN_TOKENS: usize = 3;
 
 /// Byte offsets inside a half's k block of `subs` scaled sub-blocks: `d[8]` (f32) first,
 /// `m[8]`, the 8 offsets of 32 weights per row (mm order), the scales (i32, one vector
@@ -65,13 +67,13 @@ impl KBytes {
 /// The wide kernels, by type. SAFETY of the table: `super::prefill` returns it only after
 /// it detected `i8mm`.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: Some(Expand { expand: mm_expand::q8_0, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: Some(Expand { expand: mm_expand::q8_0, min_tokens: Q8_EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(repack_q1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(repack_pq2_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(repack_ptq1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: Some(Expand { expand: mm_expand::q4_k, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: Some(Expand { expand: mm_expand::q4_k, min_tokens: Q4_K_EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: None },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16), expand: Some(Expand { expand: mm_expand::q6_k, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16), expand: Some(Expand { expand: mm_expand::q6_k, min_tokens: Q6_K_EXPAND_MIN_TOKENS }) },
 ];
 
 /// The 16 rows as two 8-row groups of `repack`, one after the other.
