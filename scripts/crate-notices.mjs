@@ -64,16 +64,20 @@ export function recordsOf(report, artefact) {
   );
 }
 
+const cratesIn = (tree) => new Set([...tree.matchAll(/^(\S+) v(\S+)/gm)].map(([, name, version]) => label({ name, version })));
+
 /**
- * The records of the crates in `tree`, the output of `cargo tree` for each target of an artefact. cargo-about takes all
- * targets at once, and then also follows a dependency of one target into a crate that only another target needs.
+ * The records of an artefact without the crates that only other platforms build. cargo-about takes all targets at once,
+ * and then also follows a dependency of one target into a crate that only another one needs. Throws when it does not
+ * report a crate that is built in. A crate that only macros use is in neither tree, and stays.
+ *
+ * @param {{ built: string, any: string }} trees  From `cargoTree`.
  */
-export function builtRecords(records, tree) {
-  const built = new Set([...tree.matchAll(/^(\S+) v(\S+)/gm)].map(([, name, version]) => label({ name, version })));
-  const reported = new Set(records.map(label));
+export function builtRecords(records, trees) {
+  const [built, any, reported] = [cratesIn(trees.built), cratesIn(trees.any), new Set(records.map(label))];
   const missing = [...built].filter((crate) => !reported.has(crate));
   if (!built.size || missing.length) throw new Error(`cargo-about does not report ${missing.join(', ') || 'any crate'}, which cargo builds in`);
-  return records.filter((record) => built.has(label(record)));
+  return records.filter((record) => built.has(label(record)) || !any.has(label(record)));
 }
 
 /** What breaks an exception's terms: another crate, version or source under its licence, or nothing left to except. */
@@ -160,8 +164,18 @@ export function thirdParty(records, root = REPO_ROOT) {
   return records.filter((record) => record.source || !slashes(record.manifest_path).startsWith(ours));
 }
 
-function run(command, args) {
-  const r = spawnSync(command, args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
+/**
+ * What `cargo tree` prints for the package `crate` with the feature flags in `args`, in the workspace at `cwd`: `built`
+ * for `targets`, `any` for every platform. Without the crates that only a build script, a test or a macro needs: they are
+ * not in the binary, and cargo picks those of a macro for the machine it runs on.
+ */
+export function cargoTree({ crate, targets, args = [] }, { cwd = REPO_ROOT, exec = run } = {}) {
+  const tree = (target) => exec('cargo', ['tree', '--locked', '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}', '-p', crate, '--target', target, ...args], cwd);
+  return { built: targets.map(tree).join('\n'), any: tree('all') };
+}
+
+function run(command, args, cwd = REPO_ROOT) {
+  const r = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`${command} ${args.join(' ')} exited ${r.status}`);
   return r.stdout;
@@ -176,12 +190,12 @@ function collect() {
   try {
     const config = join(tmp, 'about.toml');
     writeFileSync(config, aboutConfig(readFileSync(join(REPO_ROOT, 'scripts', 'crate-licenses.toml'), 'utf8')));
-    return ARTEFACTS.flatMap(({ name, crate, targets, args = [] }) => {
+    return ARTEFACTS.flatMap((artefact) => {
+      const { name, crate, targets, args = [] } = artefact;
       const manifest = join(REPO_ROOT, 'crates', crate, 'Cargo.toml');
       const out = join(tmp, 'report.json');
       run(cargoAbout, ['generate', '--format', 'json', '--locked', '--fail', '-c', config, '-m', manifest, ...targets.flatMap((t) => ['--target', t]), ...args, '-o', out]);
-      const tree = targets.map((t) => run('cargo', ['tree', '--locked', '--edges', 'normal', '--prefix', 'none', '--format', '{p}', '-p', crate, '--target', t, ...args])).join('\n');
-      return builtRecords(recordsOf(JSON.parse(readFileSync(out, 'utf8')), name), tree);
+      return builtRecords(recordsOf(JSON.parse(readFileSync(out, 'utf8')), name), cargoTree(artefact));
     });
   } finally {
     rmSync(tmp, { recursive: true, force: true });

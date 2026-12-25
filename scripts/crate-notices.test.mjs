@@ -5,10 +5,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  aboutConfig, ARTEFACTS, builtRecords, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, recordsOf, renderSection,
-  SECTION_START, thirdParty, withSection,
+  aboutConfig, ARTEFACTS, builtRecords, CARGO_ABOUT_VERSION, cargoTree, exceptionProblems, EXCEPTIONS, recordsOf,
+  renderSection, SECTION_START, thirdParty, withSection,
 } from './crate-notices.mjs';
-import { licenseFileFor, noticeText, placeholdersIn } from './crate-texts.mjs';
+import { completeTexts, licenseFileFor, noticeText, placeholdersIn } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
@@ -95,12 +95,25 @@ test('regression: a template line that ends in blanks is replaced too, and an un
 
 test('regression: a crate that no target builds is left out, and one that cargo-about left out fails', () => {
   // regression: Windows and Linux in one cargo-about call gave windows_x86_64_gnu, which neither build has.
-  const tree = 'bfi v2.0.0 (C:\\r\\crates\\bfi)\na v1.0.0\nb v1.0.0+4 (proc-macro)\na v1.0.0 (*)\n';
-  const records = [record({ name: 'bfi', version: '2.0.0' }), record(), record({ name: 'b', version: '1.0.0+4' }), record({ name: 'gnu' }), record({ version: '1.0.1' })];
-  assert.deepEqual(builtRecords(records, tree).map((r) => `${r.name} ${r.version}`), ['bfi 2.0.0', 'a 1.0.0', 'b 1.0.0+4']);
-  assert.throws(() => builtRecords(records.slice(1), tree), /does not report bfi 2\.0\.0, which cargo builds in/);
-  assert.throws(() => builtRecords(records, ''), /does not report any crate/);
+  const built = 'bfi v2.0.0 (C:\\r\\crates\\bfi)\na v1.0.0\nb v1.0.0+4\na v1.0.0 (*)\n';
+  const any = `${built}gnu v1.0.0\na v1.0.1\n`;
+  const records = [record({ name: 'bfi', version: '2.0.0' }), record(), record({ name: 'b', version: '1.0.0+4' }), record({ name: 'gnu' }), record({ version: '1.0.1' }), record({ name: 'macro' })];
+  assert.deepEqual(builtRecords(records, { built, any }).map((r) => `${r.name} ${r.version}`), ['bfi 2.0.0', 'a 1.0.0', 'b 1.0.0+4', 'macro 1.0.0']);
+  assert.throws(() => builtRecords(records.slice(1), { built, any }), /does not report bfi 2\.0\.0, which cargo builds in/);
+  assert.throws(() => builtRecords(records, { built: '', any }), /does not report any crate/);
   assert.doesNotMatch(read('THIRD_PARTY_NOTICES'), /windows_x86_64_gnu/);
+});
+
+test('regression: another repository can check its own crates, for every target and without build-only crates', () => {
+  // regression: cargo-about dropped two macOS crates of Spawn (one dependency declared for iOS and for macOS), and
+  // completeTexts reported 33 entries of our tables on its crates.
+  const calls = [];
+  const trees = cargoTree({ crate: 'x', targets: ['w', 'm'], args: ['--features', 'f'] }, { cwd: '/spawn', exec: (command, args, cwd) => (calls.push([command, args.join(' '), cwd]), `${args.at(-3)} v1.0.0`) });
+  assert.deepEqual(trees, { built: 'w v1.0.0\nm v1.0.0', any: 'all v1.0.0' });
+  assert.deepEqual(calls[0], ['cargo', 'tree --locked --edges normal,no-proc-macro --prefix none --format {p} -p x --target w --features f', '/spawn']);
+  assert.throws(() => builtRecords([record({ name: 'w' })], trees), /does not report m 1\.0\.0/);
+  const own = completeTexts([record()], { extra: [], notShipped: [], upstream: [], list: () => ['LICENSE'], read: () => 'A' });
+  assert.deepEqual(own.problems, []);
 });
 
 test('noticeText: a NOTICE file is kept with the licence', () => {
