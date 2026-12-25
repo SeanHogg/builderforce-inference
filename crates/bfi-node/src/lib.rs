@@ -14,6 +14,8 @@
 //! built over this low-level surface: every command answers through its own
 //! `(kind, payload)` event function, and `load` pulls the stream through `pushChunk`.
 
+#[cfg(feature = "test-hooks")]
+mod hooks;
 mod host;
 mod support;
 mod thread;
@@ -38,10 +40,11 @@ fn reason(msg: impl Into<String>) -> napi::Error {
 
 /// A JS `(kind, payload) => void` as the engine thread's event sink.
 fn events(f: &JsFunction) -> napi::Result<Events> {
-    f.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<(String, String)>| {
+    let sink = f.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<(String, String)>| {
         let (kind, payload) = ctx.value;
         Ok(vec![ctx.env.create_string(&kind)?, ctx.env.create_string(&payload)?])
-    })
+    })?;
+    Ok(Events::new(sink))
 }
 
 /// The capability record as JSON (`BfiSupport`), probed on the libuv pool: the first
@@ -103,19 +106,20 @@ impl NativeEngine {
         Ok(())
     }
 
-    /// Hand a command to the engine thread; false once it is gone.
-    fn dispatch(&self, command: Command) -> bool {
-        self.commands
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|tx| tx.send(command).is_ok())
+    /// Hand a command to the engine thread; it comes back once the thread is gone.
+    fn dispatch(&self, command: Command) -> Option<Command> {
+        match self.commands.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(tx) => tx.send(command).err().map(|e| e.0),
+            None => Some(command),
+        }
     }
 
     /// Dispatch a claimed load / chat, releasing the claim when nothing will run it.
     fn run_claimed(&self, command: Command) -> napi::Result<()> {
-        if self.dispatch(command) {
-            return Ok(());
+        let Some(refused) = self.dispatch(command) else { return Ok(()) };
+        // The error returned here is the answer.
+        if let Some(events) = refused.events() {
+            events.settled();
         }
         self.shared.busy.store(false, Ordering::SeqCst);
         Err(reason("engine_error: the engine was disposed (or its device failed to open)"))
@@ -224,7 +228,7 @@ impl NativeEngine {
     #[napi]
     pub fn unload(&self) {
         self.shared.unload.store(true, Ordering::SeqCst);
-        if !self.dispatch(Command::Unload) {
+        if self.dispatch(Command::Unload).is_some() {
             self.shared.unload.store(false, Ordering::SeqCst);
         }
     }

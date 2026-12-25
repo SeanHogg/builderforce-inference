@@ -1,0 +1,115 @@
+# Runs the bfi builds that people have on the public models of bench/models.mjs and reports, per
+# model, the exit code and the text or error (bench/release-probe.mjs): the released Linux CLI,
+# and the bfi-node and bfi-web builds vendored in the app's repository, on the CPU backend. The
+# checks of main say nothing about those. A job fails when a `required` model does not run.
+name: Release probe (shipped bfi builds on public models)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'bfi release tag'
+        required: true
+        default: 'bfi-v2026.12.23'
+      app_ref:
+        description: 'SeanHogg/Builderforce.ai commit or branch with the vendored builds'
+        required: true
+        default: 'main'
+      models:
+        description: 'Names from bench/models.mjs'
+        required: true
+        default: 'qwen3 qwen3-bonsai-1.7b qwen35 qwen35-bonsai2-2b llama'
+      required:
+        description: 'Those of them that must run'
+        required: true
+        default: 'qwen3 qwen3-bonsai-1.7b'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cli-linux-x64, os: ubuntu-24.04, kind: cli, bin: release/bfi-x86_64-unknown-linux-gnu }
+          - { name: bfi-node-linux-x64, os: ubuntu-24.04, kind: node, bin: app/packages/bfi-node }
+          - { name: bfi-node-win32-x64, os: windows-2022, kind: node, bin: app/packages/bfi-node }
+          - { name: bfi-node-darwin-arm64, os: macos-26, kind: node, bin: app/packages/bfi-node }
+          - { name: bfi-web, os: ubuntu-24.04, kind: web, bin: app/packages/bfi-web }
+          - { name: bfi-web-threads, os: ubuntu-24.04, kind: web, bin: app/packages/bfi-web/threads }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || 'bfi-v2026.12.23' }}
+      MODELS: ${{ inputs.models || 'qwen3 qwen3-bonsai-1.7b qwen35 qwen35-bonsai2-2b llama' }}
+      REQUIRED: ${{ inputs.required || 'qwen3 qwen3-bonsai-1.7b' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the probe
+        run: node --test bench/release-probe.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs
+
+      - name: The released CLI, checked against the release's SHA256SUMS
+        if: matrix.kind == 'cli'
+        env:
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^bfi-v[0-9.]+$ ]] || { echo "not a bfi release tag: $TAG"; exit 1; }
+          mkdir -p release && cd release
+          asset=$(basename "$BIN")
+          for f in "$asset" SHA256SUMS; do
+            curl -fL --retry 5 -o "$f" "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$f"
+          done
+          grep -E "[ *]$asset\$" SHA256SUMS | sha256sum -c --strict
+          chmod +x "$asset"
+
+      - name: The app's vendored builds
+        if: matrix.kind != 'cli'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: SeanHogg/Builderforce.ai
+          ref: ${{ inputs.app_ref || 'main' }}
+          path: app
+          sparse-checkout: |
+            packages/bfi-node
+            packages/bfi-web
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: models
+          key: release-probe-models-${{ env.MODELS }}-${{ hashFiles('bench/models.mjs') }}
+          enableCrossOsArchive: true
+
+      - name: Run every model
+        env:
+          KIND: ${{ matrix.kind }}
+          BIN: ${{ matrix.bin }}
+          LABEL: ${{ matrix.name }}
+        run: |
+          if [ "$KIND" = cli ]; then LABEL="$LABEL $TAG"; fi
+          node bench/release-probe.mjs --kind "$KIND" --bin "$BIN" --label "$LABEL" --models "$MODELS" --required "$REQUIRED"
+
+      - name: Job summary
+        if: always()
+        run: if [ -f probe-out/probe.md ]; then cat probe-out/probe.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: release-probe-${{ matrix.name }}
+          path: probe-out/
