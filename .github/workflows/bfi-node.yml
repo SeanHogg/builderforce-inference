@@ -74,3 +74,39 @@ jobs:
             crates/bfi-node/.bfi-build-stamp.${{ matrix.platform }}.json
           include-hidden-files: true
           if-no-files-found: error
+
+  # Publish @seanhogg/bfi-node to npm from main (COM-G040): every platform's .node, one package.
+  # Needs the repository secret NPM_TOKEN. Skips when the version is already on npm.
+  publish:
+    needs: addon
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the bfi-node-v<version> tag
+      id-token: write   # npm --provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bfi-node-*
+          path: crates/bfi-node
+          merge-multiple: true
+      - name: Every platform addon is present
+        run: |
+          missing=""
+          for p in win32-x64 darwin-arm64 darwin-x64 linux-x64; do
+            [ -f "crates/bfi-node/bfi_node.$p.node" ] || missing="$missing bfi_node.$p.node"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::bfi-node publish aborted — missing addons:$missing"
+            ls -la crates/bfi-node
+            exit 1
+          fi
+      - name: Publish (skip if already on npm) and tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/npm-publish.mjs crates/bfi-node bfi-node-v

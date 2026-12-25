@@ -1,0 +1,74 @@
+# bfi-web — the WebGPU / wasm build of the engine, published to npm as @seanhogg/bfi-web
+# from main (COM-G040). Builds the default artifact (pkg/) and the threaded CPU artifact
+# (pkg-threads/), verifies every file package.json ships, then publishes + tags
+# bfi-web-v<version>. Needs the repository secret NPM_TOKEN.
+name: bfi-web
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/bfi-web/**'
+      - 'crates/bfi-engine/**'
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-models/**'
+      - 'crates/bfi-gguf/**'
+      - 'scripts/npm-publish.mjs'
+      - 'Cargo.lock'
+      - '.github/workflows/bfi-web.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bfi-web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write   # the bfi-web-v<version> tag
+      id-token: write   # npm --provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # The threaded artifact is built with the nightly pinned in build-threads.mjs
+      # (THREADS_TOOLCHAIN) + `-Z build-std`, which needs rust-src.
+      - name: Install the threads nightly
+        run: |
+          tc=$(sed -n "s/.*THREADS_TOOLCHAIN = '\(.*\)'.*/\1/p" crates/bfi-web/build-threads.mjs)
+          [ -n "$tc" ] || { echo "::error::THREADS_TOOLCHAIN not found in build-threads.mjs"; exit 1; }
+          rustup toolchain install "$tc" --profile minimal --component rust-src --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bfi-web
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+      - name: Build (default + threads)
+        working-directory: crates/bfi-web
+        run: |
+          npm run build
+          npm run build:threads
+      - name: Every packaged file exists
+        working-directory: crates/bfi-web
+        run: |
+          node -e "
+            const fs = require('fs');
+            const files = require('./package.json').files;
+            const missing = files.filter((f) => !fs.existsSync(f));
+            if (missing.length) { console.error('::error::bfi-web publish aborted — missing files: ' + missing.join(', ')); process.exit(1); }
+            console.log('all ' + files.length + ' packaged files present');
+          "
+      - name: Publish (skip if already on npm) and tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: node scripts/npm-publish.mjs crates/bfi-web bfi-web-v
