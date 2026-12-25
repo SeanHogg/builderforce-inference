@@ -117,9 +117,7 @@ fn index_once(root: PathBuf) -> Result<()> {
     let reg = Registry::new(paths::data_dir());
     let index = reg.ensure(&root)?;
     index.scan()?;
-    if index.embed_pending().is_err() {
-        index.embedding_unavailable();
-    }
+    index.embed_or_report();
     println!("{}", serde_json::to_string_pretty(&index.status())?);
     Ok(())
 }

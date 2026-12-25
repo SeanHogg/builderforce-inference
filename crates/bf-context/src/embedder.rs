@@ -162,7 +162,7 @@ fn fingerprint_of(_: &str, _: usize) -> String {
 
 impl Embedder for LazyEmbedder {
     /// Empty while the model's width is unknown (nothing configured, or its file unreadable):
-    /// the index then holds no vectors under any fingerprint.
+    /// the index then neither reads nor writes vectors.
     fn fingerprint(&self) -> String {
         match (&self.model, self.dimension()) {
             (Some(m), Ok(dim)) => fingerprint_of(&m.model_id, dim),
