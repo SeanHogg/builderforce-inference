@@ -16,13 +16,13 @@ fn cpu() -> Arc<dyn Backend> {
 }
 
 /// Stream `bytes` into a loader in `chunk`-byte pieces, as `ReadableStream` chunks arrive.
-fn streamed(bytes: &[u8], chunk: usize) -> Qwen3StreamLoader {
+fn streamed(bytes: &[u8], chunk: usize) -> StreamLoader {
     let mut stream = TensorStream::new();
-    let mut loader: Option<Qwen3StreamLoader> = None;
-    let feed = |stream: &TensorStream, loader: &mut Option<Qwen3StreamLoader>, done: Vec<bfi_gguf::StreamedTensor>| {
+    let mut loader: Option<StreamLoader> = None;
+    let feed = |stream: &TensorStream, loader: &mut Option<StreamLoader>, done: Vec<bfi_gguf::StreamedTensor>| {
         if loader.is_none() {
             if let Some(h) = stream.header() {
-                *loader = Some(Qwen3StreamLoader::new(cpu(), h).unwrap());
+                *loader = Some(StreamLoader::new(cpu(), h).unwrap());
             }
         }
         for t in done {
@@ -163,6 +163,6 @@ fn rejects_out_of_vocab_tokens_and_other_architectures() {
     let mut stream = TensorStream::new();
     stream.push(&other).unwrap();
     stream.flush_header().unwrap();
-    let err = Qwen3StreamLoader::new(cpu(), stream.header().unwrap()).err().unwrap().to_string();
+    let err = StreamLoader::new(cpu(), stream.header().unwrap()).err().unwrap().to_string();
     assert!(err.contains("llama"), "{err}");
 }

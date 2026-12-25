@@ -1,4 +1,4 @@
-//! The CPU backend's load: the same qwen3 the native `bfi` runs (`Qwen3StreamLoader` on
+//! The CPU backend's load: the same qwen3 the native `bfi` runs (`StreamLoader` on
 //! bfi-core's `CpuBackend`), every matrix kept PACKED in host memory as the stream
 //! completes it, then a `Session` with a KV cache (`LoadOptions::cpu_kv_dtype`) sized by
 //! `kv_plan::cpu_served_context` — exactly what `contextFor({ backend: "cpu" })`
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 use bfi_models::kv_plan::{cpu_memory_bytes, cpu_served_context};
-use bfi_models::{LoraAdapter, Qwen3StreamLoader};
+use bfi_models::{LoraAdapter, StreamLoader};
 use bfi_runtime::Tokenizer;
 
 use crate::errors::{classify, error, gguf, EngineError, Kind};
@@ -30,13 +30,13 @@ struct CpuSink {
     planned: usize,
     /// Merged into the tensors it targets as they stream in.
     adapter: Option<Arc<LoraAdapter>>,
-    pending: Option<(Qwen3StreamLoader, (Tokenizer, Option<String>))>,
+    pending: Option<(StreamLoader, (Tokenizer, Option<String>))>,
 }
 
 impl CpuSink {
     fn start(&mut self, header: &ModelHeader) -> Result<(), EngineError> {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
-        let loader = Qwen3StreamLoader::new_adapted(backend, header, self.adapter.clone())
+        let loader = StreamLoader::new_adapted(backend, header, self.adapter.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))?;
         let shape = loader.kv_shape();
         let planned = cpu_served_context(&shape, self.kv_budget, self.kv_dtype);

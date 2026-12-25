@@ -76,7 +76,7 @@ engine.unload();
 
 The CPU backend runs the native `bfi`'s own `CpuBackend` kernels (`Q1_0`
 matmuls on the packed weights, no dequantized copy) through `bfi-models`'
-`Qwen3StreamLoader` → `Session`; the chat loop is shared with WebGPU. It
+`StreamLoader` → `Session`; the chat loop is shared with WebGPU. It
 computes on the calling thread and yields a macrotask (`setTimeout(0)`) after
 every decode step and every 4 prompt tokens, so an `AbortSignal` lands
 promptly — host it in a Worker to keep a page responsive.
