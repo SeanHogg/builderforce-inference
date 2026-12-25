@@ -100,7 +100,7 @@ Neoverse N2 (`I8MM_GROUP_MIN_TOKENS`):
 | q5_k | 1.09 | 0.66 | 0.53 | 0.46 | 0.40 | 0.35 | 0.32 | 0.30 | 12 |
 | q6_k | 0.93 | 0.58 | 0.47 | 0.40 | 0.35 | 0.31 | 0.28 | 0.27 | 12 |
 
-## Attention units (`attention_blocks::{MIN_ROWS, KEY_BLOCK}`)
+## Attention units (`simd::prefill::AttnRows::min_rows`, `attention_blocks::KEY_BLOCK`)
 
 ns per (query, key) of 128 floats, scoring and accumulating, one thread, run 51753927464.
 "Per pair" is one `dot_f32` and one `axpy` per pair, the loop before.
@@ -140,7 +140,31 @@ interleaved rounds, 4 threads, run 51759116307; one attention call, not a model:
 | | 1 | 4096 | 3913 (3433-4155) | 4078 (3914-4708) |
 
 One row stays on the per-pair loop: at 4096 keys its ranges overlap on N2, and on the Xeon with 2
-threads. Prefetching the V rows here as well changed nothing (run 51757400655).
+threads. Prefetching the V rows here as well changed nothing (run 51757400655). The minimum is a
+field of each level's table: 2 for AVX-512 VNNI and for NEON with `i8mm`, the two levels timed.
+NEON without `i8mm` was not timed and keeps the per-pair loop.
+
+### The same run on F16 and Q8_0 caches: slower and faster cells
+
+The F32 cache is the default. F16 and Q8_0 are opt-in (`BFI_KV_TYPE`, or the engine's `kvDtype`),
+so only a user who chose one reaches the cells below. The run also timed those caches at 1 and 2
+tokens. These cells have separate ranges (µs, median (min-max) of 7 rounds, "from 2 rows" is the
+build whose minimum is 2):
+
+| CPU | threads | cache | tokens | keys | K/V heads | per-pair build | from 2 rows |
+|---|---|---|---|---|---|---|---|
+| Xeon 6975P-C | 2 | F16 | 1 | 4096 | 8 | 13322 (13214-13387) | 16713 (16645-16783) |
+| Xeon 6975P-C | 4 | Q8_0 | 2 | 512 | 16 | 601 (597-607) | 708 (680-737) |
+| Neoverse N2 | 4 | Q8_0 | 2 | 512 | 16 | 544 (539-546) | 750 (730-753) |
+| Xeon 6975P-C | 4 | Q8_0 | 2 | 512 | 8 | 520 (514-526) | 470 (460-475) |
+| Neoverse N2 | 4 | Q8_0 | 2 | 512 | 8 | 566 (557-580) | 449 (447-450) |
+
+They are the clearest of each kind, not all: with 2 threads the Xeon's F16 cells are 20 to 28 %
+slower at every size timed. **None of them, slower or faster, is an effect of the several-rows
+kernels**: by the source, a step of at most 16 tokens reads F16 and Q8_0 rows as they are stored,
+and such a unit runs the per-pair loop in every build. The build whose minimum is 1 row took 12703
+(12665-12719) in the first cell, less than the per-pair one. What does differ between the builds
+there is not known; they are being timed again.
 
 ## KV store tasks (`kv::STORE_TOKENS`)
 

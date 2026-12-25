@@ -8,7 +8,8 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`attn`], [`expf`]: a prefill's attention rows; softmax and SwiGLU.
+//! - [`attn`], [`expf`]: attention over several query rows; softmax and SwiGLU (a prefill's
+//!   and a decode step's).
 //! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
 //!   activation quantizer.
 //! - [`idot`]: the two byte dots; [`i8mm`]: `smmla`; [`i8mm_group`]: the q8 prefill group
@@ -70,20 +71,23 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
-/// The level's multi-token kernels (`simd::prefill`).
+/// The level's `simd::prefill` table. The attention rows were timed on Neoverse N2, which
+/// has `i8mm`; no CPU without it was, so there attention stays per pair.
 pub(super) fn prefill() -> &'static Prefill {
     // SAFETY (every closure): NEON is baseline on aarch64.
+    const ATTN: AttnRows = AttnRows {
+        dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
+        min_rows: 2,
+    };
     static NEON: Prefill = Prefill {
-        attn: Some(AttnRows {
-            dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
-            add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
-        }),
+        attn: Some(AttnRows { min_rows: usize::MAX, ..ATTN }),
         softmax: Some(|row| unsafe { expf::softmax(row) }),
         swiglu: Some(|gate, up| unsafe { expf::swiglu(gate, up) }),
         quantize: Some(quantize::quantize),
         ..prefill::NONE
     };
-    static I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..NEON };
+    static I8MM: Prefill = Prefill { attn: Some(ATTN), wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
 }
 

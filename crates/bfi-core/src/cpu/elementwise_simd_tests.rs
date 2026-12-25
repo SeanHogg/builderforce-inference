@@ -40,6 +40,11 @@ fn regression_the_scalar_loops_take_the_shared_exp_not_the_platforms() {
         let (mut gate, high) = ([x, -x], 1.0 / (1.0 + down));
         swiglu_scalar(&mut gate, &[1.0, 1.0]);
         assert_same(&gate, &[x * high, -x * (down / (1.0 + down))], "swiglu");
+        if x <= 20.0 {
+            assert_same(&[softplus_f(x), softplus_f(-x)], &[exp(x).ln_1p(), down.ln_1p()], "softplus");
+        } else {
+            assert_same(&[softplus_f(x), softplus_f(-x)], &[x, down], "softplus");
+        }
     }
 }
 
