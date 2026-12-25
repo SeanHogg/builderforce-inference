@@ -32,8 +32,12 @@ use bfi_gguf::{
     TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
-/// Fewest tokens for which packing a stored group beats its one-token kernel per token.
-const EXPAND_MIN_TOKENS: usize = 3;
+/// Fewest tokens for which packing a stored group beats its one-token kernel per token, with
+/// separate ranges on 3072x1024 or 9728x2560 or both (Xeon 8573C, run 51780109656, the only
+/// AVX-512 VNNI CPU timed so far). One token less, `Q8_0` and `Q4_K` ranges overlap.
+const Q8_EXPAND_MIN_TOKENS: usize = 5;
+const Q4_K_EXPAND_MIN_TOKENS: usize = 6;
+const Q6_K_EXPAND_MIN_TOKENS: usize = 2;
 
 /// How [`k_wide`] forms `S` (see the module doc).
 const BY_16_MADD: u8 = 0;
@@ -43,13 +47,13 @@ const BY_16: u8 = 2;
 /// The wide kernels, by type. SAFETY of the table and its closures: `super::prefill` returns it only after
 /// `vnni::avx512_vnni()` held.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q8_0(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q8_0(g, o) }, min_tokens: Q8_EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q4_k(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q4_k(g, o) }, min_tokens: Q4_K_EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q6_k(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q6_k(g, o) }, min_tokens: Q6_K_EXPAND_MIN_TOKENS }) },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.
