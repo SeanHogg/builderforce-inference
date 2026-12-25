@@ -17,7 +17,71 @@ use bfi_gguf::{unpack_scale_min_k4, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6
 use super::kquant::{bsums, q45_mins, q6_scales16};
 use super::{f16_at, load32};
 use crate::simd::act::BlockQ8K;
+use crate::simd::ahead::fetch_row;
+use crate::simd::decode_rows::DecodeActs;
+use crate::simd::decode_step::StepKernel;
 use crate::simd::tile::{k_fold, k_fold_merged, k_round, kernel_blocks};
+
+/// A K-quant's row kernel, as [`entry`] registers it.
+pub(super) trait KRow {
+    /// One row · the activations. SAFETY (caller): `vnni::avx512_vnni()` held.
+    unsafe fn row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]);
+}
+
+macro_rules! k_rows {
+    ($($name:ident: $row:ident),*) => {$(
+        pub(super) struct $name;
+        impl KRow for $name {
+            unsafe fn row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
+                // SAFETY: the caller's.
+                unsafe { $row(row, xs, out) }
+            }
+        }
+    )*};
+}
+k_rows!(Q4: q4_k_row, Q5: q5_k_row, Q6: q6_k_row);
+
+/// `K`'s `decode_streams` kernel without hints.
+///
+/// # Safety
+///
+/// It does not check the CPU: install it only in a table that is selected after
+/// `vnni::avx512_vnni()` held.
+pub(super) const unsafe fn entry<K: KRow>() -> StepKernel {
+    StepKernel::Rows { rows: rows::<K>, sums: false }
+}
+
+/// [`entry`], hinting the rows ahead.
+///
+/// # Safety
+///
+/// As [`entry`].
+pub(super) const unsafe fn entry_ahead<K: KRow>() -> StepKernel {
+    StepKernel::RowsAhead { rows: rows_ahead::<K>, sums: false }
+}
+
+fn rows<K: KRow>(w: &[u8], acts: &DecodeActs<'_>, out: &mut [f32]) {
+    each_row::<K>(w, acts, out, |_| {})
+}
+
+fn rows_ahead<K: KRow>(w: &[u8], acts: &DecodeActs<'_>, end: *const u8, out: &mut [f32]) {
+    each_row::<K>(w, acts, out, |row| fetch_row(row.as_ptr(), row.len(), end))
+}
+
+/// `out[r]` = row `r` of `w` · the activations; `before` sees each row first.
+#[inline(always)]
+fn each_row<K: KRow>(w: &[u8], acts: &DecodeActs<'_>, out: &mut [f32], before: impl Fn(&[u8])) {
+    if out.is_empty() {
+        return;
+    }
+    let rb = w.len() / out.len();
+    assert!(rb > 0 && w.len() == out.len() * rb, "k rows shape: {} B for {} rows", w.len(), out.len());
+    for (row, y) in w.chunks_exact(rb).zip(out.chunks_exact_mut(1)) {
+        before(row);
+        // SAFETY: only a table installed after detection holds these ([`entry`]).
+        unsafe { K::row(row, acts.q8k, y) }
+    }
+}
 
 /// `[S, M]`: the sums of `s`'s 16 and of `m`'s 8 i32 lanes, in one shuffle tree.
 #[inline]
@@ -121,19 +185,19 @@ fn q45_row<const HIGH: bool>(row: &[u8], xs: &[BlockQ8K], block_bytes: usize, ou
 
 /// One `Q4_K` row · one token.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q4_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
+fn q4_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
     q45_row::<false>(row, xs, BLOCK_Q4_K_BYTES, out)
 }
 
 /// One `Q5_K` row · one token.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q5_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
+fn q5_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
     q45_row::<true>(row, xs, BLOCK_Q5_K_BYTES, out)
 }
 
 /// One `Q6_K` row · one token.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q6_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
+fn q6_k_row(row: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
     static WORDS: [[i16; 32]; 2] = [scale_words(4, 0), scale_words(4, 1)];
     let nb = kernel_blocks("tile", row, BLOCK_Q6_K_BYTES, 1, xs, xs.len(), 1);
     let mut acc = 0.0f64;
@@ -201,16 +265,27 @@ mod tests {
             (TYPE_Q6_K, BLOCK_Q6_K_BYTES, q6_k_row, super::super::tile_q6_k),
         ];
         for (id, bytes, zmm, avx2) in kernels {
-            for nb in [1, 2, 4, 12] {
-                let w = synthetic_blocks(id, 5 * nb, 31 + nb as u32).unwrap();
-                let n = nb * BlockQ8K::ELEMS;
-                let xs: Vec<BlockQ8K> = quantize_rows(&synthetic_floats(n, 3 + nb as u32), 1, n);
-                for (r, row) in w.chunks_exact(nb * bytes).enumerate() {
-                    let (mut got, mut want) = ([f32::NAN], [0.0f32]);
-                    // SAFETY: the features were just detected.
-                    unsafe { zmm(row, &xs, &mut got) };
-                    avx2(row, &xs, nb, &mut want);
-                    assert_eq!(got[0].to_bits(), want[0].to_bits(), "type {id}, {nb} blocks, row {r}");
+            // Every code, scale and min at its largest (`Q6_K` scales −128), f16 scales 1.0.
+            let mut full = vec![0xFF; bytes];
+            for at in if id == TYPE_Q6_K { vec![208] } else { vec![0, 2] } {
+                full[at..at + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+            }
+            if id == TYPE_Q6_K {
+                full[192..208].fill(0x80);
+            }
+            let mut cases = vec![(3, full.repeat(3))];
+            cases.extend([1, 2, 4, 12].map(|nb| (nb, synthetic_blocks(id, 5 * nb, 31 + nb as u32).unwrap())));
+            for (nb, w) in &cases {
+                let (nb, n) = (*nb, nb * BlockQ8K::ELEMS);
+                for x in [synthetic_floats(n, 3 + nb as u32), vec![1.0; n], vec![-1.0; n]] {
+                    let xs: Vec<BlockQ8K> = quantize_rows(&x, 1, n);
+                    for (r, row) in w.chunks_exact(nb * bytes).enumerate() {
+                        let (mut got, mut want) = ([f32::NAN], [0.0f32]);
+                        // SAFETY: the features were just detected.
+                        unsafe { zmm(row, &xs, &mut got) };
+                        avx2(row, &xs, nb, &mut want);
+                        assert_eq!(got[0].to_bits(), want[0].to_bits(), "type {id}, {nb} blocks, row {r}");
+                    }
                 }
             }
         }

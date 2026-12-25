@@ -98,6 +98,15 @@ fn the_vnni_tables_pass_the_shared_checks_where_detected() {
     }
 }
 
+/// So the AVX-VNNI checks cannot pass by skipping themselves where CI emulates such a CPU.
+#[test]
+#[ignore = "needs a CPU with AVX-VNNI and no AVX-512; cpu-kernels.yml emulates one"]
+fn the_avx_vnni_table_is_the_one_this_cpu_runs() {
+    assert!(vnni::avx_vnni(), "AVX-VNNI not detected");
+    assert!(!is_x86_feature_detected!("avx512f"), "AVX-512 detected: another table runs");
+    assert!(core::ptr::eq(best(), &KERNELS_AVX_VNNI));
+}
+
 #[test]
 fn the_vnni_tables_keep_the_avx2_tile_types_and_decode_formats() {
     for (name, k) in [("avxvnni", &KERNELS_AVX_VNNI), ("avx512vnni", &KERNELS_AVX512_VNNI)] {

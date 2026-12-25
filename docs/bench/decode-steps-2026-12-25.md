@@ -18,7 +18,7 @@ kernels' work should be the same, but those rows have to be measured again.
 
 ## Neoverse-N2, 4 threads
 
-| Model | Before | Selector | Kernels | llama.cpp | ik_llama |
+| Model | Before the picker (95b1296) | Selector, auto (old rule) | Kernels, auto (old rule) | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
 | Qwen3-0.6B-Q4_K_M | 62.59 (59.63–63.03) | 62.74 (61.22–64.66) | 73.02 (72.43–73.40) | 81.14 (80.19–81.62) | 62.30 (60.53–62.53) |
 | Qwen3-0.6B-Q8_0 | 70.77 (70.32–71.46) | 70.90 (70.18–71.95) | 70.59 (69.42–72.29) | 83.10 (81.25–85.24) | 81.26 (80.30–81.55) |
@@ -29,7 +29,7 @@ kernels' work should be the same, but those rows have to be measured again.
 
 ## Neoverse-V3, 4 threads
 
-| Model | Before | Selector | Kernels | llama.cpp | ik_llama |
+| Model | Before the picker (95b1296) | Selector, auto (old rule) | Kernels, auto (old rule) | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
 | Qwen3-0.6B-Q4_K_M | 68.43 (67.69–70.29) | 77.06 (75.71–79.19) | 87.13 (77.14–87.32) | 82.36 (80.17–84.16) | 62.32 (61.43–63.48) |
 | Qwen3-0.6B-Q8_0 | 82.56 (81.69–83.74) | 92.85 (85.34–94.12) | 91.48 (89.23–96.55) | 85.86 (82.73–88.16) | 85.76 (63.01–95.01) |
@@ -40,7 +40,7 @@ kernels' work should be the same, but those rows have to be measured again.
 
 ## Intel(R) Xeon(R) 6975P-C, 2 threads
 
-| Model | Before | Selector | Kernels | llama.cpp | ik_llama |
+| Model | Before the picker (95b1296) | Selector, auto (old rule) | Kernels, auto (old rule) | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
 | Qwen3-0.6B-Q4_K_M | 37.69 (37.32–37.98) | 48.01 (47.27–48.40) | 54.50 (53.27–56.69) | 39.24 (38.46–39.88) | 26.75 (26.61–27.45) |
 | Qwen3-0.6B-Q8_0 | 29.53 (28.87–30.12) | 32.80 (32.16–33.07) | 41.15 (39.35–41.39) | 44.89 (43.53–46.60) | 34.73 (33.77–35.53) |
@@ -51,7 +51,7 @@ kernels' work should be the same, but those rows have to be measured again.
 
 ## INTEL(R) XEON(R) PLATINUM 8573C, 2 threads
 
-| Model | Before | Selector | Kernels | llama.cpp | ik_llama |
+| Model | Before the picker (95b1296) | Selector, auto (old rule) | Kernels, auto (old rule) | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
 | Qwen3-0.6B-Q4_K_M | 34.12 (33.34–34.52) | 48.37 (47.90–48.90) | 54.24 (53.33–54.74) | 42.97 (42.62–43.11) | 38.21 (37.49–38.53) |
 | Qwen3-0.6B-Q8_0 | 31.78 (30.87–32.14) | 41.98 (41.74–43.14) | 37.53 (36.45–38.01) | 49.54 (47.69–50.40) | 27.70 (26.99–28.22) |
@@ -60,7 +60,64 @@ kernels' work should be the same, but those rows have to be measured again.
 | Qwen3-1.7B-Q4_K_M | 12.14 (12.07–12.14) | 16.73 (16.66–16.77) | 18.73 (18.68–18.82) | 15.17 (15.16–15.21) | 13.71 (13.70–13.80) |
 | Qwen3-4B-Q4_K_M | 5.35 (5.31–5.41) | 6.99 (6.92–7.07) | 7.65 (7.64–7.66) | 6.89 (6.88–6.92) | 6.04 (5.93–6.05) |
 
-## What this shows
+## The forced steps again, more rounds
+
+Run 51766605609, the same builds' successors: `dc1833a` has no picker, `8331929` is the picker as main has it (decode kernels
+unchanged since; main 748cf8d adds prompt-reading work), and the new kernels are `74d9d79` with one step forced for every type
+that lists it (`BFI_DECODE_STEP`). tg128 in tokens/s, median (min–max), nine rounds on Qwen3-0.6B and seven on the larger models. In this
+build the AVX-512 VNNI table's tile was the zmm row. `74d9d79` ran its own choice too, under the old rule: not shown. No sample
+near the 77.14 below came back in nine rounds of that cell.
+
+### Neoverse-N2, 4 threads
+
+| Model | Before the picker (dc1833a) | Main's picker, auto, old rule (8331929) | New kernels: tile | Tile, prefetch | Pass, prefetch | Stream, prefetch | llama.cpp | ik_llama |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B-Q4_K_M | 60.69 (57.86–64.01) | 62.76 (59.95–65.99) | 70.30 (65.40–74.58) | 67.42 (65.83–70.14) | — | — | 74.97 (73.60–82.41) | 60.44 (58.06–62.78) |
+| Qwen3-0.6B-Q8_0 | 67.47 (64.33–71.36) | 67.05 (64.19–70.96) | — | — | 50.22 (47.73–51.81) | — | 77.39 (70.35–85.00) | 72.54 (52.61–79.71) |
+| Qwen3-1.7B-Q4_K_M | 25.68 (24.56–25.77) | 26.42 (25.17–26.58) | 30.70 (28.60–30.80) | not run | — | — | 35.29 (31.83–35.60) | 24.65 (23.56–24.90) |
+| Qwen3-4B-Q4_K_M | 11.56 (11.12–11.60) | 11.52 (10.89–11.61) | 14.04 (13.32–14.07) | not run | — | — | 16.60 (15.49–16.75) | 11.11 (10.68–11.21) |
+
+### Neoverse-V3, 4 threads
+
+| Model | Before the picker (dc1833a) | Main's picker, auto, old rule (8331929) | New kernels: tile | Tile, prefetch | Pass, prefetch | Stream, prefetch | llama.cpp | ik_llama |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B-Q4_K_M | 71.19 (69.49–71.50) | 80.37 (76.91–80.63) | 82.19 (81.52–83.49) | 93.43 (93.10–93.65) | — | — | 90.35 (88.72–92.31) | 68.91 (57.46–69.83) |
+| Qwen3-0.6B-Q8_0 | 88.54 (88.21–88.90) | 100.80 (100.64–101.33) | — | — | 100.95 (100.52–101.69) | — | 96.77 (92.08–106.89) | 103.83 (96.35–109.12) |
+| Qwen3-1.7B-Q4_K_M | 26.66 (26.39–26.99) | 30.01 (29.97–30.16) | 31.73 (31.45–32.50) | not run | — | — | 36.93 (35.87–37.16) | 26.25 (25.32–27.12) |
+| Qwen3-4B-Q4_K_M | 12.00 (11.85–12.13) | 12.94 (12.87–13.08) | 14.47 (14.26–14.62) | not run | — | — | 16.86 (16.71–17.07) | 11.90 (11.79–12.50) |
+
+### Intel(R) Xeon(R) 6975P-C, 2 threads, machine 1
+
+| Model | Before the picker (dc1833a) | Main's picker, auto, old rule (8331929) | New kernels: tile | Tile, prefetch | Pass, prefetch | Stream, prefetch | llama.cpp | ik_llama |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B-Q4_K_M | 38.08 (37.81–38.21) | 51.08 (50.81–51.24) | 32.28 (30.82–33.91) | 56.82 (56.12–57.29) | — | — | 41.44 (40.90–42.53) | 33.71 (30.21–35.51) |
+| Qwen3-0.6B-Q8_0 | 30.84 (30.08–31.06) | 37.46 (34.17–38.32) | — | — | 36.25 (35.21–36.44) | 41.88 (41.24–41.94) | 51.40 (49.36–51.82) | 35.79 (34.94–36.15) |
+| Qwen3-1.7B-Q4_K_M | 15.31 (15.19–15.50) | 19.51 (19.32–19.60) | 10.70 (10.69–11.53) | not run | — | — | 16.50 (16.32–16.66) | 10.53 (10.49–10.57) |
+| Qwen3-4B-Q4_K_M | 6.94 (6.91–7.02) | 8.38 (8.35–8.43) | 4.65 (4.64–4.67) | not run | — | — | 7.89 (7.86–7.92) | 4.77 (4.73–4.80) |
+
+### Intel(R) Xeon(R) 6975P-C, 2 threads, machine 2
+
+| Model | Before the picker (dc1833a) | Main's picker, auto, old rule (8331929) | New kernels: tile | Tile, prefetch | Pass, prefetch | Stream, prefetch | llama.cpp | ik_llama |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-0.6B-Q4_K_M | 37.28 (36.41–38.88) | 48.84 (46.81–50.80) | 30.49 (29.62–31.24) | 56.46 (53.27–57.24) | — | — | 39.74 (36.71–41.45) | 26.93 (26.10–27.77) |
+| Qwen3-0.6B-Q8_0 | 29.97 (29.13–30.67) | 33.42 (32.73–34.68) | — | — | 33.46 (32.28–34.33) | 41.47 (39.05–42.58) | 46.51 (44.32–48.75) | 35.22 (34.35–36.65) |
+| Qwen3-1.7B-Q4_K_M | 15.64 (15.07–15.99) | 18.87 (18.59–19.32) | 10.99 (10.84–11.42) | not run | — | — | 16.36 (15.70–16.92) | 10.79 (10.69–10.89) |
+| Qwen3-4B-Q4_K_M | 7.08 (6.99–7.23) | 8.16 (8.11–8.27) | 4.72 (4.67–4.80) | not run | — | — | 7.96 (7.81–8.09) | 4.82 (4.78–5.01) |
+
+A dash is a step the model's main weight type does not list.
+
+- On the Xeon 6975P-C the zmm K-quant row without prefetch is slower than the AVX2 tile it had replaced: 15 to 18% on
+  Qwen3-0.6B, 30% on 1.7B, 33% on 4B. With prefetch it is about 50% faster (0.6B). The reason is not established. That table
+  now starts on the AVX2 tile and times the zmm row, with and without prefetch, against it; the new list is unmeasured.
+- On the Neoverse cores the new tile without prefetch is faster than `dc1833a`'s on every Q4_K_M model, ranges apart.
+- Main's picker against the new kernels has not been measured with the new rule and the new step list. On the Xeon main's picker
+  runs the AVX2 tile with prefetch, which the new list leaves out.
+- Neoverse-N2, Qwen3-4B Q4_K_M, the build with the selector and the old tiles (`8331929`): tile 11.57 (11.14–11.62) against 11.56
+  (11.12–11.60) before, so the 1% regression below did not come back; prefetch costs it 20% (9.29).
+- A CPU with AVX-VNNI and no AVX-512 (desktop CPUs) runs its own table. CI checks its results on an emulated one; its speed is
+  unmeasured.
+
+## What the first run shows
 
 - Prefetch is faster on both Xeons for every type, and on the Neoverse-N2 only for `Q1_0` (forced steps in the same jobs). On
   the Neoverse-V3 it is faster for Qwen3-0.6B and Qwen3-1.7B; on Qwen3-4B the ranges overlap.
