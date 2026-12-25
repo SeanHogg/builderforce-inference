@@ -130,18 +130,28 @@ fn best() -> &'static [LayoutKernel] {
     &[]
 }
 
-/// Whether a `BFI_WEIGHT_LAYOUT` value keeps every weight in GGUF rows.
-fn keeps_gguf(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("gguf"))
+/// Whether a `BFI_WEIGHT_LAYOUT` value keeps every weight in GGUF rows; `Err` for a value it
+/// does not take.
+fn keeps_gguf(value: Option<&str>) -> Result<bool, &str> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("auto") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("gguf") => Ok(true),
+        Some(v) => Err(v),
+    }
 }
 
 /// The layout a weight of GGML type `type_id` is stored in, `None` for GGUF rows: no kernel
-/// on this CPU, `BFI_SIMD=scalar` or `BFI_WEIGHT_LAYOUT=gguf`.
+/// on this CPU, `BFI_SIMD=scalar` or `BFI_WEIGHT_LAYOUT=gguf` (read once per process).
 pub(crate) fn of_type(type_id: u32) -> Option<&'static LayoutKernel> {
     static ACTIVE: OnceLock<&'static [LayoutKernel]> = OnceLock::new();
     let active = ACTIVE.get_or_init(|| {
-        let forced = std::env::var("BFI_WEIGHT_LAYOUT").ok();
-        if super::level() == super::SimdLevel::Scalar || keeps_gguf(forced.as_deref()) { &[] } else { best() }
+        let value = std::env::var_os("BFI_WEIGHT_LAYOUT").map(|v| v.to_string_lossy().into_owned());
+        let gguf = keeps_gguf(value.as_deref()).unwrap_or_else(|bad| {
+            eprintln!("bfi: BFI_WEIGHT_LAYOUT={bad:?} is not one of auto, gguf; ignored");
+            false
+        });
+        if gguf || super::level() == super::SimdLevel::Scalar { &[] } else { best() }
     });
     active.iter().find(|k| k.layout.type_id == type_id)
 }

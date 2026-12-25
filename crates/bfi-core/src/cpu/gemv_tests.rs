@@ -230,8 +230,8 @@ fn the_k_quant_formats_select_their_tile_for_decode() {
 
 #[test]
 fn every_decode_step_of_every_type_gives_the_multi_token_bits() {
-    // What makes the choice of a step (`cpu::decode_pick`) free: tile or 8-row pass, hints
-    // or none, whole tasks or a SwiGLU chunk (`end` past the call's rows).
+    // What makes the choice of a step (`cpu::decode_pick`) free, on the weight as the CPU stores it and
+    // on GGUF rows: tile or 8-row pass, hints or none, whole tasks or a chunk (`end` past the call's rows).
     use super::{quantize_rows_into, rows_decode, ActBlock, Acts, BlockQ8K, BlockQ8_0, Kernel};
     let n_in = 1024;
     let xs = synthetic_floats(n_in, 51);
@@ -241,8 +241,9 @@ fn every_decode_step_of_every_type_gives_the_multi_token_bits() {
     let mut sums = vec![0; q8_0.len()];
     rows_decode::act_sums(&q8_0, &mut sums);
     let acts = Acts { x: &xs, q8k: &q8k, q8_0: &q8_0, q8_0_sums: &sums };
-    for dtype in DTYPES {
-        let w = weight(dtype, 41, n_in, 52);
+    for (dtype, table) in DTYPES.into_iter().flat_map(|d| [(d, false), (d, d != DType::F32)]) {
+        let mut w = weight(dtype, 41, n_in, 52);
+        if table { w = CpuBackend.upload_table(&w.shape, dtype, &w.packed_bytes().unwrap()).unwrap() }
         let want = unfused(&w, &xs);
         let k = Kernel::of(&w, n_in).unwrap().expect("whole blocks");
         for c in 0..k.n_steps() {

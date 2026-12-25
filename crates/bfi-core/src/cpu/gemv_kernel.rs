@@ -22,8 +22,8 @@ pub(super) enum Kernel<'a> {
     /// (`simd::decode_step`: the tile, or an 8-row pass, with or without prefetch); a
     /// single row ([`Kernel::dot`]) runs the type's tile. All give the same bits.
     Tile(&'static QuantDot, StepKernel, &'a [u8], usize),
-    /// A weight stored as interleaved groups, on its layout's one kernel (16 rows at a
-    /// time; a hint ahead of its single stream measured slower). The tile's bits.
+    /// A weight stored as interleaved groups, on its layout's one kernel, 16 rows at a
+    /// time. The tile's bits.
     Group(&'a Interleaved),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
@@ -158,8 +158,8 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    /// The weight as a region key holds it (in job 0); only tile types choose a step, so any other
-    /// has type id 0 (F32) and its bytes per row.
+    /// The weight as a region key holds it (in job 0): its GGML type where it runs integer
+    /// kernels, else type id 0 (F32) and its bytes per row.
     pub(super) fn part(&self) -> Part {
         let (type_id, bytes, row_bytes) = match *self {
             Kernel::Tile(q, _, w, rb) => (q.type_id, w.len(), rb),

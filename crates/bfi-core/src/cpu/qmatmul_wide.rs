@@ -6,10 +6,8 @@ use std::cell::Cell;
 
 use super::qmatmul::{token_block, Columns};
 use crate::simd::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
-use crate::{par, scratch};
-
-/// Bytes of a cache line, and of the vectors a wide kernel loads.
-const LINE: usize = 64;
+use crate::par;
+use crate::scratch::{self, line_start, LINE};
 
 thread_local! {
     /// The call's token panels, on the calling thread.
@@ -54,7 +52,7 @@ pub(super) fn run_wide<'a, B: PanelBlock>(
     let bytes = n_rows / WIDE_ROWS * per_group;
     scratch::with(&PACKED, bytes + LINE, 0, |buf| {
         // Line-aligned, so no 64-byte load of the kernels crosses two lines.
-        let pad = buf.as_ptr().align_offset(LINE).min(LINE);
+        let pad = line_start(buf);
         let packed = &mut buf[pad..pad + bytes];
         for (i, dst) in packed.chunks_exact_mut(per_group).enumerate() {
             let rows: [&[u8]; WIDE_ROWS] = core::array::from_fn(|k| row(r0 + WIDE_ROWS * i + k));

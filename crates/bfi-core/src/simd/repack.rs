@@ -20,10 +20,9 @@
 //!   then 64 steps of 32 bytes of unsigned values (`bfi_gguf::KBlock`). `Q4_K`, `Q5_K`
 //!   and `Q6_K` share it.
 //!
-//! The matmul repacks a task's rows into task-local scratch once per prefill matmul
-//! (the weights in memory keep their GGUF layout), so decode and every other reader of
-//! the tensor see the original bytes. Only the native SIMD tables (x86_64, aarch64)
-//! have group kernels.
+//! The matmul repacks a task's rows into task-local scratch once per prefill matmul; the
+//! weight itself, in GGUF rows or interleaved groups (`simd::layout`), is only read. Only
+//! the native SIMD tables (x86_64, aarch64) have group kernels.
 #![cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(dead_code)

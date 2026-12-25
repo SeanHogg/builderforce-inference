@@ -9,12 +9,12 @@
 //! splits every job's output rows into tasks, and runs all tasks in a single region;
 //! a task computes its rows' dots and applies the epilogue in place.
 //!
-//! Each row's dot is the same kernel call the 1-token matmul makes (`super::qmatmul`:
-//! the type's tile at width 1, or its row kernel; a type with a multi-row decode
-//! kernel, `simd::decode_rows`, runs that over a task's rows at once and gets the
-//! tile's bits), and the epilogues are the same float ops as `add` / `swiglu`, so
-//! results equal `matmul_q` + `add` / `swiglu` bit for bit — and so a decode still
-//! equals the same token's prefill row.
+//! Each row's dot gives the bits the multi-token path (`super::qmatmul`) gives that row and
+//! token, whichever kernel computes it: the type's 1-row tile or its row kernel, a type's
+//! multi-row decode kernel (`simd::decode_rows`), or a layout's 16-row kernel where the
+//! weight is stored as interleaved groups (`simd::layout`). The epilogues are the same float
+//! ops as `add` / `swiglu`, so results equal `matmul_q` + `add` / `swiglu` bit for bit,
+//! and a decode equals the same token's prefill row.
 
 use std::cell::Cell;
 

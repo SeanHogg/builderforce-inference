@@ -127,3 +127,28 @@ fn regression_an_interleaved_weight_gives_the_gguf_rows_bits_at_every_batch_and_
         }
     }
 }
+
+#[test]
+fn regression_a_table_keeps_its_gguf_rows_and_pairs_with_an_interleaved_weight() {
+    // A gate in groups and an up in GGUF rows share one region: the same bits as the pair
+    // stored one way, decoded, token by token and repacked.
+    let (n, t_max) = (49, 70);
+    let xs = synthetic_floats(t_max * N_IN, 10);
+    for dtype in TYPES {
+        let (a, b) = (gguf(dtype, n, 11), gguf(dtype, n, 12));
+        let table = |bytes: &[u8]| CpuBackend.upload_table(&[n, N_IN], dtype, bytes).unwrap();
+        let (gate, up, gate_rows, up_rows) = (upload(dtype, n, &a), upload(dtype, n, &b), table(&a), table(&b));
+        for w in [&gate_rows, &up_rows] {
+            assert!(matches!(w.storage, Storage::Quant { .. }), "{dtype:?}");
+        }
+        for t in [1, 3, 8, 16, 33, t_max] {
+            let x = Tensor::f32(vec![t, N_IN], xs[..t * N_IN].to_vec());
+            let ffn = |g: &Tensor, u: &Tensor| bits(CpuBackend.matmul_swiglu(g, u, &x).unwrap().as_f32().unwrap());
+            let want = ffn(&gate_rows, &up_rows);
+            for (g, u) in [(&gate, &up_rows), (&gate_rows, &up), (&gate, &up)] {
+                assert_eq!(ffn(g, u), want, "{dtype:?} {t} tokens");
+            }
+        }
+    }
+    assert!(CpuBackend.upload_table(&[2, N_IN], DType::Q8_0, &[0; 3]).is_err(), "a wrong byte count");
+}

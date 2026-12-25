@@ -185,6 +185,13 @@ cargo build -p bf-context --features compress
 | `--draft-model <gguf>` | | Draft-model speculative decoding with a smaller GGUF that shares the target's vocabulary; exclusive with `--spec-lookup`. |
 | `--adapter <dir>` | | A PEFT LoRA adapter merged into the model at load ([tenant models and LoRA adapters](#tenant-models-and-lora-adapters)). A tenant `lora-adapter` model brings its own adapter; an explicit `--adapter` wins over it. `bfi serve` refuses the flag: it has no default model, and a model a request names loads with its own adapter only. |
 
+The CPU kernels are chosen from what the CPU has. These variables override a choice, for a measurement or a bug report; each is read once per process, and an unknown value is reported on stderr and ignored:
+
+| Env | What |
+|---|---|
+| `BFI_WEIGHT_LAYOUT=gguf` | Keep every weight in its GGUF rows. By default (`auto`) a CPU with kernels for it stores `Q4_K`, `Q6_K` and `Q8_0` matrices as interleaved groups of 16 rows, in the same number of bytes (a last partial group is padded). |
+| `BFI_DECODE_STEP` | One decode step for every GGUF-row weight (`tile`, `tile+prefetch`, `rows`, `rows+prefetch`, `stream+prefetch`) instead of the one timed fastest (`auto`). Interleaved weights have one kernel and do not read it. |
+
 ### `bf-context` commands
 
 Use **BuilderForce Workspace** in the Builderforce extension for MCP. Migrate legacy `synapse mcp` and `bf-context mcp` registrations to that server. The extension can use the loopback context service for hybrid search and compression when available.

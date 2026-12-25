@@ -1,7 +1,7 @@
 //! The integer matmul path: packed weights against activations quantized ONCE per
 //! matmul (`simd::act`), through the active level's kernels (`simd::QuantDot`).
 //!
-//! - Decode (1 token) does not come here: `super::gemv` runs the same 1-token tiles.
+//! - Decode (1 token) does not come here: `super::gemv` runs it, to the same bits.
 //! - Prefill, at least the type's `min_tokens`: rows are split into tasks
 //!   ([`task_rows`]); a task repacks its full 8-row groups into scratch ONCE
 //!   (`simd::repack`), then, one L2-sized block of tokens at a time ([`token_block`]),
@@ -10,6 +10,9 @@
 //!   1-row tiles of up to the tile's `max_tokens` tokens. A level with 16-row groups
 //!   (`simd::wide`) runs a task's rows through those first (`super::qmatmul_wide`); the
 //!   8-row groups then take what is left.
+//! - A weight stored as interleaved groups (`simd::layout`) has no GGUF rows to run a tile on:
+//!   its short prefills run the layout's one-token kernel token after token, its long ones
+//!   the steps above on the task's rows, first put back in GGUF order (`super::weight_rows`).
 //! - Several weights that read one activation format (gate and up) run in ONE region
 //!   ([`matmul_tiled_fused`]): the activations are quantized once, a task computes its
 //!   rows of every weight and applies the call's [`Epilogue`] to those rows in place.
