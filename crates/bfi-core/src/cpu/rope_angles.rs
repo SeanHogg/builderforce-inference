@@ -96,8 +96,10 @@ impl Angles {
         let mut table = vec![(0.0, 0.0); pos.len() * pairs];
         let (fs, attn) = (f32::from_bits(key.freq_scale), f32::from_bits(key.attn));
         if pairs > 0 {
+            // One position per token of the step (`rope_impl` checks it).
+            let n_tokens = pos.len();
             let per_task = MIN_TASK_ANGLES.div_ceil(pairs);
-            par::for_each_chunk_indexed(par::Pool::for_tokens(pos.len()), &mut table, per_task * pairs, |c, part| {
+            par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), &mut table, per_task * pairs, |c, part| {
                 for (j, row) in part.chunks_exact_mut(pairs).enumerate() {
                     let p = pos[c * per_task + j] as f32;
                     for (sc, &den) in row.iter_mut().zip(spans.iter().flat_map(|s| &s.denom)) {
