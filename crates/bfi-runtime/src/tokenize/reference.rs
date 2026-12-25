@@ -1,6 +1,9 @@
-//! Test reference: the encoder as it was before the heap merge and the indexed special
-//! split (rescan every pair for each merge, try every special at every character), and
-//! the vocab description both encoders are built from. Token ids must equal these.
+//! Test reference, whose token ids the encoder must equal, and the vocab description both
+//! are built from. `bpe` and `split_specials` are the encoder as it was before the heap
+//! merge and the indexed special split (rescan every pair for each merge, try every
+//! special at every character). `spm` is not old code: it is a naive encoder written from
+//! SentencePiece's definition. Pre-tokens come from the encoder's own splitter, which
+//! `pretok_linear_tests` compares with the regexes it stands for.
 
 use super::*;
 use bfi_gguf::{writer::write_gguf, MetaValue};
@@ -19,6 +22,8 @@ pub(super) struct Vocab {
     pub(super) scores: Vec<f32>,
     pub(super) merges: Vec<String>,
     pub(super) unk: Option<u32>,
+    /// `tokenizer.ggml.add_space_prefix = false` (Gemma); off, the key is absent (true).
+    pub(super) no_space_prefix: bool,
 }
 
 impl Vocab {
@@ -49,6 +54,9 @@ impl Vocab {
         if let Some(unk) = self.unk {
             meta.insert("tokenizer.ggml.unknown_token_id".into(), MetaValue::U32(unk));
         }
+        if self.no_space_prefix {
+            meta.insert("tokenizer.ggml.add_space_prefix".into(), MetaValue::Bool(false));
+        }
         let bytes = write_gguf(&meta, &[]).unwrap();
         Tokenizer::from_header(&ModelHeader::from_bytes(&bytes).unwrap()).unwrap()
     }
@@ -66,9 +74,10 @@ pub(super) fn byte_alphabet() -> Vec<char> {
     bytes.into_iter().map(|(_, c)| c).collect()
 }
 
-/// The previous encoder over `tok`'s vocab, counting its work.
+/// The reference encoder over `tok`'s vocab, counting its work.
 pub(super) struct Reference<'a> {
     tok: &'a Tokenizer,
+    no_space_prefix: bool,
     scores: &'a [f32],
     merges: HashMap<(String, String), u32>,
     specials: Vec<(String, u32, bool)>,
@@ -95,7 +104,15 @@ impl<'a> Reference<'a> {
             .map(|(i, t)| (t.clone(), i as u32, phi3 && !PHI3_KEEP_SPACE.contains(&t.as_str())))
             .collect();
         specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
-        Self { tok, scores: &vocab.scores, merges, specials, probes: Cell::new(0), tried: Cell::new(0) }
+        Self {
+            tok,
+            no_space_prefix: vocab.no_space_prefix,
+            scores: &vocab.scores,
+            merges,
+            specials,
+            probes: Cell::new(0),
+            tried: Cell::new(0),
+        }
     }
 
     pub(super) fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -205,9 +222,8 @@ impl<'a> Reference<'a> {
     }
 
     /// SentencePiece by its definition: merge the best-scoring pair, leftmost on a tie.
-    /// (`Vocab` leaves `add_space_prefix` at its default, on.)
     fn spm(&self, segment: &str, after_special: bool) -> Result<Vec<u32>> {
-        let prefix = if after_special { " " } else { "" };
+        let prefix = if after_special && !self.no_space_prefix { " " } else { "" };
         let mut word: Vec<String> =
             format!("{prefix}{segment}").replace(' ', "\u{2581}").chars().map(String::from).collect();
         loop {

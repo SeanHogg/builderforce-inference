@@ -11,6 +11,7 @@ use super::{
     chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish,
 };
 use crate::engine::{judge, slot_rng, Verdict};
+use crate::prompt_error::PromptError;
 use crate::sample::{constrains, masked, sample, target, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
 use crate::tools::{ParsedToolCall, ToolCallWatch};
@@ -61,10 +62,7 @@ impl ChatTurn {
     /// leaves no room to generate.
     pub fn new(plan: &ChatPlan, prompt_ids: &[u32], n_ctx: usize, id: String, created: u64) -> Result<Self, String> {
         if prompt_ids.len() >= n_ctx {
-            return Err(format!(
-                "context_exceeded: prompt is {} tokens; the loaded context is {n_ctx}",
-                prompt_ids.len()
-            ));
+            return Err(PromptError::OverContext { tokens: prompt_ids.len(), n_ctx }.to_string());
         }
         let room = n_ctx - prompt_ids.len();
         let max_tokens = match plan.params.max_tokens {

@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use bfi_gguf::ModelHeader;
 
 use crate::byte_level;
+use crate::prompt_error::PromptError;
 
 mod bpe;
 mod ends;
@@ -173,6 +174,8 @@ impl Tokenizer {
         }
     }
 
+    /// The token ids of `text`; `add_special` adds the BOS / EOS the vocab asks for. A text it
+    /// has no tokens for is a [`PromptError::Tokenize`].
     pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
         if add_special && self.add_bos {
@@ -191,8 +194,8 @@ impl Tokenizer {
                     ids.push(id);
                     continue;
                 }
-                for piece in self.pre.split(segment)? {
-                    self.bpe(&piece, &mut merger, &mut ids)?;
+                for piece in self.pre.pieces(segment) {
+                    self.bpe(piece, &mut merger, &mut ids)?;
                 }
             }
         }
@@ -270,7 +273,8 @@ impl Tokenizer {
         self.chat_template.as_deref()
     }
 
-    /// llama.cpp `byte_to_token`: the `<0xXX>` token, else the one-byte token, else unk.
+    /// llama.cpp `byte_to_token`: the `<0xXX>` token, else the one-byte token, else unk. A
+    /// vocabulary with none of them cannot spell the text.
     fn byte_token_id(&self, b: u8) -> Result<u32> {
         if let Some(id) = self.byte_id[b as usize] {
             return Ok(id);
@@ -278,9 +282,10 @@ impl Tokenizer {
         if let Some(unk) = self.unk_id {
             return Ok(unk);
         }
-        bail!("no vocab entry for byte 0x{b:02X}");
+        Err(no_byte(b))
     }
 
+    /// The id of a symbol BPE ended with, else unk.
     fn id_of(&self, s: &str) -> Result<u32> {
         if let Some(&id) = self.token_to_id.get(s) {
             return Ok(id);
@@ -288,8 +293,22 @@ impl Tokenizer {
         if let Some(unk) = self.unk_id {
             return Ok(unk);
         }
-        bail!("unknown token {s:?}");
+        // Of the text, an error names the missing byte alone: it may end up in a log.
+        let mut utf8 = [0; 4];
+        let missing = |c: &char| !self.token_to_id.contains_key(&*c.encode_utf8(&mut utf8));
+        let Some(stand_in) = s.chars().filter(|_| self.byte_level).find(missing) else {
+            // Not a `PromptError`: the file's merges make a token its vocabulary lacks.
+            bail!("no vocab entry for the result of a merge");
+        };
+        let mut bytes = Vec::new();
+        byte_level::decode_into(stand_in.encode_utf8(&mut utf8), &mut bytes);
+        Err(no_byte(bytes[0]))
     }
+}
+
+/// A text with the byte `b`, which the vocabulary has no token for.
+fn no_byte(b: u8) -> anyhow::Error {
+    PromptError::Tokenize(anyhow!("no vocab entry for byte 0x{b:02X}")).into()
 }
 
 #[cfg(test)]
@@ -300,6 +319,8 @@ pub(crate) mod ends_tests;
 mod reference;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pretok_linear_tests;
 #[cfg(test)]
 mod pretok_tests;
 #[cfg(test)]

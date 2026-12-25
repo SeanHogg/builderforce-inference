@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 
 use super::merge::Merger;
 use super::Tokenizer;
@@ -40,8 +40,9 @@ impl Merges {
 }
 
 impl Tokenizer {
-    /// Append the token ids of one pre-token.
+    /// Append the token ids of one pre-token (never empty: a match or the text between two).
     pub(super) fn bpe(&self, piece: &str, merger: &mut Merger<Reverse<u32>>, ids: &mut Vec<u32>) -> Result<()> {
+        debug_assert!(!piece.is_empty());
         merger.clear();
         if self.byte_level {
             byte_level::encode_bytes(piece).for_each(|c| merger.push_char(c));
@@ -61,12 +62,16 @@ impl Tokenizer {
                     merger.push_str(s);
                 } else {
                     for b in s.bytes() {
-                        merger.push_str(&self.tokens[self.byte_token_id(b)? as usize]);
+                        let id = self.byte_token_id(b)?;
+                        // Not a `PromptError`: no text is to blame for this file.
+                        let past = || anyhow!("the unknown token {id} is not in the vocabulary");
+                        merger.push_str(self.tokens.get(id as usize).ok_or_else(past)?);
                     }
                 }
             }
         }
 
+        merger.check_size()?;
         merger.merge(|pair, left_len| self.merges.rank(pair, left_len).map(Reverse));
         for symbol in merger.symbols() {
             ids.push(self.id_of(symbol)?);

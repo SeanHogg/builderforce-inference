@@ -8,6 +8,7 @@ use std::fmt::{self, Display};
 #[cfg(feature = "webgpu")]
 use bfi_core::resident::ResidentError;
 use bfi_gguf::GgufError;
+use bfi_runtime::PromptError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -134,6 +135,12 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
         return error(Kind::AdapterRefused, refusal);
     }
     for cause in e.chain() {
+        // A prompt only its sender can change: what `bfi serve` answers with a 400.
+        match cause.downcast_ref() {
+            Some(PromptError::OverContext { .. }) => return error(Kind::ContextExceeded, cause),
+            Some(PromptError::Tokenize(_)) => return error(Kind::InvalidRequest, cause),
+            None => {}
+        }
         #[cfg(feature = "webgpu")]
         if let Some(r) = cause.downcast_ref::<ResidentError>() {
             if let Some(kind) = gpu_kind(r) {
@@ -205,6 +212,16 @@ mod tests {
         assert_eq!(full, "gpu_out_of_memory: the GPU ran out of memory: weight upload: Out of Memory");
         assert!(gpu(ResidentError::Allocation("weight upload: too large".into())).starts_with("load_failed: "));
         assert!(gpu(ResidentError::DeviceLost("reset".into())).starts_with("webgpu_unavailable: "));
+    }
+
+    #[test]
+    fn regression_a_prompt_the_model_cannot_take_is_the_requests_fault() {
+        // regression: a text without tokens was an `engine_error`, as a broken model file is.
+        let of = |e: anyhow::Error| classify(Kind::Engine, &e.context("tokenize")).to_string();
+        assert_eq!(of(PromptError::Tokenize(anyhow::anyhow!("no token")).into()), "invalid_request: no token");
+        let over = PromptError::OverContext { tokens: 9, n_ctx: 8 };
+        assert_eq!(of(over.into()), "context_exceeded: prompt is 9 tokens; the loaded context is 8");
+        assert_eq!(of(anyhow::anyhow!("no merge")), "engine_error: tokenize: no merge");
     }
 
     #[test]

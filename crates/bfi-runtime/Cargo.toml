@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # `json` = the `tojson` filter HF chat templates use for tools.
 minijinja = { workspace = true, features = ["json"] }
-fancy-regex.workspace = true
+regex.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 
@@ -31,6 +31,8 @@ hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# llama.cpp's own pre-tokenizer regexes (with a lookahead), which `pretok.rs` must split like.
+fancy-regex.workspace = true
 
 [lints]
 workspace = true

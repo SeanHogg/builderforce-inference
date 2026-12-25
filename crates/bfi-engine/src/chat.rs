@@ -13,7 +13,7 @@ use bfi_prefix::PrefixCache;
 use bfi_runtime::openai::{ChatRequest, ChatTurn};
 
 use self::decode::{decode, Generated};
-use crate::errors::{error, EngineError, Kind};
+use crate::errors::{classify, error, EngineError, Kind};
 use crate::host::Host;
 use crate::loader::Loaded;
 use crate::runner::Runner;
@@ -40,7 +40,7 @@ pub async fn chat(
     let ids = loaded
         .tokenizer
         .encode(&plan.prompt, true)
-        .map_err(|e| error(Kind::Engine, format!("tokenize: {e:#}")))?;
+        .map_err(|e| classify(Kind::Engine, &e.context("tokenize")))?;
     if ids.is_empty() {
         return Err(error(Kind::InvalidRequest, "the rendered prompt is empty"));
     }

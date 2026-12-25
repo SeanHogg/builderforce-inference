@@ -17,7 +17,7 @@ const FRAGMENTS: [&str; 44] = [
 const SPECIALS: [&str; 11] =
     ["<|a|>", "<|a|>b", "<|a", "<|ab|>", "<s>", "<unk>", "aab", "東", "東京", "  ", "<|a|><|a|>"];
 
-fn below(rng: &mut Rng, n: usize) -> usize {
+pub(super) fn below(rng: &mut Rng, n: usize) -> usize {
     ((rng.f32() * n as f32) as usize).min(n - 1)
 }
 
@@ -128,10 +128,15 @@ fn outcome(ids: Result<Vec<u32>>) -> std::result::Result<Vec<u32>, String> {
 
 /// Compare on random vocabs and texts; returns how many texts encoded to ids.
 fn compare(seed: u64, model: Option<&'static str>, pre: &'static str) -> usize {
+    compare_with(seed, model, pre, false)
+}
+
+/// [`compare`], with vocabs that turn SentencePiece's space prefix off or not.
+fn compare_with(seed: u64, model: Option<&'static str>, pre: &'static str, no_space_prefix: bool) -> usize {
     let mut rng = Rng(seed);
     let mut encoded = 0;
     for round in 0..12 {
-        let vocab = random_vocab(&mut rng, model, pre);
+        let vocab = Vocab { no_space_prefix, ..random_vocab(&mut rng, model, pre) };
         let tok = vocab.tokenizer();
         let reference = Reference::new(&tok, &vocab);
         assert_eq!(tok.specials.split(""), reference.split_specials(""));
@@ -165,6 +170,18 @@ fn spm_ids_equal_the_reference() {
     }
 }
 
+#[test]
+fn spm_ids_without_the_space_prefix_equal_the_reference() {
+    for seed in 21..25 {
+        assert!(compare_with(seed, Some("llama"), "default", true) > 600);
+    }
+    let mut v = Vocab { model: Some("llama"), no_space_prefix: true, ..Vocab::default() };
+    ["<unk>", "a", "\u{2581}a"].iter().for_each(|t| v.push(*t, 1, 0.0));
+    assert_eq!(ids(&v, "a"), Ok(vec![1]), "no prefix");
+    v.no_space_prefix = false;
+    assert_eq!(ids(&v, "a"), Ok(vec![2]), "the prefix merges with the letter");
+}
+
 /// One plain-character vocab with these merges (rank order) and a token per listed text.
 fn plain(tokens: &[&str], merges: &[&str], unk: Option<u32>) -> Vocab {
     let mut v = Vocab { pre: "qwen2", unk, ..Vocab::default() };
@@ -193,7 +210,7 @@ fn ties_merge_leftmost_and_repeated_merges_keep_the_first_rank() {
 #[test]
 fn a_merge_whose_result_is_no_token_is_unk_or_an_error() {
     assert_eq!(ids(&plain(&["a", "b"], &["a b"], Some(1)), "ab"), Ok(vec![1]));
-    assert_eq!(ids(&plain(&["a", "b"], &["a b"], None), "ab"), Err("unknown token \"ab\"".into()));
+    assert_eq!(ids(&plain(&["a", "b"], &["a b"], None), "ab"), Err("no vocab entry for the result of a merge".into()));
 }
 
 #[test]

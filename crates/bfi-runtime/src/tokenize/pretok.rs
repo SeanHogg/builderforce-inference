@@ -5,20 +5,23 @@
 //! later one splits every piece the previous left, independently (a match never
 //! crosses a piece boundary, and a lookahead at a piece's end sees end of text). The
 //! text between matches is kept as its own piece, never dropped.
+//!
+//! llama.cpp's one lookahead, `\s+(?!\S)`, is spelled `\s+` here and finished by
+//! [`PreTok::match_end`], so the regexes run on a linear-time engine: a backtracking one
+//! gives up on a run of about a million characters of one class.
 
 use std::sync::{Once, OnceLock};
 
-use anyhow::{anyhow, Result};
-use fancy_regex::Regex;
+use regex::{Match, Regex};
 
 /// GPT-2 (llama.cpp `LLAMA_VOCAB_PRE_TYPE_GPT2`, and the core of `DEFAULT` / `SMOLLM`).
-const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
+const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
 
 /// Llama 3 (llama.cpp `LLAMA_VOCAB_PRE_TYPE_LLAMA3`, the case-adapted regex it ships).
-const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
 
 /// Qwen2/Qwen3 (llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN2`).
-const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PreTok {
@@ -68,7 +71,12 @@ impl PreTok {
         self == PreTok::Llama3
     }
 
-    fn exprs(self) -> &'static [&'static str] {
+    /// Whether `\s*[\r\n]+` is an alternative: whitespace up to a line end is one piece.
+    pub(super) fn keeps_line_ends(self) -> bool {
+        matches!(self, PreTok::Llama3 | PreTok::Qwen)
+    }
+
+    pub(super) fn exprs(self) -> &'static [&'static str] {
         match self {
             PreTok::Default => &[r"[\p{P}\$\+<=>\^~\|]+", GPT2, r"\p{N}+", "[0-9][0-9][0-9]"],
             PreTok::Gpt2 => &[GPT2],
@@ -90,24 +98,19 @@ impl PreTok {
     }
 
     /// Split `text` into pre-tokens (empty text → none).
-    pub(super) fn split(self, text: &str) -> Result<Vec<String>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut pieces: Vec<&str> = vec![text];
+    pub(super) fn pieces(self, text: &str) -> Vec<&str> {
+        let mut pieces: Vec<&str> = if text.is_empty() { Vec::new() } else { vec![text] };
         for re in self.regexes() {
             let mut next = Vec::with_capacity(pieces.len());
             for piece in pieces {
+                // No regex matches an empty text, so every match moves `last` on.
                 let mut last = 0;
-                for m in re.find_iter(piece) {
-                    let m = m.map_err(|e| anyhow!("pretok: {e}"))?;
+                while let Some(m) = re.find_at(piece, last) {
                     if m.start() > last {
                         next.push(&piece[last..m.start()]);
                     }
-                    if m.end() > m.start() {
-                        next.push(m.as_str());
-                    }
-                    last = m.end();
+                    last = self.match_end(piece, m);
+                    next.push(&piece[m.start()..last]);
                 }
                 if last < piece.len() {
                     next.push(&piece[last..]);
@@ -115,6 +118,28 @@ impl PreTok {
             }
             pieces = next;
         }
-        Ok(pieces.into_iter().map(str::to_string).collect())
+        pieces
+    }
+
+    /// [`Self::pieces`], owned.
+    #[cfg(test)]
+    pub(super) fn split(self, text: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.pieces(text).into_iter().map(str::to_string).collect())
+    }
+
+    /// Where `m`, a match in `piece`, ends once `\s+` is read as llama.cpp's `\s+(?!\S)`:
+    /// a whitespace run with text after it leaves its last character to the next match (a
+    /// lone one has no shorter match and stays a piece). Only `\s+` and, where it is an
+    /// alternative, `\s*[\r\n]+` match whitespace alone.
+    fn match_end(self, piece: &str, m: Match<'_>) -> usize {
+        let run = m.as_str();
+        let line_end = self.keeps_line_ends() && run.ends_with(['\r', '\n']);
+        if m.end() == piece.len() || line_end || !run.chars().all(char::is_whitespace) {
+            return m.end();
+        }
+        match run.char_indices().next_back() {
+            Some((shorter, _)) if shorter > 0 => m.start() + shorter,
+            _ => m.end(),
+        }
     }
 }

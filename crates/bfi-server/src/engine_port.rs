@@ -96,6 +96,8 @@ pub(crate) mod scripted {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
 
+    use bfi_runtime::PromptError;
+
     use super::*;
 
     #[derive(Default)]
@@ -117,6 +119,8 @@ pub(crate) mod scripted {
         pub cached_prompt_tokens: usize,
         /// Prompt tokens forwarded so far ([`ServeEngine::forwarded_tokens`]).
         pub forwarded: u64,
+        /// The refusal every prompt and embedded text gets, if any.
+        pub refuse: Option<fn() -> PromptError>,
     }
 
     /// Holds a generation, or an embedding request, at one point until the test lets it
@@ -146,6 +150,10 @@ pub(crate) mod scripted {
     impl Scripted {
         pub(crate) fn saying(pieces: &[&str], prompt_tokens: usize) -> Self {
             Self { pieces: pieces.iter().map(|s| s.to_string()).collect(), prompt_tokens, n_ctx: 4096, ..Self::default() }
+        }
+
+        fn accept(&self) -> Result<()> {
+            self.refuse.map_or(Ok(()), |refusal| Err(refusal().into()))
         }
 
         fn pause_at(&self, done: usize) {
@@ -187,6 +195,7 @@ pub(crate) mod scripted {
         }
 
         fn generate_events(&mut self, _: &str, _: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {
+            self.accept()?;
             let on = std::cell::RefCell::new(on);
             Ok(self.run(|i, _| (on.borrow_mut())(TokenEvent::Token(i as u32)), |n| (on.borrow_mut())(TokenEvent::Prompt(n))))
         }
@@ -198,6 +207,7 @@ pub(crate) mod scripted {
             on_token: &mut dyn FnMut(),
             on: &mut dyn FnMut(TextEvent<'_>) -> ControlFlow<()>,
         ) -> Result<String> {
+            self.accept()?;
             let on = std::cell::RefCell::new(on);
             Ok(self.run(
                 |_, piece| {
@@ -210,6 +220,7 @@ pub(crate) mod scripted {
 
         /// One token per word.
         fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
+            self.accept()?;
             let done = self.embedded.fetch_add(1, Ordering::SeqCst) + 1;
             self.pause_at(done);
             Ok((vec![0.6, 0.8], text.split_whitespace().count()))

@@ -107,6 +107,7 @@ impl Tokenizer {
 
     /// llama.cpp `llm_tokenizer_spm_session::tokenize` on already-escaped characters.
     fn spm_merge(&self, spm: &Spm, merger: &mut Merger<Score>, out: &mut Vec<u32>) -> Result<()> {
+        merger.check_size()?;
         merger.merge(|pair, _| self.token_to_id.get(pair).map(|&id| Score(spm.score(id))));
 
         // Resegment. llama.cpp also keeps a `rev_merge` map to split a merged symbol

@@ -15,7 +15,7 @@
 use bfi_models::{embed_input_ids, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
 use serde_json::{json, Value};
 
-use crate::errors::{error, EngineError, Kind};
+use crate::errors::{classify, error, EngineError, Kind};
 use crate::host::Host;
 use crate::loader::Loaded;
 
@@ -86,7 +86,7 @@ pub async fn embed(
         let ids = loaded
             .tokenizer
             .encode(text, false)
-            .map_err(|e| error(Kind::Engine, format!("tokenize: {e:#}")))?;
+            .map_err(|e| classify(Kind::Engine, &e.context("tokenize")))?;
         let ids = embed_input_ids(&ids, eos, cap);
         prompt_tokens += ids.len();
         rows.push(loaded.model.embed(&ids, host).await?);

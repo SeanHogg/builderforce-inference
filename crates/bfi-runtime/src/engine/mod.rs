@@ -380,4 +380,6 @@ mod end_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]
+mod prompt_error_tests;
+#[cfg(test)]
 mod step_cost_tests;

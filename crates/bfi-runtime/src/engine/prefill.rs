@@ -23,6 +23,10 @@ impl Engine {
 
     pub(super) fn prefill_ids(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool) -> Result<GenSlot> {
         let prompt_len = ids.len();
+        let n_ctx = self.model.n_ctx();
+        if prompt_len > n_ctx {
+            return Err(crate::PromptError::OverContext { tokens: prompt_len, n_ctx }.into());
+        }
         let all_ids = ids.clone();
 
         let max_tokens = if params.max_tokens == 0 {

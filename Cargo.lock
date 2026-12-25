@@ -501,6 +501,7 @@ dependencies = [
  "hex",
  "minijinja",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

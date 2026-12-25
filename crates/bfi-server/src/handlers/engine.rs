@@ -15,8 +15,8 @@ mod spans;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, SampleParams, StoreRefusal, StoreScan,
-    TokenEvent, Unresolved, BASE_MISSING_HINT,
+    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
+    StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
 use crate::engine_port::{stop_if, ServeEngine};
@@ -70,9 +70,11 @@ impl ApiError {
     }
 }
 
+/// A prompt the engine refuses ([`PromptError`]) is the request's fault, anything else ours.
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError::Generate(e.to_string())
+        let refused = e.downcast_ref::<PromptError>().map(|p| ApiError::BadRequest(p.to_string()));
+        refused.unwrap_or_else(|| ApiError::Generate(e.to_string()))
     }
 }
 

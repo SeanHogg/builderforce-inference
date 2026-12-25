@@ -12,6 +12,7 @@ mod fit;
 mod jinja_compat;
 mod json_scan;
 pub mod openai;
+mod prompt_error;
 mod sample;
 // The model store is the filesystem (`~/.builderforce/models`); browsers have none.
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +41,7 @@ pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 /// A refused LoRA adapter, typed, for hosts of the engine (`bfi serve`).
 pub use bfi_models::LoraError;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
+pub use prompt_error::PromptError;
 pub use sample::{apply_constraint, sample, token_pieces, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
