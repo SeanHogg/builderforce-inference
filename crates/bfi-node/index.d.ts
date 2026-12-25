@@ -102,13 +102,16 @@ export interface BfiChatResultExtras {
   speculativeDisabled?: 'no_draft_model' | 'recurrent_state';
 }
 
+/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one `revision`. */
+export interface BfiEmbeddingRecipe { revision: string; pooling: 'last-token'; normalised: boolean; }
+
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {
   object: 'list';
   data: Array<{ object: 'embedding'; index: number; embedding: number[] }>;
   usage: { prompt_tokens: number; total_tokens: number };
   /** What a host builds the store's fingerprint from — read, never assumed. */
-  bfi: { dimensions: number; pooling: 'last-token'; normalised: boolean; revision: string };
+  bfi: BfiEmbeddingRecipe & { dimensions: number };
 }
 
 export interface BfiContextShape {
@@ -137,6 +140,10 @@ export interface BfiSupport {
     webgpu: { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
     cpu: { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
   };
+  /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
+   *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
+   *  waits for the adapter probe. Absent in engines older than the field. */
+  embedding?: BfiEmbeddingRecipe;
 }
 
 export declare class BfiEngine {
