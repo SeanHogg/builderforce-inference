@@ -16,14 +16,17 @@
 //   identical     the greedy ids are the same and bfi's errors are within the limits.
 //   drift         the ids are the same, but an error is over its limit: a mistake that keeps
 //                 the order of the tokens (a missing final soft cap) shows only here.
-//   within-noise  the ids differ, and bfi's errors are within the limits.
-//   different     the ids differ and an error is over its limit, or a number is missing.
+//   within-noise  the ids differ, bfi's errors are within the limits, and so is what each
+//                 differing choice overturns.
+//   different     the ids differ and one of those is over its limit, or a number is missing.
 //   unmeasured    there were no log-probs to judge by, whatever the ids. Does not pass.
 // Two errors have a limit: the mean over the whole run, and the mean over each single step. A
 // limit is ERROR_FACTORS x the largest such error among llama.cpp's own runs (the plain one and
 // the CONTROLS), measured per model, prompt and run; a step's is never below the largest
-// whole-run mean of any of them, since all of llama.cpp's runs can be lucky at one step. Before
-// that, runsFault rejects llama.cpp runs and a reference that cannot be judged by.
+// whole-run mean of any of them, since all of llama.cpp's runs can be lucky at one step, nor
+// raised by one run alone beyond STEP_SUPPORT. A differing choice has a limit of its own,
+// MAX_FLIP_MARGIN: one wrong candidate among ten hardly moves a step's mean. Before that,
+// runsFault rejects llama.cpp runs and a reference that cannot be judged by.
 
 /**
  * llama.cpp configurations that compute the same function by other kernels or another graph:
@@ -67,10 +70,24 @@ export const ERROR_FACTORS = { mean: 1.5, step: 7, stepWarning: 4 };
 export const MAX_REFERENCE_DISTANCE = 1;
 
 /**
- * The largest mean error of a control over the plain run's. They compute the same function, so
+ * The largest mean error of one llama.cpp run over another's. They compute the same function, so
  * one much further off is broken, and would widen every limit of bfi's. The largest seen is 1.44.
  */
-export const MAX_CONTROL_SPREAD = 2.5;
+export const MAX_CONTROL_SPREAD = 1.75;
+
+/**
+ * How far one llama.cpp run may raise a step's scale: to this many times what its other distinct
+ * runs have there. Of llama.cpp's own ratios 1% are above 2. Without it a control that is wrong
+ * at one step gives bfi the same room there, while its whole-run mean stays in bounds.
+ */
+export const STEP_SUPPORT = 2;
+
+/**
+ * The most, in nats, by which the reference may prefer llama.cpp's token to the one bfi picks.
+ * Rounding overturns near ties only: llama.cpp's controls, where they pick another token than the
+ * plain run, overturned at most 0.98 in the calibration runs. 2 is twice that.
+ */
+export const MAX_FLIP_MARGIN = 2;
 
 /** Tokens asked of llama.cpp per step: enough to find the other engine's choice among them. */
 export const N_PROBS = 64;
@@ -155,10 +172,21 @@ const withExact = (ids, ref) => ids.map((step, i) => step.map((id) => ({ id, log
 /** What one run's errors are, and what they are held to: its mean and its per-step errors. */
 const errorsOf = (exact, lookup) => ({ mean: logprobDiff(exact, lookup).mean, steps: stepErrors(exact, lookup) });
 
-/** The errors a limit is a multiple of, from the `errorsOf` of the runs that set it. */
-const scaleOf = (runs) => {
+/** `runs` (`errorsOf`) without those that repeat an earlier one bit for bit. */
+const distinct = (runs) => runs.filter((r, i) => runs.findIndex((q) => q.mean === r.mean && q.steps.every((e, at) => e === r.steps[at])) === i);
+
+/** The largest error at step `at`, never below the largest whole-run mean. */
+const worstAt = (runs, at) => Math.max(...runs.map((r) => Math.max(r.mean, r.steps[at])));
+
+/**
+ * The errors a limit is a multiple of, from the `errorsOf` of the runs that set it. A run counts
+ * at a step up to STEP_SUPPORT x the others; a repeat of a run does not vouch for it.
+ */
+const scaleOf = (all) => {
+  const runs = distinct(all);
+  const supported = (r, at) => (runs.length === 1 ? r.steps[at] : Math.min(r.steps[at], STEP_SUPPORT * worstAt(runs.filter((q) => q !== r), at)));
   const mean = Math.max(...runs.map((r) => r.mean));
-  return { mean, steps: runs[0].steps.map((_, at) => Math.max(mean, ...runs.map((r) => r.steps[at]))) };
+  return { mean, steps: runs[0].steps.map((_, at) => Math.max(mean, ...runs.map((r) => supported(r, at)))) };
 };
 
 /**
@@ -168,9 +196,7 @@ const scaleOf = (runs) => {
  */
 export function selfRatios({ llama, controls, reference }) {
   const exact = withExact(candidatesOf(llama.steps).map((s) => s.map((t) => t.id)), stepLookup(reference.steps));
-  const runs = [{ name: 'plain', steps: llama.steps }, ...controls]
-    .map(({ name, steps }) => ({ run: name, ...errorsOf(exact, stepLookup(steps)) }))
-    .filter((r, i, all) => all.findIndex((q) => q.mean === r.mean && q.steps.every((e, at) => e === r.steps[at])) === i);
+  const runs = distinct([{ name: 'plain', steps: llama.steps }, ...controls].map(({ name, steps }) => ({ run: name, ...errorsOf(exact, stepLookup(steps)) })));
   if (runs.length < 2) return [];
   return runs.map((r) => {
     const scale = scaleOf(runs.filter((q) => q !== r));
@@ -231,6 +257,11 @@ export function runsFault(llama, controls, reference, c) {
   if (!(c.worstMean <= MAX_REFERENCE_DISTANCE)) return `llama.cpp's mean error against the reference is ${fmt(c.worstMean)} > ${MAX_REFERENCE_DISTANCE}: it is not the same model`;
   const off = others.find((e) => !(e.mean <= MAX_CONTROL_SPREAD * plain.mean));
   if (off) return `${off.name}'s mean error ${fmt(off.mean)} > ${MAX_CONTROL_SPREAD} x the plain run's ${fmt(plain.mean)}: that control is broken`;
+  for (const { run, mean, steps } of selfRatios({ llama, controls, reference })) {
+    if (!(mean <= MAX_CONTROL_SPREAD)) return `llama.cpp's ${run} run has a mean error ${mean.toFixed(2)} x that of its other runs (at most ${MAX_CONTROL_SPREAD} x): it is broken`;
+    const at = steps.findIndex((ratio) => !(ratio <= ERROR_FACTORS.step));
+    if (at !== -1) return `llama.cpp's ${run} run is ${steps[at].toFixed(2)} x as far off as its other runs at step ${at} (at most ${ERROR_FACTORS.step} x, as for bfi): it is broken there`;
+  }
   return null;
 }
 
@@ -240,8 +271,10 @@ export function judge(divergesAt, c) {
   if (!c) return { verdict: 'unmeasured', reasons: ['log-probabilities were not measured'] };
   const reasons = [];
   if (c.bfi.compared === 0 || c.bfi.missing > 0) reasons.push(`bfi gave no usable log-prob for ${c.bfi.missing} candidates`);
-  for (const { at, bfi, margins } of c.disagreements) {
-    const unmeasured = ['llama.cpp', 'bfi', 'reference'].filter((run) => margins.find((m) => m.name === run).margin === null);
+  for (const { at, llama, bfi, margins } of c.disagreements) {
+    const marginOf = (run) => margins.find((m) => m.name === run).margin;
+    const unmeasured = ['llama.cpp', 'bfi', 'reference'].filter((run) => marginOf(run) === null);
+    if (marginOf('reference') > MAX_FLIP_MARGIN) reasons.push(`at token ${at} bfi picks ${bfi}, which the reference puts ${fmt(marginOf('reference'))} below llama.cpp's ${llama} (at most ${MAX_FLIP_MARGIN})`);
     if (unmeasured.length) reasons.push(`at token ${at} bfi's choice ${bfi} could not be measured in: ${unmeasured.join(', ')} (llama.cpp lists its top ${N_PROBS})`);
   }
   if (!(c.bfi.mean <= c.meanLimit)) reasons.push(`bfi's mean error ${fmt(c.bfi.mean)} > ${ERROR_FACTORS.mean} x llama.cpp's ${fmt(c.worstMean)}`);

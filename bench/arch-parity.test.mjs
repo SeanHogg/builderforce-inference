@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, warningsOf, N_TOKENS } from './arch-parity.mjs';
-import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
+import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_FLIP_MARGIN, MAX_REFERENCE_DISTANCE, STEP_SUPPORT, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
   const o = parseParityArgs(['--server', '/s', '--bfi', '/b', '--model', 'llama=/m/a.gguf', '--model', 'phi3=/m/b=c.gguf', '--threads', '2']);
@@ -138,7 +138,7 @@ test('regression: a control far further off than the plain run is an error, not 
   // regression: plain 0.1, control 0.95, bfi 1.3 off everywhere was 'identical'
   const llama = base(0.02);
   const off = (d) => [{ name: 'fa-off', steps: moved(llama, 0.1 + d) }];
-  assert.throws(() => judged(llama, sameIds(1.4), 0.1, off(0.95)), /fa-off's mean error 0\.9500 > 2\.5 x the plain run's 0\.1000: that control is broken/);
+  assert.throws(() => judged(llama, sameIds(1.4), 0.1, off(0.95)), /fa-off's mean error 0\.9500 > 1\.75 x the plain run's 0\.1000: that control is broken/);
   assert.equal(judged(llama, sameIds(0.1), 0.1, off(0.1 * MAX_CONTROL_SPREAD - 0.01)).verdict, 'identical');
 });
 
@@ -163,6 +163,47 @@ test('a step warns over 4 x and fails over 7 x of llama.cpp\'s error, and not be
   assert.deepEqual(warningsOf({ name: 'm', error: 'no server' }), []);
 });
 
+// Four steps of ten candidates, token 0 above the others by `margin`; the reference is 0.5 off
+// llama.cpp everywhere. bfi is llama.cpp but puts token 1 first at the last step.
+const wrongPick = (margin) => {
+  const top = Array.from({ length: CANDIDATES }, (_, id) => [id, id === 0 ? -0.1 : -0.1 - margin - id / 100]);
+  const llama = { prompt: [1], generated: [0, 0, 0, 0], steps: Array.from({ length: 4 }, () => step(0, ...top)) };
+  const logprobs = top.map(([, lp]) => lp);
+  const forced = llama.steps.map(() => ({ argmax: 0, argmax_logprob: -0.1, logprobs }));
+  forced[3] = { argmax: 1, argmax_logprob: -0.09, logprobs: logprobs.with(1, -0.09) };
+  return judged(llama, { tokenized: [1], generated: [0, 0, 0, 1], forced }, 0.5);
+};
+
+test('regression: a wrong choice fails by the margin it overturns, though the errors stay in bounds', () => {
+  // regression: in real runs with one bfi step changed, a choice the reference had 27 nats
+  // below llama.cpp's was 'within-noise', one candidate of ten being all that was wrong.
+  const wrong = wrongPick(3);
+  assert.deepEqual([wrong.verdict, failed(wrong), wrong.reasons], ['different', true, ["at token 3 bfi picks 1, which the reference puts 3.0100 below llama.cpp's 0 (at most 2)"]]);
+  assert.deepEqual([wrongPick(MAX_FLIP_MARGIN - 0.05).verdict, wrongPick(MAX_FLIP_MARGIN + 0.05).verdict], ['within-noise', 'different']);
+});
+
+test('regression: a control wrong at one step does not widen the limit there, and is an error when far off', () => {
+  // regression: one control step 14 x off left its whole-run mean in bounds and took bfi's
+  // limit there from 2.5 to 34.5 nats.
+  const control = (error) => {
+    const steps = moved(fullRun, 0);
+    steps[4] = moved(fullRun, 0.1 - error)[4];
+    return [{ name: 'fa-off', steps }];
+  };
+  const limitAt = (controls) => judged(fullRun, oneStepOff(0.1), 0.1, controls).closeness.steps[4].limit;
+  near(limitAt(control(0.15)), ERROR_FACTORS.step * 0.15);
+  near(limitAt(control(0.6)), ERROR_FACTORS.step * STEP_SUPPORT * (31 * 0.1 + 0.1) / 32);
+  // a repeat of the odd run does not vouch for it
+  near(limitAt([...control(0.6), ...control(0.6)]), ERROR_FACTORS.step * STEP_SUPPORT * 0.1);
+  assert.throws(() => limitAt(control(0.75)), /llama\.cpp's fa-off run is 7\.50 x as far off as its other runs at step 4 \(at most 7 x, as for bfi\): it is broken there/);
+  // the plain run is held to the same
+  const odd = structuredClone(fullRun);
+  odd.steps[4] = moved(fullRun, -0.65)[4];
+  const ref = reference(fullRun, 0.1);
+  const bfi = oneStepOff(0.1);
+  assert.throws(() => compareRun('m', odd, bfi, [{ name: 'fa-off', steps: fullRun.steps }], ref), /llama\.cpp's plain run is 7\.50 x as far off/);
+});
+
 test('regression: a control bit-identical to the plain run is reported as not exercised', () => {
   const llama = base(0.02);
   const r = judged(llama, sameIds(0.05), 0.05, [{ name: 'no-repack', steps: moved(llama, 0) }, { name: 'fa-off', steps: moved(llama, 0.01) }]);
@@ -179,18 +220,18 @@ test('regression: equal ids without log-probs are unmeasured, never identical', 
 test('regression: one outlier of llama.cpp does not excuse an error everywhere', () => {
   const llama = base(0.02);
   const outlier = { name: 'fa-off', steps: moved(llama, 0.05) };
-  outlier.steps[0].top[1].logprob += 0.5; // mean 0.1
+  outlier.steps[0].top[1].logprob += 0.35; // mean 0.07
   const r = judged(llama, sameIds(0.35), 0.05, [outlier]);
   assert.equal(r.verdict, 'drift');
-  assert.match(r.reasons.join('; '), /^bfi's mean error 0\.3000 > 1\.5 x llama\.cpp's 0\.1000$/);
+  assert.match(r.reasons.join('; '), /^bfi's mean error 0\.3000 > 1\.5 x llama\.cpp's 0\.0700$/);
 });
 
 test('the limit comes from the worst llama.cpp run, and every run is reported', () => {
   const llama = base(0.02);
-  const r = judged(llama, sameIds(0.34), 0.1, [{ name: 'fa-off', steps: moved(llama, 0.3) }]);
+  const r = judged(llama, sameIds(0.34), 0.1, [{ name: 'fa-off', steps: moved(llama, 0.27) }]);
   assert.equal(r.verdict, 'identical');
   assert.match(md(r), /m: llama\.cpp vs reference: max error 0\.1000/);
-  assert.match(md(r), /m: llama\.cpp fa-off vs reference: max error 0\.2000/);
+  assert.match(md(r), /m: llama\.cpp fa-off vs reference: max error 0\.1700/);
   assert.match(md(r), /m: bfi vs reference: max error 0\.2400/);
 });
 
