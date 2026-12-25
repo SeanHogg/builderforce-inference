@@ -302,11 +302,37 @@ jobs:
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
             --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf"
 
+      # Where a prefill's time goes: the same example with n_decode 0 (one 512-token forward from
+      # an empty cache, per op), then a sampled function-level split of the same run (perf on the
+      # CPU clock; the example rebuilt with its symbols, same code), which separates what one
+      # matmul op holds: activation quantize, repack, group kernels, epilogue.
+      - name: Per-op prefill profile (decode_profile 0 512, 3 interleaved rounds) and its function split
+        if: always() && inputs.profile
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: 'none'
+        run: |
+          set -euo pipefail
+          mkdir -p profile-out
+          { lscpu | grep -E 'Model name|L1d|L2|L3'; lscpu | grep -oE 'avx512_vnni|avx_vnni|amx_int8|i8mm|asimddp' | sort -u | tr '\n' ' '; echo; } | tee profile-out/prefill.md
+          export BFI_THREADS="$THREADS"
+          for r in 1 2 3; do
+            for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0 Bonsai-1.7B-Q1_0; do
+              { echo; echo "## $m round $r"; ./target-b/release/examples/decode_profile "models/$m.gguf" 0 512; } | tee -a profile-out/prefill.md
+            done
+          done
+          cargo build --release -p bfi-models --example decode_profile --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-sym"
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" > /dev/null || { echo "no perf for this kernel: function split skipped"; exit 0; }
+          for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0; do
+            sudo -E perf record -q -F 999 -e cpu-clock -o perf.data -- ./target-sym/release/examples/decode_profile "models/$m.gguf" 0 512 > /dev/null
+            { echo; echo "## $m function split (load + 4 prefills)"; sudo perf report -i perf.data --stdio --no-children -s symbol --percent-limit 0.4 2>/dev/null | grep -vE '^(#|$)'; } | tee -a profile-out/prefill.md
+          done
+
       - name: Job summary
         if: always()
         run: |
           if [ -f bench-out/results.md ]; then cat bench-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f profile-out/index.md ]; then cat profile-out/index.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f profile-out/prefill.md ]; then cat profile-out/prefill.md >> "$GITHUB_STEP_SUMMARY"; fi
 
       - uses: actions/upload-artifact@v4
         if: always() && inputs.engines

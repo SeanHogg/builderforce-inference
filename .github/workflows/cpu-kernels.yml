@@ -1,7 +1,8 @@
 # Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
 # crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
 # `dotprod`) execute on each change instead of only at release time. Release publishing
-# stays in release.yml and is not triggered from here.
+# stays in release.yml and is not triggered from here. The x86_64 job runs the same tests on
+# whichever hosted x64 CPU it lands on; the features line says which tables that covered.
 name: CPU kernels (aarch64)
 
 on:
@@ -22,6 +23,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-x86_64
+      - name: CPU model and the features that pick the table
+        run: |
+          lscpu | grep 'Model name'
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
+      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models
+
   test-aarch64:
     runs-on: ubuntu-24.04-arm
     steps:
