@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - { n: 1, r: ubuntu-24.04-arm }
-          - { n: 2, r: ubuntu-24.04 }
+          - { n: 2, r: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -32,7 +32,7 @@ jobs:
           R=50968a4468ef4233ed78cd7c3de230dd1d61a56b
           for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$R/Qwen3-0.6B-$q.gguf"; done
           curl -fsSL --retry 5 -o 4B.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
-          for r in 1 2; do for m in Q4_K_M Q8_0 4B; do for l in gguf auto; do
-            echo "AB ## $m $l round $r threads $T"
-            BFI_THREADS=$T BFI_WEIGHT_LAYOUT=$l target/release/examples/decode_profile $m.gguf 64 2>&1 | sed 's/^/AB /'
-          done; done; done
+          for r in 1 2 3; do for m in Q4_K_M Q8_0 4B; do for n in 8 16 32 128 512; do for l in gguf auto; do
+            case $m$n in 4B8|4B16|4B512) continue;; esac
+            BFI_THREADS=$T BFI_WEIGHT_LAYOUT=$l target/release/examples/decode_profile $m.gguf 0 $n 2>&1 | grep '^EXP' | sed "s/^/AB $m $l /"
+          done; done; done; done

@@ -31,7 +31,10 @@ impl WeightRows<'_> {
             WeightRows::Interleaved(w) => {
                 let (r0, rb) = (rows.start, w.row_bytes());
                 scratch::with(&GGUF_ROWS, rows.len() * rb, 0, |buf| {
+                    let t0 = std::time::Instant::now();
                     w.copy_rows(rows, buf);
+                    crate::exp::EXPAND.fetch_add(t0.elapsed().as_nanos() as u64, crate::exp::R);
+                    crate::exp::peak(buf.len());
                     let buf = &*buf;
                     f(&|o: usize| &buf[(o - r0) * rb..(o - r0 + 1) * rb])
                 })

@@ -58,7 +58,9 @@ pub(super) fn run_wide<'a, B: PanelBlock>(
         let packed = &mut buf[pad..pad + bytes];
         for (i, dst) in packed.chunks_exact_mut(per_group).enumerate() {
             let rows: [&[u8]; WIDE_ROWS] = core::array::from_fn(|k| row(r0 + WIDE_ROWS * i + k));
+            let t0 = std::time::Instant::now();
             (g.repack)(&rows, dst);
+            crate::exp::REPACK.fetch_add(t0.elapsed().as_nanos() as u64, crate::exp::R);
         }
         let mut lanes = [[0.0f32; WIDE_ROWS]; WIDE_TOKENS];
         for b0 in (0..n_tokens).step_by(block) {

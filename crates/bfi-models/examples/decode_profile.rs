@@ -206,13 +206,18 @@ fn profile_prefill(model: &dyn bfi_models::Model, timed: &Timed, layout: &bfi_mo
         let dt = t0.elapsed();
         if rep == 0 {
             timed.ops.lock().unwrap().clear();
+            bfi_core::exp::EXPAND.store(0, bfi_core::exp::R);
+            bfi_core::exp::REPACK.store(0, bfi_core::exp::R);
         } else {
             forward += dt;
         }
     }
     let secs = forward.as_secs_f64() / PREFILL_REPS as f64;
     println!("prefill of {} tokens: {:.1} ms ({:.2} tok/s), mean of {PREFILL_REPS}", prompt.len(), secs * 1e3, prompt.len() as f64 / secs);
-    print_ops(&timed.ops.lock().unwrap(), forward, PREFILL_REPS, "prefill");
+    let per = |c: &std::sync::atomic::AtomicU64| c.load(bfi_core::exp::R) as f64 / 1e6 / (PREFILL_REPS * bfi_core::current_threads()) as f64;
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let rss: String = status.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("RssAnon")).collect::<Vec<_>>().join(" ");
+    println!("EXP tokens {} total {:.2} ms expand {:.2} ms repack {:.2} ms (thread time / threads) expand scratch {} B over all threads {rss}", prompt.len(), secs * 1e3, per(&bfi_core::exp::EXPAND), per(&bfi_core::exp::REPACK), bfi_core::exp::SCRATCH.load(bfi_core::exp::R));
     Ok(())
 }
 

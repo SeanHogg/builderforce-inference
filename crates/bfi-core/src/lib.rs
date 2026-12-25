@@ -12,6 +12,7 @@ mod dtype;
 mod error;
 mod gpu;
 mod interleaved;
+pub mod exp;
 #[cfg(feature = "cube")]
 pub mod kernels;
 mod par;

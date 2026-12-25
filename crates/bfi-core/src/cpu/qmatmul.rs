@@ -225,7 +225,9 @@ fn run_groups<'a, B: ActBlock>(
     scratch::with(&PACKED, n_rows / GROUP_ROWS * per_group, 0, |packed| {
         for (i, dst) in packed.chunks_exact_mut(per_group).enumerate() {
             let rows: [&[u8]; GROUP_ROWS] = core::array::from_fn(|k| row(r0 + GROUP_ROWS * i + k));
+            let t0 = std::time::Instant::now();
             (g.repack)(&rows, dst);
+            crate::exp::REPACK.fetch_add(t0.elapsed().as_nanos() as u64, crate::exp::R);
         }
         let mut lanes = [[0.0f32; GROUP_ROWS]; MAX_TILE_TOKENS];
         for b0 in (0..s.n_tokens).step_by(block) {
