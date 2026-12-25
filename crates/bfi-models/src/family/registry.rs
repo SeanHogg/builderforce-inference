@@ -46,8 +46,9 @@ pub(crate) static GEMMA3: Family = Family {
 };
 
 /// `phi3`: fused `attn_qkv` and gate/up, RoPE NEOX. The long-context (128k) variants'
-/// RoPE factors are refused for now.
-pub(crate) static PHI3: Family = Family {
+/// RoPE factors are refused for now. A `const` so a test variant can be `..PHI3_FAMILY`.
+pub(crate) static PHI3: Family = PHI3_FAMILY;
+pub(crate) const PHI3_FAMILY: Family = Family {
     name: "phi3",
     neox: true,
     act: Act::SwiGlu,

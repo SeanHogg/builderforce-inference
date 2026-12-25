@@ -24,20 +24,7 @@ static QWEN3_LIKE: Family = Family {
 };
 
 /// llama with NEOX RoPE: phi3's settings without the fused tensors.
-static UNFUSED_PHI3: Family = Family { name: "llama", fused: Fused::None, ..PHI3_COPY };
-const PHI3_COPY: Family = Family {
-    name: "phi3",
-    neox: true,
-    act: Act::SwiGlu,
-    qk_norm: false,
-    post_norms: false,
-    embed_scale: false,
-    fused: Fused::QkvAndGateUp,
-    swa: SwaLayers::None,
-    default_rope_base: 10_000.0,
-    swa_rope_base: 10_000.0,
-    refused_tensors: &[],
-};
+static UNFUSED_PHI3: Family = Family { name: "llama", fused: Fused::None, ..crate::family::registry::PHI3_FAMILY };
 
 /// The qwen3 toy header renamed to `arch` (every `qwen3.*` key under `{arch}.*`).
 fn toy_meta(arch: &str, n_layer: u32) -> BTreeMap<String, MetaValue> {
@@ -90,7 +77,7 @@ fn run(model: &dyn Model) -> (Vec<f32>, Vec<f32>) {
     (a.values, b.values)
 }
 
-fn load_as(family: &'static Family, file: &bfi_gguf::GgufFile) -> crate::dense_model::DenseModel {
+fn load_as(family: &Family, file: &bfi_gguf::GgufFile) -> crate::dense_model::DenseModel {
     crate::dense_model::load(family, file, Arc::new(CpuBackend), None).unwrap()
 }
 
@@ -113,6 +100,16 @@ fn regression_qwen3_is_unchanged_and_equals_the_family_path_bit_for_bit() {
     assert_eq!(qwen3.architecture(), "qwen3");
     let family = load_as(&QWEN3_LIKE, &file);
     assert_eq!(run(qwen3.as_ref()), run(&family));
+}
+
+#[test]
+fn regression_a_family_entry_need_not_be_static() {
+    // regression: `load` took `&'static Family`, so `impl Architecture for Family` (whose
+    // `&self` is not `'static`) did not compile. A family built on the stack loads.
+    let local = Family { name: "llama", ..crate::family::registry::PHI3_FAMILY };
+    let local = Family { fused: Fused::None, ..local };
+    let (_d, file) = open(&toy_meta("llama", 2), &toy_tensors(2));
+    assert_eq!(run(&load_as(&local, &file)), run(&load_as(&UNFUSED_PHI3, &file)));
 }
 
 #[test]

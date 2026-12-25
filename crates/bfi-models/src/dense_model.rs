@@ -28,7 +28,7 @@ pub(crate) struct DenseLayer {
 }
 
 pub(crate) struct DenseModel {
-    family: &'static Family,
+    family: Family,
     backend: Arc<dyn Backend>,
     cfg: FamilyConfig,
     /// Per layer (local layers have their own base).

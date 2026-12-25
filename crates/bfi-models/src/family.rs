@@ -36,7 +36,7 @@ pub(crate) enum SwaLayers {
 }
 
 /// One dense family. Every field is a fact llama.cpp's graph for the architecture encodes.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Family {
     /// `general.architecture`.
     pub(crate) name: &'static str,

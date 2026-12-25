@@ -16,7 +16,7 @@ use crate::weights::WeightSource;
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
 pub(crate) fn load(
-    family: &'static Family,
+    family: &Family,
     file: &GgufFile,
     backend: Arc<dyn Backend>,
     adapter: Option<&LoraAdapter>,
@@ -40,7 +40,7 @@ pub(crate) fn load(
 /// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor and
 /// only `output.weight` may be absent (tied to `token_embd.weight`).
 pub(crate) fn assemble(
-    family: &'static Family,
+    family: &Family,
     mut cfg: FamilyConfig,
     backend: Arc<dyn Backend>,
     mut take: impl FnMut(&dyn Backend, &str) -> anyhow::Result<Option<Tensor>>,
@@ -80,7 +80,7 @@ pub(crate) fn assemble(
     let output = take(backend.as_ref(), "output.weight")?;
     cfg.base.check_output(output.as_ref())?;
     let ropes = (0..cfg.base.n_layer).map(|i| cfg.rope(family, i)).collect();
-    Ok(DenseModel { family, backend, cfg, ropes, tok_embd, output_norm, output, layers })
+    Ok(DenseModel { family: *family, backend, cfg, ropes, tok_embd, output_norm, output, layers })
 }
 
 /// Phi-3's layer `i`: `attn_qkv` split into Q, K, V rows and `ffn_up` into gate, up rows
