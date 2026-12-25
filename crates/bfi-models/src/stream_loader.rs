@@ -76,7 +76,7 @@ impl StreamLoader {
         cfg.attention().cap_context(n_ctx);
         cfg.attention().set_kv_dtype(kv_dtype);
         let model = cfg.assemble(backend, &mut |_, name| Ok(tensors.remove(name)))?;
-        Ok(Session::new(model, params))
+        Session::try_new(model, params)
     }
 }
 

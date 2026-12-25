@@ -22,10 +22,16 @@ pub struct Session {
 }
 
 impl Session {
-    /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows).
+    /// [`Self::try_new`] of a model whose state is known to be small.
     pub fn new(model: Box<dyn Model>, params: u64) -> Self {
-        let state = SeqState::allocate_by_kind(&model.state_layout(), model.recurrent_layers());
-        Self { model, state, params }
+        Self::try_new(model, params).unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows); an
+    /// error when that memory cannot be had.
+    pub fn try_new(model: Box<dyn Model>, params: u64) -> Result<Self> {
+        let state = model.new_state(model.n_ctx())?;
+        Ok(Self { model, state, params })
     }
 
     pub fn architecture(&self) -> &'static str {

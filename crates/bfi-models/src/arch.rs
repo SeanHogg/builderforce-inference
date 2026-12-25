@@ -98,7 +98,7 @@ pub trait Model: Send + Sync {
     /// out of memory; host memory is what the default allocates.
     fn new_state(&self, n_ctx: usize) -> anyhow::Result<SeqState> {
         let layout = StateLayout { n_ctx, ..self.state_layout() };
-        Ok(SeqState::allocate_by_kind(&layout, self.recurrent_layers()))
+        SeqState::allocate_by_kind(&layout, self.recurrent_layers())
     }
     /// Per layer, whether it is a gated-delta one ([`crate::layer_kinds`]), so a state holds
     /// only what each layer uses. `None` = not declared: every layer gets all the layout names.
