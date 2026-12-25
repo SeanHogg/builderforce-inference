@@ -17,8 +17,7 @@ use super::RECHECK;
 const OPEN_LIMIT: Duration = Duration::from_secs(24);
 
 /// `open`, or why not once it was waited for too long. Whoever drives this polls it at least
-/// once every [`RECHECK`]. What still opens afterwards is dropped, and a later attempt may
-/// succeed.
+/// once every [`RECHECK`]. Nothing remembers the refusal, so a later attempt may succeed.
 pub struct WithinOpenLimit<F> {
     open: Pin<Box<F>>,
     waited: Waited,
@@ -28,6 +27,12 @@ pub struct WithinOpenLimit<F> {
 impl<F: Future> WithinOpenLimit<F> {
     pub fn new(open: F) -> Self {
         Self::on(Instant::now, open)
+    }
+
+    /// What was given up on, still opening: whoever started it must see it through, to give
+    /// back what it opens.
+    pub fn late(self) -> Pin<Box<F>> {
+        self.open
     }
 
     fn on(clock: fn() -> Instant, open: F) -> Self {
@@ -83,6 +88,15 @@ mod tests {
         }
         assert_eq!(poll(&mut wait, RECHECK), Poll::Ready(Err("the GPU did not open within its limit of 24 s".into())));
         assert!(5 * RECHECK < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn what_opens_after_the_refusal_can_still_be_seen_through() {
+        let open = Cell::new(false);
+        let mut wait = WithinOpenLimit::on(clock, poll_fn(|_| if open.get() { Poll::Ready(7) } else { Poll::Pending }));
+        while poll(&mut wait, RECHECK).is_pending() {}
+        open.set(true);
+        assert_eq!(wait.late().as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(7));
     }
 
     #[test]
