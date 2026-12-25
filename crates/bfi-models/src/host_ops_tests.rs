@@ -100,3 +100,32 @@ fn a_window_wider_than_the_sequence_is_plain_cached_attention() {
     let want = b.attention_cached(&q, &k, &v, 4).unwrap();
     assert_eq!(tutil::as_f32(&got).unwrap(), tutil::as_f32(&want).unwrap());
 }
+
+#[test]
+fn regression_chunked_windowed_attention_equals_the_per_query_loop_bit_for_bit() {
+    // regression: sliding-window attention copied w K/V rows and called attention once
+    // per query; it now runs chunks of ≤ w queries over one shared K/V slice with a
+    // per-row window mask. Every row must keep its bits (t > 2w: several chunks, the
+    // last one short), from a fresh and a continued sequence, on F32 / F16 / Q8_0 caches.
+    let b = CpuBackend;
+    let (hq, hkv, d, w, t) = (4, 2, 32, 3, 8);
+    for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+        for n_past in [0, 2, 5] {
+            let cap = n_past + t;
+            let cache = |seed| {
+                let mut c = b.alloc(&[cap, hkv, d], dtype).unwrap();
+                let rows = tutil::f32_tensor(vec![cap, hkv, d], pattern(cap * hkv * d, seed));
+                b.kv_store(&mut c, 0, &rows).unwrap();
+                c
+            };
+            let (k, v) = (cache(11), cache(12));
+            let q = tutil::f32_tensor(vec![t, hq, d], pattern(t * hq * d, 13));
+            let chunked = chunked_attention(&b, &q, &k, &v, n_past, w).unwrap().expect("the CPU backend masks windows");
+            let per_query = per_query_attention(&b, &q, &k, &v, n_past, w).unwrap();
+            assert_eq!(chunked.shape, per_query.shape, "{dtype:?} n_past {n_past}");
+            let bits = |x: &Tensor| tutil::as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&chunked), bits(&per_query), "{dtype:?} n_past {n_past}");
+            assert_eq!(bits(&windowed_attention(&b, &q, &k, &v, n_past, w).unwrap()), bits(&per_query));
+        }
+    }
+}

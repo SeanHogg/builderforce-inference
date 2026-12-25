@@ -282,6 +282,10 @@ impl Backend for CpuBackend {
     fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
         kv::attention(q, k, v, n_kv)
     }
+
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: usize) -> anyhow::Result<Option<Tensor>> {
+        kv::attention_windowed(q, k, v, n_kv, Some(window)).map(Some)
+    }
 }
 
 pub(super) fn shape_err(op: &'static str, msg: impl Into<String>) -> anyhow::Error {

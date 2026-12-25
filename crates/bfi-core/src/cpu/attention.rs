@@ -33,8 +33,8 @@ thread_local! {
     static SCORES: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
     /// One unit's queries in `Q8_0` (for keys whose row kernel reads them).
     static QUERIES: Cell<Vec<BlockQ8_0>> = const { Cell::new(Vec::new()) };
-    /// One unit's query rows: (first query value, keys seen).
-    static ROWS: Cell<Vec<(usize, usize)>> = const { Cell::new(Vec::new()) };
+    /// One unit's query rows: (first query value, keys seen, first key in its window).
+    static ROWS: Cell<Vec<(usize, usize, usize)>> = const { Cell::new(Vec::new()) };
     /// One dequantized V row.
     static VROW: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
     /// One dequantized K row (keys whose kernel dequantizes whole rows: F16).
@@ -129,15 +129,31 @@ pub(super) fn attend(
     q: &[f32],
     keys: Kernel<'_>,
     values: Values<'_>,
+    dims: (usize, usize, usize),
+    kv: (usize, usize),
+    causal: bool,
+) -> Vec<f32> {
+    attend_window(q, keys, values, dims, kv, causal, None)
+}
+
+/// [`attend`], each query row at position `p` also blind to keys `< p + 1 - window`
+/// (llama.cpp `LLAMA_SWA_TYPE_STANDARD`). A row's scores are softmaxed over exactly its
+/// window, in key order, and its masked keys weigh 0 (skipped), so a row equals [`attend`]
+/// of that row alone over its window's keys, bit for bit.
+pub(super) fn attend_window(
+    q: &[f32],
+    keys: Kernel<'_>,
+    values: Values<'_>,
     (tq, hq, d): (usize, usize, usize),
     (tk, hkv): (usize, usize),
     causal: bool,
+    window: Option<usize>,
 ) -> Vec<f32> {
     // A prefill reads its packed K/V rows from an F32 copy made once (same bits).
     if let Some(un) = super::attention_dequant::once(keys, values, (tq, tk * hkv, d), MAX_UNIT_TOKENS) {
         let keys = un.k.as_deref().map_or(keys, |k| Kernel::F32(k, d));
         let values = un.v.as_deref().map_or(values, Values::F32);
-        return attend(q, keys, values, (tq, hq, d), (tk, hkv), causal);
+        return attend_window(q, keys, values, (tq, hq, d), (tk, hkv), causal, window);
     }
     let mut out = vec![0.0f32; tq * hq * d];
     if d == 0 || tq * hq == 0 {
@@ -156,15 +172,12 @@ pub(super) fn attend(
             pieces.push(Piece { unit: (h, t / plan.tokens, c), t, r0: c * plan.rows, out: ou });
         }
     }
-    let visible = |t: usize| {
-        let qpos = if tq == tk { t } else { tk.saturating_sub(tq) + t };
-        if causal {
-            (qpos + 1).min(tk)
-        } else {
-            tk
-        }
-    };
-    let run = |unit: &mut [Piece<'_>]| attend_unit(unit, q, d, keys, values, (unit[0].unit.0, hkv, reps), &visible);
+    let qpos = |t: usize| if tq == tk { t } else { tk.saturating_sub(tq) + t };
+    // Row `t` sees keys `first(t)..visible(t)`.
+    let visible = |t: usize| if causal { (qpos(t) + 1).min(tk) } else { tk };
+    let first = |t: usize| window.map_or(0, |w| (qpos(t) + 1).saturating_sub(w)).min(visible(t));
+    let seen = |t: usize| (first(t), visible(t));
+    let run = |unit: &mut [Piece<'_>]| attend_unit(unit, q, d, keys, values, (unit[0].unit.0, hkv, reps), &seen);
     if tq == 1 {
         // A decode: the pieces were pushed in unit order and each is a unit of its own,
         // so they are the tasks' units as they stand.
@@ -192,17 +205,18 @@ fn attend_unit(
     keys: Kernel<'_>,
     values: Values<'_>,
     (h, hkv, reps): (usize, usize, usize),
-    visible: &dyn Fn(usize) -> usize,
+    seen: &dyn Fn(usize) -> (usize, usize),
 ) {
     let n_rows: usize = pieces.iter().map(|p| p.out.len() / d).sum();
     let scale = 1.0 / (d as f32).sqrt();
     let n_qb = if keys.reads_q8_0() { d / BlockQ8_0::ELEMS } else { 0 };
     let dequant_k = keys.whole_row_dequant();
-    scratch::with(&ROWS, n_rows, (0, 0), |rows| {
+    scratch::with(&ROWS, n_rows, (0, 0, 0), |rows| {
         let mut i = 0;
         for p in pieces.iter() {
+            let (from, to) = seen(p.t);
             for r in 0..p.out.len() / d {
-                rows[i] = (((p.t * hkv + h) * reps + p.r0 + r) * d, visible(p.t));
+                rows[i] = (((p.t * hkv + h) * reps + p.r0 + r) * d, to, from);
                 i += 1;
             }
         }
@@ -275,9 +289,13 @@ fn attend_unit(
                         }
                     }
                 }
-                for (r, &(_, seen)) in rows.iter().enumerate() {
-                    if seen > 0 {
-                        softmax_row(&mut scores[r * n_keys..r * n_keys + seen]);
+                // A windowed row's keys before its window were scored too (key runs share
+                // suffixes of rows); they weigh 0, and its window alone is softmaxed.
+                for (r, &(_, seen, from)) in rows.iter().enumerate() {
+                    let row = &mut scores[r * n_keys..r * n_keys + seen];
+                    row[..from].fill(0.0);
+                    if seen > from {
+                        softmax_row(&mut row[from..]);
                     }
                 }
                 // The unit's output rows: one piece's slice as it is (every unit of a decode),
@@ -356,8 +374,8 @@ fn prefetch_ahead<T>(rows: &[T], (s, end, hkv, h): (usize, usize, usize, usize),
 /// A unit's keys in runs, each with the first row that sees them: the rows are in token
 /// order, so the keys a row sees never shrink along them, and the rows that see key
 /// `s` are a suffix `r0..` that is the same for a whole run of keys.
-fn key_runs(rows: &[(usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
-    rows.iter().enumerate().scan(0, |from, (r0, &(_, seen))| {
+fn key_runs(rows: &[(usize, usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+    rows.iter().enumerate().scan(0, |from, (r0, &(_, seen, _))| {
         let keys = *from..seen.max(*from);
         *from = keys.end;
         Some((keys, r0))

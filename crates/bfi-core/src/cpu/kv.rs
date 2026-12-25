@@ -12,7 +12,7 @@
 use anyhow::{bail, ensure};
 use bfi_gguf::{f32_to_f16, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
 
-use super::attention::{attend, Values};
+use super::attention::{attend_window, Values};
 use super::gemv::Kernel;
 use super::ggml_ty;
 use crate::compose::{kv_dims, kv_store_f32};
@@ -43,6 +43,12 @@ pub(super) fn store(cache: &mut Tensor, offset: usize, rows: &Tensor) -> anyhow:
 
 /// Attention of `q` over the first `n_kv` rows of the caches `k` / `v`, in place.
 pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
+    attention_windowed(q, k, v, n_kv, None)
+}
+
+/// [`attention`], each query row also limited to the last `window` keys up to its own
+/// position (`super::attention::attend_window`).
+pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: Option<usize>) -> anyhow::Result<Tensor> {
     let (tq, hq, d) = super::parse_bth(q, "attention q")?;
     let (ks, vs) = (k.shape.as_slice(), v.shape.as_slice());
     ensure!(ks.len() == 3 && ks == vs, "attention_cached: K {ks:?} / V {vs:?} caches differ or are not rank-3");
@@ -66,7 +72,7 @@ pub(super) fn attention(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyh
             Values::Packed { ty, bytes, row_bytes: d / ty.block_elems * ty.block_bytes }
         }
     };
-    let out = attend(q.as_f32()?, keys, values, (tq, hq, d), (n_kv, hkv), true);
+    let out = attend_window(q.as_f32()?, keys, values, (tq, hq, d), (n_kv, hkv), true, window);
     Ok(Tensor::f32(vec![tq, hq, d], out))
 }
 

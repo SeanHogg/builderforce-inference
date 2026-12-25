@@ -108,4 +108,7 @@ impl Backend for Recording {
     fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize) -> R<Tensor> {
         self.rec("attention_cached", |b| b.attention_cached(q, k, v, n))
     }
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n: usize, w: usize) -> R<Option<Tensor>> {
+        self.rec("attention_cached_window", |b| b.attention_cached_window(q, k, v, n, w))
+    }
 }

@@ -102,6 +102,14 @@ pub trait Backend: Send + Sync {
     fn attention_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize) -> anyhow::Result<Tensor> {
         compose::attention_cached(self, q, k, v, n_kv)
     }
+    /// [`Backend::attention_cached`] with each query row (at position `p`) also blind to
+    /// keys before `p + 1 - window` (llama.cpp `LLAMA_SWA_TYPE_STANDARD`), every row equal
+    /// bit for bit to `attention_cached` of that row alone over its window's keys. `None`:
+    /// this backend has no windowed attention, and the caller attends row by row.
+    fn attention_cached_window(&self, q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize, window: usize) -> anyhow::Result<Option<Tensor>> {
+        let _ = (q, k, v, n_kv, window);
+        Ok(None)
+    }
 }
 
 /// Device names accepted by `BFI_BACKEND` (case-insensitive).
