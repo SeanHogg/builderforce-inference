@@ -199,8 +199,11 @@ const YARN_TOL: f32 = 2e-3;
 
 #[test]
 fn regression_a_gpu_that_ignores_yarn_is_outside_the_tolerance() {
-    // What the GPU loader computed before it read the scaling is the plain toy: its logits
-    // must be further from the YaRN toy's than the test above allows. Runs without a GPU.
+    // CPU only: it shows that YARN_TOL can tell the two apart, not what the GPU does. Without
+    // the scaling the toy is the plain one, and its logits are 0.079 (relative) from the YaRN
+    // toy's as measured on aarch64, 40 times the tolerance of 0.002. What catches a GPU loader
+    // without the scaling is regression_resident_matches_cpu_on_a_yarn_model and bfi-core's
+    // regression_rope_neox_scales_like_the_cpu, on a GPU only: the lavapipe job.
     let logits = |bytes: Vec<u8>| {
         let model = crate::load_model(&GgufFile::from_bytes("toy.gguf", bytes).unwrap(), Arc::new(CpuBackend)).unwrap();
         let mut state = SeqState::allocate(&model.state_layout());

@@ -8,7 +8,7 @@ use bfi_gguf::{GgufFile, TensorStream};
 
 use super::*;
 use crate::session::CONTEXT_EXCEEDED;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn};
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn, bonsai_toy_yarn_from};
 use crate::{load_model, SeqState};
 
 fn cpu() -> Arc<dyn Backend> {
@@ -132,6 +132,23 @@ fn regression_a_streamed_yarn_model_runs_scaled_like_the_file_load() {
     let last = prompt.map(|t| steps.forward(&[t]).unwrap().as_slice().to_vec());
     assert_eq!(last[4], want);
     assert_ne!(of_file(bonsai_toy(true)), want);
+}
+
+#[test]
+fn regression_a_smaller_cache_does_not_change_a_yarn_models_logits() {
+    // regression: the served context is set on the config before the model is built from it.
+    // Without an original context in the header YaRN stretches the trained one (32), so a
+    // cache of 8 must rotate as one of 32 does, not as a model trained on 8.
+    let logits = |original: Option<u32>, n_ctx: usize| {
+        let [bytes, _] = bonsai_toy_yarn_from(original);
+        let mut s = streamed(&bytes, 4096).finish(n_ctx, DType::F32).unwrap();
+        assert_eq!(s.n_ctx(), n_ctx);
+        s.forward(&[1, 5, 9, 3, 14]).unwrap()
+    };
+    let whole = logits(None, 32);
+    assert_eq!(logits(None, 8), whole);
+    assert_eq!(logits(Some(32), 8), whole);
+    assert_ne!(logits(Some(8), 8), whole, "the toy must tell the two apart");
 }
 
 #[test]

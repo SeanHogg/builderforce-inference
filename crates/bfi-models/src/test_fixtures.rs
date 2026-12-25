@@ -102,11 +102,19 @@ pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
 /// The tied toy with a context stretched 4 times by YaRN, as the published Bonsai files
 /// are, and its F32 twin. Of its 32 pairs, 3 to 10 have a blend of the two frequencies.
 pub fn bonsai_toy_yarn() -> [Vec<u8>; 2] {
+    bonsai_toy_yarn_from(Some(512))
+}
+
+/// [`bonsai_toy_yarn`] naming `original` as its context before the stretch. With None the
+/// header names none, and the trained context (32) is it.
+pub fn bonsai_toy_yarn_from(original: Option<u32>) -> [Vec<u8>; 2] {
     let parts = || {
         let (mut meta, t) = bonsai_toy_parts(true);
         meta.insert("qwen3.rope.scaling.type".into(), MetaValue::String("yarn".into()));
         meta.insert("qwen3.rope.scaling.factor".into(), MetaValue::F32(4.0));
-        meta.insert("qwen3.rope.scaling.original_context_length".into(), MetaValue::U32(512));
+        if let Some(n) = original {
+            meta.insert("qwen3.rope.scaling.original_context_length".into(), MetaValue::U32(n));
+        }
         (meta, t)
     };
     let (meta, t) = parts();
