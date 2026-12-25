@@ -9,11 +9,9 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::par;
+use crate::scratch::{line_start, LINE};
 use crate::simd::layout::{self, GroupRows, LayoutKernel, LAYOUT_ROWS};
 use crate::tensor::Pin;
-
-/// Alignment of the first group: a cache line.
-const LINE: usize = 64;
 
 /// See the module doc. `pin` is declared before `buf`, so a lock is released before its
 /// buffer is freed.
@@ -61,7 +59,7 @@ impl Interleaved {
     fn zeroed(kernel: &'static LayoutKernel, n_rows: usize, blocks: usize) -> Self {
         let len = n_rows.div_ceil(LAYOUT_ROWS) * blocks * kernel.layout.group_bytes();
         let buf = vec![0u8; len + LINE];
-        let start = buf.as_ptr().align_offset(LINE).min(LINE);
+        let start = line_start(&buf);
         Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start }
     }
 
@@ -81,11 +79,6 @@ impl Interleaved {
     /// Bytes stored, the last group's padding included.
     pub fn n_bytes(&self) -> usize {
         self.n_rows.next_multiple_of(LAYOUT_ROWS) * self.row_bytes()
-    }
-
-    /// Bytes of whole pages held locked (`BFI_MLOCK`).
-    pub fn locked_len(&self) -> usize {
-        self.pin.locked_len()
     }
 
     fn groups(&self) -> &[u8] {
@@ -123,6 +116,7 @@ impl fmt::Debug for Interleaved {
             .field("ggml_id", &self.kernel.layout.type_id)
             .field("n_rows", &self.n_rows)
             .field("n_bytes", &self.n_bytes())
+            .field("locked", &self.pin.locked_len())
             .finish_non_exhaustive()
     }
 }

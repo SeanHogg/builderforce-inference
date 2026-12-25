@@ -30,6 +30,7 @@ use bfi_gguf::TYPE_Q8_0;
 mod attn512;
 mod decode_rows;
 mod exp512;
+mod expand512;
 mod float;
 mod group;
 mod k_row;

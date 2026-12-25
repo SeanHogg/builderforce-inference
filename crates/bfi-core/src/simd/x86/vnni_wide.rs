@@ -24,16 +24,17 @@
 use core::arch::x86_64::*;
 
 use super::super::act::{BlockQ8K, BlockQ8_0};
-use super::repack512::{self, Q8_BYTES};
-use crate::simd::repack::{k_a, k_b, k_bytes, k_q, put_steps, repack_codes_as, GROUP_ELEMS};
-use crate::simd::wide::{wide_blocks, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
+use super::expand512;
+use super::repack512::{self, K_BYTES, Q8_BYTES};
+use crate::simd::repack::{k_a, k_b, k_q, put_steps, repack_codes_as, GROUP_ELEMS};
+use crate::simd::wide::{wide_blocks, Expand, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
 use bfi_gguf::{
     pq2_0_codes, ptq1_0_codes, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0,
     TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
-/// Bytes of a wide k group block.
-const K_BYTES: usize = k_bytes(WIDE_ROWS);
+/// Fewest tokens for which packing a stored group beats its one-token kernel per token.
+const EXPAND_MIN_TOKENS: usize = 3;
 
 /// How [`k_wide`] forms `S` (see the module doc).
 const BY_16_MADD: u8 = 0;
@@ -43,13 +44,13 @@ const BY_16: u8 = 2;
 /// The wide kernels, by type. SAFETY of the table and its closures: `super::prefill` returns it only after
 /// `vnni::avx512_vnni()` held.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q8_0(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q4_k(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
     WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, expand: Some(Expand { expand: |g, o| unsafe { expand512::q6_k(g, o) }, min_tokens: EXPAND_MIN_TOKENS }) },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.

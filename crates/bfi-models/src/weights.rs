@@ -8,6 +8,9 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use crate::lora::LoraAdapter;
 use crate::tutil;
 
+/// How a packed matrix goes to the backend: [`Backend::upload_quant`] or [`Backend::upload_table`].
+type UploadPacked = fn(&dyn Backend, &[usize], DType, &[u8]) -> anyhow::Result<Tensor>;
+
 /// Where a file loader's weights come from: the GGUF, and the LoRA adapter merged into
 /// them as they are placed (none for a plain load).
 #[derive(Clone, Copy)]
@@ -25,13 +28,26 @@ impl<'a> WeightSource<'a> {
         self.file.header()
     }
 
-    /// Tensor `name` onto `backend` ([`adapted_weight`], with the adapter).
+    /// Tensor `name` onto `backend`, with the adapter. A token embedding with an `output.weight`
+    /// beside it (not the output head too) goes there as a table.
     pub(crate) fn load(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
+        if name == "token_embd.weight" && self.header().tensor("output.weight").is_ok() {
+            return self.load_table(backend, name);
+        }
+        self.place(backend, name, |b, shape, dtype, bytes| b.upload_quant(shape, dtype, bytes))
+    }
+
+    /// [`Self::load`] of a tensor the model only reads by row ([`Backend::upload_table`]).
+    pub(crate) fn load_table(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
+        self.place(backend, name, |b, shape, dtype, bytes| b.upload_table(shape, dtype, bytes))
+    }
+
+    fn place(&self, backend: &dyn Backend, name: &str, upload: UploadPacked) -> anyhow::Result<Tensor> {
         let info = self
             .file
             .tensor_info(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        adapted_weight(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter)
+        place_weight(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter, upload)
     }
 }
 
@@ -68,6 +84,19 @@ pub(crate) fn adapted_weight(
     bytes: &[u8],
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<Tensor> {
+    place_weight(backend, name, ggml_type, dims, bytes, adapter, |b, shape, dtype, bytes| b.upload_quant(shape, dtype, bytes))
+}
+
+/// [`adapted_weight`], a packed matrix going to `backend` through `upload`.
+fn place_weight(
+    backend: &dyn Backend,
+    name: &str,
+    ggml_type: u32,
+    dims: &[u64],
+    bytes: &[u8],
+    adapter: Option<&LoraAdapter>,
+    upload: UploadPacked,
+) -> anyhow::Result<Tensor> {
     let shape = tutil::logical_shape(dims);
     if let Some(data) = adapter.map(|a| merged_values(name, ggml_type, dims, bytes, a)).transpose()?.flatten() {
         return backend.upload_f32_vec(&shape, data);
@@ -77,7 +106,7 @@ pub(crate) fn adapted_weight(
     }
     let dtype = DType::from_ggml(ggml_type)
         .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;
-    backend.upload_quant(&shape, dtype, bytes)
+    upload(backend, &shape, dtype, bytes)
 }
 
 /// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added

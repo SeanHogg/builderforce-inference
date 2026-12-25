@@ -68,6 +68,12 @@ pub trait Backend: Send + Sync {
         self.upload_f32(shape, data)
     }
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor>;
+    /// [`Self::upload_quant`] of a matrix that is only read by row (an embedding table, a
+    /// fused weight about to be split), never multiplied: a backend that reorders weights for
+    /// its matmuls keeps this one as it is.
+    fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        self.upload_quant(shape, dtype, bytes)
+    }
     /// Dequantize to F32.
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor>;
     /// `weights`: `[n_out, n_in]` quantized or F32; `x`: `[n_tokens, n_in]` F32; out: `[n_tokens, n_out]` F32.

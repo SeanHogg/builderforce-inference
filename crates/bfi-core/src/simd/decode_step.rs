@@ -21,11 +21,25 @@ pub(crate) enum DecodeStep {
     /// The type's kernel that reduces several blocks of ONE row together
     /// ([`super::Kernels::decode_streams`]): one sequential read, hinted ahead.
     StreamAhead,
+    /// A weight stored as interleaved groups, on its layout's kernel (`super::layout`).
+    Groups,
+    /// [`DecodeStep::Groups`], hinting ahead (`super::ahead::StreamHint`).
+    GroupsAhead,
 }
 
+/// The candidates of a weight stored as interleaved groups, of any type.
+pub(crate) const GROUP_STEPS: &[DecodeStep] = &[DecodeStep::Groups, DecodeStep::GroupsAhead];
+
 impl DecodeStep {
-    pub(crate) const ALL: [DecodeStep; 5] =
-        [DecodeStep::Tile, DecodeStep::TileAhead, DecodeStep::Rows, DecodeStep::RowsAhead, DecodeStep::StreamAhead];
+    pub(crate) const ALL: [DecodeStep; 7] = [
+        DecodeStep::Tile,
+        DecodeStep::TileAhead,
+        DecodeStep::Rows,
+        DecodeStep::RowsAhead,
+        DecodeStep::StreamAhead,
+        DecodeStep::Groups,
+        DecodeStep::GroupsAhead,
+    ];
 
     /// The name `BFI_DECODE_STEP` takes and the bench prints.
     pub(crate) fn name(self) -> &'static str {
@@ -35,6 +49,8 @@ impl DecodeStep {
             DecodeStep::Rows => "rows",
             DecodeStep::RowsAhead => "rows+prefetch",
             DecodeStep::StreamAhead => "stream+prefetch",
+            DecodeStep::Groups => "groups",
+            DecodeStep::GroupsAhead => "groups+prefetch",
         }
     }
 }

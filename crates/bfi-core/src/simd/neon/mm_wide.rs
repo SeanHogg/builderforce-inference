@@ -40,8 +40,10 @@ use bfi_gguf::{
 const Q8_TOKENS: usize = 8;
 const K_TOKENS: usize = 4;
 
-/// Fewest tokens for a stored weight's [`mm_expand`]: the q8 and k groups' own threshold.
-const EXPAND_MIN_TOKENS: usize = 12;
+/// Fewest tokens for which packing a stored group beats its one-token kernel per token, on
+/// both a Neoverse N2 and a V3 (run 51776647377, 3072x1024 and 9728x2560): at 3 tokens
+/// `Q8_0` loses on both, `Q4_K` on the N2. `Q6_K` was timed there on an older step layout.
+const EXPAND_MIN_TOKENS: usize = 4;
 
 /// Byte offsets inside a half's k block of `subs` scaled sub-blocks: `d[8]` (f32) first,
 /// `m[8]`, the 8 offsets of 32 weights per row (mm order), the scales (i32, one vector

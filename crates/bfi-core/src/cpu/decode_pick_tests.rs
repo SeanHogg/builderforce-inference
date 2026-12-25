@@ -65,6 +65,33 @@ fn two_noisy_samples_do_not_change_the_choice() {
 }
 
 #[test]
+fn regression_a_stall_on_the_default_alone_does_not_choose_another_step() {
+    // regression: the median alone decided, so three stalled samples of the default out of
+    // five handed the shape to a step that is much slower on some CPUs.
+    let (mut p, mut seen) = (Picker::new(2), 0);
+    drive(&mut p, 2 * WINDOW, |c, _| {
+        if c == 1 {
+            return 1150;
+        }
+        seen += 1;
+        if seen <= 3 { 1200 } else { 1000 }
+    });
+    assert_eq!((p.tracks[0].median(), p.tracks[1].median()), (Some(1200), Some(1150)));
+    assert_eq!(p.best, 0);
+}
+
+#[test]
+fn regression_a_step_that_loses_its_lead_gives_way_to_the_default() {
+    // regression: a step once chosen stayed until another was faster by the margin, so on a
+    // tie it, not the default, went on running.
+    let mut p = Picker::new(2);
+    drive(&mut p, 2 * WINDOW, |c, _| [1000, 900][c]);
+    assert_eq!(p.best, 1);
+    drive(&mut p, WINDOW * (RECHECK as usize + 2), |c, _| [1000, 990][c]);
+    assert_eq!(p.best, 0);
+}
+
+#[test]
 fn regression_a_choice_made_in_a_noisy_moment_is_corrected_by_the_rechecks() {
     // Candidate 1 is truly faster, but the whole settling phase saw it stalled (and dropped
     // it). Each recheck adds one honest sample.
@@ -127,7 +154,7 @@ fn a_turn_without_a_sample_is_given_again_and_never_blocks_the_shape() {
 
 #[test]
 fn a_dropped_or_unclean_choice_gives_its_turn_back() {
-    let shape = Shape::of([Part { job: 0, type_id: 1, row_bytes: 1, rows: 7_654_321 }].into_iter(), 1);
+    let shape = Shape::of([Part { job: 0, type_id: 1, row_bytes: 1, rows: 7_654_321, ..Part::default() }].into_iter(), 1);
     let Some(key) = shape.filter(|_| forced().is_none()) else { return };
     let choice = choose(shape, 2);
     let first = choice.candidate;
@@ -185,13 +212,15 @@ fn the_settling_cost_does_not_grow_with_the_regions_per_token() {
 
 #[test]
 fn a_shape_is_its_weights_in_order_and_the_threads() {
-    let (a, b) = (Part { job: 0, type_id: 12, row_bytes: 576, rows: 2048 }, Part { job: 0, type_id: 14, row_bytes: 840, rows: 1024 });
+    let (a, b) = (Part { job: 0, type_id: 12, row_bytes: 576, rows: 2048, ..Part::default() }, Part { job: 0, type_id: 14, row_bytes: 840, rows: 1024, ..Part::default() });
     let of = |v: &[Part], t| Shape::of(v.iter().copied(), t);
     assert_eq!(of(&[a, b], 4), of(&[a, b], 4));
     assert_ne!(of(&[a, b], 4), of(&[b, a], 4));
     assert_ne!(of(&[a, b], 4), of(&[a, b], 2));
     assert_ne!(of(&[a], 4), of(&[a, a], 4));
     assert_ne!(of(&[a, a], 4), of(&[a, Part { job: 1, ..a }], 4), "one SwiGLU job is not two store jobs");
+    let grouped = Part { steps: crate::simd::decode_step::GROUP_STEPS, ..a };
+    assert_ne!(of(&[a], 4), of(&[grouped], 4), "groups and GGUF rows run different kernels");
     assert!(of(&[a; MAX_PARTS + 1], 4).is_none(), "too many weights to key");
 }
 
@@ -208,7 +237,7 @@ fn every_step_name_parses_back_and_an_unknown_one_does_not() {
 fn the_report_line_names_the_weights_the_choice_and_the_cost() {
     let mut p = Picker::new(1);
     p.record(0, 2_000_000);
-    let shape = Shape::of([Part { job: 0, type_id: bfi_gguf::TYPE_Q8_0, row_bytes: 1088, rows: 3072 }].into_iter(), 4).unwrap();
+    let shape = Shape::of([Part { job: 0, type_id: bfi_gguf::TYPE_Q8_0, row_bytes: 1088, rows: 3072, ..Part::default() }].into_iter(), 4).unwrap();
     let l = line(&shape, &p);
     assert!(l.contains("3072 rows x 1088 B; 4 threads]"), "{l}");
     assert!(l.contains("1 regions timed, 0.00 ms extra"), "{l}");
