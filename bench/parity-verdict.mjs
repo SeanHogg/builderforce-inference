@@ -38,23 +38,23 @@ export const CONTROLS = [
 // How much larger than llama.cpp's an error of bfi may be. Both engines round the activations to
 // the same 8-bit formats, so a correct bfi's errors come from llama.cpp's distribution and the
 // ratio of the two is 1 up to sampling. How far sampling takes it is read off llama.cpp alone:
-// each distinct run of four CI runs judged against its other runs on that model and machine.
-//   mean: that ratio was at most 1.25. By argument: a step's 10 candidates share its hidden
-//     state, so 32 steps give about 32 errors; were the two engines independent, the ratio of
-//     two such means would vary by 19%, and 1.5 is 2.6 of those. They are not: their signed
-//     errors correlate by 0.3 to 0.8, as part of the rounding is common, which only brings the
-//     ratio closer to 1. An error of bfi's own passes while it is below about
+// each distinct run judged against its other runs on that model, prompt and machine
+// (parity-calibrate.mjs; bfi has no part in it). A factor is the smallest, on a grid of 0.25 for
+// the mean and 1 for a step, that by a power-law fit to the largest 5% of those ratios fails a
+// correct engine in at most 0.01 of CI runs. From five CI runs, 5 models x 5 prompts, on 2 CPUs:
+//   mean: 120 ratios, none above 1.24. At 1.25 the fit gives 0.05 false failures per CI run (25
+//     tests), at 1.5 0.0001. An error of bfi's own passes while it is below about
 //     sqrt(1.5^2 - 1) = 1.1 times the rounding noise.
-//   step: one step is one draw, so it varies far more. Of 1248 steps the ratio was above 1.5 at
-//     40, above 2 at 6 and never above 2.8. That falls at least as fast as ratio^-6.6, which
-//     puts 0.06 of 1248 steps above 4, a false alarm in under 1% of CI runs (160 steps); 3 would
-//     give one in 20 or so.
+//   step: one step is one draw, so it varies far more. Of 3840 ratios 33 were above 2, one above
+//     3 and none above 3.43. The fit gives 0.18 false failures per CI run (800 tests) at 4, 0.02
+//     at 6 and 0.0095 at 7. It errs high: at 3 it expects four of the sample's ratios, not one.
+// More prompts are more tests, so adding any widens the step factor a little: calibrate again.
 // A max over single candidates has no limit. It is one draw of a heavy tail (llama.cpp's own
 // ranged from 0.95 to 2.65 on gemma3 between CI runs), so it is wide where a step is fragile and
 // flaky elsewhere. It is reported only. What that leaves out: one wrong candidate in a step is
 // diluted by the other nine, and is seen when it is wrong by ten times the step's limit or often;
-// and a step where llama.cpp itself is far off has a limit as wide (7 nats at phi3's worst step).
-export const ERROR_FACTORS = { mean: 1.5, step: 4 };
+// and a step where llama.cpp itself is far off has a limit as wide.
+export const ERROR_FACTORS = { mean: 1.5, step: 7 };
 
 /**
  * The largest mean error, in nats, of a llama.cpp run that still leaves a reference to judge by.
@@ -65,7 +65,7 @@ export const MAX_REFERENCE_DISTANCE = 1;
 
 /**
  * The largest mean error of a control over the plain run's. They compute the same function, so
- * one much further off is broken, and would widen every limit of bfi's.
+ * one much further off is broken, and would widen every limit of bfi's. The largest seen is 1.44.
  */
 export const MAX_CONTROL_SPREAD = 2.5;
 
