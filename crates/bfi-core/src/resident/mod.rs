@@ -151,7 +151,7 @@ impl Gpu {
 
     /// The raw client, with every launch so far already enqueued on it.
     pub fn client(&self) -> &ResidentClient {
-        self.gate.settle(&self.client);
+        self.gate.settle(self);
         &self.client
     }
 
@@ -238,13 +238,15 @@ impl Gpu {
 
     /// Await the buffer's contents. The only host sync point in a decode step.
     pub async fn read_f32(&self, x: &DeviceTensor) -> Result<Vec<f32>, ResidentError> {
-        self.gate.settle_checked(&self.client).map_err(ResidentError::Readback)?;
+        self.gate.settle_checked(self).map_err(ResidentError::Readback)?;
         let mut out = self
             .client
             .read_async(vec![x.handle.clone()])
             .await
             .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
         if self.gate.is_open() {
+            // The queue runs in order: the timestamps of the work before this are in.
+            self.gate.fold();
             self.sample_memory();
         }
         let bytes = out.remove(0);
