@@ -93,7 +93,24 @@ pub fn bonsai_toy(tied: bool) -> Vec<u8> {
 /// resident GPU). The CPU's integer path multiplies an 8-bit copy of the activations of
 /// a Q1_0 matrix (bfi-core `simd::act`); an F32 matrix takes its f32 path.
 pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
-    let (meta, t) = bonsai_toy_parts(tied);
+    f32_twin(bonsai_toy_parts(tied))
+}
+
+/// The tied toy with a context stretched 4 times by YaRN, as the published Bonsai files
+/// are, and its F32 twin. Of its 32 pairs, 3 to 10 have a blend of the two frequencies.
+pub fn bonsai_toy_yarn() -> [Vec<u8>; 2] {
+    let parts = || {
+        let (mut meta, t) = bonsai_toy_parts(true);
+        meta.insert("qwen3.rope.scaling.type".into(), MetaValue::String("yarn".into()));
+        meta.insert("qwen3.rope.scaling.factor".into(), MetaValue::F32(4.0));
+        meta.insert("qwen3.rope.scaling.original_context_length".into(), MetaValue::U32(512));
+        (meta, t)
+    };
+    let (meta, t) = parts();
+    [write_gguf(&meta, &t).unwrap(), f32_twin(parts())]
+}
+
+fn f32_twin((meta, t): (BTreeMap<String, MetaValue>, Vec<TensorWrite>)) -> Vec<u8> {
     let t: Vec<TensorWrite> = t.into_iter().map(dequantized).collect();
     write_gguf(&meta, &t).unwrap()
 }

@@ -32,6 +32,7 @@ mod qwen3;
 mod qwen3_resident;
 mod qwen3_stream;
 mod qwen35;
+mod rope_scaling;
 mod session;
 mod state;
 #[cfg(test)]

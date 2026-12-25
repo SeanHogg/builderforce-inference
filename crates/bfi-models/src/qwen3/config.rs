@@ -5,6 +5,7 @@ use bfi_gguf::ModelHeader;
 
 use super::{Qwen3Config, Qwen3Layer};
 use crate::dense::LayerDims;
+use crate::rope_scaling::RopeScaling;
 use crate::weights::arch_usize;
 
 /// The most blocks a header may ask for (llama.cpp's `LLAMA_MAX_LAYERS`): the loaders
@@ -56,6 +57,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         .arch_u64("rope.dimension_count")
         .map(|v| v as usize)
         .unwrap_or(head_dim);
+    let rope_scaling = RopeScaling::parse(h, arch, n_ctx)?;
     Ok(Qwen3Config {
         n_layer,
         n_embd,
@@ -67,6 +69,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         head_dim,
         rms_eps,
         rope_freq_base,
+        rope_scaling,
         n_rot,
         kv_dtype: crate::kv_cache::effective(crate::kv_cache::kv_dtype(), head_dim),
     })

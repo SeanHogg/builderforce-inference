@@ -8,7 +8,7 @@ use bfi_gguf::{GgufFile, TensorStream};
 
 use super::*;
 use crate::session::CONTEXT_EXCEEDED;
-use crate::test_fixtures::bonsai_toy;
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn};
 use crate::{load_model, SeqState};
 
 fn cpu() -> Arc<dyn Backend> {
@@ -112,6 +112,26 @@ fn embed_is_a_unit_vector_of_n_embd_and_ignores_what_was_cached() {
     assert_eq!(s.n_past(), 3);
     // Different input, different vector.
     assert_ne!(s.embed(&[1, 5, 10]).unwrap(), a);
+}
+
+#[test]
+fn regression_a_streamed_yarn_model_runs_scaled_like_the_file_load() {
+    // regression: no qwen3 loader read the scaling keys. The streamed model gives the file
+    // load's bits, one token at a time gives the prompt's, and the plain toy gives others.
+    let [scaled, _] = bonsai_toy_yarn();
+    let prompt = [1u32, 5, 9, 3, 14];
+    let of_file = |bytes: Vec<u8>| {
+        let model = load_model(&GgufFile::from_bytes("toy.gguf", bytes).unwrap(), cpu()).unwrap();
+        let mut state = SeqState::allocate(&model.state_layout());
+        model.forward(&prompt, &[0, 1, 2, 3, 4], &mut state).unwrap().as_slice().to_vec()
+    };
+    let want = of_file(scaled.clone());
+    let mut whole = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
+    assert_eq!(whole.forward(&prompt).unwrap().as_slice(), want);
+    let mut steps = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
+    let last = prompt.map(|t| steps.forward(&[t]).unwrap().as_slice().to_vec());
+    assert_eq!(last[4], want);
+    assert_ne!(of_file(bonsai_toy(true)), want);
 }
 
 #[test]
