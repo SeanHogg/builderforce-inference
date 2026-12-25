@@ -19,7 +19,7 @@ jobs:
         run: |
           lscpu | grep 'Model name'; nproc
           f=crates/bfi-core/src/cpu/attention_blocks.rs
-          build() { cargo test --release -p bfi-core --lib --no-run 2> log || { cat log; exit 1; }; cp "$(grep -oE 'target/release/deps/bfi_core-[0-9a-f]+' log | tail -1)" "$1"; }
+          build() { cargo test --release -p bfi-core --lib --no-run --message-format=json > log; cp "$(grep -oE '"executable":"[^"]+"' log | tail -1 | cut -d'"' -f4)" "$1"; }
           # pair: every step under 9 tokens on the per-pair loop
           sed -i 's/|_| tq > 1 \&\& n_rows/|_| tq > 8 \&\& n_rows/' $f; grep -q 'tq > 8' $f; build pair
           # block: the blocked path from MIN_ROWS rows, one-token steps included
