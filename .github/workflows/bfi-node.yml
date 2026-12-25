@@ -23,8 +23,12 @@ on:
       - 'crates/bf-home/**'
       - 'Cargo.lock'
       - 'scripts/npm-publish.mjs'
+      - 'scripts/npm-publish.test.mjs'
       - 'scripts/notices.mjs'
       - 'scripts/rust-std-notices.mjs'
+      - 'scripts/notices.test.mjs'
+      - 'scripts/crate-notices.test.mjs'
+      - 'scripts/publish-workflows.test.mjs'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
       - '.github/workflows/bfi-node.yml'
@@ -68,6 +72,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Check that only the publish job on main can publish
+        run: node --test scripts/publish-workflows.test.mjs
       # Before the build: the binary carries the notices of the toolchain that compiles it.
       - name: Add the Rust standard library notices
         run: node scripts/rust-std-notices.mjs add

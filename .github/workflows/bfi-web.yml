@@ -21,6 +21,7 @@ on:
       - 'scripts/npm-publish.mjs'
       - 'scripts/notices.mjs'
       - 'scripts/rust-std-notices.mjs'
+      - 'scripts/notices.test.mjs'
       - 'scripts/publish-workflows.test.mjs'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
