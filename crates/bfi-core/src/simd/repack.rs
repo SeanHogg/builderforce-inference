@@ -156,7 +156,8 @@ pub fn repack_ptq1_0(rows: &[&[u8]], out: &mut [u8]) {
 }
 /// The q8 **mm** layout ([`put_mm`]) of the four q8 formats, for the `smmla` group
 /// kernels; the scales and each row's codes are the step layout's, only placed apart.
-/// Read through `quant_table!`'s `q8_repacks` arm (the i8mm table, once wired).
+/// Read through `quant_table!`'s `q8_repacks` arm of the arm64 i8mm table
+/// (`neon::KERNELS_I8MM`); `dead_code` is allowed for the targets without that table.
 #[allow(dead_code)]
 pub fn repack_q8_0_mm(rows: &[&[u8]], out: &mut [u8]) {
     repack_codes_as(rows, BLOCK_Q8_0_BYTES, QK8_0, q8_0_codes, put_mm, out)

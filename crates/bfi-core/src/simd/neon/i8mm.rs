@@ -14,8 +14,10 @@
 //!
 //! Useful multiply-adds per instruction are the same as `sdot`'s (16 of `smmla`'s 32;
 //! the duplicate column is the one-token cost), so this variant trades the reduction
-//! tree for the weight zips. The layout that removes the zips is a load-time repack
-//! (rows interleaved per 8-byte chunk, see the AI-15 report); it is not wired here.
+//! tree for the weight zips. This pass reads the plain row layout; the load-time mm
+//! repack (rows interleaved per 8-byte chunk, `simd::repack::repack_q8_0_mm`) is read
+//! by the prefill groups (`super::i8mm_group`). Both are registered in
+//! `super::KERNELS_I8MM`.
 //!
 //! `smmla` is inline asm, like `sdot` (both written by `super::idot::acc_insn!`): the
 //! `vmmlaq_s32` intrinsic is behind the unstable `stdarch_neon_i8mm` feature.
