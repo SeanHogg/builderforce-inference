@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use crate::error::{length, GgufError, Result};
+use crate::error::{GgufError, Result};
 use crate::header_buf::HeaderBuf;
+use crate::header_cursor::{Cursor, MAX_PARSED_BYTES};
 use crate::tensor_index::TensorIndex;
 use crate::types::require_type;
 
@@ -13,25 +14,6 @@ pub const GGUF_VERSION_MAX: u32 = 3;
 pub const DEFAULT_ALIGNMENT: u64 = 32;
 /// Bytes one HTTP range request fetches of a remote header (as many ranges as it needs).
 pub const HEADER_HINT_BYTES: usize = 2 * 1024 * 1024;
-/// How deep metadata arrays may nest (no supported model nests them at all): the parser
-/// recurses into each, and a file must not choose how much stack that takes.
-const MAX_ARRAY_DEPTH: usize = 4;
-/// The most items a list reserves room for before they are read ([`Cursor::list`]).
-const RESERVE_ITEMS: usize = 1024;
-
-const VT_UINT8: u32 = 0;
-const VT_INT8: u32 = 1;
-const VT_UINT16: u32 = 2;
-const VT_INT16: u32 = 3;
-const VT_UINT32: u32 = 4;
-const VT_INT32: u32 = 5;
-const VT_FLOAT32: u32 = 6;
-const VT_BOOL: u32 = 7;
-const VT_STRING: u32 = 8;
-const VT_ARRAY: u32 = 9;
-const VT_UINT64: u32 = 10;
-const VT_INT64: u32 = 11;
-const VT_FLOAT64: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetaValue {
@@ -108,7 +90,7 @@ impl TensorInfo {
         self.checked_elems().unwrap_or(u64::MAX)
     }
 
-    fn checked_elems(&self) -> Result<u64> {
+    pub(crate) fn checked_elems(&self) -> Result<u64> {
         let product = self.dims.iter().try_fold(1u64, |n, d| n.checked_mul(*d));
         product.ok_or_else(|| GgufError::Corrupt(format!("tensor {} has dims {:?}", self.name, self.dims)))
     }
@@ -143,8 +125,12 @@ impl ModelHeader {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut c = Cursor::new(bytes);
-        c.parse()
+        Self::from_bytes_within(bytes, MAX_PARSED_BYTES)
+    }
+
+    /// [`Self::from_bytes`] of a header whose parsed values may take `limit` bytes.
+    pub(crate) fn from_bytes_within(bytes: &[u8], limit: usize) -> Result<Self> {
+        Cursor::new(bytes, limit).parse()
     }
 
     /// Parse from a reader. Stops after the tensor-info table; does not pull weights.
@@ -232,152 +218,6 @@ impl ModelHeader {
     /// [`crate::TensorStream`] lends out ([`TensorIndex`]).
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
         self.find_tensor(name).ok_or_else(|| GgufError::MissingTensor(name.to_string()))
-    }
-}
-
-struct Cursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.remaining() < n {
-            return Err(GgufError::Truncated);
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
-    }
-
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn i8(&mut self) -> Result<i8> {
-        Ok(self.u8()? as i8)
-    }
-    fn i16(&mut self) -> Result<i16> {
-        Ok(self.u16()? as i16)
-    }
-    fn i32(&mut self) -> Result<i32> {
-        Ok(self.u32()? as i32)
-    }
-    fn i64(&mut self) -> Result<i64> {
-        Ok(self.u64()? as i64)
-    }
-    fn f32(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn f64(&mut self) -> Result<f64> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    /// A list of `n` items, reserved for at most [`RESERVE_ITEMS`]: the count is only a
-    /// claim until the items behind it are read, so the rest grows as they are.
-    fn list<T>(&mut self, n: usize, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        let mut items = Vec::with_capacity(n.min(RESERVE_ITEMS));
-        for _ in 0..n {
-            items.push(item(self)?);
-        }
-        Ok(items)
-    }
-
-    fn string(&mut self) -> Result<String> {
-        let len = length(self.u64()?)?;
-        let bytes = self.take(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    }
-
-    /// A value inside `depth` arrays.
-    fn value(&mut self, ty: u32, depth: usize) -> Result<MetaValue> {
-        Ok(match ty {
-            VT_UINT8 => MetaValue::U8(self.u8()?),
-            VT_INT8 => MetaValue::I8(self.i8()?),
-            VT_UINT16 => MetaValue::U16(self.u16()?),
-            VT_INT16 => MetaValue::I16(self.i16()?),
-            VT_UINT32 => MetaValue::U32(self.u32()?),
-            VT_INT32 => MetaValue::I32(self.i32()?),
-            VT_FLOAT32 => MetaValue::F32(self.f32()?),
-            VT_BOOL => MetaValue::Bool(self.u8()? != 0),
-            VT_STRING => MetaValue::String(self.string()?),
-            VT_ARRAY => {
-                if depth == MAX_ARRAY_DEPTH {
-                    return Err(GgufError::Corrupt(format!("metadata arrays nested over {MAX_ARRAY_DEPTH} deep")));
-                }
-                let elem = self.u32()?;
-                let n = length(self.u64()?)?;
-                MetaValue::Array(self.list(n, |c| c.value(elem, depth + 1))?)
-            }
-            VT_UINT64 => MetaValue::U64(self.u64()?),
-            VT_INT64 => MetaValue::I64(self.i64()?),
-            VT_FLOAT64 => MetaValue::F64(self.f64()?),
-            other => return Err(GgufError::UnknownValueType(other)),
-        })
-    }
-
-    fn tensor(&mut self) -> Result<TensorInfo> {
-        let name = self.string()?;
-        let n_dims = self.u32()? as usize;
-        let dims = self.list(n_dims, Self::u64)?;
-        let info = TensorInfo { name, dims, ggml_type: self.u32()?, offset: self.u64()? };
-        require_type(info.ggml_type, &info.name)?;
-        info.checked_elems()?;
-        Ok(info)
-    }
-
-    fn parse(&mut self) -> Result<ModelHeader> {
-        let magic = self.take(4)?;
-        if magic != GGUF_MAGIC {
-            return Err(GgufError::BadMagic);
-        }
-        let version = self.u32()?;
-        if !(GGUF_VERSION_MIN..=GGUF_VERSION_MAX).contains(&version) {
-            return Err(GgufError::UnsupportedVersion(version));
-        }
-        let tensor_count = length(self.u64()?)?;
-        let kv_count = self.u64()?;
-
-        let mut metadata = BTreeMap::new();
-        for _ in 0..kv_count {
-            let key = self.string()?;
-            let ty = self.u32()?;
-            let val = self.value(ty, 0)?;
-            metadata.insert(key, val);
-        }
-        let tensors = self.list(tensor_count, Self::tensor)?;
-
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(MetaValue::as_u64)
-            .filter(|&a| a > 0)
-            .unwrap_or(DEFAULT_ALIGNMENT);
-        let tensor_data_offset = align_up(self.pos as u64, alignment);
-
-        Ok(ModelHeader {
-            version,
-            alignment,
-            metadata,
-            tensors,
-            tensor_data_offset,
-            index: TensorIndex::default(),
-        })
     }
 }
 

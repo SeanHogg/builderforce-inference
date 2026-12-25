@@ -9,7 +9,9 @@ pub enum GgufError {
     UnsupportedVersion(u32),
     #[error("unexpected end of GGUF data")]
     Truncated,
-    #[error("the GGUF header does not end within {limit} bytes")]
+    /// The header does not end within `limit` bytes, or its values take more than that in
+    /// memory.
+    #[error("the GGUF header takes more than {limit} bytes")]
     HeaderTooLarge { limit: usize },
     /// The bytes are all there, and cannot be right (or not on this platform).
     #[error("corrupt GGUF: {0}")]

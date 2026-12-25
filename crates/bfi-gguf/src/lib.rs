@@ -12,6 +12,7 @@ mod f16;
 mod file;
 mod header;
 mod header_buf;
+mod header_cursor;
 #[cfg(test)]
 mod hostile_tests;
 mod le;

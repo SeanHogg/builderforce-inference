@@ -84,6 +84,57 @@ fn regression_deeply_nested_metadata_arrays_are_refused_not_a_stack_overflow() {
 }
 
 #[test]
+fn regression_a_parsed_list_keeps_no_spare_room() {
+    // regression: with the reservation capped, a list grew by doubling and kept the spare:
+    // a 152k-token vocabulary held 10 MB it never used for as long as the header lived.
+    for n in [1_000, 10_000, 100_000] {
+        let list = MetaValue::Array((0..n).map(MetaValue::I32).collect());
+        let bytes = crate::writer::write_gguf(&[("k".to_string(), list)].into(), &[]).unwrap();
+        let header = ModelHeader::from_bytes(&bytes).unwrap();
+        let MetaValue::Array(items) = &header.metadata["k"] else { panic!("an array") };
+        assert_eq!((items.len(), items.capacity()), (n as usize, n as usize));
+    }
+}
+
+/// A header whose one value, under the key `k`, is `value`.
+fn one_value(value: MetaValue) -> Vec<u8> {
+    crate::writer::write_gguf(&[("k".to_string(), value)].into(), &[]).unwrap()
+}
+
+#[test]
+fn regression_values_that_take_far_more_memory_than_file_are_refused() {
+    // regression: a header of 128 MB, all one list of u8, was parsed into 4 GB.
+    const LIMIT: usize = 100_000;
+    let refused = |bytes: &[u8]| matches!(ModelHeader::from_bytes_within(bytes, LIMIT), Err(GgufError::HeaderTooLarge { limit: LIMIT }));
+    let list = |n: usize| MetaValue::Array(vec![MetaValue::U8(7); n]);
+    let most = LIMIT / size_of::<MetaValue>();
+    assert!(!refused(&one_value(list(most - 10))), "room for the key");
+    let over = one_value(list(most + 100));
+    assert!(refused(&over));
+    assert!(refused(&over[..over.len() - 90]), "before the whole of it has arrived");
+    // Lists in lists, and bytes that are no text (each is read as a character of three).
+    assert!(refused(&one_value(MetaValue::Array(vec![list(100); 100]))));
+    let mut text = one_value(MetaValue::String("x".repeat(LIMIT / 2)));
+    assert!(!refused(&text));
+    text.iter_mut().filter(|b| **b == b'x').for_each(|b| *b = 0xFF);
+    assert!(refused(&text));
+}
+
+#[test]
+fn the_largest_vocabulary_stays_far_below_the_limit() {
+    const TOKENS: usize = 262_144;
+    let texts = |n: usize| MetaValue::Array((0..n).map(|i| MetaValue::String(format!("tok{i:06} en{i:06}"))).collect());
+    let meta = [
+        ("tokenizer.ggml.tokens".to_string(), texts(TOKENS)),
+        ("tokenizer.ggml.scores".to_string(), MetaValue::Array(vec![MetaValue::F32(0.0); TOKENS])),
+        ("tokenizer.ggml.token_type".to_string(), MetaValue::Array(vec![MetaValue::I32(1); TOKENS])),
+        ("tokenizer.ggml.merges".to_string(), texts(2 * TOKENS)),
+    ];
+    let bytes = crate::writer::write_gguf(&meta.into(), &[]).unwrap();
+    assert!(ModelHeader::from_bytes_within(&bytes, crate::header_cursor::MAX_PARSED_BYTES / 8).is_ok());
+}
+
+#[test]
 fn a_huge_count_reserves_nothing_and_is_truncated() {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());

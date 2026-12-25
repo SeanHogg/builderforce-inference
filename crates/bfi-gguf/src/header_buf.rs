@@ -7,7 +7,7 @@ use crate::header::ModelHeader;
 /// The longest header read: past it a file is refused, never read into memory whole while
 /// a corrupt length keeps asking for more. The largest vocabularies make headers of tens
 /// of MB; a browser tab has less to spare.
-const MAX_HEADER_BYTES: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 128 << 20 };
+pub(crate) const MAX_HEADER_BYTES: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 128 << 20 };
 /// The smallest growth between two parse attempts.
 const MIN_GROWTH: usize = if cfg!(test) { 16 } else { 32 * 1024 };
 /// How many times larger than the last attempt the next one is. The failed attempts then
