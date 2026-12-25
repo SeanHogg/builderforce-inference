@@ -45,7 +45,8 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures }
 // architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
 // refuse any other file before downloading it.
-// s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded
+// s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
+// It names the recipe; it does not say embed() is available: only a CPU engine embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"

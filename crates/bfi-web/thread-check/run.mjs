@@ -13,7 +13,9 @@
  * `CHROME` overrides the browser path. `THREADS` caps the pool (default: all cores).
  */
 import { existsSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 
+import { RECIPE } from '../../../scripts/embed-recipe.mjs';
 import { inChrome, inCrate } from '../in-chrome.mjs';
 
 const pkgDir = inCrate('pkg-threads');
@@ -39,7 +41,7 @@ self.onmessage = async (e) => {
     await mod.initThreads(n);
     const check = mod.threadCheck(2048);
     const support = await mod.BfiEngine.support();
-    postMessage({ crossOriginIsolated: self.crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency, check, cpu: support.backends.cpu });
+    postMessage({ crossOriginIsolated: self.crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency, check, cpu: support.backends.cpu, embedding: support.embedding });
   } catch (err) {
     postMessage({ error: String(err && err.stack || err) });
   }
@@ -59,6 +61,6 @@ const result = await inChrome({
   process.exit(3);
 });
 const { check } = result;
-const ok = !result.error && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && result.cpu?.threads > 1;
+const ok = !result.error && isDeepStrictEqual(result.embedding, RECIPE) && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && result.cpu?.threads > 1;
 console.log(JSON.stringify(result, null, 2));
 process.exit(ok ? 0 : 1);

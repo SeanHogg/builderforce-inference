@@ -150,7 +150,8 @@ export interface BfiSupport {
   };
   /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
    *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
-   *  waits for the adapter probe. Absent in engines older than the field. */
+   *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
+   *  WebGPU engine rejects it. Absent in engines older than the field. */
   embedding?: BfiEmbeddingRecipe;
 }
 
