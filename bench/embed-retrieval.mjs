@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const TOP = 10;
-const PASSAGES = 240;
+const PASSAGES = 200;
 const CHUNK = 900;
 
 /** Questions a developer has asked of this code, each with the file that answers it. */

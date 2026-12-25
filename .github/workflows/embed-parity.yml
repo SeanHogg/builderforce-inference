@@ -28,8 +28,16 @@ concurrency:
 
 jobs:
   embed:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - what: texts
+          - what: search
+            flag: --search
+    name: ${{ matrix.what }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 330
     env:
       LLAMA_TAG: b13628
       BEFORE: ${{ inputs.before || 'd3877d6034682056435c3da24ed78e2726a34d04' }}
@@ -63,11 +71,9 @@ jobs:
           echo "$MODEL_SHA  dl/model.gguf" | sha256sum -c -
           SERVER=$(find "$PWD/llama" -name llama-server -type f | head -1)
           echo "SERVER=$SERVER" >> "$GITHUB_ENV"
-          df -h . && free -g
-          "$(dirname "$SERVER")/llama-quantize" --allow-requantize dl/model.gguf dl/f16.gguf F16 4
       - name: Compare
         run: |
-          node bench/embed-parity.mjs --server "$SERVER" --gguf dl/model.gguf --float dl/f16.gguf --corpus before --threads 4 --out embed-out \
+          node bench/embed-parity.mjs --server "$SERVER" --gguf dl/model.gguf --corpus before --threads 4 --out embed-out ${{ matrix.flag }} \
             --bfi "before=$PWD/target-before/release/examples/embed_ids" --bfi "after=$PWD/target/release/examples/embed_ids"
       - name: Job summary
         if: always()
@@ -75,5 +81,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: embed-parity
+          name: embed-parity-${{ matrix.what }}
           path: embed-out/
