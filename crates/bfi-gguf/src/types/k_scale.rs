@@ -30,12 +30,9 @@ pub fn unpack_scale_min_k4(q: &[u8]) -> ([u8; 8], [u8; 8]) {
     let sc_hi = (u2 & KMASK2) | (((u0 >> 6) & KMASK3) << 4);
     let m_hi = ((u2 >> 4) & KMASK2) | (((u1 >> 6) & KMASK3) << 4);
     let (sc_lo, m_lo) = (u0 & KMASK1, u1 & KMASK1);
-    let join = |lo: u32, hi: u32| {
-        let mut out = [0u8; 8];
-        out[..4].copy_from_slice(&lo.to_le_bytes());
-        out[4..].copy_from_slice(&hi.to_le_bytes());
-        out
-    };
+    // One 64-bit value, so a vector load of the result is one register move, not a reload
+    // of two smaller stores (which cannot be store-forwarded).
+    let join = |lo: u32, hi: u32| (u64::from(lo) | (u64::from(hi) << 32)).to_le_bytes();
     (join(sc_lo, sc_hi), join(m_lo, m_hi))
 }
 
