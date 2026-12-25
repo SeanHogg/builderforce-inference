@@ -31,13 +31,15 @@ fn regression_two_services_that_only_clean_up_do_not_keep_an_old_file_large() {
     let start = now();
     let mut shrunk = Vec::new();
     for day in 0..=20 {
-        for service in &services {
-            if service.clean_up_at(start + day * DAY).unwrap().vacuumed {
-                shrunk.push(day);
+        // An hour apart: a round at the very same time would write nothing new.
+        for (service, hour) in services.iter().zip(0..) {
+            if service.clean_up_at(start + day * DAY + hour * 3600).unwrap().vacuumed {
+                shrunk.push((day, hour));
             }
         }
     }
-    assert_eq!(shrunk, [16], "the round after the one that deleted");
+    // The second one deletes on day 14, an hour after the time is over.
+    assert_eq!(shrunk, [(15, 1)], "in its next round");
     assert_eq!(left(dir.path()), [100, 0, 0]);
 }
 
