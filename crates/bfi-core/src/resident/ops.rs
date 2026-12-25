@@ -40,7 +40,8 @@ impl From<&RopeTable> for RopeTable {
     }
 }
 
-/// Plain inverse frequencies: a rotation that keeps every pair's length.
+/// Plain inverse frequencies, for a kernel test: a model's table is [`Gpu::rope_table`]'s.
+#[cfg(test)]
 impl From<&DeviceTensor> for RopeTable {
     fn from(inv_freq: &DeviceTensor) -> Self {
         Self { inv_freq: inv_freq.clone(), magnitude: 1.0 }

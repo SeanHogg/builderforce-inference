@@ -13,7 +13,7 @@ use crate::family::registry::{GEMMA3, LLAMA, PHI3};
 use crate::test_fixtures::norm;
 
 /// A GGUF of `arch` with a stretched context of 32768, `extra` keys and `tensors`.
-fn gguf(arch: &str, extra: &[(&str, MetaValue)], tensors: &[TensorWrite]) -> GgufFile {
+pub(crate) fn gguf(arch: &str, extra: &[(&str, MetaValue)], tensors: &[TensorWrite]) -> GgufFile {
     let mut meta = BTreeMap::new();
     meta.insert("general.architecture".to_string(), MetaValue::String(arch.into()));
     let sizes = [
@@ -39,7 +39,7 @@ fn name(s: &str) -> MetaValue {
 }
 
 /// The scaling keys of the published Bonsai 1.7B and 4B files.
-fn bonsai() -> Vec<(&'static str, MetaValue)> {
+pub(crate) fn bonsai() -> Vec<(&'static str, MetaValue)> {
     vec![
         ("rope.scaling.type", name("yarn")),
         ("rope.scaling.factor", MetaValue::F32(4.0)),
@@ -108,7 +108,7 @@ fn regression_a_scaling_that_is_not_implemented_is_refused_by_every_architecture
     }
     for key in ["rope.scaling.alpha", "rope.scaling.yarn_log_multiplier", "rope.scaling.yarn_truncate"] {
         for (arch, err) in refusals(&[(key, MetaValue::F32(1.0))], &[]) {
-            assert!(err.contains(&format!("{arch}.{key} is not implemented")), "{arch}: {err}");
+            assert!(err.contains(&format!("{arch}.{key} = F32(1.0) is not implemented")), "{arch}: {err}");
         }
     }
     for tensor in FACTOR_TENSORS {
@@ -132,12 +132,14 @@ fn regression_a_malformed_scaling_key_is_refused_not_skipped() {
     assert!(scaling(&[("rope.scaling.factor", MetaValue::F32(f32::NAN))]).is_err());
     assert!(yarn("rope.scaling.original_context_length", MetaValue::F32(8192.0)).is_err());
     assert!(yarn("rope.scaling.yarn_beta_fast", MetaValue::F32(0.0)).is_err());
+    assert!(yarn("rope.scaling.yarn_attn_factor", name("x")).is_err(), "checked though YaRN replaces it");
+    assert!(yarn("rope.scaling.finetuned", name("x")).is_err());
     assert!(yarn("rope.scaling.factor", MetaValue::F32(0.5)).is_err());
     assert!(yarn("rope.freq_base", MetaValue::F32(1.0)).is_err(), "its logarithm divides");
 }
 
 #[test]
-fn regression_a_header_without_scaling_keys_gives_the_unchanged_parameters() {
+fn a_header_without_scaling_keys_gives_the_unchanged_parameters() {
     assert_eq!(scaling(&[]).unwrap(), UNSCALED);
     let rope = scaling(&[]).unwrap().params(10_000.0, 128, 64, false);
     let got = (rope.freq_scale, rope.ext_factor, rope.attn_factor, rope.magnitude(), rope.n_dims, rope.n_rot, rope.neox);
@@ -176,6 +178,22 @@ fn the_other_keys_and_their_defaults() {
     assert_eq!(scaling(&keys).unwrap(), want);
     // Without YaRN it applies.
     assert_eq!(scaling(&[("rope.scaling.yarn_attn_factor", MetaValue::F32(3.0))]).unwrap().attn_factor, 3.0);
+}
+
+#[test]
+fn a_key_that_asks_for_what_is_computed_anyway_is_accepted() {
+    let plain = scaling(&bonsai()).unwrap();
+    for (key, value) in [
+        ("rope.scaling.yarn_truncate", MetaValue::Bool(true)),
+        ("rope.scaling.alpha", MetaValue::F32(0.0)),
+        ("rope.scaling.yarn_log_multiplier", MetaValue::F32(0.0)),
+    ] {
+        let mut keys = bonsai();
+        keys.push((key, value));
+        assert_eq!(scaling(&keys).unwrap(), plain, "{key}");
+    }
+    assert!(scaling(&[("rope.scaling.yarn_truncate", MetaValue::Bool(false))]).is_err());
+    assert!(scaling(&[("rope.scaling.yarn_beta_fast", MetaValue::F32(0.0))]).is_ok(), "unused without YaRN");
 }
 
 #[test]
