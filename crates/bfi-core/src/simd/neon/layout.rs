@@ -102,6 +102,25 @@ unsafe fn scales4(p: *const u8) -> float32x4_t {
     f16x4(u64::from_le_bytes(unsafe { p.cast::<[u8; 8]>().read_unaligned() }))
 }
 
+/// Bench only: hint the block `BFI_EXP_LEAD` bytes on, into L1, or L2 with `BFI_EXP_L2`.
+#[inline(always)]
+fn exp_ahead(g: *const u8, len: usize) {
+    static LEAD: std::sync::LazyLock<(usize, bool)> =
+        std::sync::LazyLock::new(|| (std::env::var("BFI_EXP_LEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0), std::env::var_os("BFI_EXP_L2").is_some()));
+    let (lead, l2) = *LEAD;
+    if lead > 0 {
+        for l in (0..len).step_by(64) {
+            let p = g.wrapping_add(lead + l);
+            if l2 {
+                // SAFETY: a hint.
+                unsafe { core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nomem, nostack, preserves_flags)) };
+            } else {
+                crate::simd::ahead::prefetch_line(p);
+            }
+        }
+    }
+}
+
 /// Four rows' f64 accumulators.
 type Acc = [float64x2_t; 2];
 
@@ -137,6 +156,7 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q4_K.group_bytes()).zip(x) {
             let g = g.as_ptr();
+            exp_ahead(g, 2304);
             let sc = [six(g.add(Q4_K_SCALES)), six(g.add(Q4_K_SCALES + 48))];
             let mut s = [zero; LANES];
             for j in 0..8 {
@@ -188,6 +208,7 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
             let g = g.as_ptr();
+            exp_ahead(g, 3360);
             let mut s = [vdupq_n_s32(0); LANES];
             for j in 0..16 {
                 // The code is `u − 32`: each sub-block's sum starts at `−32 · Σ y`, so it is
@@ -231,6 +252,7 @@ unsafe fn q8_0(g: &[u8], x: &[BlockQ8_0], out: &mut [f32; LAYOUT_ROWS]) {
         let mut acc = [vdupq_n_f32(0.0); LANES];
         for (g, x) in g.chunks_exact(fmt::Q8_0.group_bytes()).zip(x) {
             let g = g.as_ptr();
+            exp_ahead(g, 544);
             let q = g.add(Q8_0_CODES).cast::<i8>();
             let mut s = [vdupq_n_s32(0); LANES];
             macro_rules! step {
