@@ -121,10 +121,14 @@ fn regression_a_group_kernel_gives_the_one_row_tile_bits() {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
-fn an_i8mm_cpu_has_a_kernel_for_every_layout() {
+fn a_cpu_with_the_instructions_has_a_kernel_for_every_layout() {
     let types: Vec<u32> = best().iter().map(|k| k.layout.type_id).collect();
-    let want: &[u32] = if std::arch::is_aarch64_feature_detected!("i8mm") { &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0] } else { &[] };
+    #[cfg(target_arch = "aarch64")]
+    let detected = std::arch::is_aarch64_feature_detected!("i8mm");
+    #[cfg(target_arch = "x86_64")]
+    let detected = std::arch::is_x86_feature_detected!("avx512vnni");
+    let want: &[u32] = if detected { &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0] } else { &[] };
     assert_eq!(types, want);
 }

@@ -124,16 +124,10 @@ fn round16(acc: &[Acc; LANES], out: &mut [f32; LAYOUT_ROWS]) {
     }
 }
 
-/// Whole group blocks for exactly the activation row, or a panic.
-#[inline(always)]
-fn check<B>(l: &fmt::Layout, g: &[u8], x: &[B]) {
-    assert!(g.len() == x.len() * l.group_bytes(), "layout kernel: {} B of weights, {} activation blocks", g.len(), x.len());
-}
-
 /// SAFETY (caller): the CPU has `dotprod` and `i8mm`.
 #[target_feature(enable = "dotprod,i8mm")]
 unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
-    check(&fmt::Q4_K, g, x);
+    fmt::Q4_K.check(g, x);
     // SAFETY (whole body): `check` gives a whole 2304-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
     unsafe {
@@ -187,7 +181,7 @@ unsafe fn q4_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
 /// SAFETY (caller): the CPU has `dotprod` and `i8mm`.
 #[target_feature(enable = "dotprod,i8mm")]
 unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
-    check(&fmt::Q6_K, g, x);
+    fmt::Q6_K.check(g, x);
     // SAFETY (whole body): `check` gives a whole 3360-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
     unsafe {
@@ -237,7 +231,7 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
 /// SAFETY (caller): the CPU has `dotprod`.
 #[target_feature(enable = "dotprod")]
 unsafe fn q8_0(g: &[u8], x: &[BlockQ8_0], out: &mut [f32; LAYOUT_ROWS]) {
-    check(&fmt::Q8_0, g, x);
+    fmt::Q8_0.check(g, x);
     // SAFETY (whole body): `check` gives a whole 544-byte block per activation block, and
     // every offset below is inside it; the caller guarantees `dotprod`.
     unsafe {

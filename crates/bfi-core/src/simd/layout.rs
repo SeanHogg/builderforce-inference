@@ -17,7 +17,7 @@
 //!   `4r + c`: bits 0..2 row `r`, 2..4 row `r + 8` of the first step, 4..6 and 6..8 of the
 //!   second.
 //! - **`Q8_0`** (544 B): `d` f16[16]; 8 steps of 64 B, row `r`'s codes at `4r`.
-#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#![cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 
 use std::sync::OnceLock;
 
@@ -52,6 +52,13 @@ impl Layout {
     /// Bytes of one block column of a group.
     pub(crate) const fn group_bytes(&self) -> usize {
         LAYOUT_ROWS * self.block_bytes
+    }
+
+    /// A kernel's bounds: whole group blocks for exactly the activation row, or a panic.
+    #[inline(always)]
+    pub(super) fn check<B>(&self, group: &[u8], x: &[B]) {
+        let (len, blocks) = (group.len(), x.len());
+        assert!(len == blocks * self.group_bytes(), "layout kernel: {len} B of weights, {blocks} activation blocks");
     }
 
     /// 16 rows of whole blocks into one group.
@@ -113,7 +120,12 @@ fn best() -> &'static [LayoutKernel] {
     super::neon::layouts()
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+fn best() -> &'static [LayoutKernel] {
+    super::x86::layout512::layouts()
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn best() -> &'static [LayoutKernel] {
     &[]
 }
