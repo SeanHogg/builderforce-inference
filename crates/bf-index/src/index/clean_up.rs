@@ -1,0 +1,120 @@
+//! The clean-up of the index file: vectors that no build uses, a batch at a time, and then
+//! the space they leave.
+
+use super::{now, Index, Phase};
+use crate::store::Store;
+use anyhow::{ensure, Context, Result};
+use std::path::Path;
+use std::time::Duration;
+
+/// Vectors deleted in one transaction (2 MB of Bonsai 4B's), and the pause after it, in
+/// which a search or another process gets its turn.
+const BATCH: usize = 200;
+const PAUSE: Duration = Duration::from_millis(20);
+/// Vectors looked at in one go for a chunk that is gone, and the pause after that.
+const LOOK: usize = 500;
+const LOOK_PAUSE: Duration = Duration::from_millis(1);
+
+/// What one clean-up did.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct CleanUp {
+    pub deleted: usize,
+    pub vacuumed: bool,
+}
+
+impl Index {
+    /// Say that this index's recipe is in use, and delete the vectors that no build has
+    /// used for a while. A service that stays open calls this now and then. An index
+    /// without a recipe deletes nothing: it cannot say which vectors are its own.
+    pub fn clean_up(&self) -> Result<CleanUp> {
+        self.clean_up_at(now())
+    }
+
+    pub(crate) fn clean_up_at(&self, now: i64) -> Result<CleanUp> {
+        let mut done = CleanUp::default();
+        let Some(recipe) = self.find_recipe()? else { return Ok(done) };
+        let round = {
+            let store = self.store.lock().unwrap();
+            let round = store.observe(now)?;
+            store.use_recipe(recipe)?;
+            round
+        };
+        if round.usual {
+            done.deleted = self.delete_orphans()? + self.delete_unused(round.observed)?;
+            self.delete_legacy(round.observed)?;
+        }
+        done.vacuumed = self.vacuum()?;
+        Ok(done)
+    }
+
+    fn delete_orphans(&self) -> Result<usize> {
+        let (mut after, mut deleted) = (i64::MIN, 0);
+        loop {
+            let looked = self.store.lock().unwrap().delete_orphans(after, LOOK)?;
+            let Some((last, n)) = looked else { return Ok(deleted) };
+            after = last;
+            deleted += n;
+            std::thread::sleep(if n > 0 { PAUSE } else { LOOK_PAUSE });
+        }
+    }
+
+    fn delete_unused(&self, observed: i64) -> Result<usize> {
+        let mut deleted = 0;
+        let recipes = self.store.lock().unwrap().unused_recipes(observed)?;
+        for recipe in recipes {
+            loop {
+                let n = self.store.lock().unwrap().delete_unused(recipe, observed, BATCH)?;
+                if n == 0 {
+                    break;
+                }
+                deleted += n;
+                std::thread::sleep(PAUSE);
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn delete_legacy(&self, observed: i64) -> Result<()> {
+        if !self.store.lock().unwrap().legacy_vectors_expired(observed)? {
+            return Ok(());
+        }
+        let mut after = i64::MIN;
+        loop {
+            let last = self.store.lock().unwrap().delete_legacy_vectors(after, BATCH)?;
+            let Some(last) = last else { return Ok(()) };
+            after = last;
+            std::thread::sleep(PAUSE);
+        }
+    }
+
+    /// Give the free pages back when they are over a quarter of the file. Only an idle
+    /// index does it; this process's writers wait on `write_lock` meanwhile, and another
+    /// process's on SQLite's lock.
+    fn vacuum(&self) -> Result<bool> {
+        let Ok(_w) = self.write_lock.try_lock() else { return Ok(false) };
+        if *self.phase.read().unwrap() != Phase::Ready {
+            return Ok(false);
+        }
+        let space = self.store.lock().unwrap().space()?;
+        if space.free_bytes * 4 <= space.total_bytes || self.db.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        // SQLite writes the new file to the temporary directory, then to its log.
+        let need = 2 * (space.total_bytes - space.free_bytes);
+        for dir in [self.db.as_path(), std::env::temp_dir().as_path()] {
+            let free = free_disk_space(dir)?;
+            ensure!(free > need, "{} has {free} bytes free, and shrinking the index needs {need}", dir.display());
+        }
+        Store::vacuum(&self.db).context("shrinking the index file")?;
+        Ok(true)
+    }
+}
+
+/// The free space of the disk that holds `path`.
+fn free_disk_space(path: &Path) -> Result<u64> {
+    let path = std::path::absolute(path)?;
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let holding = disks.list().iter().filter(|d| path.starts_with(d.mount_point()));
+    let disk = holding.max_by_key(|d| d.mount_point().as_os_str().len());
+    Ok(disk.with_context(|| format!("no disk found for {}", path.display()))?.available_space())
+}

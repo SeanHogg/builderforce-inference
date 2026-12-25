@@ -45,9 +45,7 @@ pub fn watch(index: Arc<Index>) -> Result<Watch> {
             }
             paths.sort();
             paths.dedup();
-            if index.reindex_paths(&paths).unwrap_or(0) > 0 {
-                index.embed_or_report();
-            }
+            index.follow(&paths);
         }
     })?;
     Ok(Watch { _debouncer: debouncer })

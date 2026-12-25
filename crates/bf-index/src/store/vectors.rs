@@ -4,8 +4,7 @@
 //!
 //! Releases up to 2026.12.23 kept one set in `chunks.embedding`, and one of them may have
 //! this file open now. That column is theirs: nothing here reads it or writes a vector to
-//! it, and a vector they write is never searched. It is emptied when it has been
-//! unwanted for as long as an unused recipe.
+//! it, and a vector they write is never searched. `clean_up` empties it in the end.
 //!
 //! A chunk's id is reused after the chunk is gone, so every vector carries the hash of
 //! the text it was made from and is only valid for a chunk with that text. The trigger
@@ -16,17 +15,10 @@
 //! then hashed when they are read, and it never changes a text in place; a trigger empties
 //! the hash should anything do so. A search hashes the texts of its candidates again.
 
-use super::{chunk_row, ChunkRow, Store};
+use super::{chunk_row, clean_up::OBSERVED, ChunkRow, Store};
 use crate::embed;
 use anyhow::Result;
-use rusqlite::{params, TransactionBehavior};
-
-/// How long a recipe that no build uses keeps its vectors: a user who goes back to an
-/// older release within this time finds them.
-pub const KEEP_UNUSED_SECS: i64 = 14 * 24 * 3600;
-
-/// When this file was first seen with vectors in `chunks.embedding`.
-const LEGACY_SINCE: &str = "legacy_vectors_since";
+use rusqlite::{params, Row, TransactionBehavior};
 
 /// The hash of what a chunk is embedded as.
 pub type TextHash = [u8; 32];
@@ -37,6 +29,14 @@ pub struct Vector {
     pub path: String,
     pub hash: TextHash,
     pub values: Vec<f32>,
+}
+
+/// A chunk beside the hash of the text that its vector was made from.
+struct Compared {
+    chunk: i64,
+    path: String,
+    hash: TextHash,
+    made_from: TextHash,
 }
 
 impl ChunkRow {
@@ -62,6 +62,7 @@ impl Store {
         if !tx.query_row(hashed, [], |r| r.get::<_, bool>(0))? {
             tx.execute_batch("ALTER TABLE chunks ADD COLUMN hash BLOB")?;
         }
+        // `used_at` is in observed time (`clean_up`).
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS recipes(
                 id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, used_at INTEGER NOT NULL);
@@ -80,179 +81,137 @@ impl Store {
         Ok(())
     }
 
-    /// Record that `fingerprint` is in use at `now`. A later date is left as it is: it
-    /// says that the clock went back, which [`Store::clocks_agree`] acts on.
-    pub fn use_recipe(&self, fingerprint: &str, now: i64) -> Result<()> {
+    /// Record that `fingerprint` is in use.
+    pub fn use_recipe(&self, fingerprint: &str) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO recipes(fingerprint, used_at) VALUES(?1, ?2)
-             ON CONFLICT(fingerprint) DO UPDATE SET used_at=MAX(used_at, excluded.used_at)",
-            params![fingerprint, now],
+            "INSERT INTO recipes(fingerprint, used_at)
+             VALUES(?1, COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?2), 0))
+             ON CONFLICT(fingerprint) DO UPDATE SET used_at = excluded.used_at",
+            [fingerprint, OBSERVED],
         )?;
         Ok(())
     }
 
+    /// How many vectors `fingerprint` has. One whose chunk went without its trigger counts
+    /// until the next clean-up.
     pub fn embedded(&self, fingerprint: &str) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
-             WHERE r.fingerprint = ?1",
-            [fingerprint],
-            |r| r.get(0),
-        )?;
-        Ok(n as usize)
+        let count = "SELECT COUNT(*) FROM vectors WHERE recipe = (SELECT id FROM recipes WHERE fingerprint = ?1)";
+        Ok(self.conn.query_row(count, [fingerprint], |r| r.get::<_, i64>(0))? as usize)
     }
 
-    /// Chunks with no vector under `fingerprint`, oldest first, for the background embedder.
-    pub fn unembedded(&self, fingerprint: &str, limit: usize) -> Result<Vec<ChunkRow>> {
+    /// Chunks with an id over `after` and no vector under `fingerprint`, oldest first, for
+    /// the background embedder.
+    pub fn unembedded(&self, fingerprint: &str, after: i64, limit: usize) -> Result<Vec<ChunkRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, start_line, end_line, symbol, kind, text FROM chunks c
-             WHERE NOT EXISTS (SELECT 1 FROM vectors v
+             WHERE c.id > ?2 AND NOT EXISTS (SELECT 1 FROM vectors v
                 WHERE v.recipe = (SELECT id FROM recipes WHERE fingerprint = ?1) AND v.chunk = c.id)
-             ORDER BY id LIMIT ?2",
+             ORDER BY id LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![fingerprint, limit as i64], chunk_row)?;
+        let rows = stmt.query_map(params![fingerprint, after, limit as i64], chunk_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Store the vectors of `rows` under `fingerprint`. A chunk that changed since it was
-    /// read is left without one. Returns how many were stored.
-    pub fn set_embeddings(&mut self, fingerprint: &str, rows: &[(ChunkRow, Vec<f32>)], now: i64) -> Result<usize> {
+    /// Store the vectors of `rows` under `fingerprint`, a recipe in use. A chunk that
+    /// changed since it was read is left without one. Returns how many were stored.
+    pub fn set_embeddings(&mut self, fingerprint: &str, rows: &[(ChunkRow, Vec<f32>)]) -> Result<usize> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT OR IGNORE INTO recipes(fingerprint, used_at) VALUES(?1, ?2)", params![fingerprint, now])?;
         let mut stored = 0;
         {
-            let mut stmt = tx.prepare(
+            let mut insert = tx.prepare(
                 "INSERT OR REPLACE INTO vectors(recipe, chunk, hash, embedding)
                  SELECT r.id, c.id, ?5, ?6 FROM recipes r, chunks c
                  WHERE r.fingerprint = ?1 AND c.id = ?2 AND c.path = ?3 AND c.symbol IS ?4 AND c.text = ?7",
             )?;
+            let mut keep_hash = tx.prepare("UPDATE chunks SET hash = ?2 WHERE id = ?1 AND hash IS NULL")?;
             for (c, v) in rows {
                 let hash = c.embedding_hash();
-                stored += stmt.execute(params![fingerprint, c.id, c.path, c.symbol, hash, embed::to_blob(v), c.text])?;
+                if insert.execute(params![fingerprint, c.id, c.path, c.symbol, hash, embed::to_blob(v), c.text])? == 1 {
+                    keep_hash.execute(params![c.id, hash])?;
+                    stored += 1;
+                }
             }
         }
         tx.commit()?;
         Ok(stored)
     }
 
-    /// Every vector under `fingerprint` that was made from its chunk's present text.
-    pub fn vectors(&self, fingerprint: &str) -> Result<Vec<Vector>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT c.id, c.path, c.hash, v.hash, v.embedding,
-                CASE WHEN c.hash IS NULL THEN c.symbol END, CASE WHEN c.hash IS NULL THEN c.text END
+    /// Give `each` up to `limit` (-1: all) of `fingerprint`'s vectors beside their chunks, in
+    /// the order of the chunks after `after`. `more` names further columns, from 6 on.
+    fn compare(
+        &self,
+        fingerprint: &str,
+        (after, limit): (i64, i64),
+        more: &str,
+        mut each: impl FnMut(Compared, &Row) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT c.id, c.path, v.hash, c.hash,
+                CASE WHEN c.hash IS NULL THEN c.symbol END, CASE WHEN c.hash IS NULL THEN c.text END {more}
              FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
-             WHERE r.fingerprint = ?1",
-        )?;
-        let mut rows = stmt.query([fingerprint])?;
-        let mut out = Vec::new();
+             WHERE r.fingerprint = ?1 AND v.chunk > ?2 ORDER BY v.chunk LIMIT ?3"
+        ))?;
+        let mut rows = stmt.query(params![fingerprint, after, limit])?;
         while let Some(r) = rows.next()? {
             let path: String = r.get(1)?;
-            let hash = match r.get::<_, Option<TextHash>>(2)? {
+            let hash = match r.get(3)? {
                 Some(hash) => hash,
-                None => text_hash(&path, r.get::<_, Option<String>>(5)?.as_deref(), &r.get::<_, String>(6)?),
+                None => text_hash(&path, r.get::<_, Option<String>>(4)?.as_deref(), &r.get::<_, String>(5)?),
             };
-            if r.get_ref(3)?.as_blob()? == hash {
-                let values = embed::from_blob(r.get_ref(4)?.as_blob()?);
-                out.push(Vector { chunk: r.get(0)?, path, hash, values });
-            }
+            each(Compared { chunk: r.get(0)?, path, hash, made_from: r.get(2)? }, r)?;
         }
+        Ok(())
+    }
+
+    /// Every vector under `fingerprint` that was made from its chunk's present text.
+    pub fn vectors(&self, fingerprint: &str) -> Result<Vec<Vector>> {
+        let mut out = Vec::new();
+        self.compare(fingerprint, (i64::MIN, -1), ", v.embedding", |c, r| {
+            if c.made_from == c.hash {
+                let values = embed::from_blob(r.get_ref(6)?.as_blob()?);
+                out.push(Vector { chunk: c.chunk, path: c.path, hash: c.hash, values });
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
 
-    /// Bring up to `limit` chunks with an id over `after` in order: hash those that an old
-    /// release wrote, and delete their vectors under `fingerprint` that were made from
-    /// another text, so that [`Store::unembedded`] lists them. Returns the last id; `None`
-    /// when there was no chunk left.
-    pub fn check_vectors(&mut self, fingerprint: &str, after: i64, limit: usize) -> Result<Option<i64>> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let last: Option<i64> = tx.query_row(
-            "SELECT MAX(id) FROM (SELECT id FROM chunks WHERE id > ?1 ORDER BY id LIMIT ?2)",
-            params![after, limit as i64],
-            |r| r.get(0),
-        )?;
-        if let Some(last) = last {
-            let unhashed: Vec<ChunkRow> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, path, start_line, end_line, symbol, kind, text FROM chunks
-                     WHERE id > ?1 AND id <= ?2 AND hash IS NULL",
-                )?;
-                let rows = stmt.query_map([after, last], chunk_row)?;
-                rows.collect::<Result<_, _>>()?
-            };
-            for c in unhashed {
-                tx.execute("UPDATE chunks SET hash = ?2 WHERE id = ?1", params![c.id, c.embedding_hash()])?;
+    /// Of the `limit` vectors under `fingerprint` that follow chunk `after`: the last one's
+    /// chunk (`None` at the end), and those made from another text than their chunk's, each
+    /// with the hash it was made from. Only reads.
+    pub fn stale_vectors(&self, fingerprint: &str, after: i64, limit: usize) -> Result<(Option<i64>, Vec<(i64, TextHash)>)> {
+        let (mut last, mut stale) = (None, Vec::new());
+        self.compare(fingerprint, (after, limit as i64), "", |c, _| {
+            last = Some(c.chunk);
+            if c.made_from != c.hash {
+                stale.push((c.chunk, c.made_from));
             }
+            Ok(())
+        })?;
+        Ok((last, stale))
+    }
+
+    /// Delete vectors that [`Store::stale_vectors`] gave, unless one was replaced since.
+    pub fn delete_stale_vectors(&mut self, fingerprint: &str, stale: &[(i64, TextHash)]) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (chunk, made_from) in stale {
             tx.execute(
-                "DELETE FROM vectors WHERE rowid IN
-                    (SELECT v.rowid FROM recipes r JOIN vectors v ON v.recipe = r.id JOIN chunks c ON c.id = v.chunk
-                     WHERE r.fingerprint = ?1 AND v.chunk > ?2 AND v.chunk <= ?3 AND v.hash <> c.hash)",
-                params![fingerprint, after, last],
+                "DELETE FROM vectors WHERE recipe = (SELECT id FROM recipes WHERE fingerprint = ?1)
+                    AND chunk = ?2 AND hash = ?3",
+                params![fingerprint, chunk, made_from],
             )?;
         }
         tx.commit()?;
-        Ok(last)
+        Ok(())
     }
 
-    /// Whether no recorded date lies after `now`. One that does means that the clock was or
-    /// is wrong, so no age can be trusted: it becomes `now`, and starts to count again.
-    pub fn clocks_agree(&self, now: i64) -> Result<bool> {
-        let mut future = self.conn.execute("UPDATE recipes SET used_at = ?1 WHERE used_at > ?1", [now])?;
-        future += self.conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = ?2 AND CAST(value AS INTEGER) > ?1",
-            params![now, LEGACY_SINCE],
-        )?;
-        Ok(future == 0)
-    }
-
-    /// Delete up to `limit` vectors that belong to no chunk, or to a recipe that was last
-    /// used over [`KEEP_UNUSED_SECS`] before `now`. The age is read in the statement that
-    /// deletes, so a build that has just opened the file keeps its vectors.
-    pub fn delete_unused_vectors(&self, now: i64, limit: usize) -> Result<usize> {
-        let limit = limit as i64;
-        let orphans = self.conn.execute(
-            "DELETE FROM vectors WHERE rowid IN
-                (SELECT v.rowid FROM vectors v WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = v.chunk) LIMIT ?1)",
-            [limit],
-        )?;
-        let unused = self.conn.execute(
-            "DELETE FROM vectors WHERE rowid IN
-                (SELECT v.rowid FROM recipes r JOIN vectors v ON v.recipe = r.id WHERE r.used_at < ?1 LIMIT ?2)",
-            params![now - KEEP_UNUSED_SECS, limit],
-        )?;
-        Ok(orphans + unused)
-    }
-
-    /// Whether `chunks.embedding` is due to be emptied. The first call that finds vectors
-    /// there starts the time that an older release has to come back for them.
-    pub fn legacy_vectors_expired(&self, now: i64) -> Result<bool> {
-        if let Some(since) = self.meta(LEGACY_SINCE)?.and_then(|v| v.parse::<i64>().ok()) {
-            return Ok(since < now - KEEP_UNUSED_SECS);
-        }
-        let any = "SELECT EXISTS(SELECT 1 FROM chunks WHERE embedding IS NOT NULL)";
-        if self.conn.query_row(any, [], |r| r.get(0))? {
-            self.set_meta(LEGACY_SINCE, &now.to_string())?;
-        }
-        Ok(false)
-    }
-
-    /// Empty `chunks.embedding` in up to `limit` chunks with an id over `after`. Returns the
-    /// last of them; `None` when there was none left, which also ends the time that ran.
-    pub fn delete_legacy_vectors(&self, after: i64, limit: usize) -> Result<Option<i64>> {
-        let last: Option<i64> = self.conn.query_row(
-            "SELECT MAX(id) FROM (SELECT id FROM chunks WHERE id > ?1 AND embedding IS NOT NULL ORDER BY id LIMIT ?2)",
-            params![after, limit as i64],
-            |r| r.get(0),
-        )?;
-        match last {
-            Some(last) => self.conn.execute(
-                "UPDATE chunks SET embedding = NULL WHERE id > ?1 AND id <= ?2 AND embedding IS NOT NULL",
-                [after, last],
-            )?,
-            None => self.conn.execute("DELETE FROM meta WHERE key = ?1", [LEGACY_SINCE])?,
-        };
-        Ok(last)
+    /// Whether another connection has changed the file since the last call.
+    pub fn changed_by_others(&self) -> Result<bool> {
+        let version = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok(self.data_version.replace(version) != version)
     }
 }
 
 #[cfg(test)]
 #[path = "vectors_tests.rs"]
-mod tests;
+pub(super) mod tests;

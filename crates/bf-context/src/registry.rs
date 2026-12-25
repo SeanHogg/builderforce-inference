@@ -18,6 +18,12 @@ use std::time::Duration;
 /// Far under the time after which unused vectors are deleted.
 const CLEAN_UP_EVERY: Duration = Duration::from_secs(6 * 3600);
 
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        eprintln!("bf-context: could not start {name}: {e}");
+    }
+}
+
 fn clean_up(index: &Index) {
     if let Err(e) = index.clean_up() {
         eprintln!("bf-context: clean-up of the index of {} failed: {e:#}", index.root().display());
@@ -71,7 +77,7 @@ impl Registry {
     /// keep the stored vectors of the open workspaces in use for as long as this registry is.
     pub fn start_background(self: &Arc<Self>) {
         let registry = Arc::downgrade(self);
-        let _ = std::thread::Builder::new().name("bf-index-clean-up".into()).spawn(move || loop {
+        in_background("bf-index-clean-up", move || loop {
             std::thread::sleep(CLEAN_UP_EVERY);
             let Some(registry) = registry.upgrade() else { return };
             let open: Vec<Arc<Index>> = registry.workspaces.lock().unwrap().values().map(|e| e.index.clone()).collect();
@@ -79,7 +85,7 @@ impl Registry {
         });
         if self.embedder.configured() {
             let e = self.embedder.clone();
-            let _ = std::thread::Builder::new().name("bf-embedder-load".into()).spawn(move || e.warm());
+            in_background("bf-embedder-load", move || e.warm());
         }
         for root in self.persisted_roots() {
             if let Err(e) = self.ensure(&root) {
