@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use bfi_models::lora::ADAPTER_WEIGHTS_FILE;
 use bfi_models::{LoraAdapter, LoraError};
 
-use crate::manifest::safe_path;
+use crate::artifact_path::safe_path;
 
 pub use bfi_prefix::DEFAULT_PREFIX_CACHE_BYTES;
 
