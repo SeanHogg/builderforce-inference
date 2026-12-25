@@ -26,57 +26,61 @@ fn tiny_header() -> ModelHeader {
     ModelHeader::from_bytes(&bytes).unwrap()
 }
 
+/// A header of these `{arch}.*` keys and the others a load requires: a feed-forward width, a
+/// trained context and, for `qwen35`, delta layers with the full layers' K/V heads and no
+/// conv history.
+fn gguf(arch: &str, keys: &[(&str, u32)], layer_types: Option<Vec<MetaValue>>) -> Vec<u8> {
+    let mut sizes = BTreeMap::from([("feed_forward_length", 16), ("context_length", 32_768)]);
+    sizes.extend(keys.iter().copied());
+    if arch == "qwen35" {
+        let (heads, width) = (sizes["attention.head_count_kv"], sizes["attention.key_length"]);
+        sizes.extend([("ssm.group_count", heads), ("ssm.time_step_rank", heads), ("ssm.state_size", width)]);
+        sizes.extend([("ssm.conv_kernel", 1), ("ssm.inner_size", heads * width)]);
+    }
+    let mut meta: BTreeMap<_, _> = sizes.iter().map(|(key, &v)| (format!("{arch}.{key}"), MetaValue::U32(v))).collect();
+    meta.insert("general.architecture".into(), MetaValue::String(arch.into()));
+    meta.extend(layer_types.map(|kinds| (format!("{arch}.attention.layer_types"), MetaValue::Array(kinds))));
+    write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap()
+}
+
+/// The sizes of one model: blocks, width, heads, K/V heads, head width.
+fn sizes([blocks, width, heads, kv_heads, head_dim]: [u32; 5]) -> [(&'static str, u32); 5] {
+    [
+        ("block_count", blocks),
+        ("embedding_length", width),
+        ("attention.head_count", heads),
+        ("attention.head_count_kv", kv_heads),
+        ("attention.key_length", head_dim),
+    ]
+}
+
+fn header(arch: &str, model: [u32; 5], layer_types: Option<Vec<MetaValue>>) -> ModelHeader {
+    ModelHeader::from_bytes(&gguf(arch, &sizes(model), layer_types)).unwrap()
+}
+
 fn qwen3_header() -> ModelHeader {
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "general.architecture".into(),
-        MetaValue::String("qwen3".into()),
-    );
-    meta.insert("qwen3.block_count".into(), MetaValue::U32(4));
-    meta.insert("qwen3.embedding_length".into(), MetaValue::U32(16));
-    meta.insert("qwen3.attention.head_count".into(), MetaValue::U32(4));
-    meta.insert("qwen3.attention.head_count_kv".into(), MetaValue::U32(2));
-    meta.insert("qwen3.attention.key_length".into(), MetaValue::U32(8));
-    let bytes = write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap();
-    ModelHeader::from_bytes(&bytes).unwrap()
+    header("qwen3", [4, 16, 4, 2, 8], None)
 }
 
 fn qwen35_header() -> ModelHeader {
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "general.architecture".into(),
-        MetaValue::String("qwen35".into()),
-    );
-    meta.insert("qwen35.block_count".into(), MetaValue::U32(2));
-    meta.insert("qwen35.embedding_length".into(), MetaValue::U32(8));
-    meta.insert("qwen35.attention.head_count".into(), MetaValue::U32(2));
-    meta.insert("qwen35.attention.head_count_kv".into(), MetaValue::U32(1));
-    meta.insert("qwen35.attention.key_length".into(), MetaValue::U32(4));
-    meta.insert(
-        "qwen35.attention.layer_types".into(),
-        MetaValue::Array(vec![
-            MetaValue::String("linear_attention".into()),
-            MetaValue::String("full_attention".into()),
-        ]),
-    );
-    let bytes = write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap();
-    ModelHeader::from_bytes(&bytes).unwrap()
+    let kinds = ["linear_attention", "full_attention"].map(|kind| MetaValue::String(kind.into()));
+    header("qwen35", [2, 8, 2, 1, 4], Some(kinds.into()))
 }
 
 #[test]
 fn json_shape_camel_case() {
-    let h = tiny_header();
+    let h = qwen3_header();
     let report = fit_from_header(&h, 4096, 10 * 1024 * 1024 * 1024, "cpu").unwrap();
     assert!(report.fits);
     assert_eq!(report.breakdown.weights, 32);
-    // no block_count → no KV/state/activations; overhead is the 100 MiB runtime term
-    assert_eq!(report.breakdown.kv, 0);
+    assert_eq!(report.breakdown.kv, 4 * 2 * 2 * 8 * 4096 * 4);
     assert_eq!(report.breakdown.state, 0);
-    assert_eq!(report.breakdown.activations, 0);
+    assert_eq!(report.breakdown.activations, 4 * 16 * 4 + 16 * 4096 * 4);
+    // overhead is the 100 MiB runtime term
     assert_eq!(report.breakdown.overhead, 100 * 1024 * 1024);
-    assert_eq!(report.need_bytes, 32 + 100 * 1024 * 1024);
+    assert_eq!(report.need_bytes, 32 + 2_097_152 + 262_400 + 100 * 1024 * 1024);
     assert_eq!(report.device, "cpu");
-    // no KV growth: any ctx fits, so max is the search cap (262K)
+    // 576 bytes a token: any ctx fits, so max is the search cap (262K)
     assert_eq!(report.max_ctx_that_fits, 262_144);
     let v = serde_json::to_value(&report).unwrap();
     assert!(v.get("needBytes").is_some());
@@ -103,21 +107,9 @@ fn qwen3_kv_not_stub_zero() {
 /// A small qwen3 draft (attention only, like the engine accepts) with an optional
 /// trained context.
 fn qwen3_draft_header(context_length: Option<u32>) -> ModelHeader {
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "general.architecture".into(),
-        MetaValue::String("qwen3".into()),
-    );
-    meta.insert("qwen3.block_count".into(), MetaValue::U32(2));
-    meta.insert("qwen3.embedding_length".into(), MetaValue::U32(8));
-    meta.insert("qwen3.attention.head_count".into(), MetaValue::U32(2));
-    meta.insert("qwen3.attention.head_count_kv".into(), MetaValue::U32(1));
-    meta.insert("qwen3.attention.key_length".into(), MetaValue::U32(4));
-    if let Some(n) = context_length {
-        meta.insert("qwen3.context_length".into(), MetaValue::U32(n));
-    }
-    let bytes = write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap();
-    ModelHeader::from_bytes(&bytes).unwrap()
+    let mut keys = sizes([2, 8, 2, 1, 4]).to_vec();
+    keys.extend(context_length.map(|n| ("context_length", n)));
+    ModelHeader::from_bytes(&gguf("qwen3", &keys, None)).unwrap()
 }
 
 #[test]
@@ -163,9 +155,7 @@ fn regression_a_draft_beside_a_saturated_estimate_does_not_wrap() {
     // regression: the draft was added with `+`: a panic, or in a release build a target
     // of absurd size that "fits".
     let mut target = qwen35_header();
-    for key in ["time_step_rank", "group_count", "state_size", "conv_kernel"] {
-        target.metadata.insert(format!("qwen35.ssm.{key}"), MetaValue::U64(u64::MAX));
-    }
+    target.metadata.insert("qwen35.embedding_length".into(), MetaValue::U64(u64::MAX));
     let both = fit_with_draft(&target, &qwen3_draft_header(None), 8, 10 << 30, "cpu").unwrap();
     assert_eq!((both.need_bytes, both.fits, both.max_ctx_that_fits), (u64::MAX, false, 0));
 }
@@ -190,18 +180,7 @@ fn qwen35_hybrid_kv_and_state() {
 /// tensor — does not allocate 27B. Layout matches runtime `FitShape`:
 /// n_embd=5120, n_layer=48, GQA 40/8/128, qwen35 3+1 hybrid (no layer_types).
 fn header_qwen35_27b() -> ModelHeader {
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "general.architecture".into(),
-        MetaValue::String("qwen35".into()),
-    );
-    meta.insert("qwen35.block_count".into(), MetaValue::U32(48));
-    meta.insert("qwen35.embedding_length".into(), MetaValue::U32(5120));
-    meta.insert("qwen35.attention.head_count".into(), MetaValue::U32(40));
-    meta.insert("qwen35.attention.head_count_kv".into(), MetaValue::U32(8));
-    meta.insert("qwen35.attention.key_length".into(), MetaValue::U32(128));
-    let bytes = write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap();
-    ModelHeader::from_bytes(&bytes).unwrap()
+    header("qwen35", [48, 5120, 40, 8, 128], None)
 }
 
 #[test]

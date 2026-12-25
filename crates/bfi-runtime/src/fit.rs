@@ -18,12 +18,13 @@
 //! ```
 //!
 //! The delta layers' shape is the header's `{arch}.ssm.*`: `time_step_rank` (V heads),
-//! `group_count` (Q/K heads), `state_size` and `conv_kernel`. A header without them gets
-//! `n_kv_heads × head_dim²` values a layer.
+//! `group_count` (Q/K heads), `state_size` and `conv_kernel`. A [`FitShape`] made without
+//! them has `n_kv_heads × head_dim²` values a layer.
 //!
 //! Layer kinds are `bfi_models::layer_kinds`' reading of the header, as the load uses it,
 //! over the blocks a forward runs: the MTP blocks `block_count` includes keep no state.
-//! Header-only: no weight mapping, no network.
+//! Header-only: no weight mapping, no network. A header the load refuses
+//! (`bfi_models::check_header`) is refused here too.
 //!
 //! The KV row size is `bfi_models::kv_cache::row_bytes`, the one sizing the load and
 //! `kv_plan` use; the header estimate takes the cache type a native CPU load uses
@@ -36,7 +37,7 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
-use bfi_models::{kv_cache, layer_kinds};
+use bfi_models::{check_header, kv_cache, layer_kinds, KvShape};
 
 /// Bytes per value of the recurrent (gated-delta) state, always f32 in `SeqState`.
 const RECURRENT_STATE_BYTES: u64 = 4;
@@ -99,8 +100,8 @@ pub struct FitShape {
     /// The KV cache type (`kv_cache::effective` applies: a head dim that is not whole
     /// blocks is sized as f32, as it is allocated).
     pub kv_dtype: DType,
-    /// The f32 values one delta layer keeps, state and conv history; `None` when the
-    /// header does not give the delta layers' shape: `n_kv_heads × head_dim²`.
+    /// The f32 values one delta layer keeps, state and conv history; `None` for a model
+    /// without delta layers, or `n_kv_heads × head_dim²` in a shape made by hand.
     pub delta_layer_values: Option<u64>,
 }
 
@@ -116,24 +117,18 @@ impl FitShape {
     fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
         let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
         let arch = header.architecture().ok_or_else(|| anyhow!("missing architecture"))?;
-        let get = |field: &str| header.arch_u64(field).map(|v| v as usize);
-
-        let n_embd = get("embedding_length").unwrap_or(0);
-        let n_head = get("attention.head_count").unwrap_or(0);
-        let head_dim = get("attention.head_dim")
-            .or_else(|| get("attention.key_length"))
-            .unwrap_or_else(|| n_embd.checked_div(n_head).unwrap_or(0));
-        // Without a block count `trunk_layers` has no bound: no layers are counted.
-        let n_layer = get("block_count").map_or(0, |_| layer_kinds::trunk_layers(header, arch));
+        // The load's own parse: a header it refuses gets no estimate.
+        let KvShape { n_layer, n_head_kv, head_dim, .. } = check_header(header)?;
+        let n_embd = header.arch_u64("embedding_length").unwrap_or(0);
         let delta_net_layers =
             layer_kinds::recurrent_layers(header, arch, n_layer).into_iter().filter(|&delta| delta).count();
         Ok(Self {
             weights,
             full_attn_layers: n_layer - delta_net_layers,
             delta_net_layers,
-            n_kv_heads: get("attention.head_count_kv").unwrap_or(n_head),
+            n_kv_heads: n_head_kv,
             head_dim,
-            n_embd,
+            n_embd: usize::try_from(n_embd).unwrap_or(usize::MAX),
             n_ctx,
             kv_dtype,
             delta_layer_values: delta_layer_values(header),
@@ -274,6 +269,9 @@ fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
 #[cfg(test)]
 #[path = "fit/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "fit/refused_tests.rs"]
+mod refused_tests;
 #[cfg(test)]
 #[path = "fit/qwen35_tests.rs"]
 mod qwen35_tests;

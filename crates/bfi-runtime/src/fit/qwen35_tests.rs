@@ -23,10 +23,10 @@ const KERNEL: u64 = 4;
 const CHANNELS: u64 = (2 * K_HEADS + V_HEADS) * STATE;
 const CTX: usize = 8;
 
-/// Blocks delta, full, delta and one MTP block; `ssm` leaves the `ssm.*` keys in.
-fn toy(ssm: bool) -> Vec<u8> {
+/// Blocks delta, full, delta and one MTP block.
+fn toy() -> Vec<u8> {
     let v_out = V_HEADS * STATE;
-    let mut keys = vec![
+    let keys = [
         ("block_count", 4),
         ("nextn_predict_layers", 1),
         ("full_attention_interval", 2),
@@ -37,16 +37,12 @@ fn toy(ssm: bool) -> Vec<u8> {
         ("attention.head_count_kv", 1),
         ("attention.key_length", 4),
         ("rope.dimension_count", 4),
+        ("ssm.group_count", K_HEADS),
+        ("ssm.time_step_rank", V_HEADS),
+        ("ssm.state_size", STATE),
+        ("ssm.conv_kernel", KERNEL),
+        ("ssm.inner_size", v_out),
     ];
-    if ssm {
-        keys.extend([
-            ("ssm.group_count", K_HEADS),
-            ("ssm.time_step_rank", V_HEADS),
-            ("ssm.state_size", STATE),
-            ("ssm.conv_kernel", KERNEL),
-            ("ssm.inner_size", v_out),
-        ]);
-    }
     let mut meta = BTreeMap::from([("general.architecture".to_string(), MetaValue::String("qwen35".into()))]);
     meta.extend(keys.into_iter().map(|(key, v)| (format!("qwen35.{key}"), MetaValue::U32(v as u32))));
 
@@ -116,7 +112,7 @@ fn bytes<'a>(tensors: impl IntoIterator<Item = &'a Tensor>) -> u64 {
 fn regression_a_hybrids_fit_is_the_state_its_layers_fill() {
     // regression: a delta layer was sized as n_kv_heads × head_dim² (here 16 values, not
     // 160), without its conv history, and the MTP block as a full-attention layer.
-    let gguf = toy(true);
+    let gguf = toy();
     let model = bfi_models::load_model(&GgufFile::from_bytes("toy.gguf", gguf.clone()).unwrap(), Arc::new(CpuBackend)).unwrap();
     // A row of 4 values is not a whole block of q8_0, so that cache is f32, in the estimate too.
     for (asked, kept) in [(DType::F32, DType::F32), (DType::F16, DType::F16), (DType::Q8_0, DType::F32)] {
@@ -139,19 +135,11 @@ fn regression_a_hybrids_fit_is_the_state_its_layers_fill() {
 }
 
 #[test]
-fn a_header_without_the_delta_shape_keeps_the_closed_form() {
-    let shape = shape_of(&toy(false), DType::F32);
-    assert_eq!(shape.delta_layer_values, None);
-    assert_eq!((shape.full_attn_layers, shape.delta_net_layers), (1, 2), "the MTP block is not a layer");
-    assert_eq!(shape.recurrent_bytes(), 2 * 4 * 4 * 4, "two layers of one K/V head of 4 × 4 f32");
-}
-
-#[test]
 fn regression_a_key_only_qwen35_reads_does_not_shrink_another_architectures_fit() {
     // regression: `nextn_predict_layers` came off the blocks of every architecture, though
     // the qwen3 load runs all 28: a KV cache of 1 layer with 27, and of none with 28.
     let kv = |mtp: Option<u32>| {
-        let sizes = [("block_count", 28), ("embedding_length", 2048), ("attention.head_count", 16), ("attention.head_count_kv", 8), ("attention.key_length", 128)];
+        let sizes = [("block_count", 28), ("embedding_length", 2048), ("attention.head_count", 16), ("attention.head_count_kv", 8), ("attention.key_length", 128), ("feed_forward_length", 6144), ("context_length", 32_768)];
         let mut meta: BTreeMap<_, _> = sizes.map(|(key, v)| (format!("qwen3.{key}"), MetaValue::U32(v))).into();
         meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
         meta.extend(mtp.map(|n| ("qwen3.nextn_predict_layers".to_string(), MetaValue::U32(n))));
@@ -162,16 +150,9 @@ fn regression_a_key_only_qwen35_reads_does_not_shrink_another_architectures_fit(
 }
 
 #[test]
-fn a_hostile_delta_shape_saturates() {
-    let header = |keys: &[(&str, u64)]| {
-        let mut meta = BTreeMap::from([("general.architecture".to_string(), MetaValue::String("qwen35".into()))]);
-        meta.extend(keys.iter().map(|&(key, v)| (format!("qwen35.{key}"), MetaValue::U64(v))));
-        ModelHeader::from_bytes(&write_gguf(&meta, &[]).unwrap()).unwrap()
-    };
-    let huge = ["time_step_rank", "group_count", "state_size", "conv_kernel"].map(|key| (format!("ssm.{key}"), u64::MAX));
-    let mut keys: Vec<(&str, u64)> = huge.iter().map(|(key, v)| (key.as_str(), *v)).collect();
-    keys.push(("block_count", 4));
-    let shape = FitShape::from_header(&header(&keys), CTX).unwrap();
-    assert_eq!(shape.recurrent_bytes(), u64::MAX);
-    assert_eq!(FitReport::from_header(&header(&keys), CTX, 1 << 40, "cpu").unwrap().max_ctx_that_fits, 0);
+fn a_hostile_width_saturates() {
+    let mut header = ModelHeader::from_bytes(&toy()).unwrap();
+    header.metadata.insert("qwen35.embedding_length".into(), MetaValue::U64(u64::MAX));
+    assert_eq!(FitShape::from_header(&header, CTX).unwrap().activations_bytes(), u64::MAX);
+    assert_eq!(FitReport::from_header(&header, CTX, 1 << 40, "cpu").unwrap().max_ctx_that_fits, 0);
 }
