@@ -71,7 +71,7 @@ jobs:
       - name: Check the files the package ships
         run: node crates/bfi-web/check-package.mjs
       - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
       - uses: actions/upload-artifact@v4

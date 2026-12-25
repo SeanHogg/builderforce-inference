@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  aboutConfig, ARTEFACTS, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, licenseFileFor, noticeText, recordsOf,
-  renderSection, SECTION_START, thirdParty, withSection,
+  aboutConfig, ARTEFACTS, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, recordsOf, renderSection, SECTION_START,
+  thirdParty, withSection,
 } from './crate-notices.mjs';
+import { licenseFileFor, noticeText } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
@@ -91,6 +92,16 @@ test('renderSection: each crate once with its binaries, equal texts once, an exc
   assert.match(section, /ship it unmodified/);
 });
 
+test('regression: every different text of a crate is printed, each once', () => {
+  // regression: only the first text per crate and licence was kept, which dropped 57 texts of 12 crates.
+  const uses = ['bfi', 'bfi-node'].flatMap((artefact) => ['Copyright Intel', 'Copyright Brian Smith'].map((text) => record({ artefact, text })));
+  const section = renderSection(uses);
+  assert.equal(section.match(/^Copyright Intel$/gm).length, 1);
+  assert.equal(section.match(/^Copyright Brian Smith$/gm).length, 1);
+  assert.equal(section.match(/^MIT: a 1\.0\.0$/gm).length, 2);
+  assert.equal(section.match(/^ {2}a 1\.0\.0 {2}MIT {2}\(bfi, bfi-node\)$/gm).length, 1);
+});
+
 test('withSection keeps the handwritten part and is stable', () => {
   const once = withSection('hand\n', `${SECTION_START}x\n`);
   assert.ok(once.startsWith('hand\n\n\n'));
@@ -110,6 +121,26 @@ test('regression: the artefacts cover the targets the workflows build, and CI in
   assert.deepEqual(targets('bf-context'), matrix('release.yml'));
   assert.deepEqual(targets('bfi-node'), matrix('bfi-node.yml'));
   assert.ok(read('.github/actions/crate-notices/action.yml').includes(`VERSION: '${CARGO_ABOUT_VERSION}'`));
+});
+
+test('regression: crate-notices.yml pins its actions and runs on bench branches for every file it checks', () => {
+  // regression: checkout and setup-node followed a moving tag, and a bench branch was never checked.
+  const workflow = read('.github/workflows/crate-notices.yml');
+  const actions = [...workflow.matchAll(/uses: (\S+)/g)].map((m) => m[1]).filter((action) => !action.startsWith('./'));
+  assert.equal(actions.length, 3);
+  for (const action of actions) assert.match(action, /@[0-9a-f]{40}$/);
+  assert.match(workflow, /branches: \[main, 'bench\/\*\*'\]/);
+  for (const path of ['scripts/crate-license-texts/**', 'scripts/crate-texts*.mjs', 'scripts/crate-notices*.mjs']) assert.ok(workflow.includes(`- '${path}'`), path);
+});
+
+test('regression: THIRD_PARTY_NOTICES has the licences of ring, ICU, tree-sitter and napi themselves', () => {
+  // regression: these were an Intel header, nothing, and two template texts.
+  const notices = read('THIRD_PARTY_NOTICES');
+  const section = notices.slice(notices.indexOf(SECTION_START));
+  for (const notice of ['Copyright 2015-2025 Brian Smith.', 'Copyright (c) 2018-2024 Max Brunsfeld', 'Copyright (c) 2020-present LongYinan', 'Copyright (c) 1995-2016 International Business Machines Corporation and others']) {
+    assert.ok(section.includes(`\n${notice}\n`), notice);
+  }
+  assert.doesNotMatch(section, /#!\[|^use [\w:{}, *]+;$|^ *\* \/\//m, 'program source is printed as a licence');
 });
 
 test('regression: THIRD_PARTY_NOTICES carries the crate section, with the MPL-2.0 text and source link', () => {

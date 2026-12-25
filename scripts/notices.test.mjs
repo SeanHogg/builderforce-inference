@@ -56,6 +56,25 @@ test('listedPorts: the path of each list line', () => {
   assert.deepEqual(listedPorts('- a/src/b.rs   what (ggml)\ntext c.rs\n- a/src/d.rs  x\n'), ['a/src/b.rs', 'a/src/d.rs']);
 });
 
+/** sha256 of each licence text as its owner published it. A change here means a notice was edited. */
+const LICENSE_TEXTS = {
+  LICENSE: 'e6be3286d41c59c1911a465ecf71201c4fb43dd14a91ee922ad16abf54c85973',
+  'ggml and llama.cpp': '3468798dd4eb1badf2d665d4afec49d424aa31fd4f0af91638ccd4b1a48615d0',
+  'ik_llama.cpp': '84f86ca7ef819232c8b62ae4fe772d34f28a919ec77d8e7dc2e11d006c5584ed',
+};
+
+test('regression: our LICENSE and the ggml and ik_llama.cpp licences are word for word the originals', () => {
+  // regression: createHash was imported and no text was held to a hash.
+  const text = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
+  const line = `${'-'.repeat(78)}\n`;
+  /** The text under the rule-framed heading that starts with `title`, up to the next section. */
+  const under = (title) => text('THIRD_PARTY_NOTICES').split(`${line}${title}`)[1].split(line)[1].split('\n\n\n')[0];
+  const sha256 = (value) => createHash('sha256').update(value.trim()).digest('hex');
+  for (const [name, hash] of Object.entries(LICENSE_TEXTS)) {
+    assert.equal(sha256(name === 'LICENSE' ? text(name) : under(name)), hash, name);
+  }
+});
+
 test('regression: THIRD_PARTY_NOTICES lists every file with a comment that cites an upstream project', () => {
   const listed = listedPorts(readFileSync(join(REPO_ROOT, 'THIRD_PARTY_NOTICES'), 'utf8'));
   assert.equal(new Set(listed).size, listed.length, 'a file is listed twice');

@@ -6,13 +6,14 @@
 //   node scripts/crate-notices.mjs --check   fail when it is not what Cargo.lock gives (CI)
 //
 // cargo-about resolves each artefact's own features and targets and fails on a licence that
-// scripts/crate-licenses.toml does not accept. Its version is pinned (CARGO_ABOUT_VERSION; CI installs it with
+// scripts/crate-licenses.toml does not accept; crate-texts.mjs picks the texts. Its version is pinned (CARGO_ABOUT_VERSION; CI installs it with
 // .github/actions/crate-notices). CARGO_ABOUT names the executable when it is not on PATH.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { completeTexts, label } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 export const CARGO_ABOUT_VERSION = '0.9.3';
@@ -52,19 +53,16 @@ const LINE = '-'.repeat(78);
 export const SECTION_START = `${RULE}\nRust crates compiled into the shipped binaries\n${RULE}\n`;
 
 const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-const label = (crate) => `${crate.name} ${crate.version}`;
-/** LF endings, no trailing blanks: the same text from every crate and every checkout. */
-const tidy = (text) => text.replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, '');
 
 /** cargo-about's configuration: the accepted list, plus one section per exception. */
 export function aboutConfig(base, exceptions = EXCEPTIONS) {
   return [base.trimEnd(), ...exceptions.map((e) => `\n[${e.crate}]\naccepted = ["${e.license}"]`)].join('\n') + '\n';
 }
 
-/** One record per crate and licence of a cargo-about JSON report. `found` is false when it fell back to a template text. */
+/** One record per crate and licence text of a cargo-about JSON report. `found` is false when it fell back to a template text. */
 export function recordsOf(report, artefact) {
   return report.licenses.flatMap((license) =>
-    license.used_by.map(({ crate }) => ({ ...crate, artefact, licenseId: license.id, text: license.text, found: Boolean(license.source_path) })),
+    license.used_by.map(({ crate }) => ({ ...crate, artefact, licenseId: license.id, text: license.text, sourcePath: license.source_path, found: Boolean(license.source_path) })),
   );
 }
 
@@ -88,55 +86,19 @@ export function exceptionProblems(records, exceptions = EXCEPTIONS) {
   return [...problems];
 }
 
-const LICENSE_FILE = /^(licen[cs]e|copying|copyright|unlicense)/i;
-/** How a file name says which licence it holds (`license-mit`, `LICENSE_A2`). */
-const NAMED = { MIT: /mit(?!-?0)/i, 'Apache-2.0': /apache|a2$/i, 'BSL-1.0': /boost|bsl/i, 'CC0-1.0': /cc0/i };
-const OTHER_LICENSE = /mit|apache|a2|boost|bsl|cc0|unlicense|zlib|bsd/i;
-
-/** The crate's own file for `licenseId` among `files`: the one named for it, else one that names no licence. */
-export function licenseFileFor(files, licenseId) {
-  const candidates = files.filter((file) => LICENSE_FILE.test(file)).sort(byText);
-  return candidates.find((file) => NAMED[licenseId]?.test(file)) ?? candidates.find((file) => !OTHER_LICENSE.test(file)) ?? null;
-}
-
-/** A template text with nobody's name in it is no notice: name the crate's authors instead of the placeholder. */
-export function withAuthors(text, crate) {
-  const holders = (crate.authors ?? []).join(', ') || `the ${crate.name} authors`;
-  return [
-    `(${label(crate)} is published without a licence file. This is the standard text of the licence it declares;`,
-    `authors: ${holders}; source: ${crate.repository ?? `https://crates.io/crates/${crate.name}`})`,
-    '',
-    text.replace(/^Copyright \(c\) <year> <(?:copyright holders|owner)>\.?$/im, `Copyright (c) ${holders}`),
-  ].join('\n');
-}
-
-/** The notice text of one record. `readDir`/`read` reach the crate's published source. */
-export function noticeText(record, { readDir = readdirSync, read = (file) => readFileSync(file, 'utf8') } = {}) {
-  const dir = dirname(record.manifest_path);
-  const files = readDir(dir);
-  const own = record.found ? null : licenseFileFor(files, record.licenseId);
-  const text = record.found ? record.text : own ? read(join(dir, own)) : withAuthors(record.text, record);
-  // Apache-2.0 §4(d): a NOTICE file travels with the crate.
-  const notices = files.filter((file) => /^notice/i.test(file)).sort(byText).map((file) => read(join(dir, file)));
-  return [text, ...notices].map(tidy).join('\n\n');
-}
-
-/** The generated section for third-party `records`. */
-export function renderSection(records, { exceptions = EXCEPTIONS, textOf = noticeText } = {}) {
+/** The generated section for third-party `records`: every different text of a crate, equal texts once. */
+export function renderSection(records, { exceptions = EXCEPTIONS, textOf = (record) => record.text } = {}) {
   const crates = new Map();
   const texts = new Map();
   for (const record of records) {
     const id = `${label(record)} ${record.licenseId}`;
-    const known = crates.get(id);
-    if (known) {
-      known.artefacts.add(record.artefact);
-      continue;
-    }
-    crates.set(id, { record, artefacts: new Set([record.artefact]) });
+    if (!crates.has(id)) crates.set(id, { record, artefacts: new Set() });
+    crates.get(id).artefacts.add(record.artefact);
     const text = textOf(record);
     const key = `${record.licenseId}\n${text}`;
     if (!texts.has(key)) texts.set(key, { licenseId: record.licenseId, text, users: [] });
-    texts.get(key).users.push(record);
+    const { users } = texts.get(key);
+    if (!users.some((user) => label(user) === label(record))) users.push(record);
   }
   const rows = [...crates].sort(([a], [b]) => byText(a, b));
   const groups = [...texts.values()];
@@ -153,7 +115,7 @@ export function renderSection(records, { exceptions = EXCEPTIONS, textOf = notic
       '',
       LINE,
       `${licenseId}: ${users.map(label).join(', ')}`,
-      ...users.flatMap((user) => exceptionNote(user, exceptions)),
+      ...users.flatMap((user) => [...(user.note ? [`${label(user)}: ${user.note}`] : []), ...exceptionNote(user, exceptions)]),
       LINE,
       '',
       text,
@@ -217,14 +179,15 @@ function collect() {
 
 function main() {
   const file = join(REPO_ROOT, 'THIRD_PARTY_NOTICES');
-  const records = collect();
-  const problems = exceptionProblems(records);
-  if (problems.length) throw new Error(`crate licence exceptions:\n  - ${problems.join('\n  - ')}`);
+  const collected = collect();
+  const { records, problems } = completeTexts(thirdParty(collected));
+  problems.unshift(...exceptionProblems(collected));
+  if (problems.length) throw new Error(`crate licences:\n  - ${problems.join('\n  - ')}`);
   const current = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
-  const next = withSection(current, renderSection(thirdParty(records)));
+  const next = withSection(current, renderSection(records));
   if (!process.argv.includes('--check')) writeFileSync(file, next);
   else if (next !== current) throw new Error('THIRD_PARTY_NOTICES does not match Cargo.lock: run node scripts/crate-notices.mjs and commit the result');
-  console.log(`crate notices: ok (${ARTEFACTS.length} artefacts, ${records.length} crate uses, ${next.length} characters)`);
+  console.log(`crate notices: ok (${ARTEFACTS.length} artefacts, ${records.length} crate texts, ${next.length} characters)`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
