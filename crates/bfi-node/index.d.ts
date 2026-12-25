@@ -127,12 +127,16 @@ export interface BfiContextShape {
   maxBufferBytes?: number;
 }
 
-export interface BfiBackendArchitectures {
+export interface BfiBackendAccepts {
   /** The GGUF `general.architecture` values this backend's `load` accepts: refuse any other
    *  before downloading it. Empty only when the backend is not supported here. It covers
    *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
    *  have files `load` refuses, with its own error. */
   architectures: string[];
+  /** The GGML types `load` accepts for a file's weight matrices (every tensor of two or more
+   *  dimensions, the embedding and the output head included), by name: `Q4_K`, not the
+   *  file-level `Q4_K_M`. A norm may have any type. Empty as `architectures` is. */
+  weightTypes: string[];
 }
 
 export interface BfiSupport {
@@ -145,8 +149,8 @@ export interface BfiSupport {
   requestedPowerPreference: 'high-performance';
   f16: boolean;
   backends: {
-    webgpu: BfiBackendArchitectures & { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
-    cpu: BfiBackendArchitectures & { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
+    webgpu: BfiBackendAccepts & { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
+    cpu: BfiBackendAccepts & { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
   };
   /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
    *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also

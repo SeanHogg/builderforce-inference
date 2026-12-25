@@ -3,12 +3,12 @@
 use super::*;
 use std::sync::Arc;
 
-use bfi_core::resident::{block_on, open_native, Gpu};
+use bfi_core::resident::{block_on, open_native, Gpu, ResidentError};
 use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, toy_q_adapter, toy_streamed_adapters};
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy};
 use crate::SeqState;
 
 #[test]
@@ -43,6 +43,22 @@ fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
     let wrong = Some(Arc::new(toy_q_adapter(64)));
     let err = Qwen3ResidentLoader::new_adapted(gpu, header, wrong).err().map(refusal);
     assert!(matches!(err, Some(crate::lora::LoraError::ShapeMismatch { .. })));
+}
+
+#[test]
+fn regression_the_gpu_takes_exactly_the_types_it_lists() {
+    // regression: a host had to keep its own list of the types each backend takes.
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let listed = crate::streamed_weight_types(crate::StreamBackend::WebGpu);
+    assert!(listed.contains(&"Q1_0"), "{listed:?}");
+    for ty in bfi_gguf::TYPES {
+        let (stream, tensors) = streamed_whole(&typed_toy(ty));
+        let mut loader = Qwen3ResidentLoader::new(gpu.clone(), stream.header().unwrap()).unwrap();
+        let placed: Result<Vec<()>> = tensors.into_iter().map(|t| loader.accept(t)).collect();
+        assert_eq!(placed.is_ok(), listed.contains(&ty.name), "{}: {:?}", ty.name, placed.as_ref().err());
+        let Err(e) = placed else { continue };
+        assert!(matches!(e.downcast_ref(), Some(ResidentError::UnsupportedType { .. })), "{}: {e:#}", ty.name);
+    }
 }
 
 #[test]

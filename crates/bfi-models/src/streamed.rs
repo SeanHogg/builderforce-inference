@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
-use bfi_core::{Backend, Tensor};
-use bfi_gguf::ModelHeader;
+use bfi_core::{resident_supports, Backend, DType, Tensor};
+use bfi_gguf::{ModelHeader, TYPES};
 
 use crate::arch::Model;
 use crate::qwen3::{self, Qwen3Config};
@@ -62,6 +62,18 @@ impl StreamedFamily {
 /// The `general.architecture` values `backend`'s loader accepts.
 pub fn streamed_architectures(backend: StreamBackend) -> Vec<&'static str> {
     FAMILIES.iter().filter(|f| f.backends.contains(&backend)).map(|f| f.name).collect()
+}
+
+/// The tensor types `backend`'s loader accepts for a weight matrix, by GGML name (`Q4_K`,
+/// not the file-level `Q4_K_M`), read from the check each loader makes. A tensor of one
+/// dimension (a norm) is widened to f32 on both backends, so it may have any type a GGUF
+/// here can hold; the token embedding and the output head are matrices like the others.
+pub fn streamed_weight_types(backend: StreamBackend) -> Vec<&'static str> {
+    let runs: fn(u32) -> bool = match backend {
+        StreamBackend::Cpu => |id| DType::from_ggml(id).is_some(),
+        StreamBackend::WebGpu => resident_supports,
+    };
+    TYPES.iter().filter(|t| runs(t.id)).map(|t| t.name).collect()
 }
 
 /// The family of a streamed `header`, refusing one `backend` does not accept: the check both

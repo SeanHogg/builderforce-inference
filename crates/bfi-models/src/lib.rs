@@ -57,7 +57,7 @@ pub use header_shape::check_header_shape;
 pub use kv_plan::{served_context, KvShape};
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use state::{Logits, SeqState, StateLayout};
-pub use streamed::{streamed_architectures, StreamBackend};
+pub use streamed::{streamed_architectures, streamed_weight_types, StreamBackend};
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]

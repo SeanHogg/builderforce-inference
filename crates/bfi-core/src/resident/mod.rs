@@ -29,7 +29,7 @@ mod waited;
 
 use std::sync::Arc;
 
-use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
+use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord};
 use cubecl::client::ComputeClient;
 use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
@@ -45,6 +45,7 @@ pub use device::{native_adapter, native_backend, native_limits, open_native, pro
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub use device::panic_on_open;
 pub use memory::GpuMemory;
+pub use crate::resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 #[cfg(not(target_family = "wasm"))]
 pub use wait::block_on;
 pub use wait::RECHECK;
@@ -52,13 +53,17 @@ pub use wait::RECHECK;
 /// The runtime every resident tensor lives on.
 pub type ResidentClient = ComputeClient<WgpuRuntime>;
 
-/// Weight types the resident path multiplies and gathers in packed form.
-/// Adding one = one row here + one `gemm_*` / `rows_*` kernel pair in
-/// [`crate::kernels`] + one arm in `ops.rs`.
-pub const RESIDENT_WEIGHT_TYPES: &[u32] = &[TYPE_Q1_0, TYPE_Q8_0, TYPE_F16, TYPE_F32];
-
-pub fn resident_supports(ggml_type: u32) -> bool {
-    RESIDENT_WEIGHT_TYPES.contains(&ggml_type)
+/// Refuse a matrix of a type outside [`RESIDENT_WEIGHT_TYPES`], naming `tensor`: what
+/// [`Gpu::upload_weight`] starts with, for a caller that has only the header.
+pub fn check_weight_type(tensor: &str, ggml_type: u32) -> Result<(), ResidentError> {
+    if resident_supports(ggml_type) {
+        return Ok(());
+    }
+    Err(ResidentError::UnsupportedType {
+        tensor: tensor.to_string(),
+        id: ggml_type,
+        type_name: lookup_type(ggml_type).map_or_else(|| "unknown".into(), |t| t.name.to_string()),
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -168,15 +173,7 @@ impl Gpu {
         dims: &[u64],
         bytes: &[u8],
     ) -> Result<Weight, ResidentError> {
-        if !resident_supports(ggml_type) {
-            return Err(ResidentError::UnsupportedType {
-                tensor: tensor.to_string(),
-                id: ggml_type,
-                type_name: lookup_type(ggml_type)
-                    .map(|t| t.name.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-            });
-        }
+        check_weight_type(tensor, ggml_type)?;
         let n_in = *dims.first().ok_or_else(|| ResidentError::BadShape {
             tensor: tensor.into(),
             msg: "no dims".into(),
