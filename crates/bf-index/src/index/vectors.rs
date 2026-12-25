@@ -31,8 +31,18 @@ impl Index {
     }
 
     /// Embed every chunk still lacking a vector. The store lock is released while the
-    /// model runs so searches are never blocked behind an embedding batch.
+    /// model runs so searches are never blocked behind an embedding batch. Returns how many
+    /// vectors were stored; 0 at once while another thread embeds, which then looks again.
     pub fn embed_pending(&self) -> Result<usize> {
+        Ok(self.embed_unless_running()?.unwrap_or(0))
+    }
+
+    /// [`Index::embed_pending`]; `None` when another thread embeds.
+    fn embed_unless_running(&self) -> Result<Option<usize>> {
+        self.embedding.run(|| self.embed_all())
+    }
+
+    fn embed_all(&self) -> Result<usize> {
         let Some(embedder) = self.embedder.clone() else { return Ok(0) };
         let Some(recipe) = self.find_recipe()? else {
             // This gives the reason that the model's file cannot be read.
@@ -94,7 +104,11 @@ impl Index {
     /// [`Index::embed_pending`] for a caller with nobody to give its error to: the error is
     /// printed, once while it stays the same, and the index is Ready without the vectors.
     pub fn embed_or_report(&self) {
-        let error = self.embed_pending().err();
+        let error = match self.embed_unless_running() {
+            // How it went is for the thread that embeds to say.
+            Ok(None) => return,
+            embedded => embedded.err(),
+        };
         if error.is_some() {
             self.embedding_unavailable();
         }

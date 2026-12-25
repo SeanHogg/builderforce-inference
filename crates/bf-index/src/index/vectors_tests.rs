@@ -233,6 +233,30 @@ fn regression_a_text_that_changed_while_it_was_embedded_is_embedded_again() {
 }
 
 #[test]
+fn regression_a_call_beside_a_running_one_leaves_its_phase_and_complaint_alone() {
+    // regression: it said that all was well, or that the index was ready, before that was known.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.ts", "alpha");
+    let index = open(dir.path(), HashEmbedder);
+    index.embed_error.say(Some("no model".into()));
+    let mut runs = 0;
+    index
+        .embedding
+        .run(|| {
+            runs += 1;
+            index.embed_or_report();
+            assert!(index.embed_error.stands());
+            assert_eq!((index.status().embedded, index.status().phase), (0, crate::index::Phase::Embedding));
+            // The call above asked for another run: that one is the real one.
+            if runs == 2 { bail!("stop") } else { Ok(0) }
+        })
+        .unwrap_err();
+    index.embed_or_report();
+    assert!(!index.embed_error.stands());
+    assert_eq!((index.status().embedded, index.status().phase), (1, crate::index::Phase::Ready));
+}
+
+#[test]
 fn regression_the_space_waits_while_another_process_writes() {
     // regression: an old release gave its scan up when a vacuum kept it from writing.
     let dir = tempfile::tempdir().unwrap();

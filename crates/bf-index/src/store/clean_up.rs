@@ -28,6 +28,8 @@ const LEGACY_SINCE: &str = "legacy_vectors_since";
 
 /// How long a vacuum waits for another process that writes.
 const VACUUM_WAIT: Duration = Duration::from_secs(5);
+/// How long emptying the log waits for another process: searches of this one wait with it.
+const LOG_WAIT: Duration = Duration::from_millis(50);
 /// What `PRAGMA auto_vacuum` reads in a file that can give its pages back in steps.
 const INCREMENTAL: i64 = 2;
 
@@ -219,12 +221,15 @@ impl Store {
 
 /// Write the log to the file, and then empty the log. The first part lets others write
 /// meanwhile; the second does not, and has next to nothing left to copy. A process that is
-/// reading puts either off.
+/// reading or writing puts either off, which is no error: the log is written back later.
 fn write_log_back(conn: &rusqlite::Connection) -> Result<()> {
-    for mode in ["PASSIVE", "TRUNCATE"] {
-        conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()))?;
-    }
-    Ok(())
+    let checkpoint = |mode: &str| conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()));
+    checkpoint("PASSIVE")?;
+    let wait: u64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    conn.busy_timeout(LOG_WAIT)?;
+    let emptied = checkpoint("TRUNCATE");
+    conn.busy_timeout(Duration::from_millis(wait))?;
+    Ok(emptied?)
 }
 
 #[cfg(test)]

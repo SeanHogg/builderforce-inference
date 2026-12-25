@@ -205,6 +205,7 @@ impl Registry {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender};
 
     /// A model whose file is not there until it is.
     struct Late(Arc<AtomicBool>);
@@ -238,5 +239,62 @@ mod tests {
         there.store(true, Ordering::SeqCst);
         round(&index);
         assert_eq!(index.status().embedded, 1);
+    }
+
+    /// A model that says when its first call starts, ends that call when told to, and keeps
+    /// the texts of every call.
+    struct Slow {
+        started: Sender<()>,
+        go_on: Mutex<Receiver<()>>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Embedder for Slow {
+        fn fingerprint(&self) -> String {
+            "slow".into()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            let first = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.extend_from_slice(texts);
+                seen.len() == texts.len()
+            };
+            if first {
+                self.started.send(())?;
+                self.go_on.lock().unwrap().recv()?;
+            }
+            Ok(vec![vec![1.0; 4]; texts.len()])
+        }
+    }
+
+    #[test]
+    fn regression_a_round_and_a_change_beside_a_first_embedding_embed_nothing_twice() {
+        // regression: each of them embedded the batch that was not stored yet once more.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| std::fs::write(dir.path().join(format!("{name}.ts")), format!("export function {name}() {{}}\n")).unwrap();
+        ["alpha", "beta"].into_iter().for_each(write);
+        let (started, has_started) = channel();
+        let (go, go_on) = channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slow = Slow { started, go_on: Mutex::new(go_on), seen: seen.clone() };
+        let index = Index::open(dir.path(), &dir.path().join("index.db"), Some(Arc::new(slow))).unwrap();
+        index.scan().unwrap();
+        let meanwhile = std::thread::scope(|s| {
+            s.spawn(|| index.embed_or_report());
+            has_started.recv().unwrap();
+            round(&index);
+            write("gamma");
+            index.follow(&[dir.path().join("gamma.ts")]);
+            let status = index.status();
+            go.send(()).unwrap();
+            status
+        });
+        let mut texts = seen.lock().unwrap().clone();
+        let calls = texts.len();
+        texts.sort();
+        texts.dedup();
+        assert_eq!((calls, texts.len()), (3, 3), "each text once: {texts:?}");
+        assert_eq!((meanwhile.embedded, meanwhile.phase), (0, Phase::Embedding));
+        assert_eq!((index.status().embedded, index.status().phase), (3, Phase::Ready));
     }
 }

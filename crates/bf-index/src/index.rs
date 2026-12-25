@@ -23,10 +23,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod clean_up;
 mod complaint;
 mod follow;
+mod one_at_a_time;
 mod vectors;
 
 pub use clean_up::CleanUp;
 use complaint::Complaint;
+use one_at_a_time::OneAtATime;
 
 const CANDIDATES: usize = 60;
 const MAX_LIMIT: usize = 25;
@@ -96,6 +98,8 @@ pub struct Index {
     /// The embedder's fingerprint: its vectors, and no others, are read and written. Empty
     /// while its model's file cannot be read: then no vector is touched.
     recipe: OnceLock<String>,
+    /// The search for chunks without a vector, and their embedding.
+    embedding: OneAtATime,
     /// Whether the stored vectors were compared with their chunks since this index opened.
     checked_vectors: AtomicBool,
     /// The store's `data_version` when the watcher last looked.
@@ -128,6 +132,7 @@ impl Index {
             write_lock: Mutex::new(()),
             embedder,
             recipe: OnceLock::new(),
+            embedding: OneAtATime::default(),
             checked_vectors: AtomicBool::new(false),
             followed_version,
             cleaned: Mutex::new(None),

@@ -123,6 +123,22 @@ fn a_writer_that_meets_a_running_vacuum_waits_for_it() {
 }
 
 #[test]
+fn regression_writing_the_log_back_does_not_wait_for_another_process() {
+    // regression: it waited up to 30 seconds, and the searches of this process with it.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("i.db");
+    let store = Store::open(&db).unwrap();
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::time::Instant::now();
+    store.write_log_back().unwrap();
+    let waited = start.elapsed();
+    assert!(waited < super::super::BUSY_WAIT / 3, "{waited:?}");
+    let wait: u64 = store.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!(Duration::from_millis(wait), super::super::BUSY_WAIT, "the other writes wait as before");
+}
+
+#[test]
 fn free_pages_go_as_many_at_a_time_as_asked_for() {
     let store = Store::in_memory().unwrap();
     store.conn.execute_batch("CREATE TABLE t(b); INSERT INTO t VALUES(zeroblob(400000)); DELETE FROM t;").unwrap();
