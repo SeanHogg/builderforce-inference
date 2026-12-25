@@ -34,21 +34,21 @@ pub(super) fn once(keys: Kernel<'_>, values: Values<'_>, (tq, rows, d): (usize, 
     if d == 0 || tq <= unit_tokens || rows * d * std::mem::size_of::<f32>() > MAX_COPY_BYTES {
         return None;
     }
-    let pool = par::Pool::for_tokens(tq);
-    let k = keys.whole_row_dequant().map(|(ty, w, rb)| unpack(pool, ty, w, rb, rows, d));
+    let k = keys.whole_row_dequant().map(|(ty, w, rb)| unpack(tq, ty, w, rb, rows, d));
     let v = match values {
-        Values::Packed { ty, bytes, row_bytes } => Some(unpack(pool, ty, bytes, row_bytes, rows, d)),
+        Values::Packed { ty, bytes, row_bytes } => Some(unpack(tq, ty, bytes, row_bytes, rows, d)),
         Values::F32(_) => None,
     };
     (k.is_some() || v.is_some()).then_some(Unpacked { k, v })
 }
 
 /// Rows `0..rows` of `bytes` (`row_bytes` each, whole blocks of `ty`) as F32, whole rows
-/// per task: each row is dequantized exactly as alone.
-fn unpack(pool: par::Pool, ty: &'static bfi_gguf::GgmlType, bytes: &[u8], row_bytes: usize, rows: usize, d: usize) -> Vec<f32> {
+/// per task: each row is dequantized exactly as alone, on the pool of the call's `tq`
+/// query tokens.
+fn unpack(tq: usize, ty: &'static bfi_gguf::GgmlType, bytes: &[u8], row_bytes: usize, rows: usize, d: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * d];
     let per_task = (MIN_TASK_ELEMS / d.max(1)).max(1);
-    par::for_each_chunk_indexed(pool, &mut out, per_task * d, |c, part| {
+    par::for_each_chunk_indexed(par::Pool::for_tokens(tq), &mut out, per_task * d, |c, part| {
         let r0 = c * per_task;
         let n = part.len() / d;
         dequant_tensor(ty, &bytes[r0 * row_bytes..(r0 + n) * row_bytes], part).expect("whole blocks, checked by the caller");

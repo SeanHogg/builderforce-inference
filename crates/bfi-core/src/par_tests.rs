@@ -86,7 +86,7 @@ fn regression_every_region_picks_its_pool_from_its_token_count() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            for helper in ["for_each_task", "for_each_chunk_indexed", "map", "zip_map"] {
+            for helper in ["for_each_task", "for_each_index", "for_each_chunk_indexed", "map", "zip_map"] {
                 let call = format!("par::{helper}(");
                 for (at, _) in text.match_indices(&call) {
                     let args = &text[at + call.len()..];
