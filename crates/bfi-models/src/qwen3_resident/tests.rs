@@ -25,7 +25,7 @@ fn regression_import_kv_takes_only_export_kv_shaped_layers() {
 
 #[test]
 fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
-    // regression: Qwen3ResidentLoader::new_adapted and Qwen3StreamLoader::new_adapted each
+    // regression: Qwen3ResidentLoader::new_adapted and StreamLoader::new_adapted each
     // opened their config and adapter merge inline; both now call qwen3::streamed_base.
     // Every adapter is still accepted by both or refused by both with the same typed error
     // (a wrong-shape adapter is a ShapeMismatch from either).
@@ -36,7 +36,7 @@ fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
     for (case, adapter) in toy_streamed_adapters() {
         let adapter = Arc::new(adapter);
         let resident = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, Some(Arc::clone(&adapter))).err().map(refusal);
-        let stream = crate::Qwen3StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::clone(&adapter))).err().map(refusal);
+        let stream = crate::StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::clone(&adapter))).err().map(refusal);
         assert_eq!(resident, stream, "{case}");
         assert_eq!(resident, adapter.check_base(header).err(), "{case}");
     }

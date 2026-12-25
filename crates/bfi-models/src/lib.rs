@@ -10,11 +10,11 @@
 //! [`layer_kinds`]: which layers are recurrent, read once for the load and the fit.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
-//! Always: `Qwen3StreamLoader` → [`Session`], a model streamed onto a host-tensor
+//! Always: `StreamLoader` → [`Session`], a model streamed onto a host-tensor
 //! `Backend` (`BfiEngine`'s CPU backend). [`streamed_architectures`]: the families each
 //! of `BfiEngine`'s backends accepts.
 //! [`lora`]: a PEFT LoRA adapter merged into its qwen3 / qwen35 base at load
-//! ([`load_model_with`], `Qwen3StreamLoader::new_adapted`).
+//! ([`load_model_with`], `StreamLoader::new_adapted`).
 
 mod arch;
 mod decoder;
@@ -32,7 +32,7 @@ pub mod lora;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;
-mod qwen3_stream;
+mod stream_loader;
 mod qwen35;
 mod session;
 mod state;
@@ -51,7 +51,7 @@ pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBE
 pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
 #[cfg(feature = "webgpu")]
 pub use qwen3_resident::{Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
-pub use qwen3_stream::Qwen3StreamLoader;
+pub use stream_loader::StreamLoader;
 pub use session::{Session, CONTEXT_EXCEEDED};
 pub use header_shape::check_header_shape;
 pub use kv_plan::{served_context, KvShape};

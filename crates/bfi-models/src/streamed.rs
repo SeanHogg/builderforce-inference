@@ -1,5 +1,5 @@
 //! The model families `BfiEngine` streams, as ONE table: which `general.architecture` each
-//! of its backends accepts, and how the CPU loader (`crate::qwen3_stream`) opens and
+//! of its backends accepts, and how the CPU loader (`crate::stream_loader`) opens and
 //! assembles it. The loaders' check ([`accepted`]) and `BfiEngine.support()`
 //! ([`streamed_architectures`]) read the same rows. The file loader
 //! ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`crate::ArchReg`].

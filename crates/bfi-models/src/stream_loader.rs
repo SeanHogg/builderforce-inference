@@ -22,7 +22,7 @@ use crate::weights::adapted_weight;
 /// The engine named when a streamed header is refused ([`accepted`]).
 const ENGINE: &str = "CPU engine";
 
-pub struct Qwen3StreamLoader {
+pub struct StreamLoader {
     backend: Arc<dyn Backend>,
     cfg: Box<dyn StreamedConfig>,
     shape: KvShape,
@@ -32,7 +32,7 @@ pub struct Qwen3StreamLoader {
     merge: Option<StreamMerge>,
 }
 
-impl Qwen3StreamLoader {
+impl StreamLoader {
     pub fn new(backend: Arc<dyn Backend>, header: &ModelHeader) -> Result<Self> {
         Self::new_adapted(backend, header, None)
     }

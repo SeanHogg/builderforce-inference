@@ -3,7 +3,7 @@
 //! - `webgpu`: the GPU-resident engine (`Qwen3Resident`) on bfi-core's wgpu runtime —
 //!   the browser's WebGPU on wasm32, wgpu on Vulkan / Metal / DX12 natively; rejects
 //!   `webgpu_unavailable` without an adapter.
-//! - `cpu`: the host-tensor engine (`Qwen3StreamLoader` → `Session`) on bfi-core's
+//! - `cpu`: the host-tensor engine (`StreamLoader` → `Session`) on bfi-core's
 //!   `CpuBackend` — the native `bfi`'s kernels, in wasm memory or natively.
 //! - `auto` (default): the GPU when an adapter exists, else the CPU.
 //!

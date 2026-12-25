@@ -12,7 +12,7 @@ use super::{assemble, dense_config, streamed_base, streamed_dense_config};
 use crate::lora::LoraError;
 use crate::test_fixtures::{bonsai_toy, toy_q_adapter, toy_streamed_adapters};
 use crate::weights::load_weight;
-use crate::Qwen3StreamLoader;
+use crate::StreamLoader;
 
 /// The error `assemble` gives when every tensor in `missing` is absent.
 fn first_missing(missing: &[&str]) -> String {
@@ -78,7 +78,7 @@ fn streamed_base_refuses_the_architecture_before_it_checks_the_adapter() {
 
 #[test]
 fn regression_the_stream_loader_accepts_and_refuses_the_adapters_check_base_does() {
-    // regression: Qwen3StreamLoader::new_adapted opened its config and merge inline; it now
+    // regression: StreamLoader::new_adapted opened its config and merge inline; it now
     // goes through streamed_base. Each adapter is still accepted or refused exactly as
     // LoraAdapter::check_base decides (the check StreamMerge::new always ran), with the
     // same typed error — a wrong-shape adapter stays a ShapeMismatch.
@@ -86,9 +86,9 @@ fn regression_the_stream_loader_accepts_and_refuses_the_adapters_check_base_does
     let header = file.header();
     for (case, adapter) in toy_streamed_adapters() {
         let want = adapter.check_base(header).err();
-        let got = Qwen3StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::new(adapter))).err();
+        let got = StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::new(adapter))).err();
         assert_eq!(lora_refusal(got), want, "{case}");
     }
-    let err = Qwen3StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::new(toy_q_adapter(64)))).err();
+    let err = StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::new(toy_q_adapter(64)))).err();
     assert!(matches!(lora_refusal(err), Some(LoraError::ShapeMismatch { .. })));
 }
