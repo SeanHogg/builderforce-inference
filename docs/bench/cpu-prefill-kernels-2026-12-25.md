@@ -156,9 +156,31 @@ run 51753927464:
 | | F16 | 70.3 | 68.8 | 67.1 | 66.3 | 65.0 | 226.7 |
 | | Q8_0 | 45.3 | 44.5 | 43.0 | 43.2 | 41.7 | 134.9 |
 
-A task copies F32 rows one at a time. Run 51760037397 timed the former single copy of a task's
-rows in two builds of the same source on EPYC 7763: 25 µs in one, 208 µs in the other, while the
-one-task store took 28 µs in both.
+Unexplained: two runs on EPYC 7763 timed the F32 store at 207-210 µs at every task size, while the
+one-task store took 28 µs: 51754450269 (commit c2ea758) and 51760037397 (commit b6816c8). Both
+builds held AVX2 kernels that are not on this branch; the other build in the second run, without
+them, took 25 µs for the same store loop. A third run (51762387542) with those kernels and an F32
+copy one row at a time took 25 µs. The cause is not known. The row-at-a-time copy was slower on a Xeon
+Platinum 8573C (28.4 to 32.1 and 29.3 to 33.6 µs in two runs) and no faster on a Xeon 6975P-C or a
+Neoverse N2, so F32 rows are stored with one copy a task.
+
+### F16 rows, converted with vector instructions
+
+F16 rows were converted one value per call. They now take `fcvtl` / `fcvtn` on aarch64 (base NEON, so
+cores without `FEAT_FP16` too) and F16C on x86. Medians (min-max) of 7 rounds (the store) and 5 (the
+attention), run 51762912210, commits c3c11f1 and 71fe81d, 4 threads. At 71fe81d both architectures
+converted through the `half` crate, whose vector path on arm64 needs `FEAT_FP16`; the N2 has it.
+
+| CPU | what, F16 cache | one value per call | vectors |
+|---|---|---|---|
+| EPYC 9V45 | one-token attention, 32 heads / 8 K/V heads, 512 keys, µs | 1336 (1266-1383) | 175 (174-178) |
+| | the same, 4096 keys | 10062 (10021-10927) | 1498 (1476-1515) |
+| | store 512 tokens, 32 a task, µs | 142.2 (139.8-178.9) | 32.9 (31.6-37.8) |
+| Neoverse N2 | one-token attention, 512 keys, µs | 1043 (1040-1046) | 280 (276-284) |
+| | the same, 4096 keys | 8292 (8272-8304) | 2149 (2138-2205) |
+| | store 512 tokens, 32 a task, µs | 64.6 (64.2-65.3) | 32.2 (31.3-32.7) |
+
+No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
 
 For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
 on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.
