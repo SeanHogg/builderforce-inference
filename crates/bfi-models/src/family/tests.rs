@@ -7,6 +7,7 @@ use bfi_gguf::{MetaValue, ModelHeader};
 
 use super::registry::{GEMMA3, LLAMA, PHI3};
 use super::Family;
+use crate::{check_header, KvShape};
 
 fn header(arch: &str, n_layer: u32, extra: &[(&str, MetaValue)]) -> ModelHeader {
     let mut m = BTreeMap::new();
@@ -78,6 +79,18 @@ fn phi3_ignores_its_sliding_window_like_llama_cpp() {
     let c = parse(&PHI3, &header("phi3", 2, &[("attention.sliding_window", MetaValue::U32(2047))]));
     assert_eq!((c.window, c.window_of(0)), (None, None));
     assert!(c.rope(&PHI3, 1).neox);
+}
+
+#[test]
+fn a_header_check_is_the_parse_of_the_architecture_it_names() {
+    for arch in ["llama", "gemma3", "phi3", "qwen3"] {
+        let shape = check_header(&header(arch, 3, &[])).unwrap();
+        assert_eq!(shape, KvShape { n_layer: 3, n_head_kv: 2, head_dim: 16, trained_ctx: 2048 }, "{arch}");
+        let moe = check_header(&header(arch, 3, &[("expert_count", MetaValue::U32(8))])).unwrap_err();
+        assert!(moe.to_string().contains("expert_count=8"), "{moe}");
+    }
+    let unknown = check_header(&header("mamba", 3, &[])).unwrap_err().to_string();
+    assert!(unknown.starts_with("unsupported architecture 'mamba'; registered: ["), "{unknown}");
 }
 
 #[test]

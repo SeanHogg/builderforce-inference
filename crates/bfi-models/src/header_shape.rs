@@ -1,5 +1,5 @@
-//! The block and head counts a header may ask for: one rule for every loader (through
-//! `qwen3::parse_attention_config`) and for the memory fit (`bfi_runtime::fit`).
+//! The block and head counts a header may ask for: one rule for every loader and for the memory
+//! fit (`bfi_runtime::fit`, by [`crate::check_header`]): `qwen3::parse_attention_config` applies it.
 
 use anyhow::ensure;
 
@@ -16,7 +16,7 @@ const MAX_ATTENTION_WIDTH: u64 = 1 << 20;
 /// the header's own: `block_count` (MTP blocks included), `attention.head_count`,
 /// `attention.head_count_kv` (`head_count` when absent) and `attention.key_length`
 /// (`embedding_length / head_count` when absent, 0 when that cannot be computed).
-pub fn check_header_shape(n_block: u64, n_head: u64, n_head_kv: u64, head_dim: u64) -> anyhow::Result<()> {
+pub(crate) fn check_header_shape(n_block: u64, n_head: u64, n_head_kv: u64, head_dim: u64) -> anyhow::Result<()> {
     ensure!((1..=MAX_BLOCKS).contains(&n_block), "block_count {n_block} is not in 1..={MAX_BLOCKS}");
     ensure!(n_head > 0 && n_head_kv > 0, "head counts must be > 0");
     ensure!(n_head.is_multiple_of(n_head_kv), "GQA: n_head {n_head} % n_head_kv {n_head_kv} != 0");

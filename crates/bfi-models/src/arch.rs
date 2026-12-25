@@ -2,15 +2,20 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use bfi_core::Backend;
-use bfi_gguf::GgufFile;
+use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::decoder::{self, Decoder};
+use crate::kv_plan::KvShape;
 use crate::lora::LoraAdapter;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
+    /// The shape of the KV cache a load of `header` (whose `general.architecture` is this
+    /// one) gives a sequence, over the blocks it runs. Refuses what the load refuses of a
+    /// header: it is the load's own parse.
+    fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape>;
     /// Load with no adapter.
     fn load_gguf(
         &self,
@@ -126,6 +131,23 @@ pub fn architecture_for(name: &str) -> Option<&'static dyn Architecture> {
         .map(|r| r.0)
 }
 
+/// The architecture `header` names, refusing one that is not registered.
+fn registered(header: &ModelHeader) -> anyhow::Result<&'static dyn Architecture> {
+    let name = header
+        .architecture()
+        .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
+    architecture_for(name).ok_or_else(|| {
+        let known: Vec<&str> = inventory::iter::<ArchReg>().map(|r| r.0.name()).collect();
+        anyhow!("unsupported architecture '{name}'; registered: {known:?}")
+    })
+}
+
+/// [`Architecture::kv_shape`] of the model `header` describes: a header [`load_model`]
+/// refuses is refused here, before any weight is read. The weights are not checked.
+pub fn check_header(header: &ModelHeader) -> anyhow::Result<KvShape> {
+    registered(header)?.kv_shape(header)
+}
+
 /// Dispatch on `general.architecture`.
 pub fn load_model(
     file: &GgufFile,
@@ -145,14 +167,7 @@ pub fn load_model_with(
     if let Some(adapter) = adapter {
         adapter.check_base(file.header())?;
     }
-    let name = file
-        .header()
-        .architecture()
-        .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
-    let arch = architecture_for(name).ok_or_else(|| {
-        let known: Vec<&str> = inventory::iter::<ArchReg>().map(|r| r.0.name()).collect();
-        anyhow!("unsupported architecture '{name}'; registered: {known:?}")
-    })?;
+    let arch = registered(file.header())?;
     arch.load_gguf_adapted(file, backend, adapter)
-        .with_context(|| format!("loading architecture '{name}' from {}", file.path.display()))
+        .with_context(|| format!("loading architecture '{}' from {}", arch.name(), file.path.display()))
 }

@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use bfi_core::Backend;
-use bfi_gguf::GgufFile;
+use bfi_gguf::{GgufFile, ModelHeader};
 
 use super::{Family, Fused, QueryScale, SwaLayers};
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::dense::Act;
+use crate::kv_plan::KvShape;
 use crate::lora::LoraAdapter;
 
 /// `llama`: Llama 1/2, TinyLlama, SmolLM, and Mistral 7B-style GGUFs (written as `llama`).
@@ -72,6 +73,10 @@ inventory::submit! { ArchReg(&PHI3) }
 impl Architecture for Family {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape> {
+        Ok(self.parse(header)?.base.kv_shape())
     }
 
     fn load_gguf_adapted(
