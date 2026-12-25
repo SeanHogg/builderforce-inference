@@ -35,7 +35,7 @@ pub async fn chat(
 ) -> Result<String, EngineError> {
     let req = ChatRequest::from_json(request_json).map_err(|e| error(Kind::InvalidRequest, e))?;
     let plan = req
-        .plan(loaded.template.as_deref())
+        .plan(loaded.tokenizer.model_chat_template())
         .map_err(|e| error(Kind::InvalidRequest, e))?;
     let ids = loaded
         .tokenizer

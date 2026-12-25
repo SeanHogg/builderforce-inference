@@ -200,17 +200,17 @@ fn regression_the_result_json_carries_speculative_proposed_and_accepted() {
 
 #[test]
 fn regression_a_draft_with_a_different_vocabulary_is_refused_and_decoding_stays_plain() {
-    let target = || Loaded::new(runner(false).0, (tokenizer(V), None), PrefixCache::new(0));
+    let target = || Loaded::new(runner(false).0, tokenizer(V), PrefixCache::new(0));
     // A compatible draft is adopted.
     let mut loaded = target();
-    loaded.attach_draft(Loaded::new(draft_runner(Some(3)), (tokenizer(V), None), PrefixCache::new(0)));
+    loaded.attach_draft(Loaded::new(draft_runner(Some(3)), tokenizer(V), PrefixCache::new(0)));
     assert!(loaded.draft.is_some());
     assert!(matches!(loaded.draft_status, Some(DraftStatus::Ready { arch: "toy", .. })));
     assert_eq!(loaded.info().draft, loaded.draft_status);
 
     // A smaller vocabulary: refused with the typed error.
     let mut loaded = target();
-    let small = Loaded::new(toy_runner(false, V / 2, None).0, (tokenizer(V / 2), None), PrefixCache::new(0));
+    let small = Loaded::new(toy_runner(false, V / 2, None).0, tokenizer(V / 2), PrefixCache::new(0));
     loaded.attach_draft(small);
     assert!(loaded.draft.is_none(), "a mismatched draft is dropped");
     let Some(DraftStatus::Refused(e)) = &loaded.draft_status else { panic!("refused") };
@@ -223,7 +223,7 @@ fn regression_a_draft_with_a_different_vocabulary_is_refused_and_decoding_stays_
     // The same size with different pieces: also refused.
     let mut loaded = target();
     let renamed = Tokenizer::from_parts((0..V).map(|i| format!("u{i}")).collect(), vec![]);
-    loaded.attach_draft(Loaded::new(draft_runner(None), (renamed, None), PrefixCache::new(0)));
+    loaded.attach_draft(Loaded::new(draft_runner(None), renamed, PrefixCache::new(0)));
     assert!(loaded.draft.is_none());
     assert!(matches!(loaded.draft_status, Some(DraftStatus::Refused(_))));
 

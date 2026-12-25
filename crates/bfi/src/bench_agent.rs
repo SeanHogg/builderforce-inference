@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams};
+use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, EngineOptions, SampleParams};
 
 use crate::cli::EngineFlags;
 use crate::store::resolve_local_model;
@@ -77,7 +77,7 @@ pub fn run(b: AgentBench) -> Result<()> {
     let first = &engines[0].1;
     let tok = first.tokenizer();
     let prefix = shared_prefix(|s| Ok(tok.encode(s, true)?.len()), b.prefix_tokens)?;
-    let prompts: Vec<String> = (0..b.turns).map(|i| turn_prompt(first.chat_template(), &prefix, i)).collect();
+    let prompts: Vec<String> = (0..b.turns).map(|i| turn_prompt(tok.model_chat_template(), &prefix, i)).collect();
     if let Some(out) = &b.dump_prompts {
         let json = serde_json::json!({ "gen": b.gen, "prompts": prompts });
         std::fs::write(out, serde_json::to_vec_pretty(&json)?).with_context(|| format!("write {}", out.display()))?;
@@ -200,7 +200,7 @@ fn context_line(i: usize) -> String {
 /// Turn `i` in the model's chat template: the shared prefix as the system message, a new
 /// user question. `/no_think` is Qwen3's switch for an answer without a reasoning block
 /// (other models read it as part of the question).
-pub fn turn_prompt(template: Option<&str>, prefix: &str, i: usize) -> String {
+pub fn turn_prompt<'a>(template: impl Into<ChatTemplate<'a>>, prefix: &str, i: usize) -> String {
     let q = format!("Turn {}: what does item_{} return for x = {}? Show the arithmetic.", i + 1, (i * 13) % 40, i + 2);
     let messages = [
         ChatMessage { role: "system".into(), content: prefix.to_string() },

@@ -10,7 +10,7 @@ use crate::streaming::Usage;
 
 pub(crate) trait ServeEngine: Send {
     fn resident_bytes(&self) -> u64 { 0 }
-    fn chat_template(&self) -> Option<&str>;
+    fn chat_template(&self) -> bfi_runtime::ChatTemplate<'_>;
     fn n_ctx(&self) -> usize;
     /// [`Engine::device`]: the backend this engine runs on.
     fn device(&self) -> &str;
@@ -52,8 +52,8 @@ impl ServeEngine for Engine {
         self.weight_bytes() + self.prefix_cache_bytes() as u64
     }
 
-    fn chat_template(&self) -> Option<&str> {
-        Engine::chat_template(self)
+    fn chat_template(&self) -> bfi_runtime::ChatTemplate<'_> {
+        self.tokenizer().model_chat_template()
     }
 
     fn n_ctx(&self) -> usize {
@@ -197,8 +197,8 @@ pub(crate) mod scripted {
     }
 
     impl ServeEngine for Scripted {
-        fn chat_template(&self) -> Option<&str> {
-            None
+        fn chat_template(&self) -> bfi_runtime::ChatTemplate<'_> {
+            bfi_runtime::ChatTemplate::default()
         }
 
         fn n_ctx(&self) -> usize {

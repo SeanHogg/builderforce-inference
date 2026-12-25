@@ -34,7 +34,7 @@ pub(crate) struct CpuSink {
     /// Why an `auto` engine loads the file here: goes into the model's info, or beside the
     /// CPU's own refusal.
     pub(crate) instead: Option<Fallback>,
-    pending: Option<(StreamLoader, (Tokenizer, Option<String>))>,
+    pending: Option<(StreamLoader, Tokenizer)>,
 }
 
 impl CpuSink {

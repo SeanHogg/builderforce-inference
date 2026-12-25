@@ -14,59 +14,137 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// A model's chat template and what rendering it takes from the vocabulary:
+/// [`crate::Tokenizer::model_chat_template`]. A `&str` converts to a template of no model,
+/// whose `bos_token` and `eos_token` are empty; `None` and `""` are no template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatTemplate<'a> {
+    pub(crate) source: &'a str,
+    /// The text of the model's BOS / EOS token, `""` for a model without one.
+    pub(crate) bos: &'a str,
+    pub(crate) eos: &'a str,
+    /// Whether the tokenizer puts a BOS before / an EOS after the prompt itself.
+    pub(crate) add_bos: bool,
+    pub(crate) add_eos: bool,
+}
+
+impl<'a> From<&'a str> for ChatTemplate<'a> {
+    fn from(source: &'a str) -> Self {
+        Self { source, ..Self::default() }
+    }
+}
+
+impl<'a> From<Option<&'a str>> for ChatTemplate<'a> {
+    fn from(source: Option<&'a str>) -> Self {
+        source.unwrap_or_default().into()
+    }
+}
+
+impl ChatTemplate<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.source.trim().is_empty()
+    }
+
+    /// `rendered` without the BOS / EOS the tokenizer is about to add, as llama.cpp's
+    /// `common_chat_template_direct_apply` does it. The template gets the real tokens, since
+    /// it may also put them between turns, and only a second copy at the edge is dropped.
+    /// With `add_bos` off, the template's own BOS is the only one and stays.
+    fn without_added_tokens(&self, mut rendered: String) -> String {
+        if self.add_bos && rendered.starts_with(self.bos) {
+            rendered.drain(..self.bos.len());
+        }
+        if self.add_eos && rendered.ends_with(self.eos) {
+            rendered.truncate(rendered.len() - self.eos.len());
+        }
+        rendered
+    }
+
+    /// The prompt for `messages`, or `None` for no template or one that fails to render.
+    /// The caller then uses [`builtin_prompt`], and `report` is told of the failure.
+    pub(crate) fn render_or_report(
+        self,
+        messages: impl FnOnce() -> Value,
+        tools: Option<&serde_json::Value>,
+        report: impl FnOnce(String),
+    ) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        render_template(self, messages(), tools, true)
+            .map_err(|e| {
+                let builtin = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
+                report(format!("bfi: the model's chat template failed, so the prompt is {builtin}: {e:#}"));
+            })
+            .ok()
+    }
+}
+
 /// Render `template` over `messages`. Empty template falls back to `role: content\n`.
-pub fn apply_chat_template(
-    template: &str,
+pub fn apply_chat_template<'a>(
+    template: impl Into<ChatTemplate<'a>>,
     messages: &[ChatMessage],
     add_generation_prompt: bool,
 ) -> Result<String> {
-    if template.trim().is_empty() {
+    let template = template.into();
+    if template.is_empty() {
         return Ok(naive_prompt(messages, add_generation_prompt));
     }
-    let msgs: Vec<Value> = messages.iter().map(Value::from_serialize).collect();
-    render_template(template, Value::from(msgs), None, add_generation_prompt)
+    render_template(template, Value::from_serialize(messages), None, add_generation_prompt)
 }
 
 /// Full OpenAI-shaped render: `messages` keep `tool_calls` / `tool_call_id` /
 /// `name`, and `tools` is exposed to the template (Qwen3 renders its own
-/// `<tools>` block and expects `<tool_call>` output).
-pub fn render_template(
-    template: &str,
+/// `<tools>` block and expects `<tool_call>` output). The result is for
+/// `Tokenizer::encode` with `add_special`, which adds the BOS the model asks for.
+pub fn render_template<'a>(
+    template: impl Into<ChatTemplate<'a>>,
     messages: Value,
     tools: Option<&serde_json::Value>,
     add_generation_prompt: bool,
 ) -> Result<String> {
+    let template = template.into();
     let mut env = Environment::new();
+    // What chat templates are written for: transformers and llama.cpp set both. A trailing
+    // newline of the template is dropped by default here, as in Jinja2.
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
     crate::jinja_compat::install(&mut env);
-    env.add_template("chat", template)?;
+    env.add_template("chat", template.source)?;
     let tmpl = env.get_template("chat")?;
     let tools = tools
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .map(Value::from_serialize);
-    Ok(tmpl.render(context! {
+    let rendered = tmpl.render(context! {
         messages => messages,
         tools => tools,
         add_generation_prompt => add_generation_prompt,
-        bos_token => "",
-        eos_token => "",
-    })?)
+        bos_token => template.bos,
+        eos_token => template.eos,
+    })?;
+    Ok(template.without_added_tokens(rendered))
 }
 
-/// The prompt a model sees for `messages`: the GGUF template when it renders,
-/// ChatML for ChatML-shaped templates that do not, else `role: content` lines.
-pub fn render_prompt(template: Option<&str>, messages: &[ChatMessage]) -> String {
-    match template {
-        Some(t) if !t.trim().is_empty() => match apply_chat_template(t, messages, true) {
-            Ok(s) => s,
-            Err(_) if is_chatml(t) => chatml_prompt(messages),
-            Err(_) => naive_prompt(messages, true),
-        },
-        _ => naive_prompt(messages, true),
+/// The prompt a model sees for `messages`: the GGUF template when it renders, else
+/// [`builtin_prompt`] (a template that fails is reported on stderr).
+pub fn render_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> String {
+    let template = template.into();
+    template
+        .render_or_report(|| Value::from_serialize(messages), None, |line| eprintln!("{line}"))
+        .unwrap_or_else(|| builtin_prompt(template, messages))
+}
+
+/// The prompt without the template's help: ChatML for a ChatML-shaped template, else
+/// `role: content` lines.
+pub(crate) fn builtin_prompt(template: ChatTemplate, messages: &[ChatMessage]) -> String {
+    if is_chatml(template.source) {
+        chatml_prompt(messages)
+    } else {
+        naive_prompt(messages, true)
     }
 }
 
 /// Template uses `<|im_start|>` / `<|im_end|>` (Qwen, Bonsai, many others).
-pub fn is_chatml(template: &str) -> bool {
+fn is_chatml(template: &str) -> bool {
     template.contains("<|im_start|>")
 }
 
@@ -96,6 +174,11 @@ fn turns(messages: &[ChatMessage], [open, between, close]: [&str; 3], generation
     }
     s
 }
+
+#[cfg(test)]
+mod real_templates;
+#[cfg(test)]
+mod template_tests;
 
 #[cfg(test)]
 mod tests {

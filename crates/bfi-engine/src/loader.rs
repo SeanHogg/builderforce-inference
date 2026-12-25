@@ -203,7 +203,6 @@ impl ModelInfo {
 pub struct Loaded {
     pub model: Runner,
     pub tokenizer: Tokenizer,
-    pub template: Option<String>,
     /// Earlier prompts' KV states (prompt-prefix reuse across turns and conversations) —
     /// the same cache the native engine uses.
     pub prefix: PrefixCache,
@@ -222,13 +221,12 @@ pub struct Loaded {
 impl Loaded {
     pub fn new(
         model: Runner,
-        (tokenizer, template): (Tokenizer, Option<String>),
+        tokenizer: Tokenizer,
         prefix: PrefixCache,
     ) -> Self {
         Self {
             model,
             tokenizer,
-            template,
             prefix,
             draft: None,
             draft_status: None,
@@ -279,11 +277,9 @@ impl Loaded {
     }
 }
 
-/// The GGUF's tokenizer and chat template — both backends build them from the header.
-pub fn tokenizer_for(header: &ModelHeader) -> Result<(Tokenizer, Option<String>), EngineError> {
-    let tokenizer = Tokenizer::from_header(header).map_err(|e| classify(Kind::LoadFailed, &e))?;
-    let template = tokenizer.chat_template().map(str::to_string);
-    Ok((tokenizer, template))
+/// The GGUF's tokenizer, its chat template included — both backends build it from the header.
+pub fn tokenizer_for(header: &ModelHeader) -> Result<Tokenizer, EngineError> {
+    Tokenizer::from_header(header).map_err(|e| classify(Kind::LoadFailed, &e))
 }
 
 /// Load the model from `source`, then — when `opts.draft_model` is set — the draft model

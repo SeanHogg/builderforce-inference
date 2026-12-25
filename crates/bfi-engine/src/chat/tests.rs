@@ -317,3 +317,4 @@ fn regression_result_json_carries_reused_prefix_tokens() {
 }
 
 mod spec;
+mod template;

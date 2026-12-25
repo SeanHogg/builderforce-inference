@@ -9,7 +9,7 @@ use anyhow::Result;
 use bfi_runtime::serve_metrics::{
     decode_forwards, timed_generate, timed_load, tokens_per_sec, GenerationTiming, ServeMetrics,
 };
-use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParams, SpecStats};
+use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, EngineOptions, SampleParams, SpecStats};
 use serde_json::json;
 
 use crate::cli::EngineFlags;
@@ -74,7 +74,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     if engine.has_draft_model() && draft_len == 0 {
         eprintln!("draft model loaded with --draft-len 0: the draft comparison is skipped");
     } else if engine.has_draft_model() {
-        let prompts = ordinary_prompts(engine.chat_template());
+        let prompts = ordinary_prompts(engine.tokenizer().model_chat_template());
         let label = format!("draft-model k={draft_len}");
         compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
             e.set_draft_len(if on { draft_len } else { 0 }).expect("draft model is loaded")
@@ -162,7 +162,8 @@ fn copy_heavy_prompt() -> String {
 
 /// Coding questions in the model's chat template: no copying, so a draft model has to
 /// earn its tokens. `/no_think` is Qwen3's switch for an answer without a reasoning block.
-fn ordinary_prompts(template: Option<&str>) -> Vec<String> {
+fn ordinary_prompts<'a>(template: impl Into<ChatTemplate<'a>>) -> Vec<String> {
+    let template = template.into();
     [
         "Write a Rust function that parses a semantic version string like 1.2.3 into a struct.",
         "Explain the difference between a mutex and a read-write lock, with a short example.",

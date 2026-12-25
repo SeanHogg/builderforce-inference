@@ -11,6 +11,7 @@ use crate::byte_level;
 use crate::prompt_error::PromptError;
 
 mod bpe;
+mod chat_tokens;
 mod ends;
 mod merge;
 mod meta;

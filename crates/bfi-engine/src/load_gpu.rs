@@ -37,7 +37,7 @@ pub(crate) struct GpuSink<'a> {
     lora: Option<Arc<LoraAdapter>>,
     /// Which engines take a file with a matrix over this device's limit.
     advice: &'static str,
-    pending: Option<(Qwen3ResidentLoader, (Tokenizer, Option<String>))>,
+    pending: Option<(Qwen3ResidentLoader, Tokenizer)>,
 }
 
 /// An `auto` engine reads a model's header first and gives such a file to the CPU

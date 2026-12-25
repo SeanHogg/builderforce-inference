@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::{render_prompt, ChatMessage, SampleParams, TextEvent};
+use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, SampleParams, TextEvent};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
@@ -51,7 +51,7 @@ pub(crate) enum Prompt {
 }
 
 impl Prompt {
-    pub(crate) fn render(&self, template: Option<&str>) -> String {
+    pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> String {
         match self {
             Prompt::Chat(messages) => render_prompt(template, messages),
             Prompt::Raw(p) => p.clone(),

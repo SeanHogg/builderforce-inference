@@ -9,7 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::chat::{chatml_prompt, is_chatml, naive_prompt, render_template, ChatMessage};
+use crate::chat::{builtin_prompt, ChatMessage, ChatTemplate};
 use crate::sample::{RequestSeed, SampleParams};
 use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
 
@@ -194,9 +194,9 @@ impl ChatRequest {
         serde_json::from_str(s).map_err(|e| format!("invalid chat.completions request: {e}"))
     }
 
-    /// Validate the request and render its prompt with `template` (the GGUF's
-    /// `tokenizer.chat_template`, if any).
-    pub fn plan(&self, template: Option<&str>) -> Result<ChatPlan, String> {
+    /// Validate the request and render its prompt with `template`: the loaded model's
+    /// [`crate::Tokenizer::model_chat_template`] (bare template text has no BOS / EOS to emit).
+    pub fn plan<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> Result<ChatPlan, String> {
         if self.messages.is_empty() {
             return Err("messages must be a non-empty array".into());
         }
@@ -219,7 +219,7 @@ impl ChatRequest {
         }
         let (tools, tools_on) = apply_tools(&mut params, self.tools.as_ref(), self.tool_choice.as_ref())?;
         let stop = parse_stop(self.stop.as_ref())?;
-        let prompt = self.render(template, &tools, tools_on, &params);
+        let prompt = self.render(template.into(), &tools, tools_on, &params);
         let include_usage = self
             .stream_options
             .as_ref()
@@ -237,22 +237,20 @@ impl ChatRequest {
         })
     }
 
-    fn render(&self, template: Option<&str>, tools: &[ToolSpec], tools_on: bool, params: &SampleParams) -> String {
-        if let Some(t) = template.filter(|t| !t.trim().is_empty()) {
+    fn render(&self, template: ChatTemplate, tools: &[ToolSpec], tools_on: bool, params: &SampleParams) -> String {
+        let template_messages = || {
             let msgs: Vec<Value> = self.messages.iter().map(IncomingMessage::template_value).collect();
-            let tools_val = if tools_on { self.tools.as_ref() } else { None };
-            if let Ok(p) = render_template(t, minijinja::Value::from_serialize(&msgs), tools_val, true) {
-                return p;
-            }
+            minijinja::Value::from_serialize(&msgs)
+        };
+        let tools_val = if tools_on { self.tools.as_ref() } else { None };
+        if let Some(p) = template.render_or_report(template_messages, tools_val, |line| eprintln!("{line}")) {
+            return p;
         }
         let mut messages = to_chat_messages(&self.messages);
         if tools_on {
             prepend_tools_block(&mut messages, tools, &params.tool_choice);
         }
-        match template {
-            Some(t) if is_chatml(t) => chatml_prompt(&messages),
-            _ => naive_prompt(&messages, true),
-        }
+        builtin_prompt(template, &messages)
     }
 }
 

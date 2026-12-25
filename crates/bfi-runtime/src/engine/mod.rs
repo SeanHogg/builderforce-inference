@@ -332,11 +332,6 @@ impl Engine {
         &self.tokenizer
     }
 
-    /// Get the model's chat template string, if present.
-    pub fn chat_template(&self) -> Option<&str> {
-        self.tokenizer.chat_template()
-    }
-
     /// Number of layers in the model.
     pub fn n_layer(&self) -> usize {
         self.model.n_layer()
