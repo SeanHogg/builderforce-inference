@@ -252,6 +252,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench"]
+    fn time_k_rows_by_size() {
+        if !avx512_vnni() {
+            println!("SIZE no AVX-512 VNNI");
+            return;
+        }
+        type Row = unsafe fn(&[u8], &[BlockQ8K], &mut [f32]);
+        type Tile = fn(&[u8], &[BlockQ8K], usize, &mut [f32]);
+        let kernels: [(&str, u32, usize, Row, Tile); 2] = [
+            ("Q4_K", TYPE_Q4_K, BLOCK_Q4_K_BYTES, q4_k_row, super::super::tile_q4_k),
+            ("Q6_K", TYPE_Q6_K, BLOCK_Q6_K_BYTES, q6_k_row, super::super::tile_q6_k),
+        ];
+        for (name, id, bytes, zmm, avx2) in kernels {
+            for nb in [4usize, 10] {
+                let xs: Vec<BlockQ8K> = quantize_rows(&synthetic_floats(nb * BlockQ8K::ELEMS, 3), 1, nb * BlockQ8K::ELEMS);
+                let rb = nb * bytes;
+                let big = synthetic_blocks(id, (256 << 20) / rb * nb, 5).unwrap();
+                for size in [32usize << 10, 512 << 10, 8 << 20, 64 << 20, 256 << 20] {
+                    let w = &big[..size.min(big.len()) / rb * rb];
+                    let reps = ((512usize << 20) / w.len()).max(1);
+                    let mut t = [const { Vec::new() }; 4];
+                    for _ in 0..5 {
+                        for (v, t) in t.iter_mut().enumerate() {
+                            let t0 = std::time::Instant::now();
+                            let mut sum = 0.0f32;
+                            for _ in 0..reps {
+                                for row in w.chunks_exact(rb) {
+                                    if v % 2 == 1 {
+                                        fetch_row(row.as_ptr(), rb, w.as_ptr_range().end);
+                                    }
+                                    let mut y = [0.0f32];
+                                    // SAFETY: the features were just detected.
+                                    if v < 2 { avx2(row, &xs, nb, &mut y) } else { unsafe { zmm(row, &xs, &mut y) } }
+                                    sum += y[0];
+                                }
+                            }
+                            std::hint::black_box(sum);
+                            t.push((reps * w.len()) as f64 / t0.elapsed().as_nanos() as f64);
+                        }
+                    }
+                    let m: Vec<String> = t.iter_mut().map(|t| { t.sort_by(f64::total_cmp); format!("{:.1} ({:.1}-{:.1})", t[2], t[0], t[4]) }).collect();
+                    println!("SIZE | {name} | row {rb} B | {} KB | tile {} | tile+pf {} | zmm {} | zmm+pf {} GB/s", w.len() >> 10, m[0], m[1], m[2], m[3]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn regression_the_zmm_k_rows_equal_the_avx2_tiles_bit_for_bit() {
         if !avx512_vnni() {
             skip_note("AVX-512 VNNI/BW/VL not detected; zmm K-row test skipped");

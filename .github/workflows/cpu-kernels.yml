@@ -1,119 +1,106 @@
-# Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
-# crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
-# `dotprod`) execute on each change instead of only at release time. Release publishing
-# stays in release.yml and is not triggered from here. The x86_64 job runs the same tests on
-# whichever hosted x64 CPU it lands on; the features line says which tables that covered.
+# Bench-only (throwaway branch): the decode steps of next4 against main.
 name: CPU kernels (aarch64)
-
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/cpu-kernels.yml'
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
-  group: cpu-kernels-${{ github.ref }}
+  group: layout-ab-${{ github.ref }}
   cancel-in-progress: true
-
+env:
+  MAIN: 748cf8d351f80d9eb0264d749e6443f004528a4c
+  PREV: 8dadde62e2c0a15b87df33265e640abc62798757
+  CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
 jobs:
-  # The AVX2 / VNNI kernels on a hosted x86_64 runner (each table's tests run where its CPU
-  # features are detected; the step below prints which those are).
-  test-x86_64:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: cpu-kernels-x86_64
-      - name: CPU model and the features that pick the table
-        run: |
-          lscpu | grep 'Model name'
-          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-      - name: Group-threshold bench (median of 5 interleaved rounds)
-        run: bash bench/group-thresholds.sh
-
-  # Desktop CPUs with AVX-VNNI and no AVX-512 run a table of their own, and no hosted runner is
-  # one (a server CPU with AVX-VNNI has AVX-512 too, so it picks the other table). Intel's
-  # emulator stands in for an Alder Lake: correctness only, its times mean nothing. Intel offers
-  # it "free of charge for any type of use"; it is fetched from Intel, used unmodified and not
-  # passed on.
-  test-avx-vnni-emulated:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      SDE: sde-external-10.17.0-2026-12-02-lin
-      # The SHA-512 Intel's download page gives for the archive.
-      SDE_SHA512: 9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: cpu-kernels-avx-vnni
-      - name: Fetch the emulator
-        run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/934942/$SDE.tar.xz"
-          echo "$SDE_SHA512  $RUNNER_TEMP/sde.tar.xz" | sha512sum -c -
-          tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
-          # The emulator attaches to its child process.
-          sudo sysctl -w kernel.yama.ptrace_scope=0
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/$SDE/sde64 -adl --" >> "$GITHUB_ENV"
-      - name: The emulated CPU runs the AVX-VNNI table
-        run: |
-          set -o pipefail
-          test=simd::x86::tests::the_avx_vnni_table_is_the_one_this_cpu_runs
-          cargo test --release -p bfi-core --lib -- --ignored --exact "$test" | tee "$RUNNER_TEMP/table.txt"
-          grep -q "$test ... ok" "$RUNNER_TEMP/table.txt"
-      - name: Kernels, and whole models decoding what their prefill gives
-        run: cargo test --release -p bfi-core -p bfi-models
-
-  # Most users run Windows, and macOS has a libm of its own: the same tests there (no timings).
-  test-desktop:
+  ab:
+    name: ab-${{ matrix.n }}
+    runs-on: ${{ matrix.n < 4 && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+        n: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
         with:
-          key: cpu-kernels-${{ matrix.os }}
-      - name: CPU model and the features that pick the table
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string; exit; fi
-          grep -m1 'model name' /proc/cpuinfo
-          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi))$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf
-
-  test-aarch64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          key: cpu-kernels-aarch64
-      - name: CPU model and features (asimddp = dotprod, the sdot table; i8mm, the smmla one)
+          toolchain: 1.100.1
+      - name: Build
         run: |
-          lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
-          grep -m1 -i '^features' /proc/cpuinfo
-      - run: cargo test -p bfi-core -p bfi-gguf
-      - name: Prefill kernels against the port limit (GMAC/s, one thread)
-        run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
-      - name: Group-threshold bench (median of 5 interleaved rounds)
-        run: bash bench/group-thresholds.sh
+          set -euo pipefail
+          lscpu | grep 'Model name'; cat /sys/kernel/mm/transparent_hugepage/enabled
+          echo THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) >> $GITHUB_ENV
+          git worktree add ../main "$MAIN"; git worktree add ../prev "$PREV"
+          cargo build --release -p bfi --target-dir "$PWD/../t-lay" 2>&1 | tail -2
+          for b in main prev; do cargo build --release -p bfi --manifest-path ../$b/Cargo.toml --target-dir "$PWD/../t-$b" 2>&1 | tail -2; done
+          git clone -q --depth 1 --branch b13628 https://github.com/ggml-org/llama.cpp ../llama
+          cmake -S ../llama -B ../llama/build $CMAKE_FLAGS > /dev/null
+          cmake --build ../llama/build --target llama-bench -j4 2>&1 | tail -1
+          mkdir -p ../ik && cd ../ik && git init -q && git remote add origin https://github.com/ikawrakow/ik_llama.cpp
+          git fetch -q --depth 1 origin 4b410dc16a0a1a2857d2744f7e29f3e4a2145273 && git checkout -q FETCH_HEAD && cd -
+          cmake -S ../ik -B ../ik/build $CMAKE_FLAGS > /dev/null
+          cmake --build ../ik/build --target llama-bench -j4 2>&1 | tail -1
+          # Every engine's n-th process holds pad n of 7 unused heap bytes, allocated before main: heap
+          # placement alone moves a decode, so each round compares the engines at one pad and the
+          # seven rounds cover all seven.
+          printf '#include <stdlib.h>\n#include <string.h>\n__attribute__((constructor)) static void pad(void) { const char *s = getenv("BENCH_PAD"); size_t n = s ? strtoul(s, 0, 10) : 0; if (n) { volatile char *p = malloc(n); if (p) memset((char *)p, 1, n); } }\n' > ../pad.c
+          gcc -O1 -shared -fPIC -o ../pad.so ../pad.c
+          W="$(cd .. && pwd)"
+          v() { # name exe [env]
+            printf '#!/bin/bash\nc="%s/%s.count"; n=$(cat "$c" 2>/dev/null || echo 0); echo $((n + 1)) > "$c"\npads=(0 1000 4096 9000 20000 40000 70000)\nexport BENCH_PAD=${pads[$((n %% 7))]} LD_PRELOAD=%s/pad.so %s\nexec "%s" "$@"\n' "$W" "$1" "$W" "${3:-}" "$2" > ../$1.sh
+          }
+          v main "$W/t-main/release/bfi"; v mainp "$W/t-main/release/bfi" BFI_DECODE_STEP=tile+prefetch
+          v prev "$W/t-prev/release/bfi"; v auto "$W/t-lay/release/bfi"; v tile "$W/t-lay/release/bfi" BFI_DECODE_STEP=tile
+          v stream "$W/t-lay/release/bfi" BFI_DECODE_STEP=stream; v streamp "$W/t-lay/release/bfi" BFI_DECODE_STEP=stream+prefetch
+          v tilep "$W/t-lay/release/bfi" BFI_DECODE_STEP=tile+prefetch
+          v llama "$W/llama/build/bin/llama-bench"; v ik "$W/ik/build/bin/llama-bench"
+          cat ../auto.sh
+          chmod +x ../*.sh
+      - name: Models
+        run: |
+          set -euo pipefail
+          mkdir ../m
+          R=50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o ../m/Qwen3-0.6B-$q.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$R/Qwen3-0.6B-$q.gguf"; done
+          curl -fsSL --retry 5 -o ../m/Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+          sha256sum ../m/*.gguf
+      - name: tg128 and pp512
+        run: |
+          set -euo pipefail
+          W="$PWD/.."
+          E="--engine bfi_main=$W/main.sh --engine bfi_main_tilep=$W/mainp.sh --engine bfi_prev=$W/prev.sh --engine bfi_new=$W/auto.sh --engine bfi_new_tile=$W/tile.sh"
+          if [ "$(uname -m)" = x86_64 ]; then E="$E --engine bfi_new_stream=$W/stream.sh --engine bfi_new_streamp=$W/streamp.sh"; else E="$E --engine bfi_new_tilep=$W/tilep.sh"; fi
+          E="$E --engine llamacpp_source=$W/llama.sh --engine ik_llama=$W/ik.sh"
+          node bench/engines-bench.mjs --out "$W/out" --threads "$THREADS" --rounds 7 $E \
+            --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" \
+            --pair bfi_new:bfi_main --pair bfi_new:bfi_prev --pair bfi_new:llamacpp_source --pair bfi_new:ik_llama > /dev/null
+          node bench/engines-bench.mjs --out "$W/out4" --threads "$THREADS" --rounds 5 $E --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" \
+            --pair bfi_new:bfi_main --pair bfi_new:bfi_prev --pair bfi_new:llamacpp_source --pair bfi_new:ik_llama > /dev/null
+          grep -hE '^#|^\|' "$W/out/results.md" "$W/out4/results.md" | sed 's/^/AB /'
+      - name: The zmm row against the AVX2 tile by bytes read (x86_64), and whether counters exist
+        continue-on-error: true
+        run: |
+          [ "$(uname -m)" = x86_64 ] || exit 0
+          cargo test --release -p bfi-core --lib time_k_rows_by_size -- --ignored --nocapture --test-threads=1 2>&1 | grep -E 'SIZE|error|panicked' | sed 's/^/AB /'
+          (perf stat -e l2_rqsts.all_pf,l2_rqsts.pf_miss,cycles true 2>&1 || true) | head -12 | sed 's/^/AB PERF /'
+      - name: Which step fresh processes pick
+        run: |
+          W="$PWD/.."
+          command -v /usr/bin/time >/dev/null || sudo apt-get install -y time >/dev/null
+          cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1); lscpu | grep -iE '^L[23]' | sed 's/^/AB CACHE /'
+          one() { # model variant label
+            x=$W/$2.sh
+            BFI_THREADS=$THREADS /usr/bin/time -f 'peak %M kB' $x bench "$W/m/$1.gguf" --pp 32 --tg 128 > $W/o.txt 2> $W/e.txt || { echo "AB PICK failed $1 $2 $3"; tail -3 $W/e.txt; }
+            echo "AB PICK | $cpu | $1 | $3 | $2 | $(grep -E '^\|.*tg' $W/o.txt | head -1 | tr '|' ' ') | $(grep peak $W/e.txt)"
+            { [ $2 = auto ] || [ $2 = main ]; } && grep '^decode step' $W/o.txt | sed "s/^/AB STEP | $2 | $1 | $3 | /"
+            return 0
+          }
+          for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0 Qwen3-4B-Q4_K_M; do
+            for i in $(seq 20); do one $m auto quiet$i; [ $((i % 4)) = 0 ] && { for v in main tile stream streamp; do one $m $v quiet$i; done; }; done
+            ( while :; do BFI_THREADS=$THREADS $W/tile.sh bench $W/m/Qwen3-0.6B-Q4_K_M.gguf --pp 32 --tg 256 > /dev/null 2>&1; done ) & B=$!
+            sleep 2
+            for i in $(seq 10); do one $m auto busy$i; [ $((i % 3)) = 0 ] && { one $m main busy$i; one $m tile busy$i; one $m streamp busy$i; }; done
+            kill $B; wait $B 2>/dev/null || true; sleep 8
+          done
