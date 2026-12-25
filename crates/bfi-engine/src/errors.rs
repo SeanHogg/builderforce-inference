@@ -68,6 +68,18 @@ pub struct EngineError {
     text: String,
 }
 
+impl EngineError {
+    /// The message without its prefix.
+    pub(crate) fn detail(&self) -> &str {
+        strip_prefix(self.kind, &self.text)
+    }
+
+    /// The same error with `note` in parentheses after its message.
+    pub(crate) fn noting(self, note: impl Display) -> Self {
+        Self { text: format!("{} ({note})", self.text), ..self }
+    }
+}
+
 impl Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)

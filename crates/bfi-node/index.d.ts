@@ -6,6 +6,8 @@
 export type BfiBackend = 'webgpu' | 'cpu';
 
 export interface BfiCreateOptions {
+  /** `auto` (default): the GPU when an adapter exists, else the CPU; with a GPU, a file its
+   *  loader refuses by the header loads on the CPU. `webgpu` rejects such a file. */
   backend?: BfiBackend | 'auto';
 }
 
@@ -20,6 +22,10 @@ export interface BfiModelInfo {
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
   loraAdapter?: BfiLoraAdapterInfo;
+  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
+   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
+   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  fallback?: { code: string; detail: string };
 }
 
 export interface BfiLoraAdapterInfo {
@@ -163,6 +169,9 @@ export declare class BfiEngine {
   static create(options?: BfiCreateOptions): Promise<BfiEngine>;
   static support(): Promise<BfiSupport>;
   static contextFor(shape: BfiContextShape): number;
+  /** Where the loaded model runs; before a load and after `unload`, the backend `create` opened.
+   *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read
+   *  it after the load, not once. */
   readonly backend: BfiBackend;
   load(
     chunks: ReadableStream<Uint8Array>,

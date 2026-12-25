@@ -34,6 +34,7 @@ support.embedding;                              // embed()'s recipe: { revision,
                                                 // It does not say embed() is available: only a CPU engine embeds
 const engine = await BfiEngine.create({ backend: 'auto' }); // 'webgpu' = the GPU via wgpu
 const info = await engine.load(readableStream, totalBytes, onProgress, { kvBudgetBytes });
+info.fallback;                                  // { code, detail } when 'auto' has a GPU that refuses this file: it runs on the CPU
 const completion = await engine.chat(JSON.stringify(request), (chunkJson) => {}, signal);
 engine.unload();
 engine.dispose();                               // stop the engine thread

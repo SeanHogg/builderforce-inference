@@ -31,7 +31,11 @@ export interface BfiModelInfo {
   /** Present when `load` was given a `draftModel`: whether speculative decoding can use it. */
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
-  loraAdapter?: BfiLoraAdapterInfo
+  loraAdapter?: BfiLoraAdapterInfo;
+  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
+   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
+   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  fallback?: { code: string; detail: string }
 }
 export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }
 /** A PEFT LoRA adapter merged into the model at load (on WebGPU merged on the CPU and uploaded
@@ -202,7 +206,9 @@ pub struct BfiEngine {
 #[wasm_bindgen]
 impl BfiEngine {
     /// Open a backend: `webgpu` (adapter + device, `shader-f16` when offered; rejects
-    /// `webgpu_unavailable: <reason>` without an adapter), `cpu`, or `auto` (default).
+    /// `webgpu_unavailable: <reason>` without an adapter), `cpu`, or `auto` (default): the
+    /// GPU when an adapter exists, else the CPU; with a GPU, a file its loader refuses by the
+    /// header loads on the CPU. `webgpu` rejects such a file.
     pub async fn create(
         #[wasm_bindgen(unchecked_param_type = "BfiCreateOptions")] options: Option<Object>,
     ) -> Result<BfiEngine, JsValue> {
@@ -216,7 +222,9 @@ impl BfiEngine {
         })
     }
 
-    /// The backend this engine runs on.
+    /// Where the loaded model runs; before a load and after `unload`, the backend `create`
+    /// opened. On an `auto` engine it can change with every `load` (see
+    /// `BfiModelInfo.fallback`), so read it after the load, not once.
     #[wasm_bindgen(getter, unchecked_return_type = "BfiBackend")]
     pub fn backend(&self) -> String {
         self.state.borrow().backend().to_string()

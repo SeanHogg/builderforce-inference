@@ -23,7 +23,7 @@ use crate::loader::{tokenizer_for, LoadOptions, Loaded};
 use crate::runner::Runner;
 use crate::stream::{pump, ByteSource, TensorSink};
 
-struct CpuSink {
+pub(crate) struct CpuSink {
     kv_budget: u64,
     kv_dtype: DType,
     memory_cap: u64,
@@ -34,6 +34,26 @@ struct CpuSink {
 }
 
 impl CpuSink {
+    pub(crate) fn new(profile: &HostProfile, opts: &LoadOptions, adapter: Option<Arc<LoraAdapter>>) -> Self {
+        Self {
+            kv_budget: opts.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes),
+            kv_dtype: opts.cpu_kv_dtype(),
+            memory_cap: profile.cpu_memory_cap,
+            planned: 0,
+            adapter,
+            pending: None,
+        }
+    }
+
+    /// The model, once every tensor has arrived.
+    pub(crate) fn finish(self, opts: LoadOptions) -> Result<Loaded, EngineError> {
+        let (loader, tokenizer) = self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
+        let session = loader
+            .finish(self.planned, self.kv_dtype)
+            .map_err(|e| classify(Kind::LoadFailed, &e))?;
+        Ok(Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache()))
+    }
+
     fn start(&mut self, header: &ModelHeader) -> Result<(), EngineError> {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let loader = StreamLoader::new_adapted(backend, header, self.adapter.clone())
@@ -80,18 +100,7 @@ pub async fn load(
     opts: LoadOptions,
     adapter: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
-    let mut sink = CpuSink {
-        kv_budget: opts.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes),
-        kv_dtype: opts.cpu_kv_dtype(),
-        memory_cap: profile.cpu_memory_cap,
-        planned: 0,
-        adapter,
-        pending: None,
-    };
+    let mut sink = CpuSink::new(profile, &opts, adapter);
     pump(source, total_bytes, on_progress, &mut sink).await?;
-    let (loader, tokenizer) = sink.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
-    let session = loader
-        .finish(sink.planned, sink.kv_dtype)
-        .map_err(|e| classify(Kind::LoadFailed, &e))?;
-    Ok(Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache()))
+    sink.finish(opts)
 }
