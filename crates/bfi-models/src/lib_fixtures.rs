@@ -39,6 +39,12 @@ pub(super) fn synthetic_qwen3() -> Vec<u8> {
 /// Tiny hybrid qwen35: 2 layers (linear + full), same toy dims as qwen3.
 /// Includes an MTP tensor that must load and not run.
 pub(super) fn synthetic_qwen35() -> Vec<u8> {
+    qwen35_with_output(Some(0.01))
+}
+
+/// [`synthetic_qwen35`] with `output.weight` filled from `output` (`token_embd.weight` is
+/// filled from 0.02), or without one (tied).
+pub(super) fn qwen35_with_output(output: Option<f32>) -> Vec<u8> {
     let mut meta = BTreeMap::new();
     meta.insert("general.architecture".into(), meta_str("qwen35"));
     meta.insert("general.name".into(), meta_str("synth-bonsai"));
@@ -77,9 +83,9 @@ pub(super) fn synthetic_qwen35() -> Vec<u8> {
     let mut tensors = vec![
         f32_write("token_embd.weight", vec![8, 4], 0.02),
         ones_write("output_norm.weight", vec![8]),
-        f32_write("output.weight", vec![8, 4], 0.01),
         ones_write("mtp.0.output_norm.weight", vec![8]),
     ];
+    tensors.extend(output.map(|fill| f32_write("output.weight", vec![8, 4], fill)));
     // Layer 0: gated-delta (linear). Mixed QKV channels = 8+4+4 = 16.
     tensors.extend([
         ones_write("blk.0.attn_norm.weight", vec![8]),

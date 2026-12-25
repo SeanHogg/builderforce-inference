@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{ensure, Context};
+use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, DType, GatedDeltaParams, RopeParams, Tensor};
 use bfi_gguf::GgufFile;
 
@@ -66,13 +66,14 @@ struct Qwen35Layer {
     dense: DenseWeights,
 }
 
-struct Qwen35Model {
+pub(crate) struct Qwen35Model {
     backend: Arc<dyn Backend>,
     cfg: Qwen35Config,
     rope: RopeParams,
-    tok_embd: Tensor,
+    pub(crate) tok_embd: Tensor,
     output_norm: Tensor,
-    output: Tensor,
+    /// `None` when tied to `tok_embd` ([`Qwen35Model::lm_head`]).
+    output: Option<Tensor>,
     layers: Vec<Qwen35Layer>,
     mtp: Vec<(String, Tensor)>,
 }
@@ -89,6 +90,12 @@ impl Architecture for Qwen35Arch {
         backend: Arc<dyn Backend>,
         adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>> {
+        Ok(Box::new(Qwen35Model::load(file, backend, adapter)?))
+    }
+}
+
+impl Qwen35Model {
+    pub(crate) fn load(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&LoraAdapter>) -> anyhow::Result<Self> {
         let src = WeightSource::new(file, adapter);
         let header = file.header();
         let mut cfg = parse_config(header)?;
@@ -113,9 +120,9 @@ impl Architecture for Qwen35Arch {
         }
 
         let output_norm = src.load(backend.as_ref(), "output_norm.weight")?;
-        let output = match file.header().tensor("output.weight") {
-            Ok(_) => src.load(backend.as_ref(), "output.weight")?,
-            Err(_) => tok_embd.clone(),
+        let output = match header.tensor("output.weight") {
+            Ok(_) => Some(src.load(backend.as_ref(), "output.weight")?),
+            Err(_) => None,
         };
 
         let mtp = load_mtp(src, backend.as_ref(), cfg.n_layer)?;
@@ -135,7 +142,7 @@ impl Architecture for Qwen35Arch {
             neox: false,
         };
 
-        Ok(Box::new(Qwen35Model {
+        Ok(Self {
             backend,
             cfg,
             rope,
@@ -144,11 +151,22 @@ impl Architecture for Qwen35Arch {
             output,
             layers,
             mtp,
-        }))
+        })
+    }
+
+    /// The lm_head: `output.weight`, or the token embedding itself when tied.
+    pub(crate) fn lm_head(&self) -> &Tensor {
+        self.output.as_ref().unwrap_or(&self.tok_embd)
     }
 }
 
-impl Qwen35Model {
+/// A delta layer's Q, K and V (`[t, channels]` each) through its causal conv, which runs
+/// over their channels side by side; without a conv they pass as they are, uncopied.
+pub(crate) fn conv_qkv(b: &dyn Backend, conv: Option<&Tensor>, qkv: [Tensor; 3]) -> anyhow::Result<[Tensor; 3]> {
+    let Some(kernel) = conv else { return Ok(qkv) };
+    let sizes = qkv.each_ref().map(|x| x.shape.last().copied().unwrap_or(0));
+    let mixed = b.conv1d_causal(&tutil::concat_last(&qkv)?, kernel)?;
+    <[Tensor; 3]>::try_from(tutil::split_last(&mixed, &sizes)?).map_err(|p| anyhow!("mixed QKV split into {}", p.len()))
 }
 
 impl Decoder for Qwen35Model {
@@ -161,7 +179,6 @@ impl Decoder for Qwen35Model {
         let n_kv = self.cfg.n_head_kv;
         let d = self.cfg.head_dim;
         let q_dim = n_head * d;
-        let kv_dim = n_kv * d;
         let eps = self.cfg.rms_eps;
         let cfg = &self.cfg;
         let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, n_head, n_kv, d);
@@ -183,16 +200,10 @@ impl Decoder for Qwen35Model {
                     a_gate,
                     beta,
                 } => {
-                    let mut mixed = tutil::concat_last(&q, &k)?;
-                    mixed = tutil::concat_last(&mixed, &v)?;
-                    if let Some(ker) = conv {
-                        mixed = b.conv1d_causal(&mixed, ker)?;
-                    }
-                    let mut parts = tutil::split_last(&mixed, &[q_dim, kv_dim, kv_dim])?;
-                    ensure!(parts.len() == 3, "mixed QKV split");
-                    let mut q = tutil::reshape(parts.remove(0), vec![t, n_head, d])?;
-                    let mut k = tutil::reshape(parts.remove(0), vec![t, n_kv, d])?;
-                    let v = tutil::reshape(parts.remove(0), vec![t, n_kv, d])?;
+                    let [q, k, v] = conv_qkv(b, conv.as_ref(), [q, k, v])?;
+                    let mut q = tutil::reshape(q, vec![t, n_head, d])?;
+                    let mut k = tutil::reshape(k, vec![t, n_kv, d])?;
+                    let v = tutil::reshape(v, vec![t, n_kv, d])?;
                     q = b.l2_norm(&q, eps)?;
                     k = b.l2_norm(&k, eps)?;
                     let g = match a_gate {
@@ -235,7 +246,7 @@ impl Decoder for Qwen35Model {
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
         let (b, cfg) = (self.backend.as_ref(), &self.cfg);
-        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, &self.output, cfg.n_vocab)
+        decoder::norm_head(b, x, &self.output_norm, cfg.rms_eps, self.lm_head(), cfg.n_vocab)
     }
 }
 

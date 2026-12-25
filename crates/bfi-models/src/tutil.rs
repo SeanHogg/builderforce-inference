@@ -80,35 +80,26 @@ pub fn is_f32(ggml_type: u32) -> bool {
     ggml_type == TYPE_F32 || lookup_type(ggml_type).map(|t| t.id == TYPE_F32).unwrap_or(false)
 }
 
-/// Concatenate two F32 tensors along the last dimension.
-pub fn concat_last(a: &Tensor, b: &Tensor) -> anyhow::Result<Tensor> {
-    let sa = shape_of(a);
-    let sb = shape_of(b);
-    ensure!(!sa.is_empty() && !sb.is_empty(), "concat_last: empty shape");
-    ensure!(
-        sa.len() == sb.len(),
-        "concat_last rank {} vs {}",
-        sa.len(),
-        sb.len()
-    );
-    ensure!(
-        sa[..sa.len() - 1] == sb[..sb.len() - 1],
-        "concat_last leading dims {:?} vs {:?}",
-        sa,
-        sb
-    );
-    let da = *sa.last().unwrap();
-    let db = *sb.last().unwrap();
-    let rows: usize = sa[..sa.len() - 1].iter().copied().product();
-    let aa = as_f32(a)?;
-    let bb = as_f32(b)?;
-    let mut out = Vec::with_capacity(rows * (da + db));
-    for r in 0..rows {
-        out.extend_from_slice(&aa[r * da..(r + 1) * da]);
-        out.extend_from_slice(&bb[r * db..(r + 1) * db]);
+/// Concatenate F32 tensors along the last dimension, in one pass.
+pub fn concat_last(parts: &[Tensor]) -> anyhow::Result<Tensor> {
+    let mut lead: Option<&[usize]> = None;
+    let mut srcs = Vec::with_capacity(parts.len());
+    for t in parts {
+        let Some((&dim, dims)) = shape_of(t).split_last() else { bail!("concat_last: empty shape") };
+        ensure!(*lead.get_or_insert(dims) == dims, "concat_last leading dims {lead:?} vs {dims:?}");
+        srcs.push((as_f32(t)?, dim));
     }
-    let mut shape = sa.to_vec();
-    *shape.last_mut().unwrap() = da + db;
+    let Some(lead) = lead else { bail!("concat_last: no tensors") };
+    let rows: usize = lead.iter().product();
+    let last: usize = srcs.iter().map(|s| s.1).sum();
+    let mut out = Vec::with_capacity(rows * last);
+    for r in 0..rows {
+        for (data, dim) in &srcs {
+            out.extend_from_slice(&data[r * dim..(r + 1) * dim]);
+        }
+    }
+    let mut shape = lead.to_vec();
+    shape.push(last);
     Ok(f32_tensor(shape, out))
 }
 
