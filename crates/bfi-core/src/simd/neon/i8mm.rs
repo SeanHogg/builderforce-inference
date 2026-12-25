@@ -1,6 +1,6 @@
 //! The `Q8_0` decode pass ([`crate::simd::decode_rows`]) on `smmla` (`FEAT_I8MM`,
 //! Armv8.6, on Neoverse N2 / V1 / V2): eight rows · one `Q8_0` activation row, through
-//! the same NEON pass loop as the `sdot` pass (`super::decode_rows::pass`), so only the
+//! the same NEON pass loop as the `sdot` pass (`super::decode_rows::Q8Loop`), so only the
 //! 8-row integer dot of one 32-weight block differs ([`Q8Mmla`]).
 //!
 //! `smmla Vd.4s, Vn.16b, Vm.16b` adds the 2×2 int32 product of the 2×8 int8 matrix in
@@ -17,36 +17,21 @@
 //! tree for the weight zips. The layout that removes the zips is a load-time repack
 //! (rows interleaved per 8-byte chunk, see the AI-15 report); it is not wired here.
 //!
-//! `smmla` is inline asm, like `sdot` (`super::idot`): the `vmmlaq_s32` intrinsic is
-//! behind the unstable `stdarch_neon_i8mm` feature.
+//! `smmla` is inline asm, like `sdot` (both written by `super::idot::acc_insn!`): the
+//! `vmmlaq_s32` intrinsic is behind the unstable `stdarch_neon_i8mm` feature.
 
 use core::arch::aarch64::*;
 
-use super::decode_rows::{pass, RowsDot};
-use super::idot::{I8Dot, Mull};
+use super::decode_rows::{Q8Loop, RowsDot};
+use super::idot::{acc_insn, I8Dot, Mull};
 use super::q8::ld;
-use crate::simd::act::BlockQ8_0;
-use crate::simd::decode_rows::{self as dr, Format, Pass, PASS_ROWS};
+use crate::simd::decode_rows::{self as dr, pass_features, Format, On, PASS_ROWS};
 
-/// `acc + Vn · Vm` as 2×8 by 8×2 int8 matrices (lane `2i + j` = row `i` of `n` · column
-/// `j` of `m`, 8 bytes each), exact in i32.
-/// SAFETY (caller): the CPU has `i8mm`.
-#[inline]
-#[target_feature(enable = "i8mm")]
-pub(super) unsafe fn smmla(mut acc: int32x4_t, n: int8x16_t, m: int8x16_t) -> int32x4_t {
-    // SAFETY: `smmla` only reads its vector operands and writes `acc`; `i8mm` is enabled
-    // for this function.
-    unsafe {
-        core::arch::asm!(
-            "smmla {acc:v}.4s, {n:v}.16b, {m:v}.16b",
-            acc = inout(vreg) acc,
-            n = in(vreg) n,
-            m = in(vreg) m,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-    }
-    acc
-}
+acc_insn!(
+    /// `acc + Vn · Vm` as 2×8 by 8×2 int8 matrices (lane `2i + j` = row `i` of `n` · column
+    /// `j` of `m`, 8 bytes each), exact in i32.
+    pub(super) smmla, "i8mm", "smmla"
+);
 
 /// `[x_lo, x_lo]` and `[x_hi, x_hi]`: each 8-byte half of `x` in both `smmla` columns.
 #[inline(always)]
@@ -114,29 +99,15 @@ impl RowsDot for Q8Mmla {
     }
 }
 
+/// The `i8mm` feature set: the shared NEON loop compiled with it on, so `smmla` inlines.
+pub(super) struct I8mm;
+
+pass_features!(I8mm => run_i8mm, "i8mm");
+
 /// The `smmla` `Q8_0` pass, as a table registers it (`decode_rows::entry`), in a table
-/// installed only after `i8mm` was detected.
-pub(super) struct NeonI8mm;
-
-impl Pass for NeonI8mm {
-    const FORMAT: &'static Format = &dr::Q8_0;
-    type Act = BlockQ8_0;
-    /// SAFETY (caller): `i8mm` present (the table is installed only after it was
-    /// detected), plus [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-        // SAFETY: forwarded from the caller.
-        unsafe { pass_i8mm(rows, ysum, xs) }
-    }
-}
-
-/// The shared pass on [`Q8Mmla`], compiled with `i8mm` on so `smmla` inlines. `Mull` is
-/// the baseline byte dot the pass is generic over; [`Q8Mmla`] does not call it.
-/// SAFETY (caller): `i8mm` present, plus the pass's contract.
-#[target_feature(enable = "i8mm")]
-unsafe fn pass_i8mm(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    // SAFETY: forwarded from the caller.
-    unsafe { pass::<Q8Mmla, Mull>(rows, ysum, xs) }
-}
+/// installed only after `i8mm` was detected. `Mull` is the baseline byte dot the loop is
+/// generic over; [`Q8Mmla`] does not call it.
+pub(super) type NeonI8mm = On<I8mm, Q8Loop<Q8Mmla, Mull>>;
 
 #[cfg(test)]
 #[path = "i8mm_tests.rs"]

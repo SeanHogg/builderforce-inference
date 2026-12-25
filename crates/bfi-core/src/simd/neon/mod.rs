@@ -1,12 +1,15 @@
 //! NEON kernels (aarch64, where NEON is baseline). Two tables differ only in the byte
 //! dot under the integer kernels: [`KERNELS_DOTPROD`] (`sdot`) when the CPU reports
-//! `dotprod` at runtime ([`best`]), else [`KERNELS`] (`smull` + `sadalp`).
+//! `dotprod` at runtime ([`best`]), else [`KERNELS`] (`smull` + `sadalp`). With
+//! `i8mm` as well, [`KERNELS_I8MM`] is the `dotprod` table with the q8 prefill groups on
+//! `smmla` over the mm repack layout ([`i8mm_group`]).
 //!
 //! - [`float`]: the f32 dot and `axpy`.
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`idot`]: the two byte dots.
+//! - [`idot`]: the two byte dots; [`i8mm`]: `smmla` and its `Q8_0` decode pass;
+//!   [`i8mm_group`]: the q8 prefill group on `smmla`.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
 
@@ -21,6 +24,10 @@ mod decode_rows;
 mod decode_rows_k;
 mod float;
 mod group;
+// The decode pass in it is registered in the next step (CI A/Bs the two by commit).
+#[cfg_attr(not(test), allow(dead_code))]
+mod i8mm;
+mod i8mm_group;
 mod idot;
 mod kquant;
 mod q8;
@@ -30,9 +37,17 @@ use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
-/// The dotprod table when the CPU has `sdot`, else the baseline one.
+/// Whether the CPU has `dotprod` and `i8mm` ([`KERNELS_I8MM`]'s features).
+fn has_i8mm() -> bool {
+    std::arch::is_aarch64_feature_detected!("dotprod") && std::arch::is_aarch64_feature_detected!("i8mm")
+}
+
+/// The i8mm table when the CPU has `sdot` and `smmla`, else the dotprod table when it
+/// has `sdot`, else the baseline one.
 pub(super) fn best() -> &'static Kernels {
-    if std::arch::is_aarch64_feature_detected!("dotprod") {
+    if has_i8mm() {
+        &KERNELS_I8MM
+    } else if std::arch::is_aarch64_feature_detected!("dotprod") {
         &KERNELS_DOTPROD
     } else {
         &KERNELS
@@ -95,6 +110,36 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
     ],
 };
 
+/// The `dotprod` table with the q8 prefill groups (`Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0`) on
+/// `smmla`, two tokens per instruction, over the mm repack layout; bit-identical to the
+/// `sdot` groups (`i8mm_group`).
+pub(super) static KERNELS_I8MM: Kernels = Kernels {
+    level: SimdLevel::Neon,
+    dot_f32,
+    axpy,
+    rows: &[],
+    tiles: quant_table!(
+        tiles: [sdot_q8_0, sdot_q1_0, sdot_pq2_0, sdot_ptq1_0, sdot_q4_k, sdot_q5_k, sdot_q6_k],
+        groups: [i8mm_gq8, i8mm_gq8, i8mm_gq8, i8mm_gq8, sdot_gk, sdot_gk, sdot_gk6],
+        widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
+        min_tokens: GROUP_MIN_TOKENS,
+        q8_repacks: [
+            super::repack::repack_q8_0_mm,
+            super::repack::repack_q1_0_mm,
+            super::repack::repack_pq2_0_mm,
+            super::repack::repack_ptq1_0_mm
+        ]
+    ),
+    // SAFETY: `best()` installs this table only after it detected `dotprod` and `i8mm`.
+    decode_rows: &[
+        unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
+        unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
+    ],
+};
+
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the
 // `dotprod` table is only installed after `best()` detected the extension.
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
@@ -129,6 +174,7 @@ macro_rules! neon_entry {
 }
 
 use group::{k_group, q8_group};
+use i8mm_group::q8_group_mm;
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::codes_tile;
 
@@ -173,6 +219,7 @@ width_dispatch!(tile sdot_q6_k, BlockQ8K, s_q6_k);
 width_dispatch!(group sdot_gq8, BlockQ8_0, s_gq8);
 width_dispatch!(group sdot_gk, BlockQ8K, s_gk);
 width_dispatch!(group sdot_gk6, BlockQ8K, s_gk6);
+width_dispatch!(group i8mm_gq8, BlockQ8_0, q8_group_mm);
 
 /// The little-endian f16 at `b[off..off + 2]`, widened exactly.
 #[inline(always)]
@@ -233,6 +280,23 @@ mod tests {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             assert_q5_k_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
+    }
+
+    #[test]
+    fn the_i8mm_table_passes_every_shared_check_where_detected() {
+        use super::super::decode_rows_tests::{assert_decode_rows_match_reference, assert_q8_0_decode_rows_match_reference, k};
+        if !has_i8mm() {
+            super::super::tests::skip_note("i8mm not detected; i8mm table checks skipped");
+            return;
+        }
+        // The tiles check runs every group against its tile (the smmla groups included).
+        assert_row_kernels_match_reference(&KERNELS_I8MM);
+        assert_tiles_match_reference(&KERNELS_I8MM);
+        super::super::saturation_tests::assert_saturated_blocks_are_exact(&KERNELS_I8MM);
+        assert_decode_rows_match_reference(&KERNELS_I8MM);
+        assert_q8_0_decode_rows_match_reference(&KERNELS_I8MM);
+        k::assert_k_decode_rows_match_reference(&KERNELS_I8MM);
+        k::assert_q5_k_decode_rows_match_reference(&KERNELS_I8MM);
     }
 
     #[test]
