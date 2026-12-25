@@ -40,26 +40,15 @@ const CHUNK_GROWTH: usize = 8;
 const SELECT_FRACTION: usize = 4;
 
 /// Apply `p`'s top-k, then its top-p, to candidates in id order: what is kept is ordered
-/// by weight, largest first, equal weights by id.
+/// by weight, largest first, equal weights by id. No weight is NaN ([`super::target`]).
 pub(super) fn top_k_top_p(vals: &mut Vec<(u32, f32)>, p: &SampleParams) {
     let k = (p.top_k > 0 && (p.top_k as usize) < vals.len()).then_some(p.top_k as usize);
-    let nucleus = p.top_p < 1.0;
-    if k.is_none() && !nucleus {
-        return;
-    }
-    // NaN weights (infinite logits, or every token masked) have no order to select by. The
-    // stable sort, where NaN ties with everything, decides what they give.
-    let unordered = vals.iter().any(|v| v.1.is_nan());
     let mut sorted = 0;
     if let Some(k) = k {
-        sorted = if unordered { sort_all(vals) } else { sort_next(vals, 0, k) };
+        sorted = sort_next(vals, 0, k);
         vals.truncate(k);
-        sorted = sorted.min(k);
     }
-    if nucleus {
-        if unordered {
-            sorted = sort_all(vals);
-        }
+    if p.top_p < 1.0 {
         keep_nucleus(vals, p.top_p, sorted);
     }
 }
@@ -101,22 +90,11 @@ fn sort_next(vals: &mut [(u32, f32)], from: usize, n: usize) -> usize {
     from + n
 }
 
-/// Largest weight first, equal weights by id: [`by_weight`] then id, as one integer
-/// comparison. Softmax weights are never negative, so their bits order as they do.
+/// Largest weight first, equal weights by id, as one integer comparison: softmax weights
+/// are never negative, so their bits order as they do.
 fn by_rank(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
     #[cfg(test)]
     crate::test_work::add(crate::test_work::Work::Compared, 1);
     let rank = |v: &(u32, f32)| (u64::from(!v.1.to_bits()) << 32) | u64::from(v.0);
     rank(a).cmp(&rank(b))
-}
-
-fn sort_all(vals: &mut [(u32, f32)]) -> usize {
-    vals.sort_by(by_weight);
-    vals.len()
-}
-
-fn by_weight(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
-    #[cfg(test)]
-    crate::test_work::add(crate::test_work::Work::Compared, 1);
-    b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
 }

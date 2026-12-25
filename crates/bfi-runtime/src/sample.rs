@@ -1,6 +1,8 @@
 //! Token sampler: greedy, temperature, top-k/p, min-p, repetition penalty,
 //! and a small constrained-decode mask (GBNF subset / JSON object).
 
+use std::collections::HashSet;
+
 use crate::prompt_error::PromptError;
 use crate::tools::ToolChoice;
 
@@ -118,44 +120,43 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     let penalised = ((p.repeat_penalty - 1.0).abs() > f32::EPSILON || p.presence_penalty != 0.0) && !prev.is_empty();
     // The id-union grammar, parsed once per token.
     let allowed = p.grammar.as_deref().and_then(parse_id_union);
+    // Without a grammar the ids are never tested, which would cost every token of a plain
+    // request a check per vocabulary entry.
+    let every = || logits.iter().enumerate().map(|(i, &v)| (i as u32, v));
     // The logits, -inf for every id outside the grammar.
-    let candidates = || {
-        let allows = |id: u32| allowed.as_ref().is_none_or(|a| a.contains(&id));
-        logits.iter().enumerate().map(move |(i, &v)| (i as u32, if allows(i as u32) { v } else { f32::NEG_INFINITY }))
+    let within = |a: &HashSet<u32>| every().map(|(id, v)| (id, if a.contains(&id) { v } else { f32::NEG_INFINITY })).collect();
+    let best = || match &allowed {
+        Some(a) => argmax(every().filter(|(id, _)| a.contains(id))),
+        None => argmax(every()),
     };
     if p.temperature <= 0.0 && !penalised {
-        return Target::Token(match allowed {
-            Some(_) => argmax(candidates()),
-            None => argmax(logits.iter().enumerate().map(|(i, &v)| (i as u32, v))),
-        });
+        return Target::Token(best());
     }
 
-    let mut vals: Vec<(u32, f32)> = candidates().collect();
+    let mut vals: Vec<(u32, f32)> = allowed.as_ref().map_or_else(|| every().collect(), within);
     if penalised {
         filter::penalise(&mut vals, prev, p);
     }
 
-    if p.temperature <= 0.0 {
+    let max = vals.iter().fold(f32::NEG_INFINITY, |m, (_, l)| m.max(*l)) / p.temperature;
+    // Greedy; or no softmax exists: everything is masked, or the temperature is so small
+    // that the largest logit overflows.
+    if p.temperature <= 0.0 || !max.is_finite() {
         return Target::Token(argmax(vals.iter().copied()));
     }
-
-    for (_, logit) in vals.iter_mut() {
-        *logit /= p.temperature;
-    }
-
-    let max = vals
-        .iter()
-        .map(|(_, l)| *l)
-        .fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for (_, l) in vals.iter_mut() {
-        *l = (*l - max).exp();
+        *l = (*l / p.temperature - max).exp();
         sum += *l;
     }
-    if sum > 0.0 {
-        for (_, l) in vals.iter_mut() {
-            *l /= sum;
-        }
+    // Only a NaN logit makes the sum NaN. It weighs nothing, as one at -inf does.
+    if sum.is_nan() {
+        vals.iter_mut().filter(|(_, l)| l.is_nan()).for_each(|(_, l)| *l = 0.0);
+        sum = vals.iter().map(|(_, l)| *l).sum();
+    }
+    // At least 1: the largest logit's own weight.
+    for (_, l) in vals.iter_mut() {
+        *l /= sum;
     }
 
     filter::top_k_top_p(&mut vals, p);
@@ -165,7 +166,7 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         let thresh = p.min_p * max_p;
         vals.retain(|(_, pr)| *pr >= thresh);
         if vals.is_empty() {
-            return Target::Token(argmax(candidates()));
+            return Target::Token(best());
         }
     }
 
@@ -210,5 +211,7 @@ impl Rng {
 mod constraint_tests;
 #[cfg(test)]
 mod filter_tests;
+#[cfg(test)]
+mod nonfinite_tests;
 #[cfg(test)]
 mod tests;

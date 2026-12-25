@@ -69,7 +69,7 @@ fn as_bits(t: Target) -> (Option<u32>, Vec<(u32, u32)>) {
 #[test]
 fn regression_the_target_is_bit_identical_to_full_sorts() {
     let mut g = Gen::new(0x5A3F);
-    let mut panics = 0;
+    let (mut panics, mut replaced) = (0, 0);
     for round in 0..6000 {
         let shape = SHAPES[round % SHAPES.len()];
         let v = *g.pick(&[1, 2, 5, 40, 129, 700, 1500]);
@@ -84,6 +84,15 @@ fn regression_the_target_is_bit_identical_to_full_sorts() {
         // Mixed NaN weights have no total order, which the standard sort may refuse.
         assert!(want.is_some() || shape == Shape::Broken);
         panics += usize::from(want.is_none());
+        // Where the softmax itself gave NaN, `target` gives weights without any instead
+        // (`nonfinite_tests`).
+        let uncut = SampleParams { top_k: 0, top_p: 1.0, min_p: 0.0, ..p.clone() };
+        if matches!(reference::target(&logits, &prev, &uncut), Target::Weights(w) if w.iter().any(|w| w.1.is_nan())) {
+            let (_, weights) = got.expect("NaN logits do not panic");
+            assert!(weights.iter().all(|w| f32::from_bits(w.1).is_finite()), "{shape:?} v={v} {p:?}");
+            replaced += 1;
+            continue;
+        }
         assert_eq!(got, want, "{shape:?} v={v} prev={prev:?} {p:?}");
         if want.is_some() {
             for seed in 0..3 {
@@ -96,7 +105,8 @@ fn regression_the_target_is_bit_identical_to_full_sorts() {
             }
         }
     }
-    println!("inputs on which the standard sort refuses mixed NaN, before and after: {panics}");
+    println!("inputs whose softmax gave NaN: {replaced}, of which the standard sort refused {panics}");
+    assert!(replaced < 3_000, "at least half of the inputs are held to the reference: {replaced}");
 }
 
 #[test]
