@@ -9,8 +9,8 @@ use std::task::Poll;
 use parking_lot::Mutex;
 
 use super::*;
-use crate::resident::block_on;
 use crate::resident::health::DeviceHealth;
+use crate::resident::{block_on, open_native};
 
 /// Timing the second segment panics before its launches ran; the others' timestamps are in
 /// at once, or never when `silent`.
@@ -73,6 +73,28 @@ fn regression_a_panic_while_timing_that_the_caller_catches_leaves_no_partial_tot
     assert_eq!(*d.timed.lock(), 2);
     assert_eq!(block_on(g.close(&d).expect("a scope is open").total()), None);
     assert!(!g.is_open());
+}
+
+/// CubeCL panics on the caller when the work it times panics on its device thread: the loss
+/// when the device is gone, a bug that goes on when it is not.
+#[test]
+fn regression_a_panic_in_cubecls_timing_call_is_the_loss_only_on_a_lost_device() {
+    for lost in [true, false] {
+        let Some(g) = crate::gpu_or_skip(open_native(), "the busy scope tests") else { return };
+        let g = g.with_own_health();
+        let health = g.health.clone();
+        let dying: Launch<ResidentClient> = Box::new(move |_| {
+            if lost {
+                health.mark_lost("Unknown: reset".into());
+            }
+            panic!("Error in Device::poll");
+        });
+        let timed = catch_unwind(AssertUnwindSafe(|| g.time(vec![dying], Instant::now()).err()));
+        match timed {
+            Ok(error) => assert!(lost && error.is_some_and(|why| why.contains("Unknown: reset"))),
+            Err(_) => assert!(!lost, "a lost device panicked"),
+        }
+    }
 }
 
 /// The loss comes from another thread while `finish` already waits, and nothing else would

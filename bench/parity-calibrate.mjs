@@ -98,7 +98,7 @@ export function supportLines({ step, flips }) {
 
 function printFactors(files) {
   const pool = pooledRatios(files.flat());
-  const [results] = files;
+  const results = [...new Map(files.flat().map((r) => [r.name, r])).values()]; // a run's rows are spread over its jobs
   const tests = { mean: results.length, candidate: results.length, step: results.reduce((n, r) => n + (r.n ?? r.llama.steps.length), 0) };
   for (const [kind, limits] of Object.entries({ mean: [1.25, 1.5, 1.75, 2, 2.5], step: [2, 3, 4, 5, 6, 7, 8], candidate: [2, 2.5, 3, 3.5, 4] })) {
     if (!pool[kind].length) continue;

@@ -3,7 +3,8 @@
  * A GPU device lost under `pkg/` in a real browser: `GPUDevice.destroy()` in the middle of
  * a turn, on Chrome's software WebGPU adapter. The turn and every later call must reject
  * `webgpu_unavailable:` (what hosts drop a dead GPU engine on), and a new engine in the
- * same page must work on a new device.
+ * same page must work on a new device. Then a GPU that neither answers nor reports a loss:
+ * only the engine's own timer can end that turn.
  *
  *   npm run build && node device-lost/run.mjs <toy.gguf>
  *
@@ -28,6 +29,19 @@ GPUAdapter.prototype.requestDevice = async function (...args) {
   const device = await request.apply(this, args);
   devices.push(device);
   return device;
+};
+const timers = new Map();
+const intervals = [];
+const { setInterval: start, clearInterval: stop } = window;
+window.setInterval = (tick, every) => {
+  const id = start(tick, every);
+  timers.set(id, tick);
+  intervals.push(every);
+  return id;
+};
+window.clearInterval = (id) => {
+  timers.delete(id);
+  stop(id);
 };
 const steps = {};
 const step = async (name, run) => {
@@ -59,6 +73,34 @@ try {
   await step('its load', () => load(second));
   await step('its chat', () => chat(second, 4));
   await step('the old engine still', () => chat(first, 4));
+  // No readback answers any more, so nothing wakes the turn. The page's clock is moved ahead
+  // with each tick of the engine's timer: ten minutes pass in seconds.
+  await step('a chat the GPU never answers', async () => {
+    const map = GPUBuffer.prototype.mapAsync;
+    const clock = performance.now.bind(performance);
+    let ahead = 0;
+    GPUBuffer.prototype.mapAsync = () => new Promise(() => {});
+    performance.now = () => clock() + ahead;
+    intervals.length = 0;
+    let waiting = true;
+    const turn = chat(second, 4).finally(() => (waiting = false));
+    const ticking = (async () => {
+      for (steps.ticks = 0; waiting && steps.ticks < 500; steps.ticks++) {
+        await new Promise((next) => setTimeout(next, 10));
+        ahead += 5000;
+        timers.forEach((tick) => tick());
+      }
+    })();
+    try {
+      return await turn;
+    } finally {
+      await ticking;
+      steps.intervals = [...intervals];
+      steps.intervalsLeft = timers.size;
+      GPUBuffer.prototype.mapAsync = map;
+      delete performance.now;
+    }
+  });
 } catch (e) {
   steps.error = String(e?.stack ?? e);
 }
@@ -82,3 +124,7 @@ assert.equal(steps['a new engine'], 'ok webgpu');
 assert.equal(steps['its load'], 'ok webgpu');
 assert.equal(steps['its chat'], 'ok 4');
 assert.equal(steps.devices, 2);
+assert.match(steps['a chat the GPU never answers'], /^webgpu_unavailable: .*no answer for 600 s/);
+assert.deepEqual(steps.intervals, [5000], 'one timer for the turn');
+assert.equal(steps.intervalsLeft, 0, 'cleared when the turn ends');
+assert.ok(steps.ticks >= 100, `ended after ${steps.ticks} ticks, before its limit`);

@@ -327,6 +327,7 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 | Out of memory at load | Retry with a smaller KV (bfi-engine does this today). Then automatic choice loads on the CPU and says why; an explicit GPU request fails with the reason |
 | Out of memory during a request | That request fails with the reason and the slot is reset. Later requests continue on the GPU |
 | Device lost while serving | Every running request fails with a clear message. The key is marked failed, the CPU model is loaded, and later requests use it |
+| A driver call that never returns | **Open gap**, see "Open gaps in device loss" |
 | Fault inside the driver | It kills the process and no in-process code can catch it. The marker below makes the next start skip the GPU for that model and say so |
 
 **Why a lost device does not replay the request on the CPU.** The CPU weights were released after the probe, so a replay means reading the whole model again in the middle of a request, then the whole prompt at CPU speed. That time is **unmeasured**; it is at least one full model load. Failing at once is honest, and the client can retry. The first request after the failure waits for the CPU load, and health reports `loading` with the reason until it is done.
@@ -342,6 +343,17 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 - The process shares one device, and once lost it stays lost. Going back to the GPU needs a restart until the device handle can be replaced.
 - **Memory in `fit`:** it takes one budget and a device label today. It needs a pool: a discrete GPU has its own VRAM budget, while an integrated GPU's weights, KV and staging count against system RAM together with the host's copies. wgpu reports no portable free-VRAM figure, so this remains an estimate, backed by the checked load.
+
+### Open gaps in device loss
+
+A lost device ends every wait with `webgpu_unavailable:`, and a wait that is never answered ends after 10 minutes. These cases are not covered:
+
+- **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered natively: it runs on a thread of its own, with a limit.
+  - A fix needs a watchdog beside the engine thread that answers the request and refuses later ones. The blocked thread, the model and its memory stay until the process exits.
+  - **Decided:** not built. Such a call looks the same as a long shader compile, whose length on users' drivers is **unmeasured**, and a false alarm that turns off a working GPU is worse than a rare hang.
+- **Opening in a browser has no limit in the engine.** The host's 30 s for `BfiEngine.create` covers it.
+- **Browser devices add up.** Every new engine that replaces a lost one gets a wgpu device of its own, and CubeCL never removes one. A page reload does.
+- **A loss reported late.** After a panic the engine waits about 200 ms for wgpu to report the loss. If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker.
 
 ## 7. Packaging
 
