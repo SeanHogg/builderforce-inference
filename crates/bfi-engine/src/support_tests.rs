@@ -77,13 +77,13 @@ fn load_error(arch: &str) -> (String, usize) {
 #[test]
 fn regression_a_load_accepts_the_listed_architectures_and_refuses_others_at_the_header() {
     // regression: the refusal named the "browser engine" in every host.
-    for arch in STREAMED_ARCHITECTURES {
+    for arch in streamed_architectures(StreamBackend::Cpu) {
         let (error, _) = load_error(arch);
         assert!(error.contains(&format!("missing GGUF metadata {arch}.")), "{arch} passes the check: {error}");
     }
     for arch in ["llama", "gemma3", "phi3", "qwen35"] {
         let (error, read) = load_error(arch);
-        let only = STREAMED_ARCHITECTURES.join(", ");
+        let only = streamed_architectures(StreamBackend::Cpu).join(", ");
         assert_eq!(error, format!("load_failed: architecture '{arch}' is not supported by the CPU engine ({only} only)"));
         assert!(read <= 1024, "{arch}: refused after {read} bytes, with weights read");
     }
