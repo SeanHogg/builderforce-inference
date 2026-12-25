@@ -68,8 +68,9 @@ jobs:
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/934942/$SDE.tar.xz"
           echo "$SDE_SHA512  $RUNNER_TEMP/sde.tar.xz" | sha512sum -c -
           tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
-          # The emulator attaches to its child process.
-          sudo sysctl -w kernel.yama.ptrace_scope=0
+          # The emulator attaches to its child process, and stops when the kernel puts one of the
+          # child's mappings where it has its own: with random addresses that hits some runs.
+          sudo sysctl -w kernel.yama.ptrace_scope=0 kernel.randomize_va_space=0
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/$SDE/sde64 -adl --" >> "$GITHUB_ENV"
       - name: The emulated CPU runs the AVX-VNNI table
         run: >
