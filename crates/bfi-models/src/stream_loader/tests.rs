@@ -1,4 +1,4 @@
-//! The streaming CPU load (the browser engine without WebGPU) against the file load the
+//! The streaming CPU load (`BfiEngine` without a GPU) against the file load the
 //! native `bfi` runs: same backend, same `assemble`, so the logits must be IDENTICAL.
 
 use std::sync::Arc;

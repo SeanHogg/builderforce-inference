@@ -2,7 +2,7 @@
 //! two operations a chat loop needs between turns — append tokens and get the last
 //! token's logits, and rewind to a cached prefix.
 //!
-//! This is what the browser engine's CPU backend drives (`bfi-web`, no WebGPU): the
+//! This is what `BfiEngine`'s CPU backend drives (`bfi-web` and `bfi-node`): the
 //! SAME `Model` / `Backend` path the native `bfi` runs, sized to a KV budget instead of
 //! the trained context. The GPU-resident twin is `Qwen3Resident`.
 

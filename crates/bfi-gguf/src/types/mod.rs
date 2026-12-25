@@ -124,7 +124,7 @@ const fn t(
     }
 }
 
-/// Types we load (M1/M2 + Q1_0 for the browser engine). Anything else is an error that names the id.
+/// Types we load (M1/M2 + Q1_0). Anything else is an error that names the id.
 pub static TYPES: &[GgmlType] = &[
     t(
         TYPE_F32,

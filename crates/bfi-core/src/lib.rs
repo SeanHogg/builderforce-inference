@@ -3,7 +3,7 @@
 //! - [`Backend`] / [`CpuBackend`] / [`GpuBackend`]: synchronous, host tensors (native `bfi`).
 //! - `kernels` (feature `cube`): `#[cube]` kernels shared by every CubeCL runtime.
 //! - `resident` (feature `webgpu`): device-resident tensors with async readback, for
-//!   the browser engine (`bfi-web`), runnable natively on wgpu for tests.
+//!   `BfiEngine` on a GPU: WebGPU in a browser (`bfi-web`), native wgpu in Node (`bfi-node`).
 
 mod backend;
 mod compose;

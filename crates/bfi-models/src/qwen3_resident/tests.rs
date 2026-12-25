@@ -8,7 +8,7 @@ use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy};
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, norm, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy};
 use crate::SeqState;
 
 #[test]
@@ -58,6 +58,23 @@ fn regression_the_gpu_takes_exactly_the_types_it_lists() {
         assert_eq!(placed.is_ok(), listed.contains(&ty.name), "{}: {:?}", ty.name, placed.as_ref().err());
         let Err(e) = placed else { continue };
         assert!(matches!(e.downcast_ref(), Some(ResidentError::UnsupportedType { .. })), "{}: {e:#}", ty.name);
+    }
+}
+
+#[test]
+fn a_family_the_gpu_does_not_list_is_refused_at_the_header_by_name() {
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let listed = crate::streamed_architectures(crate::StreamBackend::WebGpu);
+    assert_eq!(listed, ["qwen3"]);
+    for arch in ["llama", "gemma3", "qwen35", "unknown"] {
+        let meta = [("general.architecture".to_string(), bfi_gguf::MetaValue::String(arch.into()))].into();
+        let bytes = bfi_gguf::writer::write_gguf(&meta, &[norm("output_norm.weight", 8, 1)]).unwrap();
+        let file = GgufFile::from_bytes("other.gguf", bytes).unwrap();
+        let opened = Qwen3ResidentLoader::new(gpu.clone(), file.header()).map(drop);
+        for refused in [opened, Qwen3ResidentLoader::check(file.header(), None)] {
+            let e = refused.expect_err(arch).to_string();
+            assert!(e.contains(arch) && e.contains("qwen3"), "{e}");
+        }
     }
 }
 
