@@ -30,7 +30,7 @@ jobs:
       - name: Seven interleaved rounds
         run: |
           for t in 2 4; do for h in 8 4; do for r in 1 2 3 4 5 6 7; do for b in pair block blockpf; do
-            RAYON_NUM_THREADS=$t BFI_ATT_HKV=$h BFI_ATT_DT=F32 BFI_ATT_TQ=1,2,4,8 BFI_ATT_N=512,4096 ./$b time_decode_attention --ignored --nocapture --test-threads=1 2>&1 | grep '^n=' | sed "s/^/AB $b threads=$t /"
+            RAYON_NUM_THREADS=$t BFI_ATT_HKV=$h BFI_ATT_DT=F32 BFI_ATT_TQ=1,2,4,8 BFI_ATT_N=512,4096 ./$b time_decode_attention --ignored --nocapture --test-threads=1 2>&1 | grep -oE 'n=[0-9]+ hkv.*us' | sed "s/^/AB $b threads=$t /"
           done; done; done; done | tee ab.txt
           python3 - <<'PY'
           import collections,statistics as s
