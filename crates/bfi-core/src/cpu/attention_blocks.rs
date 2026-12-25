@@ -56,6 +56,8 @@ pub(super) fn score(
     mut put: impl FnMut(usize, usize, f32),
 ) {
     let n = rows.len();
+    let fine = super::attention_prof::mode() == 2;
+    let mut ticks = 0;
     scratch::with(&QUERIES, n * d, 0.0, |queries| {
         for (dst, row) in queries.chunks_exact_mut(d).zip(rows) {
             dst.copy_from_slice(&q[row.0..row.0 + d]);
@@ -68,7 +70,11 @@ pub(super) fn score(
                         prefetch_ahead(keys, (s, end, hkv, h), d);
                     }
                     let at = (s * hkv + h) * d;
+                    let t = if fine { super::attention_prof::ticks() } else { 0 };
                     (a.dots)(&keys[at..at + d], &queries[r0 * d..], &mut dots[r0..]);
+                    if fine {
+                        ticks += super::attention_prof::ticks() - t;
+                    }
                     for (r, &dot) in dots.iter().enumerate().skip(r0) {
                         put(r, s, dot);
                     }
@@ -76,6 +82,7 @@ pub(super) fn score(
             }
         });
     });
+    super::attention_prof::T[6].fetch_add(ticks, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `out[r] += Σ_s weights(r)[s] · value s` for every output row `r` of `pieces`, over the keys from `first` on (no row's window

@@ -1,0 +1,30 @@
+# Throwaway (branch bench/ai15-prefill-attnprof only): time per part of a prefill's attention.
+name: Attention parts
+on:
+  push:
+    branches: [bench/ai15-prefill-attnprof]
+permissions:
+  contents: read
+jobs:
+  prof:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        n: [1, 2, 3, 4]
+        exclude: [{ os: ubuntu-24.04-arm, n: 2 }, { os: ubuntu-24.04-arm, n: 3 }, { os: ubuntu-24.04-arm, n: 4 }]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | $(sudo dmesg 2>/dev/null | grep -aoiE 'tsc: (Detected|Refined).*MHz.*' | tail -1)"
+          lscpu -e=CPU,CORE,SOCKET | sed 's/^/HOST /'
+          cargo build --release -p bfi
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          curl -fsSL --retry 5 -o m.gguf $u/Qwen3-0.6B-Q8_0.gguf
+          echo "e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c  m.gguf" | sha256sum -c -
+          export BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l); echo "HOST threads $BFI_THREADS"
+          for r in 1 2 3 4 5; do for s in 128 512; do for m in 0 1 2; do
+            ATTNPROF=$m ./target/release/bfi bench m.gguf --pp $s --tg 1 2>&1 | grep -aE '^ATT|\| pp' | sed "s/^/RES r$r m$m pp$s /"
+          done; done; done

@@ -162,6 +162,7 @@ pub(super) fn attend_window(
         let values = un.v.as_deref().map_or(values, Values::F32);
         return attend_window(q, keys, values, (tq, hq, d), (tk, hkv), causal, window);
     }
+    let t_wall = super::attention_prof::now();
     let mut out = vec![0.0f32; tq * hq * d];
     if d == 0 || tq * hq == 0 {
         return out;
@@ -199,7 +200,10 @@ pub(super) fn attend_window(
     let mut units: Vec<&mut [Piece<'_>]> = pieces.chunk_by_mut(|a, b| a.unit == b.unit).collect();
     let per_task = par::task_len(units.len(), 1);
     let tasks: Vec<_> = units.chunks_mut(per_task).collect();
-    par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
+    par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| { let t = super::attention_prof::now(); run(unit); super::attention_prof::add(1, t) }));
+    drop(units);
+    drop(pieces);
+    super::attention_prof::done(tq, par::current_threads(), t_wall);
     out
 }
 
@@ -215,6 +219,8 @@ fn attend_unit(
     (h, hkv, reps): (usize, usize, usize),
     seen: &dyn Fn(usize) -> (usize, usize),
 ) {
+    use super::attention_prof as prof;
+    let t0 = prof::now();
     let n_rows: usize = pieces.iter().map(|p| p.out.len() / d).sum();
     let scale = 1.0 / (d as f32).sqrt();
     let n_qb = if keys.reads_q8_0() { d / BlockQ8_0::ELEMS } else { 0 };
@@ -260,6 +266,8 @@ fn attend_unit(
                         scores[r * n_keys + s] = simd::dot_f32(krow, qrow(r)) * scale;
                     }
                 };
+                prof::add(2, t0);
+                let t1 = prof::now();
                 match (keys, dequant_k, blocks) {
                     (Kernel::F32(w, _), _, Some(a)) => {
                         attention_blocks::score(a, q, rows, (w, h, hkv, d), prefetch, |r, s, dot| scores[r * n_keys + s] = dot * scale);
@@ -302,6 +310,9 @@ fn attend_unit(
                         }
                     }
                 }
+                prof::add(3, t1);
+                let t2 = prof::now();
+                prof::T[7].fetch_add(rows.iter().map(|r| (r.1 - r.2) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
                 // A windowed row's keys from the unit's first window to its own were scored too
                 // (key runs share suffixes of rows); they weigh 0, and its window alone is softmaxed.
                 for (r, &(_, seen, from)) in rows.iter().enumerate() {
@@ -311,8 +322,11 @@ fn attend_unit(
                         softmax_row(&mut row[from..]);
                     }
                 }
+                prof::add(4, t2);
+                let t3 = prof::now();
                 if let (Values::F32(v), Some(a)) = (values, blocks) {
                     attention_blocks::accumulate::<{ attention_blocks::KEY_BLOCK }>(a, pieces, rows.first().map_or(0, |r| r.2), |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, h, hkv, d));
+                    prof::add(5, t3);
                     return;
                 }
                 // The unit's output rows: one piece's slice as it is (every unit of a decode),
