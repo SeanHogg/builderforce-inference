@@ -35,9 +35,10 @@ jobs:
       - name: CPU features (avx2, avx_vnni, avx512_vnni)
         run: grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|avx_vnni|avx512_vnni|avx512bw|avx512vl)$'
       - run: cargo test -p bfi-core -p bfi-gguf
-      # The models on those kernels, and the embedding recipe's two readers.
+      # The models on those kernels, and the embedding recipe's readers.
       - run: cargo test -p bfi-models -p bfi-engine
       - run: cargo test -p bf-context --lib embedder
+      - run: cargo test -p bf-index --lib embed
 
   # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
   test-wasm:
