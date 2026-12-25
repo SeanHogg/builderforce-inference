@@ -21,7 +21,7 @@ jobs:
           echo "HOST $cpu | ${v:-no avx512_vnni}"
           if [ -z "$v" ]; then exit 0; fi
           git config advice.detachedHead false
-          for rev in step1:9c64bbe784e5f53192d0e9c9a1afc5ce92f34365 step2:cfbe4180780838c10629a09c491ec35ff3938652; do
+          for rev in step1:9c64bbe784e5f53192d0e9c9a1afc5ce92f34365 step2:db0c626fa393437a518e348cefdcabd3eb46d227; do
             git checkout -q ${rev#*:}
             cargo test -p bfi-core --lib 2>&1 | grep -E "^test result|FAILED|error" | sed "s/^/RES ${rev%:*} /" || true
           done
