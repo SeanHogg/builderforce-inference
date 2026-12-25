@@ -79,7 +79,7 @@ jobs:
       - run: cargo test -p bfi-server -p bfi-runtime -p bfi
         env:
           BF_MANIFEST_GOLDEN: ${{ github.workspace }}/.parity/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json
-      - run: cargo test -p bf-home -p bfi-models
+      - run: cargo test -p bf-home -p bfi-models -p bfi-engine
       # The GPU host code (cuda/rocm/vulkan/metal) and the resident kernel tests (webgpu) only
       # compile under those features; type-check them here (no device is needed to compile).
       - name: Type-check the GPU paths and their tests
