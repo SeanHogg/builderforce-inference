@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use bfi_core::{DType, Storage, Tensor};
 
+use crate::lru::Lru;
 use crate::{common_prefix, mix, Hit, BLOCK, HASH_SEED};
 
 /// One K or V layer, kept as its used rows when the storage allows it.
@@ -169,6 +170,8 @@ pub(crate) struct SnapshotStore {
     entries: HashMap<u64, Entry>,
     /// Prefix hash → entries with that prefix at a block boundary or at their end.
     marks: HashMap<u64, Vec<u64>>,
+    /// Every entry, in eviction order.
+    lru: Lru,
     pub(crate) used_bytes: usize,
     next_id: u64,
 }
@@ -181,6 +184,7 @@ impl SnapshotStore {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.marks.clear();
+        self.lru.clear();
         self.used_bytes = 0;
     }
 
@@ -239,6 +243,8 @@ impl SnapshotStore {
         tick: u64,
     ) -> Option<(bfi_models::SeqState, Option<bfi_models::Logits>)> {
         let e = self.entries.get_mut(&hit.id)?;
+        self.lru.remove(e.last_used, hit.id);
+        self.lru.insert(tick, hit.id);
         e.last_used = tick;
         let state = bfi_models::SeqState {
             n: hit.restore,
@@ -267,6 +273,7 @@ impl SnapshotStore {
             self.marks.entry(m).or_default().push(id);
         }
         self.used_bytes += e.bytes;
+        self.lru.insert(tick, id);
         self.entries.insert(id, e);
     }
 
@@ -288,12 +295,19 @@ impl SnapshotStore {
 
     /// The least recently used entry: (last_used, id).
     pub(crate) fn oldest(&self) -> Option<(u64, u64)> {
+        self.lru.oldest(None)
+    }
+
+    /// [`Self::oldest`] by the former scan of every entry.
+    #[cfg(test)]
+    pub(crate) fn scan_oldest(&self) -> Option<(u64, u64)> {
         self.entries.iter().map(|(&id, e)| (e.last_used, id)).min()
     }
 
     pub(crate) fn remove(&mut self, id: u64) {
         let Some(e) = self.entries.remove(&id) else { return };
         self.used_bytes -= e.bytes;
+        self.lru.remove(e.last_used, id);
         for m in e.marks {
             if let Some(list) = self.marks.get_mut(&m) {
                 list.retain(|&x| x != id);

@@ -28,8 +28,12 @@
 //! are held once, lookup returns the longest run of whole pages, eviction is per leaf
 //! page ([`paged`]). Recurrent-state sequences stay whole snapshots ([`snapshot`]).
 
+mod lru;
 mod paged;
 mod snapshot;
+
+#[cfg(test)]
+mod eviction_tests;
 
 #[cfg(test)]
 use bfi_core::Tensor;

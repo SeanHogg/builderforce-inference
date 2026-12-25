@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use bfi_core::Tensor;
 
+use crate::lru::Lru;
 use crate::snapshot::Kept;
 use crate::{mix, Hit, PrefixCache, HASH_SEED};
 
@@ -34,6 +35,8 @@ struct Page {
 pub(crate) struct PageStore {
     pub(crate) page_tokens: usize,
     pages: HashMap<u64, Page>,
+    /// The LEAF pages (`children == 0`), in eviction order.
+    leaves: Lru,
     pub(crate) used_bytes: usize,
 }
 
@@ -52,6 +55,7 @@ impl PageStore {
 
     pub(crate) fn clear(&mut self) {
         self.pages.clear();
+        self.leaves.clear();
         self.used_bytes = 0;
     }
 
@@ -100,7 +104,7 @@ impl PageStore {
             return None;
         }
         for h in &chain {
-            self.pages.get_mut(h)?.last_used = tick;
+            self.touch(*h, tick);
         }
         let tip = &self.pages[&hit.id];
         let layers = tip.k.len();
@@ -124,6 +128,12 @@ impl PageStore {
 
     /// The least recently used LEAF page except `protect`: (last_used, hash).
     pub(crate) fn oldest_leaf(&self, protect: Option<u64>) -> Option<(u64, u64)> {
+        self.leaves.oldest(protect)
+    }
+
+    /// [`Self::oldest_leaf`] by the former scan of every page.
+    #[cfg(test)]
+    pub(crate) fn scan_oldest_leaf(&self, protect: Option<u64>) -> Option<(u64, u64)> {
         self.pages
             .iter()
             .filter(|(&h, pg)| pg.children == 0 && Some(h) != protect)
@@ -131,11 +141,36 @@ impl PageStore {
             .min()
     }
 
+    /// Page `hash` was used at `tick`.
+    fn touch(&mut self, hash: u64, tick: u64) {
+        let Some(pg) = self.pages.get_mut(&hash) else { return };
+        if pg.children == 0 {
+            self.leaves.remove(pg.last_used, hash);
+            self.leaves.insert(tick, hash);
+        }
+        pg.last_used = tick;
+    }
+
+    /// Add `page` (a leaf); its parent stops being one.
+    fn insert(&mut self, hash: u64, page: Page) {
+        if let Some((h, parent)) = page.parent.and_then(|h| Some((h, self.pages.get_mut(&h)?))) {
+            parent.children += 1;
+            self.leaves.remove(parent.last_used, h);
+        }
+        self.used_bytes += page.bytes;
+        self.leaves.insert(page.last_used, hash);
+        self.pages.insert(hash, page);
+    }
+
     pub(crate) fn remove(&mut self, hash: u64) {
         let Some(pg) = self.pages.remove(&hash) else { return };
         self.used_bytes -= pg.bytes;
-        if let Some(parent) = pg.parent.and_then(|h| self.pages.get_mut(&h)) {
+        self.leaves.remove(pg.last_used, hash);
+        if let Some((h, parent)) = pg.parent.and_then(|h| Some((h, self.pages.get_mut(&h)?))) {
             parent.children -= 1;
+            if parent.children == 0 {
+                self.leaves.insert(parent.last_used, h);
+            }
         }
     }
 }
@@ -161,9 +196,9 @@ impl PrefixCache {
             for &t in chunk {
                 h = mix(h, t);
             }
-            match self.pages.pages.get_mut(&h) {
+            match self.pages.pages.get(&h) {
                 Some(pg) if pg.parent == parent && pg.tokens == chunk => {
-                    pg.last_used = tick; // shared page: stored once, just kept warm
+                    self.pages.touch(h, tick); // shared page: stored once, just kept warm
                     parent = Some(h);
                     continue;
                 }
@@ -181,14 +216,8 @@ impl PrefixCache {
             if self.used_bytes() + bytes > self.budget_bytes {
                 break;
             }
-            if let Some(par) = parent.and_then(|x| self.pages.pages.get_mut(&x)) {
-                par.children += 1;
-            }
-            self.pages.used_bytes += bytes;
-            self.pages.pages.insert(
-                h,
-                Page { parent, tokens: chunk.to_vec(), k, v, exact, children: 0, bytes, last_used: tick },
-            );
+            let page = Page { parent, tokens: chunk.to_vec(), k, v, exact, children: 0, bytes, last_used: tick };
+            self.pages.insert(h, page);
             parent = Some(h);
         }
         true
