@@ -1,4 +1,5 @@
-// Only the publish job of a package workflow can publish, and it runs on main alone.
+// Only the publish job of a package workflow can publish, and it runs on main alone. The CLI
+// release runs on main or a `bfi-v*` tag; any other ref gets a dry run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -38,3 +39,27 @@ for (const [file, build] of [['bfi-web.yml', 'build'], ['bfi-node.yml', 'addon']
     assert.match(head, /^ {2}workflow_dispatch:/m);
   });
 }
+
+test('regression: release.yml releases from main or a bfi-v* tag only', () => {
+  // regression: a dispatch on a branch without dry_run went on to create the release; it stopped
+  // only because that version was already released.
+  const { jobs } = parse('release.yml');
+  const [first] = jobs.test.split(/^ {6}- /m).slice(1);
+  const refuses = new Function('inputs', 'github', 'startsWith', `return ${first.match(/^ {8}if: "(.*)"$/m)[1]}`);
+  const refused = (ref, inputs) => refuses(inputs, { ref }, (text, prefix) => text.startsWith(prefix));
+  assert.match(first, /^ {10}exit 1$/m);
+  assert.equal(refused('refs/heads/bench/x', { dry_run: false }), true);
+  assert.equal(refused('refs/heads/main-next', { dry_run: false }), true);
+  assert.equal(refused('refs/tags/bfi-web-v1', { dry_run: false }), true);
+  assert.equal(refused('refs/heads/bench/x', { dry_run: true }), false);
+  assert.equal(refused('refs/heads/main', { dry_run: false }), false);
+  assert.equal(refused('refs/tags/bfi-v1', {}), false); // a tag push has no inputs
+
+  // Every job that can release waits for `test`, and no condition of its own runs it regardless.
+  const waits = (name) => (jobKey(jobs[name], 'needs') ?? '').match(/[\w-]+/g) ?? [];
+  const held = (name) => jobKey(jobs[name], 'if') === undefined && waits(name).some((need) => need === 'test' || held(need));
+  const releases = Object.keys(jobs).filter((name) => /gh release (create|upload|edit)/.test(jobs[name]));
+  assert.deepEqual(releases, ['tag', 'publish']);
+  for (const name of releases) assert.ok(held(name), name);
+  assert.equal(jobKey(jobs.test, 'if'), undefined);
+});
