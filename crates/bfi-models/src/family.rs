@@ -8,9 +8,9 @@
 //! block ([`crate::dense::LayerDims::attend`]) and FFN, and a test pins that a family entry
 //! with qwen3's settings gives bit-identical logits (`lib_family_tests.rs`).
 
-use anyhow::ensure;
+use anyhow::{anyhow, ensure};
 use bfi_core::RopeParams;
-use bfi_gguf::ModelHeader;
+use bfi_gguf::{MetaValue, ModelHeader};
 
 use crate::dense::Act;
 use crate::qwen3::{parse_attention_config, Qwen3Config};
@@ -80,7 +80,8 @@ pub(crate) struct Family {
     pub(crate) swa: SwaLayers,
     /// `rope.freq_base` when the header has none.
     pub(crate) default_rope_base: f32,
-    /// The local (sliding-window) layers' RoPE base (gemma3: 10 000, fixed by llama.cpp).
+    /// The local (sliding-window) layers' RoPE base when the header has no
+    /// `rope.freq_base_swa` (gemma3: 10 000).
     pub(crate) swa_rope_base: f32,
     pub(crate) query_scale: QueryScale,
     /// Tensors whose presence means a feature this path does not run yet (rope frequency
@@ -97,6 +98,10 @@ pub(crate) struct FamilyConfig {
     pub(crate) local: Vec<bool>,
     /// RoPE frequency scale of the global layers (`1 / rope.scaling.factor`, linear).
     pub(crate) freq_scale: f32,
+    /// RoPE base of the local layers (`rope.freq_base_swa`, else [`Family::swa_rope_base`]).
+    pub(crate) swa_rope_base: f32,
+    /// `c` of the final logit soft cap `c · tanh(x / c)` (`final_logit_softcapping`).
+    pub(crate) logit_softcap: Option<f32>,
     /// Q's pre-attention factor under [`Family::query_scale`] (`None` = untouched).
     pub(crate) q_scale: Option<f32>,
 }
@@ -115,7 +120,10 @@ impl Family {
             SwaLayers::None => None,
             SwaLayers::AllButEveryNth(_) => h.arch_u64("attention.sliding_window").map(|w| w as usize).filter(|&w| w > 0),
         };
-        let local = (0..base.n_layer).map(|il| window.is_some() && self.is_local(il)).collect();
+        let local = match window {
+            Some(_) => self.local_layers(h, base.n_layer)?,
+            None => vec![false; base.n_layer],
+        };
         let scaling = h.get_str(&format!("{}.rope.scaling.type", self.name)).unwrap_or("none");
         ensure!(
             matches!(scaling, "none" | "linear"),
@@ -127,7 +135,27 @@ impl Family {
             _ => 1.0,
         };
         let q_scale = self.query_scale.q_factor(base.n_layer, base.n_embd, base.n_head, base.head_dim);
-        Ok(FamilyConfig { base, window, local, freq_scale, q_scale })
+        let swa_rope_base = h.arch_f64("rope.freq_base_swa").map_or(self.swa_rope_base, |b| b as f32);
+        let logit_softcap = h.arch_f64("final_logit_softcapping").map(|c| c as f32).filter(|&c| c > 0.0);
+        Ok(FamilyConfig { base, window, local, freq_scale, swa_rope_base, logit_softcap, q_scale })
+    }
+
+    /// Which of `n_layer` layers are local: the header's
+    /// `attention.sliding_window_pattern` (one flag per layer, or the period: every n-th
+    /// layer global, 0 = none global), else [`Self::is_local`].
+    fn local_layers(&self, h: &ModelHeader, n_layer: usize) -> anyhow::Result<Vec<bool>> {
+        let key = format!("{}.attention.sliding_window_pattern", self.name);
+        Ok(match h.get(&key) {
+            None => (0..n_layer).map(|il| self.is_local(il)).collect(),
+            Some(MetaValue::Array(flags)) => {
+                ensure!(flags.len() >= n_layer, "{key}: {} flags for {n_layer} layers", flags.len());
+                flags[..n_layer].iter().map(|f| f.as_u64().is_some_and(|v| v != 0)).collect()
+            }
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| anyhow!("{key}: expected flags or a period, got {v:?}"))? as usize;
+                (0..n_layer).map(|il| n == 0 || il % n < n - 1).collect()
+            }
+        })
     }
 
     /// Layer `il` is a sliding-window layer under [`Self::swa`].
@@ -144,7 +172,7 @@ impl FamilyConfig {
     pub(crate) fn rope(&self, family: &Family, il: usize) -> RopeParams {
         let local = self.local.get(il).copied().unwrap_or(false);
         let (freq_base, freq_scale) = if local {
-            (family.swa_rope_base, 1.0)
+            (self.swa_rope_base, 1.0)
         } else {
             (self.base.rope_freq_base, self.freq_scale)
         };

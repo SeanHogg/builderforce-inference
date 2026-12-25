@@ -40,6 +40,13 @@ pub(crate) struct DenseModel {
     layers: Vec<DenseLayer>,
 }
 
+/// The final logit soft cap, `c · tanh(x / c)` in place.
+fn soft_cap(logits: &mut [f32], c: f32) {
+    for x in logits {
+        *x = c * (*x / c).tanh();
+    }
+}
+
 impl DenseModel {
     fn lm_head(&self) -> &Tensor {
         self.output.as_ref().unwrap_or(&self.tok_embd)
@@ -83,7 +90,11 @@ impl Decoder for DenseModel {
     }
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
-        self.cfg.base.head(self.backend.as_ref(), x, &self.output_norm, self.lm_head())
+        let mut rows = self.cfg.base.head(self.backend.as_ref(), x, &self.output_norm, self.lm_head())?;
+        if let Some(c) = self.cfg.logit_softcap {
+            rows.iter_mut().for_each(|r| soft_cap(&mut r.values, c));
+        }
+        Ok(rows)
     }
 }
 
@@ -122,3 +133,6 @@ impl Model for DenseModel {
         self.cfg.base.state_layout()
     }
 }
+
+#[cfg(test)]
+mod tests;

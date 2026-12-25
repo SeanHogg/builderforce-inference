@@ -107,3 +107,37 @@ fn regression_other_gemma3_sizes_and_families_leave_q_untouched() {
     assert_eq!(parse(&LLAMA, &header("llama", 62, &key)).q_scale, None);
     assert_eq!(parse(&PHI3, &header("phi3", 62, &key)).q_scale, None);
 }
+
+#[test]
+fn regression_gemma3_local_rope_base_comes_from_the_header() {
+    // regression: `rope.freq_base_swa` was ignored; the local layers always ran at 10 000.
+    let window = ("attention.sliding_window", MetaValue::U32(512));
+    let given = parse(&GEMMA3, &header("gemma3", 6, &[window.clone(), ("rope.freq_base_swa", MetaValue::F32(20_000.0))]));
+    assert_eq!(given.rope(&GEMMA3, 0).freq_base, 20_000.0);
+    assert_eq!(given.rope(&GEMMA3, 5).freq_base, 1_000_000.0, "the global layer keeps its own");
+    assert_eq!(parse(&GEMMA3, &header("gemma3", 6, &[window])).rope(&GEMMA3, 0).freq_base, 10_000.0);
+}
+
+#[test]
+fn regression_gemma3_sliding_window_pattern_comes_from_the_header() {
+    // regression: `attention.sliding_window_pattern` was ignored; every 6th layer was
+    // global whatever the header said.
+    let local = |pattern: MetaValue| {
+        let extra = [("attention.sliding_window", MetaValue::U32(512)), ("attention.sliding_window_pattern", pattern)];
+        parse(&GEMMA3, &header("gemma3", 4, &extra)).local
+    };
+    assert_eq!(local(MetaValue::U32(2)), [true, false, true, false]);
+    assert_eq!(local(MetaValue::U32(1)), [false; 4]);
+    assert_eq!(local(MetaValue::U32(0)), [true; 4]);
+    let flags = [false, true, true, false];
+    assert_eq!(local(MetaValue::Array(flags.map(MetaValue::Bool).to_vec())), flags);
+}
+
+#[test]
+fn regression_final_logit_softcapping_is_read() {
+    // regression: the key was ignored. Absent or 0 = no cap.
+    let cap = |extra: &[(&str, MetaValue)]| parse(&GEMMA3, &header("gemma3", 1, extra)).logit_softcap;
+    assert_eq!(cap(&[("final_logit_softcapping", MetaValue::F32(30.0))]), Some(30.0));
+    assert_eq!(cap(&[("final_logit_softcapping", MetaValue::F32(0.0))]), None);
+    assert_eq!(cap(&[]), None);
+}

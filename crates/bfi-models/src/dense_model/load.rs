@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure};
+use anyhow::{anyhow, bail, ensure};
 use bfi_core::{Backend, Tensor};
-use bfi_gguf::GgufFile;
+use bfi_gguf::{GgufFile, ModelHeader};
 
 use super::{DenseLayer, DenseModel};
 use crate::dense::{DenseWeights, LayerDims};
@@ -22,6 +22,19 @@ pub(crate) fn load(
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<DenseModel> {
     let h = file.header();
+    refuse_unread(family, h)?;
+    let cfg = family.parse(h)?;
+    let src = WeightSource::new(file, adapter);
+    assemble(family, cfg, backend, |b, name| match h.tensor(name) {
+        Ok(_) => src.load(b, name).map(Some),
+        Err(_) => Ok(None),
+    })
+}
+
+/// Refuse a file holding a tensor whose effect this forward pass does not run, rather
+/// than ignore it and give wrong logits: the family's [`Family::refused_tensors`], and any
+/// bias (llama.cpp adds `attn_q.bias`, `output.bias`, … when present; no layer here does).
+pub(super) fn refuse_unread(family: &Family, h: &ModelHeader) -> anyhow::Result<()> {
     for name in family.refused_tensors {
         ensure!(
             h.tensor(name).is_err(),
@@ -29,12 +42,10 @@ pub(crate) fn load(
             family.name
         );
     }
-    let cfg = family.parse(h)?;
-    let src = WeightSource::new(file, adapter);
-    assemble(family, cfg, backend, |b, name| match h.tensor(name) {
-        Ok(_) => src.load(b, name).map(Some),
-        Err(_) => Ok(None),
-    })
+    if let Some(t) = h.tensors.iter().find(|t| t.name.ends_with(".bias")) {
+        bail!("{}: tensor {} (a bias) is not supported yet", family.name, t.name);
+    }
+    Ok(())
 }
 
 /// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor and
