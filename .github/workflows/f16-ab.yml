@@ -1,0 +1,50 @@
+# Throwaway (branches bench/ai15-prefill-f16ab*): main against the F16 row conversion, Qwen3-0.6B with
+# BFI_KV_TYPE=f16 (the cache the change is for) and f32 (the default, which must not move).
+name: F16 A/B
+on:
+  push:
+    branches: ["bench/ai15-prefill-f16ab*"]
+env:
+  CARGO_TERM_COLOR: never
+  REVS: "main:da0ee0b new:2e19884fbf7f154408904c15e1598669b9f487ca"
+  SIZES: "512-128 2048-32"
+  ROUNDS: "8"
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04-arm] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Build
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc)"
+          for x in $REVS; do git checkout -q -f ${x#*:}; cargo build --release -p bfi; cp target/release/bfi bfi-${x%%:*}; done
+          sha256sum bfi-*
+      - name: Models
+        run: |
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+      - name: Interleaved rounds
+        run: |
+          export BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l); echo "HOST threads $BFI_THREADS"
+          names=($(for x in $REVS; do echo ${x%%:*}; done)); k=${#names[@]}
+          for r in $(seq 1 $ROUNDS); do for kv in f16 f32; do for q in Q4_K_M Q8_0; do for s in $SIZES; do for i in $(seq 0 $((k-1))); do
+            e=${names[$(( (i + r) % k ))]}
+            BFI_KV_TYPE=$kv ./bfi-$e bench $q.gguf --pp ${s%-*} --tg ${s#*-} 2>&1 | grep -E '\| (pp|tg)[0-9]|generated [0-9]' | sed "s/^/AB $e $kv-$q $s /"
+          done; done; done; done; done > ab.txt
+          head -4 ab.txt
+          python3 - <<'PY'
+          import collections,os,re,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('ab.txt'):
+              m=re.match(r'AB (\S+) (\S+) (\S+) .*\| *([^|]+?) *\| *([\d.]+) *\|\s*$',l)
+              if m: d[m.group(2,3,4)][m.group(1)].append(float(m.group(5)))
+          f=lambda v: f"{s.median(v):.2f} ({min(v):.2f}-{max(v):.2f}) n={len(v)}" if v else '-'
+          for k,v in d.items(): print('RES',*k,*(f"| {n.split(':')[0]} {f(v[n.split(':')[0]])}" for n in os.environ['REVS'].split()))
+          PY
+          grep -c generated ab.txt | sed 's/^/HOST short runs /' || true
