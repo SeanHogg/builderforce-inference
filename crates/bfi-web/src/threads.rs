@@ -3,7 +3,7 @@
 //! wasm-bindgen-rayon's Web Worker pool; from then on `bfi-core`'s `par` helpers run on
 //! rayon, and `support().backends.cpu.threads` reports `n`. `threadCheck` is the shipped
 //! self-check: a Q1_0 matmul on the pool, bit-compared with the same matmul on one
-//! thread, plus how many pool threads actually took work.
+//! thread, plus how many pool threads answered a broadcast.
 //!
 //! Requires a cross-origin-isolated context (`SharedArrayBuffer`); the host's loader
 //! picks this artifact only there. In the default artifact this module only reports 1.
@@ -34,6 +34,11 @@ pub async fn init_threads(n: u32) -> Result<f64, wasm_bindgen::JsValue> {
 
 /// `threadCheck(rows)`: `{ threads, threadsUsed, identical, parallelMs, sequentialMs }`
 /// for a `rows × 2048` Q1_0 matmul over 4 tokens.
+///
+/// `threadsUsed` is the number of distinct pool threads that ran one closure broadcast to
+/// the whole pool, so a working pool gives exactly `threads`, whatever the scheduling. It
+/// does not say how the matmul's tasks were shared out (that depends on the scheduler). The
+/// broadcast waits for every thread: with a worker that never started, this never returns.
 #[cfg(feature = "threads")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = threadCheck)]
 pub fn thread_check(rows: u32) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
@@ -73,20 +78,10 @@ pub fn thread_check(rows: u32) -> Result<wasm_bindgen::JsValue, wasm_bindgen::Js
     let many = cpu.matmul_q(&weights, &x).expect("parallel matmul");
     let t2 = now();
 
-    // Which pool threads take work (each task records its rayon thread index).
-    let used = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    rayon::scope(|s| {
-        for _ in 0..(4 * count()) {
-            s.spawn(|_| {
-                let mut spin = 0u64;
-                for i in 0..200_000u64 {
-                    spin = spin.wrapping_add(i * i);
-                }
-                std::hint::black_box(spin);
-                used.lock().unwrap().insert(rayon::current_thread_index());
-            });
-        }
-    });
+    // Runs once on every pool thread. (Spawned tasks do not: one worker can take them all
+    // before the others wake.)
+    let used: std::collections::BTreeSet<_> =
+        rayon::broadcast(|_| rayon::current_thread_index()).into_iter().flatten().collect();
     let identical = one
         .as_f32()
         .unwrap()
@@ -95,7 +90,7 @@ pub fn thread_check(rows: u32) -> Result<wasm_bindgen::JsValue, wasm_bindgen::Js
         .all(|(a, b)| a.to_bits() == b.to_bits());
     Ok(crate::js::to_js(&serde_json::json!({
         "threads": count(),
-        "threadsUsed": used.into_inner().unwrap().len(),
+        "threadsUsed": used.len(),
         "identical": identical,
         "sequentialMs": t1 - t0,
         "parallelMs": t2 - t1,
