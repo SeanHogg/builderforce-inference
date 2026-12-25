@@ -17,11 +17,12 @@ use crate::lora::LoraAdapter;
 #[cfg(any(test, feature = "webgpu"))]
 use crate::lora::StreamMerge;
 use crate::streamed::{StreamedConfig, Take};
+use crate::rope_scaling::RopeScaling;
 use crate::tutil;
 use crate::weights::{check_in_out, WeightSource};
 
 mod config;
-pub(crate) use config::parse_attention_config;
+pub(crate) use config::{parse_attention_config, MAX_CONTEXT};
 
 pub const ARCH_NAME: &str = "qwen3";
 
@@ -44,6 +45,7 @@ pub(crate) struct Qwen3Config {
     pub(crate) head_dim: usize,
     pub(crate) rms_eps: f32,
     pub(crate) rope_freq_base: f32,
+    pub(crate) rope_scaling: RopeScaling,
     pub(crate) n_rot: usize,
     /// The KV cache type a [`SeqState`] allocates (`crate::kv_cache`).
     pub(crate) kv_dtype: DType,
@@ -125,7 +127,7 @@ pub(crate) fn streamed_base(
 
 impl Qwen3Config {
     /// Serve at most `n_ctx` tokens (the KV cache a [`SeqState`] allocates), never more
-    /// than the trained context. The rotation reads no context length.
+    /// than the trained context. RoPE keeps the trained context (`rope_scaling` holds it).
     pub(crate) fn cap_context(&mut self, n_ctx: usize) {
         self.n_ctx = n_ctx.min(self.n_ctx).max(1);
     }
@@ -170,20 +172,15 @@ impl Qwen3Config {
         Ok(())
     }
 
-    /// RoPE over this config's heads at `freq_base` / `freq_scale`.
-    pub(crate) fn rope_params(&self, freq_base: f32, freq_scale: f32, neox: bool) -> RopeParams {
-        RopeParams {
-            n_dims: self.head_dim,
-            n_ctx: self.n_ctx,
-            freq_base,
-            freq_scale,
-            ext_factor: 0.0,
-            attn_factor: 1.0,
-            beta_fast: 32.0,
-            beta_slow: 1.0,
-            n_rot: self.n_rot,
-            neox,
-        }
+    /// RoPE over this config's heads at `freq_base`, scaled as the header asks.
+    pub(crate) fn rope_params(&self, freq_base: f32, neox: bool) -> RopeParams {
+        self.rope_scaling.params(freq_base, self.head_dim, self.n_rot, neox)
+    }
+
+    /// The one RoPE of every layer of a qwen model, on the CPU and the GPU.
+    pub(crate) fn rope(&self) -> RopeParams {
+        // llama.cpp `llama_model_rope_type`: QWEN3 → LLAMA_ROPE_TYPE_NEOX.
+        self.rope_params(self.rope_freq_base, true)
     }
 
     /// The output head over `x`: RMS `norm` at this config's epsilon, then `lm_head`.
@@ -233,8 +230,7 @@ pub(crate) fn assemble(
     let output = take(backend.as_ref(), "output.weight")?;
     cfg.check_output(output.as_ref())?;
 
-    // llama.cpp `llama_model_rope_type`: QWEN3 → LLAMA_ROPE_TYPE_NEOX.
-    let rope = cfg.rope_params(cfg.rope_freq_base, 1.0, true);
+    let rope = cfg.rope();
 
     Ok(Qwen3Model {
         backend,

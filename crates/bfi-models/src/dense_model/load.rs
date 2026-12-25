@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure};
+use anyhow::anyhow;
 use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
@@ -32,16 +32,9 @@ pub(crate) fn load(
 }
 
 /// Refuse a file holding a tensor whose effect this forward pass does not run, rather
-/// than ignore it and give wrong logits: the family's [`Family::refused_tensors`], and any
-/// bias (no layer here adds one).
+/// than ignore it and give wrong logits: any bias (no layer here adds one). RoPE frequency
+/// factors are refused with the config (`crate::rope_scaling`).
 pub(super) fn refuse_unread(family: &Family, h: &ModelHeader) -> anyhow::Result<()> {
-    for name in family.refused_tensors {
-        ensure!(
-            h.tensor(name).is_err(),
-            "{}: tensor {name} (RoPE frequency factors) is not supported yet",
-            family.name
-        );
-    }
     refuse_biases(h, family.name, |_| false)
 }
 
