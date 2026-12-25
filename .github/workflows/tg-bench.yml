@@ -5,8 +5,8 @@ on:
     branches: [bench/ai15-prefill-tg]
 env:
   CARGO_TERM_COLOR: never
-  REVS: "step1:1324441 main:ba650e0 merged:9c64bbe784e5f53192d0e9c9a1afc5ce92f34365"
-  SIZES: "512-128"
+  REVS: "before:66e582bb7fab5a9241497250b699fddec2e4b9d7 landed:748cf8d351f80d9eb0264d749e6443f004528a4c"
+  SIZES: "512-128 128-16 2048-16"
   ROUNDS: "10"
 jobs:
   ab:
