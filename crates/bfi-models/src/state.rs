@@ -79,9 +79,16 @@ impl SeqState {
         Self::new(n, Box::new(HostState { k, v, recurrent }))
     }
 
-    /// An empty host state.
+    /// An empty host state where every layer has all that `layout` names. A model's own
+    /// states ([`crate::Model::new_state`]) hold only what each layer uses.
     pub fn allocate(layout: &StateLayout) -> Self {
-        Self::new(0, Box::new(HostState::allocate(layout)))
+        Self::allocate_by_kind(layout, None)
+    }
+
+    /// An empty host state with K/V for the full-attention layers and a memory for the
+    /// recurrent ones ([`crate::Model::recurrent_layers`]).
+    pub fn allocate_by_kind(layout: &StateLayout, recurrent: Option<&[bool]>) -> Self {
+        Self::new(0, Box::new(HostState::allocate(layout, recurrent)))
     }
 
     /// The CPU's tensors; an error for a state that lives elsewhere (another model's).

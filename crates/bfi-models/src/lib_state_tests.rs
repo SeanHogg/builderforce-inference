@@ -1,0 +1,75 @@
+//! A model's sequence state holds what each layer uses, and nothing for the other kind.
+
+use super::hybrid_fixtures::Hybrid;
+use super::*;
+
+const TOKENS: [u32; 5] = [1, 2, 3, 0, 2];
+
+fn models() -> [(Box<dyn Model>, usize); 2] {
+    let (_dir, file) = open_bytes(&synthetic_qwen3_two_layer());
+    let dense = load_model(&file, Arc::new(CpuBackend)).unwrap();
+    let hybrid = Hybrid::quantized(TYPE_Q8_0).load(None).unwrap();
+    let delta = hybrid.recurrent_layers().unwrap().iter().filter(|&&r| r).count();
+    assert!(delta > 0 && delta < hybrid.n_layer(), "the hybrid has both kinds");
+    [(dense, 0), (hybrid, delta)]
+}
+
+/// The logits' bits after each token of `tokens`, forwarded one by one.
+fn decode(m: &dyn Model, state: &mut SeqState, tokens: &[u32]) -> Vec<Vec<u32>> {
+    let step = |&t: &u32| {
+        let logits = m.forward(&[t], &[state.n as i32], state).unwrap();
+        logits.values.iter().map(|v| v.to_bits()).collect()
+    };
+    tokens.iter().map(step).collect()
+}
+
+#[test]
+fn regression_a_state_holds_the_sum_of_its_layers_by_kind() {
+    // regression: every layer of a hybrid model got both a K/V cache and a delta memory.
+    for (model, delta) in models() {
+        for kv_dtype in [DType::F32, DType::F16, DType::Q8_0] {
+            let layout = StateLayout { kv_dtype, ..model.state_layout() };
+            let state = SeqState::allocate_by_kind(&layout, model.recurrent_layers());
+            let kv = 2 * layout.n_ctx * kv_cache::row_bytes(kv_dtype, layout.n_head_kv, layout.head_dim) as usize;
+            let memory = 4 * layout.recurrent_shape.iter().product::<usize>();
+            let want = (layout.n_layer - delta) * kv + delta * memory;
+            // A snapshot of a full context copies every allocated byte.
+            assert_eq!(state.snapshot_bytes(layout.n_ctx), want, "{} {kv_dtype:?}", model.architecture());
+            let both = SeqState::allocate(&layout).snapshot_bytes(layout.n_ctx);
+            assert_eq!(both - want, delta * kv + if delta > 0 { (layout.n_layer - delta) * memory } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn new_state_and_a_session_allocate_by_kind() {
+    for (model, _) in models() {
+        let n_ctx = model.n_ctx();
+        let by_kind = SeqState::allocate_by_kind(&model.state_layout(), model.recurrent_layers()).snapshot_bytes(n_ctx);
+        assert_eq!(model.new_state(n_ctx).unwrap().snapshot_bytes(n_ctx), by_kind);
+        assert_eq!(Session::new(model, 0).state().snapshot_bytes(n_ctx), by_kind);
+    }
+}
+
+#[test]
+fn a_state_by_kind_decodes_snapshots_and_clears_to_the_same_bits() {
+    for (model, delta) in models() {
+        let m = model.as_ref();
+        let whole = decode(m, &mut SeqState::allocate(&m.state_layout()), &TOKENS);
+        let mut state = m.new_state(m.n_ctx()).unwrap();
+        assert_eq!(state.is_rewindable(), delta == 0);
+        assert_eq!(state.caps(), m.state_caps(), "as declared before it was allocated");
+        assert_eq!(decode(m, &mut state, &TOKENS[..3]), whole[..3]);
+
+        let copied = state.snapshot().unwrap();
+        assert_eq!(copied.bytes(), state.snapshot_bytes(3));
+        assert_eq!(decode(m, &mut state, &TOKENS[3..]), whole[3..], "the source goes on");
+        assert_eq!(decode(m, &mut copied.restore(3), &TOKENS[3..]), whole[3..], "copied");
+        let mut again = copied.restore(3);
+        assert_eq!(again.snapshot_bytes(3), copied.bytes(), "a restored state is no larger");
+        again.rewind_or_clear(0);
+        assert_eq!(decode(m, &mut again, &TOKENS), whole, "started over");
+        let moved = copied.restore(3).into_snapshot().unwrap();
+        assert_eq!(decode(m, &mut moved.restore(3), &TOKENS[3..]), whole[3..], "moved");
+    }
+}

@@ -97,7 +97,13 @@ pub trait Model: Send + Sync {
     /// An empty sequence with room for `n_ctx` tokens. Fallible, because a device can run
     /// out of memory; host memory is what the default allocates.
     fn new_state(&self, n_ctx: usize) -> anyhow::Result<SeqState> {
-        Ok(SeqState::allocate(&StateLayout { n_ctx, ..self.state_layout() }))
+        let layout = StateLayout { n_ctx, ..self.state_layout() };
+        Ok(SeqState::allocate_by_kind(&layout, self.recurrent_layers()))
+    }
+    /// Per layer, whether it is a gated-delta one ([`crate::layer_kinds`]), so a state holds
+    /// only what each layer uses. `None` = not declared: every layer gets all the layout names.
+    fn recurrent_layers(&self) -> Option<&[bool]> {
+        None
     }
     /// What a [`Self::new_state`] can do, known before one is allocated.
     fn state_caps(&self) -> StateCaps {

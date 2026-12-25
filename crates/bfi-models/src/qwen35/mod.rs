@@ -218,6 +218,9 @@ impl Model for Qwen35Model {
         Some(self)
     }
 
+    fn recurrent_layers(&self) -> Option<&[bool]> {
+        Some(&self.cfg.layer_recurrent)
+    }
     fn state_layout(&self) -> StateLayout {
         StateLayout {
             n_recurrent: self.cfg.layer_recurrent.iter().filter(|r| **r).count(),

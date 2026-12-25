@@ -24,7 +24,7 @@ pub struct Session {
 impl Session {
     /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows).
     pub fn new(model: Box<dyn Model>, params: u64) -> Self {
-        let state = SeqState::allocate(&model.state_layout());
+        let state = SeqState::allocate_by_kind(&model.state_layout(), model.recurrent_layers());
         Self { model, state, params }
     }
 

@@ -12,7 +12,7 @@ use super::{SeqState, StateLayout};
 use crate::tutil;
 
 pub struct HostState {
-    /// Per full-attention layer: `[n_ctx, n_head_kv, head_dim]`.
+    /// One per layer: `[n_ctx, n_head_kv, head_dim]`, with no rows for a recurrent layer.
     pub k: Vec<Tensor>,
     pub v: Vec<Tensor>,
     /// Per-layer recurrent state; `None` for full-attention layers. A gated-delta layer
@@ -32,22 +32,22 @@ fn recurrent_bytes(recurrent: &[Option<Tensor>]) -> usize {
 }
 
 impl HostState {
-    pub(super) fn allocate(layout: &StateLayout) -> Self {
-        let kv_shape = [layout.n_ctx, layout.n_head_kv, layout.head_dim];
-        let kv = layout.kv_dtype;
-        let k = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let v = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let rec_shape = layout.recurrent_shape;
-        let recurrent = (0..layout.n_layer)
-            .map(|_| {
-                if layout.n_recurrent > 0 && rec_shape.iter().all(|&d| d > 0) {
-                    Some(tutil::zeros_f32(rec_shape.to_vec()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        Self { k, v, recurrent }
+    /// `recurrent` as in [`SeqState::allocate_by_kind`].
+    pub(super) fn allocate(layout: &StateLayout, recurrent: Option<&[bool]>) -> Self {
+        let is = |layer: usize, kind: bool| recurrent.is_none_or(|kinds| kinds[layer] == kind);
+        let cache = |layer: usize| {
+            let rows = if is(layer, false) { layout.n_ctx } else { 0 };
+            crate::kv_cache::zeroed([rows, layout.n_head_kv, layout.head_dim], layout.kv_dtype)
+        };
+        let shape = layout.recurrent_shape;
+        let has_memory = layout.n_recurrent > 0 && shape.iter().all(|&d| d > 0);
+        let memory = |layer: usize| (has_memory && is(layer, true)).then(|| tutil::zeros_f32(shape.to_vec()));
+        let layers = 0..layout.n_layer;
+        Self {
+            k: layers.clone().map(cache).collect(),
+            v: layers.clone().map(cache).collect(),
+            recurrent: layers.map(memory).collect(),
+        }
     }
 
     /// `layer`'s causal-conv history: its last `min(n, kernel - 1)` input rows, `None`
