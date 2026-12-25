@@ -97,6 +97,18 @@ fn steps_to_clean(n: i64) -> i64 {
 }
 
 #[test]
+fn free_pages_go_as_many_at_a_time_as_asked_for() {
+    let store = Store::in_memory().unwrap();
+    store.conn.execute_batch("CREATE TABLE t(b); INSERT INTO t VALUES(zeroblob(400000)); DELETE FROM t;").unwrap();
+    let pages = || store.conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, usize>(0)).unwrap();
+    let free = pages();
+    assert!(store.space().unwrap().in_steps && free > 50);
+    assert_eq!((store.free_pages(10).unwrap(), pages()), (10, free - 10));
+    assert_eq!((store.free_pages(1000).unwrap(), pages()), (free - 10, 0));
+    assert_eq!(store.free_pages(10).unwrap(), 0);
+}
+
+#[test]
 fn regression_the_work_of_a_clean_up_grows_with_the_index_not_with_its_square() {
     // regression: every batch looked at the whole table for vectors without a chunk.
     let (small, large) = (steps_to_clean(500), steps_to_clean(4_000));

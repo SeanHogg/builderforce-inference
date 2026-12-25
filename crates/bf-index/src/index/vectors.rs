@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const EMBED_BATCH: usize = 64;
-/// Vectors compared with their chunks in one go, and the pause that lets a search in.
-const CHECK_BATCH: usize = 500;
+/// Vectors compared with their chunks in one go (some 10 ms), and the pause that lets a
+/// search in. In smaller batches the pauses took longer than the work.
+const CHECK_BATCH: usize = 5000;
 const CHECK_PAUSE: Duration = Duration::from_millis(1);
 
 impl Index {
