@@ -130,7 +130,7 @@ impl Qwen35Model {
 
         let mtp = load_mtp(src, backend.as_ref(), cfg.base.n_layer)?;
         // The sections do not matter for text (`load::check_rope_sections`).
-        let rope = cfg.base.rope_params(cfg.base.rope_freq_base, 1.0, true);
+        let rope = cfg.base.rope();
 
         Ok(Self {
             backend,
