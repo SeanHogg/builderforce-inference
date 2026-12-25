@@ -40,6 +40,7 @@ pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
 pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
 pub use memory::GpuMemory;
+pub use ops::RopeTable;
 
 /// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
 /// on wasm32 the browser cannot block, so callers `.await` instead.

@@ -226,6 +226,6 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn the_fingerprint_is_the_canonical_one_for_the_recipe() {
-        assert_eq!(fingerprint_of("bonsai-4b-q1_0", 2560), "emb1|bfi|bonsai-4b-q1_0|r1|2560|last-token|l2");
+        assert_eq!(fingerprint_of("bonsai-4b-q1_0", 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
     }
 }
