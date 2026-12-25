@@ -207,6 +207,21 @@ mod tests {
         crate::tutil::f32_tensor(shape, crate::test_fixtures::pattern(n, seed))
     }
 
+    /// A one-layer F32 K/V state of [`DIMS`] with room for 8 tokens, `n` of them past.
+    fn state_at(n: usize) -> SeqState {
+        let mut state = SeqState::allocate(&crate::StateLayout {
+            n_layer: 1,
+            n_ctx: 8,
+            n_head_kv: 1,
+            head_dim: 2,
+            n_recurrent: 0,
+            recurrent_shape: [0; 3],
+            kv_dtype: bfi_core::DType::F32,
+        });
+        state.n = n;
+        state
+    }
+
     #[test]
     fn ffn_is_x_plus_down_of_swiglu_of_the_normed_rows() {
         let b = bfi_core::CpuBackend;
@@ -223,16 +238,7 @@ mod tests {
     fn full_attention_caches_k_v_at_n_and_returns_the_joined_heads() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let b = bfi_core::CpuBackend;
-        let mut state = SeqState::allocate(&crate::StateLayout {
-            n_layer: 1,
-            n_ctx: 8,
-            n_head_kv: 1,
-            head_dim: 2,
-            n_recurrent: 0,
-            recurrent_shape: [0; 3],
-            kv_dtype: bfi_core::DType::F32,
-        });
-        state.n = 3;
+        let mut state = state_at(3);
         let (q, k, v) = (f32s(vec![2, 4], 1), f32s(vec![2, 2], 2), f32s(vec![2, 2], 3));
         let want_v = tutil::as_f32(&v).unwrap().to_vec();
         let ones = crate::tutil::ones_f32(vec![2]);
@@ -264,16 +270,7 @@ mod tests {
         };
         let bits = |x: &Tensor| tutil::as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let attended = |q_scale: Option<f32>| {
-            let mut state = SeqState::allocate(&crate::StateLayout {
-                n_layer: 1,
-                n_ctx: 8,
-                n_head_kv: 1,
-                head_dim: 2,
-                n_recurrent: 0,
-                recurrent_shape: [0; 3],
-                kv_dtype: bfi_core::DType::F32,
-            });
-            state.n = n_past;
+            let mut state = state_at(n_past);
             let opts = Attend { norm: Some(QkNorm { q: &qn, k: &kn, eps: 1e-6 }), window: None, q_scale };
             bits(&DIMS.attend(&b, qkv(), opts, rope, &mut state, 0).unwrap())
         };

@@ -212,6 +212,38 @@ fn rope_frequency_factors_are_refused_not_ignored() {
 }
 
 #[test]
+fn regression_a_loaded_file_with_a_bias_tensor_is_refused() {
+    // regression: a GGUF with biases loaded and ran without them. The whole load refuses it.
+    let mut t = toy_tensors(1);
+    t.push(ones_write("blk.0.attn_q.bias", vec![8]));
+    let err = load_err(&toy_meta("llama", 1), &t);
+    assert!(err.contains("blk.0.attn_q.bias"), "{err}");
+}
+
+#[test]
+fn regression_the_model_head_applies_final_logit_softcapping() {
+    // regression: `final_logit_softcapping` was ignored. A forward's logits are the
+    // uncapped file's through c · tanh(x / c), for the prompt and for a decode step.
+    let c = 0.1f32;
+    let plain = toy_meta("llama", 1);
+    let mut capped = plain.clone();
+    capped.insert("llama.final_logit_softcapping".into(), MetaValue::F32(c));
+    let logits = |meta: &BTreeMap<String, MetaValue>| {
+        let (_d, file) = open(meta, &toy_tensors(1));
+        let model = load_model(&file, Arc::new(CpuBackend)).unwrap();
+        let (prompt, step) = run(model.as_ref());
+        [prompt, step].concat()
+    };
+    let (raw, got) = (logits(&plain), logits(&capped));
+    assert!(raw.iter().any(|x| x.abs() > c), "the toy's logits reach past the cap: {raw:?}");
+    assert_eq!(raw.len(), got.len());
+    for (x, y) in raw.iter().zip(&got) {
+        let want = c * (x / c).tanh();
+        assert!((y - want).abs() < 1e-6, "{x} capped to {y}, want {want}");
+    }
+}
+
+#[test]
 fn the_activation_and_norm_variants_change_the_logits() {
     // gemma3 vs the same weights as llama: GeGLU, embedding scale, NEOX and the sandwich
     // norms are all live (a variant that silently did nothing would leave them equal).
