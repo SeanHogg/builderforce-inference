@@ -2,9 +2,12 @@
 
 Run: `bench-engines.yml` run 51746051569, four VMs, every engine of a row in the same job. tg128 in tokens/s, median
 (min–max); five rounds for the first three models, three for the others. Do not compare across CPUs.
+The Bonsai rows are from before the rope-scaling fix: bfi ignored that model's YaRN scaling, so its output was wrong. The
+kernels' work should be the same, but those rows have to be measured again.
 
 - Before: `95b1296`. Selector: `f32d29c`, the same kernels with each region shape on the step
-  `cpu::decode_pick` timed fastest.
+  `cpu::decode_pick` timed fastest. The selector was changed after this run (`facc262`: when a turn is handed out and given
+  back, what counts as a sample, the key) and has not been measured since.
 - Kernels: `6527b47`, the selector with the arm64 one-row K-quant tiles, the AVX-512 VNNI K-quant row (`x86::k_row`) and the
   AVX-512 VNNI `Q8_0` stream (`x86::q8_seq`) in place of the 8-row pass.
 - llama.cpp `b13628` and ik_llama.cpp `4b410dc`, built from source with the same gcc and flags.
@@ -55,8 +58,21 @@ Run: `bench-engines.yml` run 51746051569, four VMs, every engine of a row in the
 
 ## What this shows
 
-- Prefetch is faster on both Xeons for every type, on the Neoverse-V3 for the short rows of Qwen3-0.6B, and on the
-  Neoverse-N2 only for `Q1_0` (forced steps in the same jobs).
+- Prefetch is faster on both Xeons for every type, and on the Neoverse-N2 only for `Q1_0` (forced steps in the same jobs). On
+  the Neoverse-V3 it is faster for Qwen3-0.6B and Qwen3-1.7B; on Qwen3-4B the ranges overlap.
+- On the Neoverse-N2 the plain tile against the tile with prefetch, Q4_K_M:
+
+  | Model | Build | Tile | Tile with prefetch |
+  |---|---|---|---|
+  | Qwen3-0.6B | Selector | 61.95 (61.91–62.25) | 62.28 (60.42–62.46) |
+  | Qwen3-0.6B | Kernels | 72.85 (72.28–73.05) | 67.07 (66.74–68.36) |
+  | Qwen3-1.7B | Selector | 25.13 (24.99–25.19) | 23.06 (23.04–23.22) |
+  | Qwen3-4B | Selector | 11.33 (11.31–11.33) | 9.33 (9.32–9.33) |
+
+- One Neoverse-V3 sample of Qwen3-0.6B Q4_K_M with the new kernels is low: 77.14, 87.13, 80.36, 87.21, 87.32. In the
+  77.14 run the selector had made the same choices as in two of the three 87 runs, and the second decode of the same process gave 89.35
+  (89.13, 90.26 and 88.79 in the 87 runs); the machine's other load during it was 5.2%. In the 80.36 run the output head
+  stayed on the plain tile, whose median was 1% above the prefetched tile's there and 11 to 13% above it in the other runs.
 - The `Q8_0` stream beats the 8-row pass on the Xeon 6975P-C and loses to it on the Xeon Platinum 8573C, though both run
   the AVX-512 VNNI table. So the table lists both, and the selector times them.
 - The selector against the best single step forced for the whole model (same build, 24 cases): within spread in 18, faster in
