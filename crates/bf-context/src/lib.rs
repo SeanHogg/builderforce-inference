@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod embedder;
 pub mod paths;
 pub mod registry;
+mod saved_list;
 pub mod server;
 
 pub use registry::Registry;

@@ -38,7 +38,7 @@ impl Registry {
 
     fn remove_within(&self, root: &Path, wait: Duration) -> Result<bool> {
         let root = paths::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());
-        let entry = {
+        let (entry, saved) = {
             let mut workspaces = self.workspaces.lock().unwrap();
             let entry = workspaces.remove(&root);
             if let Some(entry) = &entry {
@@ -46,13 +46,12 @@ impl Registry {
                 // Before anyone else can find the workspace gone and its index not in use.
                 self.closing.lock().unwrap().push((root.clone(), Arc::downgrade(&entry.index)));
             }
-            entry
+            (entry, self.saved.remove(&root))
         };
-        let listed = entry.is_some();
+        let open = entry.is_some();
         drop(entry);
-        if listed {
-            self.persist();
-        }
+        let saved = saved.with_context(|| format!("{} stays on the saved list, and comes back with the next start", root.display()))?;
+        let listed = open || saved;
         let until = Instant::now() + wait;
         loop {
             let why = match self.delete_index(&root) {
@@ -156,6 +155,37 @@ mod tests {
         drop(used);
         assert!(registry.remove(&root).unwrap());
         assert!(!db.exists());
+    }
+
+    #[test]
+    fn regression_a_removal_shows_no_moment_without_the_workspace_and_without_its_index_in_use() {
+        // regression: a second removal at that moment deleted the file under the open index.
+        let (_dir, registry, root, db) = one_workspace();
+        // The removal can get as far as its note that the index is in use, and no further.
+        let note = registry.closing.lock().unwrap();
+        let gap = std::thread::scope(|s| {
+            let removal = s.spawn(|| registry.remove(&root));
+            let until = Instant::now() + Duration::from_millis(500);
+            let mut gap = false;
+            while !gap && Instant::now() < until {
+                gap = registry.workspaces.try_lock().is_ok_and(|open| !open.contains_key(&root));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(note);
+            assert!(removal.join().unwrap().unwrap());
+            gap
+        });
+        assert!(!gap && !db.exists());
+    }
+
+    #[test]
+    fn a_removal_that_cannot_change_the_saved_list_says_so() {
+        let (dir, registry, root, _db) = one_workspace();
+        let list = dir.path().join("data/workspaces.json");
+        std::fs::write(&list, "no list").unwrap();
+        let error = registry.remove(&root).unwrap_err().to_string();
+        assert!(error.contains("comes back with the next start"), "{error}");
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "no list");
     }
 
     #[test]

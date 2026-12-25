@@ -1,6 +1,6 @@
 //! `bf-context index <dir>` and `remove <dir>`, as a user runs them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 #[cfg(feature = "embeddings")]
@@ -29,6 +29,44 @@ fn run(home: &Path, what: &str, model: Option<&Path>) -> Output {
 
 fn json(out: &Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// Two other workspaces on the saved list: one of them on a drive that is not there now.
+fn save_two_others(home: &Path) -> [PathBuf; 2] {
+    let others = ["other", "unplugged"].map(|name| home.join(name));
+    std::fs::create_dir(&others[0]).unwrap();
+    std::fs::create_dir(home.join("data")).unwrap();
+    std::fs::write(home.join("data/workspaces.json"), serde_json::to_string(&others).unwrap()).unwrap();
+    others
+}
+
+fn saved(home: &Path) -> Vec<PathBuf> {
+    serde_json::from_slice(&std::fs::read(home.join("data/workspaces.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn regression_indexing_a_folder_keeps_the_other_workspaces_on_the_list() {
+    // regression: the list was replaced by the one workspace that the command had open.
+    let home = home();
+    let others = save_two_others(home.path());
+    for _ in 0..2 {
+        assert!(run(home.path(), "index", None).status.success());
+        let saved = saved(home.path());
+        assert!(saved.len() == 3 && saved.starts_with(&others) && saved[2].ends_with("code"), "{saved:?}");
+    }
+}
+
+#[test]
+fn regression_removing_a_workspace_takes_only_that_one_off_the_list() {
+    // regression: a workspace whose folder was not there was forgotten too.
+    let home = home();
+    let others = save_two_others(home.path());
+    assert!(run(home.path(), "index", None).status.success());
+    let out = run(home.path(), "remove", None);
+    assert!(out.status.success(), "{out:?}");
+    let left = saved(home.path());
+    assert!(others.iter().all(|other| left.contains(other)), "{left:?}");
+    assert!(!left.iter().any(|root| root.ends_with("code")), "{left:?}");
 }
 
 #[test]

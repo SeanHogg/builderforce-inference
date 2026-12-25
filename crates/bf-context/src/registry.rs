@@ -6,6 +6,7 @@ use crate::activity::Activity;
 use crate::compressor::{CompressorState, LazyCompressor};
 use crate::embedder::{EmbedModel, EmbedderState, LazyEmbedder};
 use crate::paths;
+use crate::saved_list::SavedList;
 use anyhow::{anyhow, Result};
 use bf_index::watcher::{self, Watch};
 use bf_index::{Embedder, Index, IndexStatus, Phase};
@@ -51,6 +52,8 @@ struct Entry {
 
 pub struct Registry {
     data_dir: PathBuf,
+    /// Changed under the lock of `workspaces`, so that the two agree.
+    saved: SavedList,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
     /// Removed workspaces whose index file is not deleted yet, with the index while it is in
@@ -82,6 +85,7 @@ impl Registry {
         let embedder = LazyEmbedder::new(EmbedModel::from_env());
         let compressor = LazyCompressor::new(paths::model_cache(&data_dir));
         Arc::new(Self {
+            saved: SavedList::new(paths::workspaces_file(&data_dir)),
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
@@ -108,7 +112,11 @@ impl Registry {
             let e = self.embedder.clone();
             in_background("bf-embedder-load", move || e.warm());
         }
-        for root in self.persisted_roots() {
+        let saved = self.saved.read().unwrap_or_else(|e| {
+            eprintln!("bf-context: no workspace is resumed: {e:#}");
+            Vec::new()
+        });
+        for root in saved.into_iter().filter(|root| root.is_dir()) {
             if let Err(e) = self.ensure(&root) {
                 eprintln!("bf-context: could not resume {}: {e:#}", root.display());
             }
@@ -156,8 +164,9 @@ impl Registry {
             clean_up(&bg);
         })?;
         ws.insert(root.clone(), Entry { index: index.clone(), _watch: watch });
-        drop(ws);
-        self.persist();
+        if let Err(e) = self.saved.add(&root) {
+            eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
+        }
         Ok(index)
     }
 
@@ -175,27 +184,6 @@ impl Registry {
 
     pub fn statuses(&self) -> Vec<IndexStatus> {
         self.workspaces.lock().unwrap().values().map(|e| e.index.status()).collect()
-    }
-
-    fn persisted_roots(&self) -> Vec<PathBuf> {
-        std::fs::read_to_string(paths::workspaces_file(&self.data_dir))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .collect()
-    }
-
-    fn persist(&self) {
-        let roots: Vec<PathBuf> = self.workspaces.lock().unwrap().keys().cloned().collect();
-        let file = paths::workspaces_file(&self.data_dir);
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&roots) {
-            let _ = std::fs::write(file, json);
-        }
     }
 }
 
