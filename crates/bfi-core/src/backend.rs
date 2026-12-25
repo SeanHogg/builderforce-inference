@@ -217,9 +217,14 @@ fn automatic_backend() -> Box<dyn Backend> {
 /// that is unknown, or that this build or machine cannot open, is an error listing what is
 /// available: asking for a GPU never silently runs on the CPU.
 pub fn select_backend_from(requested: Option<&str>) -> Result<Box<dyn Backend>, CoreError> {
+    Ok(named_backend(requested)?.unwrap_or_else(automatic_backend))
+}
+
+/// The backend `requested` names, opened; `None` when the choice is automatic.
+fn named_backend(requested: Option<&str>) -> Result<Option<Box<dyn Backend>>, CoreError> {
     let named = requested.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"));
     let Some(name) = named else {
-        return Ok(automatic_backend());
+        return Ok(None);
     };
     let refuse = |why| CoreError::BackendUnavailable {
         name: name.to_string(),
@@ -227,7 +232,7 @@ pub fn select_backend_from(requested: Option<&str>) -> Result<Box<dyn Backend>, 
         available: DEVICE_PROBE_ORDER.into_iter().filter(|k| device_available(*k)).map(DeviceKind::as_str).collect::<Vec<_>>().join(", "),
     };
     let kind = named_kind(name).ok_or_else(|| refuse("not a backend bfi knows"))?;
-    open_backend(kind).ok_or_else(|| refuse("not in this build, or no such device opened"))
+    open_backend(kind).map(Some).ok_or_else(|| refuse("not in this build, or no such device opened"))
 }
 
 /// [`DeviceKind::parse`], where the names for "the GPU" mean Metal on macOS.
@@ -241,7 +246,17 @@ fn named_kind(name: &str) -> Option<DeviceKind> {
 
 /// [`select_backend_from`] the `BFI_BACKEND` environment variable.
 pub fn backend_from_env() -> Result<Box<dyn Backend>, CoreError> {
-    select_backend_from(requested(std::env::var_os("BFI_BACKEND")).as_deref())
+    select_backend_from(env_request().as_deref())
+}
+
+/// Whether [`backend_from_env`] can do what `BFI_BACKEND` asks, for a server to check when
+/// it starts. The automatic choice always can, so no device is opened for it.
+pub fn check_backend_env() -> Result<(), CoreError> {
+    named_backend(env_request().as_deref()).map(drop)
+}
+
+fn env_request() -> Option<String> {
+    requested(std::env::var_os("BFI_BACKEND"))
 }
 
 /// Lossy: a name that is not Unicode is no backend, and is refused as one rather than ignored.

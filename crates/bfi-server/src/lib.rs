@@ -128,6 +128,8 @@ pub(crate) async fn serve_at(
     on_ready: impl FnOnce(SocketAddr, &Discovery),
 ) -> anyhow::Result<()> {
     cfg.apply_env();
+    // Found out at the first load instead, a client would only see "no model loaded".
+    bfi_runtime::check_backend_env()?;
     let host = resolve_host(None, &cfg.host);
     let (listener, addr) = bind_next_free(&host, cfg.port).await?;
     let token = cfg.api_key.clone().unwrap_or_default();

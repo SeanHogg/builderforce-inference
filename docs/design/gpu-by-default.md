@@ -305,7 +305,7 @@ llama-3-8b    cpu                       Q4_K is not supported on the GPU
 
 `/api/ps`, health and the load log carry the same fields: `device`, `deviceReason`, and the measured rates where a probe ran.
 
-**A bug this fixes:** `bfi ps` prints a DEVICE column today, but it comes from `BFI_BACKEND` in the `bfi ps` process, not from the server (`device_label` in `crates/bfi/src/fit.rs`). It must come from `/api/ps`.
+**Built:** the DEVICE column of `bfi ps` comes from `/api/ps`, the device the loaded engine runs on, and not from `BFI_BACKEND` in the `bfi ps` process.
 
 ## 4. Adapter choice
 
@@ -317,7 +317,7 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 ## 5. No silent fallback
 
-`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()` and used by bfi-runtime. Automatic choice logs the device and the reason.
+`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built**: a load fails with it (`backend_from_env()`), and `bfi serve` checks a named backend when it starts and stops there (`check_backend_env()`). Automatic choice logs the device and the reason.
 
 ## 6. Failure
 

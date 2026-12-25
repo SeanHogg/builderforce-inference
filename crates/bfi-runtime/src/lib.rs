@@ -42,6 +42,8 @@ pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 pub use bfi_models::LoraError;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use prompt_error::PromptError;
+/// For a host to check when it starts, before a model needs the backend.
+pub use bfi_core::check_backend_env;
 pub use sample::{add_entropy, apply_constraint, fresh_seed, sample, token_pieces, RequestSeed, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
