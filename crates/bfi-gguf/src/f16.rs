@@ -53,8 +53,17 @@ pub fn read_f16_le(bytes: &[u8]) -> f32 {
 mod tests {
     use super::*;
 
+    /// Says so when this CPU has no vector conversion, so a pass covers the software path only.
+    fn note_without_vectors() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !std::is_x86_feature_detected!("f16c") {
+            eprintln!("note: F16C not detected; the slice conversions were checked in software only");
+        }
+    }
+
     #[test]
     fn a_slice_of_f16_widens_to_the_bits_of_each_value_alone() {
+        note_without_vectors();
         // Every f16: subnormals, infinities and NaN payloads too; then lengths around a run.
         let all: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
         for n in [1 << 16, 0, 1, 3, 7, 63, 69] {
@@ -72,6 +81,7 @@ mod tests {
 
     #[test]
     fn a_slice_of_f32_narrows_to_the_bits_of_each_value_alone() {
+        note_without_vectors();
         // Every f16 as f32 and the midpoint to the next one (the ties, subnormals' too), a
         // step on both sides of each, and values past either end of the f16 range.
         let mut x: Vec<f32> = (0..=u16::MAX)

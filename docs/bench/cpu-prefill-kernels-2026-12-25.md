@@ -237,7 +237,8 @@ builds held AVX2 kernels that are not on this branch; the other build in the sec
 them, took 25 µs for the same store loop. A third run (51762387542) with those kernels and an F32
 copy one row at a time took 25 µs. The cause is not known. The row-at-a-time copy was slower on a Xeon
 Platinum 8573C (28.4 to 32.1 and 29.3 to 33.6 µs in two runs) and no faster on a Xeon 6975P-C or a
-Neoverse N2, so F32 rows are stored with one copy a task.
+Neoverse N2, so F32 rows are stored with one copy a task. When new AVX2 kernels land, the F32 store is
+to be timed again on an EPYC 7763.
 
 ### F16 rows, converted with vector instructions
 
@@ -251,7 +252,7 @@ converted through the `half` crate, whose vector path on arm64 needs `FEAT_FP16`
 | EPYC 9V45 | one-token attention, 32 heads / 8 K/V heads, 512 keys, µs | 1336 (1266-1383) | 175 (174-178) |
 | | the same, 4096 keys | 10062 (10021-10927) | 1498 (1476-1515) |
 | | store 512 tokens, 32 a task, µs | 142.2 (139.8-178.9) | 32.9 (31.6-37.8) |
-| Neoverse N2 | one-token attention, 512 keys, µs | 1043 (1040-1046) | 280 (276-284) |
+| Neoverse N2 | one-token attention, 512 keys, µs | 1043 (1040-1046) | 280.7 (276-284) |
 | | the same, 4096 keys | 8292 (8272-8304) | 2149 (2138-2205) |
 | | store 512 tokens, 32 a task, µs | 64.6 (64.2-65.3) | 32.2 (31.3-32.7) |
 
@@ -275,6 +276,19 @@ same cells, four jobs:
 
 No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
 
+Both runs above timed all their cells in one process, where a reading depends on the cells before it
+(see the F16 and Q8_0 section). With each cell in a process of its own, run 51780654912, commits 78f5592
+and aef785a, 2 threads, 8 K/V heads, 8 rounds, one-token attention in µs:
+
+| CPU | keys | one value per call | vectors |
+|---|---|---|---|
+| Xeon 6975P-C | 512 | 1668 (1652-1673) | 401 (394-409) |
+| | 4096 | 13225 (13148-13304) | 3103 (2892-3144) |
+| Xeon 8573C | 512 | 1797 (1788-1807) | 419 (409-430) |
+| | 4096 | 14166 (14045-14557) | 3462 (3436-3518) |
+
+The store was not timed that way.
+
 Whole model: Qwen3-0.6B, `bfi bench`, main da0ee0b against 2e19884, 8 rounds, builds alternated,
 median tok/s (min-max), one thread per core. Decode of 128 tokens:
 
@@ -289,7 +303,7 @@ median tok/s (min-max), one thread per core. Decode of 128 tokens:
 | Neoverse V3, 51793016390 | F16 | 66.9 (63.0-67.3) | 80.3 (76.5-81.4) | 81.0 (77.6-83.6) | 100.9 (98.5-103.3) |
 | | F32 | 79.3 (78.4-81.0) | 79.5 (77.4-80.4) | 99.9 (96.7-101.7) | 100.0 (96.9-103.6) |
 
-With an F16 cache decode is 14 to 39 % faster, ranges separate on every host. With the F32
+With an F16 cache decode is 14 to 40 % faster, ranges separate on every host. With the F32
 cache, the default, all ranges overlap. On the Xeon, whose ranges are wide, a 512-token prompt overlaps for both caches:
 F16 462 (409-466) to 479 (388-485) for Q4_K_M and 515 (434-521) to 541 (456-546) for Q8_0. The second
 9V74 VM ran prompts at half the speed of the first; its CPU flags were not recorded.
