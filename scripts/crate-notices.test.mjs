@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  aboutConfig, ARTEFACTS, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, licenseFileFor, noticeText, recordsOf,
+  aboutConfig, ARTEFACTS, builtRecords, CARGO_ABOUT_VERSION, cargoTree, exceptionProblems, EXCEPTIONS, recordsOf,
   renderSection, SECTION_START, thirdParty, withSection,
 } from './crate-notices.mjs';
+import { completeTexts, licenseFileFor, noticeText, placeholdersIn } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
@@ -65,15 +66,54 @@ test('licenseFileFor: the file named for the licence, else one that names none',
 });
 
 test('regression: a template licence is replaced by the crate\'s own file, or names its authors', () => {
-  // regression: cargo-about gave "Copyright (c) <year> <copyright holders>" for Microsoft's windows crates.
+  // regression: cargo-about gave "Copyright (c) <year> <copyright holders>" for Microsoft's windows crates, and the
+  // replacement printed "Copyright (c) the objc2-app-kit authors", a line nobody wrote.
   const template = 'MIT License\n\nCopyright (c) <year> <copyright holders>\n\nPermission';
   const files = { 'license-mit': 'Copyright (c) Microsoft Corporation.\r\n' };
   const fs = (names) => ({ readDir: () => names, read: (file) => files[file.replaceAll('\\', '/').split('/').pop()] });
   assert.equal(noticeText(record({ found: false, text: template }), fs(['license-mit'])), 'Copyright (c) Microsoft Corporation.');
   const named = noticeText(record({ found: false, text: template, authors: ['Ann'] }), fs([]));
-  assert.match(named, /published without a licence file/);
-  assert.match(named, /^Copyright \(c\) Ann$/m);
-  assert.doesNotMatch(named, /<year>/);
+  assert.match(named, /The package a 1\.0\.0 has no licence file/);
+  assert.match(named, /^Authors, by the package: Ann\. Source: /m);
+  assert.match(named, /MIT License\n\nPermission$/);
+  assert.match(noticeText(record({ found: false, text: template }), fs([])), /The package names no authors\./);
+  assert.doesNotMatch(named, /copyright \(c\)|<year>/i);
+});
+
+test('regression: a template line that ends in blanks is replaced too, and an unfilled one never ships', () => {
+  // regression: cargo-about's BSD template ends "Copyright (c) <year> <owner>." with a blank, so the line stayed.
+  for (const line of ['Copyright (c) <year> <owner>. ', 'Copyright (c) <year> <owner> \t', 'Copyright (c) <year> <owner>. All rights reserved. \r', 'Copyright (c) <year> <copyright holders>']) {
+    const text = noticeText(record({ found: false, text: `${line}\n\nRedistribution` }), { readDir: () => [], read: () => '' });
+    assert.deepEqual(placeholdersIn(text), [], line);
+    assert.match(text, /\n\nRedistribution$/, line);
+    assert.equal(placeholdersIn(line).length, 1, line);
+  }
+  assert.equal(placeholdersIn("Copyright (c) 4-digit year, Company or Person's Name\n<copyright notice>\n(c) [year] [fullname]").length, 3);
+  assert.deepEqual(placeholdersIn('   Copyright [yyyy] [name of copyright owner]\nauthors <a@example.com>'), [], 'the appendix of Apache-2.0');
+  assert.deepEqual(placeholdersIn(read('THIRD_PARTY_NOTICES')), []);
+});
+
+test('regression: a crate that no target builds is left out, and one that cargo-about left out fails', () => {
+  // regression: Windows and Linux in one cargo-about call gave windows_x86_64_gnu, which neither build has.
+  const built = 'bfi v2.0.0 (C:\\r\\crates\\bfi)\na v1.0.0\nb v1.0.0+4\na v1.0.0 (*)\n';
+  const any = `${built}gnu v1.0.0\na v1.0.1\n`;
+  const records = [record({ name: 'bfi', version: '2.0.0' }), record(), record({ name: 'b', version: '1.0.0+4' }), record({ name: 'gnu' }), record({ version: '1.0.1' }), record({ name: 'macro' })];
+  assert.deepEqual(builtRecords(records, { built, any }).map((r) => `${r.name} ${r.version}`), ['bfi 2.0.0', 'a 1.0.0', 'b 1.0.0+4', 'macro 1.0.0']);
+  assert.throws(() => builtRecords(records.slice(1), { built, any }), /does not report bfi 2\.0\.0, which cargo builds in/);
+  assert.throws(() => builtRecords(records, { built: '', any }), /does not report any crate/);
+  assert.doesNotMatch(read('THIRD_PARTY_NOTICES'), /windows_x86_64_gnu/);
+});
+
+test('regression: another repository can check its own crates, for every target and without build-only crates', () => {
+  // regression: cargo-about dropped two macOS crates of Spawn (one dependency declared for iOS and for macOS), and
+  // completeTexts reported 33 entries of our tables on its crates.
+  const calls = [];
+  const trees = cargoTree({ crate: 'x', targets: ['w', 'm'], args: ['--features', 'f'] }, { cwd: '/spawn', exec: (command, args, cwd) => (calls.push([command, args.join(' '), cwd]), `${args.at(-3)} v1.0.0`) });
+  assert.deepEqual(trees, { built: 'w v1.0.0\nm v1.0.0', any: 'all v1.0.0' });
+  assert.deepEqual(calls[0], ['cargo', 'tree --locked --edges normal,no-proc-macro --prefix none --format {p} -p x --target w --features f', '/spawn']);
+  assert.throws(() => builtRecords([record({ name: 'w' })], trees), /does not report m 1\.0\.0/);
+  const own = completeTexts([record()], { extra: [], notShipped: [], upstream: [], list: () => ['LICENSE'], read: () => 'A' });
+  assert.deepEqual(own.problems, []);
 });
 
 test('noticeText: a NOTICE file is kept with the licence', () => {
@@ -89,6 +129,16 @@ test('renderSection: each crate once with its binaries, equal texts once, an exc
   assert.equal(section.match(/^A$/gm).length, 1);
   assert.match(section, /^https:\/\/static\.crates\.io\/crates\/option-ext\/option-ext-0\.2\.0\.crate$/m);
   assert.match(section, /ship it unmodified/);
+});
+
+test('regression: every different text of a crate is printed, each once', () => {
+  // regression: only the first text per crate and licence was kept, which dropped 57 texts of 12 crates.
+  const uses = ['bfi', 'bfi-node'].flatMap((artefact) => ['Copyright Intel', 'Copyright Brian Smith'].map((text) => record({ artefact, text })));
+  const section = renderSection(uses);
+  assert.equal(section.match(/^Copyright Intel$/gm).length, 1);
+  assert.equal(section.match(/^Copyright Brian Smith$/gm).length, 1);
+  assert.equal(section.match(/^MIT: a 1\.0\.0$/gm).length, 2);
+  assert.equal(section.match(/^ {2}a 1\.0\.0 {2}MIT {2}\(bfi, bfi-node\)$/gm).length, 1);
 });
 
 test('withSection keeps the handwritten part and is stable', () => {
@@ -112,6 +162,26 @@ test('regression: the artefacts cover the targets the workflows build, and CI in
   assert.ok(read('.github/actions/crate-notices/action.yml').includes(`VERSION: '${CARGO_ABOUT_VERSION}'`));
 });
 
+test('regression: crate-notices.yml pins its actions and runs on bench branches for every file it checks', () => {
+  // regression: checkout and setup-node followed a moving tag, and a bench branch was never checked.
+  const workflow = read('.github/workflows/crate-notices.yml');
+  const actions = [...workflow.matchAll(/uses: (\S+)/g)].map((m) => m[1]).filter((action) => !action.startsWith('./'));
+  assert.equal(actions.length, 3);
+  for (const action of actions) assert.match(action, /@[0-9a-f]{40}$/);
+  assert.match(workflow, /branches: \[main, 'bench\/\*\*'\]/);
+  for (const path of ['scripts/crate-license-texts/**', 'scripts/crate-texts*.mjs', 'scripts/crate-headers*.mjs', 'scripts/crate-notices*.mjs']) assert.ok(workflow.includes(`- '${path}'`), path);
+});
+
+test('regression: THIRD_PARTY_NOTICES has the licences of ring, ICU, tree-sitter and napi themselves', () => {
+  // regression: these were an Intel header, nothing, and two template texts.
+  const notices = read('THIRD_PARTY_NOTICES');
+  const section = notices.slice(notices.indexOf(SECTION_START));
+  for (const notice of ['Copyright 2015-2025 Brian Smith.', 'Copyright (c) 2018-2024 Max Brunsfeld', 'Copyright (c) 2020-present LongYinan', 'Copyright (c) 1995-2016 International Business Machines Corporation and others']) {
+    assert.ok(section.includes(`\n${notice}\n`), notice);
+  }
+  assert.doesNotMatch(section, /#!\[|^use [\w:{}, *]+;$|^ *\* \/\//m, 'program source is printed as a licence');
+});
+
 test('regression: THIRD_PARTY_NOTICES carries the crate section, with the MPL-2.0 text and source link', () => {
   // regression: no artefact carried a notice for any of the crates compiled into it.
   const notices = read('THIRD_PARTY_NOTICES');
@@ -121,4 +191,16 @@ test('regression: THIRD_PARTY_NOTICES carries the crate section, with the MPL-2.
   assert.match(section, /^Mozilla Public License Version 2\.0$/m);
   assert.match(section, /option-ext-0\.2\.0\.crate/);
   assert.doesNotMatch(section, /<copyright holders>|<year>/);
+  assert.doesNotMatch(section, /^Copyright \(c\) the \S+ authors$/im, 'an invented copyright line');
+});
+
+test('regression: THIRD_PARTY_NOTICES has the notices that only the sources of a crate carry', () => {
+  // regression: cargo-about does not report the header of a large source file, so none of these was there.
+  const notices = read('THIRD_PARTY_NOTICES');
+  for (const notice of [
+    'Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.', 'Copyright (c) 2019, Google Inc.', 'Copyright 2016 David Judd.',
+    'Copyright 2016 Simon Sapin.', 'Copyright 2018 Trent Clarke.', 'Copyright 2022 Rafael Fernández López.', 'Copyright 2023 Daniel McCarney.',
+  ]) assert.ok(notices.includes(`\n${notice}\n`), notice);
+  assert.match(notices, /^image \S+: notice in its src\/codecs\/jpeg\/transform\.rs; this software is based in part on the work of the Independent JPEG Group$/m);
+  assert.match(notices, /^\*ring\* uses an "ISC" license/m);
 });

@@ -1,8 +1,8 @@
 // Build the addon for THIS machine (or `--target <rust triple>` in CI) and place it as
 // `bfi_node.<platform>-<arch>.node` beside index.js — the name `loadBfiNode` resolves —
 // with `.bfi-build-stamp.<platform>-<arch>.json` beside it: the commit it was built from
-// and whether the crates were dirty, which Builderforce's `vendor-bfi-node.mjs --from`
-// records (the `bfi-node` workflow uploads both).
+// and whether the crates were dirty, which Builderforce's `vendor-bfi-node.mjs --run`
+// holds against the commit of the run (the `bfi-node` workflow uploads both).
 //
 //   node crates/bfi-node/build.mjs                 # this machine, release
 //   node crates/bfi-node/build.mjs --target aarch64-apple-darwin
