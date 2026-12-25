@@ -65,6 +65,33 @@ fn two_noisy_samples_do_not_change_the_choice() {
 }
 
 #[test]
+fn regression_a_stall_on_the_default_alone_does_not_choose_another_step() {
+    // regression: the median alone decided, so three stalled samples of the default out of
+    // five handed the shape to a step that is much slower on some CPUs.
+    let (mut p, mut seen) = (Picker::new(2), 0);
+    drive(&mut p, 2 * WINDOW, |c, _| {
+        if c == 1 {
+            return 1150;
+        }
+        seen += 1;
+        if seen <= 3 { 1200 } else { 1000 }
+    });
+    assert_eq!((p.tracks[0].median(), p.tracks[1].median()), (Some(1200), Some(1150)));
+    assert_eq!(p.best, 0);
+}
+
+#[test]
+fn regression_a_step_that_loses_its_lead_gives_way_to_the_default() {
+    // regression: a step once chosen stayed until another was faster by the margin, so on a
+    // tie it, not the default, went on running.
+    let mut p = Picker::new(2);
+    drive(&mut p, 2 * WINDOW, |c, _| [1000, 900][c]);
+    assert_eq!(p.best, 1);
+    drive(&mut p, WINDOW * (RECHECK as usize + 2), |c, _| [1000, 990][c]);
+    assert_eq!(p.best, 0);
+}
+
+#[test]
 fn regression_a_choice_made_in_a_noisy_moment_is_corrected_by_the_rechecks() {
     // Candidate 1 is truly faster, but the whole settling phase saw it stalled (and dropped
     // it). Each recheck adds one honest sample.
