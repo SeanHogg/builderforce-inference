@@ -10,6 +10,8 @@
 //! Opening the GPU is the host's (an awaited browser setup, or a native wgpu instance);
 //! the host hands the opened [`Device`] to [`crate::EngineState::new`].
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 #[cfg(feature = "webgpu")]
 use bfi_core::resident::Gpu;
 
@@ -35,6 +37,21 @@ impl BackendChoice {
                 Kind::InvalidRequest,
                 format!("backend must be \"webgpu\", \"cpu\" or \"auto\", got {other:?}"),
             )),
+        }
+    }
+
+    /// Open what this choice names. `gpu` opens the GPU or says why not; when it panics,
+    /// that is why not. `auto` then takes the CPU, `webgpu` is `webgpu_unavailable: <why>`.
+    pub fn open(self, gpu: impl FnOnce() -> Result<Device, String>) -> Result<Device, EngineError> {
+        if self == Self::Cpu {
+            return Ok(Device::Cpu);
+        }
+        let opened = catch_unwind(AssertUnwindSafe(gpu))
+            .unwrap_or_else(|panic| Err(format!("opening the GPU panicked: {}", bfi_core::panic_message(&*panic))));
+        match opened {
+            Ok(device) => Ok(device),
+            Err(_) if self == Self::Auto => Ok(Device::Cpu),
+            Err(why) => Err(error(Kind::WebgpuUnavailable, why)),
         }
     }
 
@@ -101,5 +118,20 @@ mod tests {
         let refused = BackendChoice::Webgpu.wants_gpu(false, Some("no adapter here")).unwrap_err();
         assert_eq!(refused.to_string(), "webgpu_unavailable: no adapter here");
         assert_eq!(BackendChoice::parse(Some("tpu")).unwrap_err().kind, Kind::InvalidRequest);
+    }
+
+    #[test]
+    fn regression_a_gpu_that_fails_or_panics_while_opening_is_refused_by_name_and_skipped_by_auto() {
+        let fails = || Err("the driver said no".to_string());
+        let panics = || -> Result<Device, String> { panic!("no server") };
+        for (why, open) in [
+            ("the driver said no", &fails as &dyn Fn() -> Result<Device, String>),
+            ("opening the GPU panicked: no server", &panics),
+        ] {
+            let refused = BackendChoice::Webgpu.open(open).err().unwrap();
+            assert_eq!(refused.to_string(), format!("webgpu_unavailable: {why}"));
+            assert_eq!(BackendChoice::Auto.open(open).unwrap().name(), "cpu");
+        }
+        assert_eq!(BackendChoice::Cpu.open(|| panic!("never asked")).unwrap().name(), "cpu");
     }
 }

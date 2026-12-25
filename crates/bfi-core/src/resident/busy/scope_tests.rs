@@ -1,12 +1,15 @@
 //! Whole scopes on a real device: what they leave behind, what they change (nothing), and
-//! a device lost under them. Skipped without a wgpu adapter.
+//! a device lost under them. Skipped without a wgpu adapter, and those that need a
+//! measured time also on a device without timestamp queries.
 
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::task::{Context, Waker};
 
-use cubecl::profile::TimingMethod;
+use cubecl::profile::{Instant, TimingMethod};
 
+use super::{Clock, LaunchGate};
 use crate::resident::{block_on, open_native, DeviceTensor, Gpu};
 
 fn any_gpu() -> Option<Gpu> {
@@ -17,13 +20,28 @@ fn has_timestamps(g: &Gpu) -> bool {
     g.client().properties().timing_method == TimingMethod::Device
 }
 
-/// A device with timestamp queries, and a health record of its own to mark lost.
+/// A device with timestamp queries, and a health record of its own to mark lost. A device
+/// may lack them (GitHub's macOS runner does), and the test is then skipped by name;
+/// `BFI_REQUIRE_TIMESTAMPS` is set where they are known to exist, so that losing them fails.
 fn gpu() -> Option<Gpu> {
-    any_gpu().filter(has_timestamps)
+    let g = any_gpu()?;
+    if has_timestamps(&g) {
+        return Some(g);
+    }
+    assert!(std::env::var_os("BFI_REQUIRE_TIMESTAMPS").is_none(), "this device has no timestamp queries");
+    crate::skip_test("this device has no timestamp queries");
+    None
 }
 
+/// `g` as it is on a device without timestamp queries.
+fn without_timestamps(mut g: Gpu) -> Gpu {
+    g.gate = Arc::new(LaunchGate::new(Clock { epoch: Instant::now(), segment: 32, timestamps: false }));
+    g
+}
+
+/// Reads a `Gpu` that is only marked lost too: the device itself still answers.
 fn read(g: &Gpu, t: &DeviceTensor) -> Vec<f32> {
-    block_on(g.read_f32(t)).expect("readback")
+    block_on(g.with_own_health().read_f32(t)).expect("readback")
 }
 
 /// `a += 1`, `n` times: fewer than a segment stays held in an open scope.
@@ -40,6 +58,22 @@ fn assert_reusable(g: &Gpu, case: &str) {
     assert_eq!(read(g, &a), [3.0], "{case}");
     let busy = block_on(next.finish());
     assert_eq!(busy.is_some_and(|t| !t.is_zero()), has_timestamps(g), "{case}: the next scope measured {busy:?}");
+}
+
+#[test]
+fn without_timestamps_busy_time_is_unavailable_never_zero() {
+    let (Some(real), Some(bare)) = (any_gpu(), any_gpu().map(without_timestamps)) else { return };
+    let measures = has_timestamps(&real);
+    for (g, measures) in [(real, measures), (bare, false)] {
+        for launches in [0, 1, 40] {
+            let a = g.upload_f32(&[0.0]);
+            let scope = g.busy_scope();
+            count(&g, &a, launches);
+            assert_eq!(read(&g, &a), [launches as f32]);
+            let busy = block_on(scope.finish());
+            assert_eq!(busy.is_some(), measures, "{launches} launches: {busy:?}");
+        }
+    }
 }
 
 #[test]
@@ -198,7 +232,7 @@ fn regression_a_held_launchs_error_is_not_the_next_checked_steps() {
 
 #[test]
 fn regression_a_failed_checked_step_still_counts_towards_the_peak() {
-    let Some(g) = gpu() else { return };
+    let Some(g) = any_gpu() else { return };
     let failed = block_on(g.checked("KV", || {
         let kv = g.empty_kv(1 << 20, false);
         g.health.record("out of memory".into());

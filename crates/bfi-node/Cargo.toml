@@ -14,6 +14,8 @@ default = ["webgpu"]
 # The GPU-resident engine on native wgpu — Vulkan (Windows / Linux), Metal (macOS),
 # the graphics API CubeCL opens — running the same WGSL kernels the browser's WebGPU runs.
 webgpu = ["bfi-engine/webgpu", "bfi-core/webgpu"]
+# Tests only, never in a shipped build: `hooks.rs`, what device-lost.test.mjs breaks.
+test-hooks = ["webgpu", "bfi-core/test-hooks"]
 
 [dependencies]
 bfi-engine = { path = "../bfi-engine" }
