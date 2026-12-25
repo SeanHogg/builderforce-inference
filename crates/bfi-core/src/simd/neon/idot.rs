@@ -2,6 +2,7 @@
 //! [`Sdot`] (`sdot`, the `dotprod` extension, Armv8.2+) and [`Mull`] (`smull` +
 //! pairwise adds, baseline NEON). Both put the exact sum of bytes `4i..4i+4` in lane `i`
 //! (the `sdot` lane layout the 8-row group kernel needs), so they agree bit for bit.
+//! [`acc_insn!`] writes the asm wrapper of such an instruction once (`sdot`, `smmla`).
 
 use core::arch::aarch64::*;
 
@@ -36,22 +37,36 @@ impl I8Dot for Sdot {
     }
 }
 
-#[inline]
-#[target_feature(enable = "dotprod")]
-unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    // SAFETY: `sdot` only reads its vector operands and writes `acc`; `dotprod` is
-    // enabled for this function.
-    unsafe {
-        core::arch::asm!(
-            "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
-            acc = inout(vreg) acc,
-            a = in(vreg) a,
-            b = in(vreg) b,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-    }
-    acc
+/// `$(vis) unsafe fn $name(acc, a, b)`: the one i32-accumulating byte instruction `$insn
+/// Vd.4s, Vn.16b, Vm.16b` as inline asm in a `$feature` function (its intrinsic is not
+/// stable Rust), so it inlines into a body with the feature on. `sdot` here, `smmla` in
+/// `super::i8mm`. SAFETY (caller of the function): the CPU has `$feature`.
+macro_rules! acc_insn {
+    ($(#[$doc:meta])* $vis:vis $name:ident, $feature:literal, $insn:literal) => {
+        $(#[$doc])*
+        #[inline]
+        #[target_feature(enable = $feature)]
+        $vis unsafe fn $name(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+            // SAFETY: the instruction only reads its vector operands and writes `acc`; its
+            // feature is enabled for this function.
+            unsafe {
+                core::arch::asm!(
+                    concat!($insn, " {acc:v}.4s, {a:v}.16b, {b:v}.16b"),
+                    acc = inout(vreg) acc,
+                    a = in(vreg) a,
+                    b = in(vreg) b,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            acc
+        }
+    };
 }
+
+acc_insn!(
+    /// `acc[i] + Σ_{j<4} a[4i+j]·b[4i+j]` (`sdot`).
+    sdot, "dotprod", "sdot"
+);
 
 #[cfg(test)]
 mod tests {

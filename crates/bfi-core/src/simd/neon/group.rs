@@ -180,9 +180,10 @@ pub(super) unsafe fn k_group<D: I8Dot, const MERGE: bool, const T: usize>(
     narrow_store(out, &acc);
 }
 
-/// 8 f32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly.
+/// 8 f32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly (the K decode
+/// pass, `super::decode_rows_k`, widens through it too).
 #[inline(always)]
-fn wide_f32(lo: float32x4_t, hi: float32x4_t) -> [float64x2_t; 4] {
+pub(super) fn wide_f32(lo: float32x4_t, hi: float32x4_t) -> [float64x2_t; 4] {
     // SAFETY: baseline NEON.
     unsafe {
         [
@@ -194,9 +195,9 @@ fn wide_f32(lo: float32x4_t, hi: float32x4_t) -> [float64x2_t; 4] {
     }
 }
 
-/// 8 i32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly.
+/// 8 i32 lanes (`lo` rows 0..4, `hi` 4..8) as four f64 pairs, exactly (shared as `wide_f32`).
 #[inline(always)]
-fn wide_i32(lo: int32x4_t, hi: int32x4_t) -> [float64x2_t; 4] {
+pub(super) fn wide_i32(lo: int32x4_t, hi: int32x4_t) -> [float64x2_t; 4] {
     // SAFETY: baseline NEON.
     unsafe {
         [

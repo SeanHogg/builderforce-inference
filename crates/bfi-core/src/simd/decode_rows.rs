@@ -1,6 +1,7 @@
 //! The one-token (decode) kernel: several packed weight rows · ONE quantized activation
 //! row, [`PASS_ROWS`] rows per pass. The formats over `Q8_0` activations (`Q1_0`,
-//! `Q8_0`) and over `Q8_K` activations (the K-quants `Q4_K`, `Q6_K`) run the same driver.
+//! `Q8_0`) and over `Q8_K` activations (the K-quants `Q4_K`, `Q5_K`, `Q6_K`) run the same
+//! driver.
 //!
 //! The 1-row tile at width 1 (`x86::q8` / `neon::q8`, `x86::kquant` / `neon::kquant`)
 //! spends most of its instructions per block on things that are not the weights: a
@@ -16,8 +17,10 @@
 //! the activations a pass reads ([`DecodeActs`], picked by the pass's activation type,
 //! [`DecodeAct`]), the driver every ISA's pass runs under ([`drive`]), and the
 //! activation sums ([`act_sums`]) a format may ask for. Each format supplies only its
-//! per-ISA 8-row pass (`x86::decode_rows{,_k}`, `neon::decode_rows{,_k}`), registered in
-//! the table's `decode_rows` as a [`DecodeRows`]. `Q1_0` asks for the sums
+//! per-ISA 8-row pass loop (a [`Body`]: `x86::decode_rows{,_k}`, `neon::decode_rows{,_k}`),
+//! which a table registers compiled under one target-feature set ([`Features`], declared
+//! once per set by [`pass_features!`]) as the [`Pass`] [`On`]`<F, B>`, in its
+//! `decode_rows` as a [`DecodeRows`]. `Q1_0` asks for the sums
 //! (`Σ w·y = 2·Σ_set y − Σy`); a format that does not never has them computed or read.
 //!
 //! Numerics: a `Q8_0`-activation row runs `acc = fma(d_w · d_y, Σ w·y, acc)` per
@@ -26,6 +29,8 @@
 //! order, with the tile's exact integers `S` and `M`. Either way the same IEEE operations,
 //! lane by lane, as the 1-row tile, so a decode row equals the prefill tile (and group)
 //! bit for bit.
+
+use core::marker::PhantomData;
 
 use super::act::{ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
 
@@ -111,6 +116,21 @@ pub(crate) const Q4_K: Format = Format {
     sums: false,
 };
 
+/// `Q5_K`: `Q4_K`'s `d`, `dmin` and 12 bytes of packed scales and mins, then the codes:
+/// 32 bytes of fifth bits (`qh`) and 128 bytes of low 4 bits (`qs`), from byte 16.
+pub(crate) const Q5_K: Format = Format {
+    type_id: bfi_gguf::TYPE_Q5_K,
+    name: "q5_k",
+    block_bytes: bfi_gguf::BLOCK_Q5_K_BYTES,
+    subs: 1,
+    act_elems: QK_K,
+    scale: 0,
+    min: Some(2),
+    codes: 16,
+    sub_bytes: QK_K / 8 + QK_K / 2,
+    sums: false,
+};
+
 /// `Q6_K`: 128 bytes of low 4 bits and 64 of high 2 bits (the codes, from byte 0), the
 /// 16 signed sub-block scales, then `d`. Its `−32` offset shares `d`, so no `dmin`.
 pub(crate) const Q6_K: Format = Format {
@@ -176,6 +196,80 @@ pub(crate) trait Pass {
     /// SAFETY (caller): the CPU has the features the implementing table requires.
     unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act]) -> [f32; PASS_ROWS];
 }
+
+/// One ISA's pass loop of one format, with no target features of its own: an
+/// `#[inline(always)]` body that compiles inside the [`Features`] wrapper it runs under,
+/// so its intrinsics (and its helpers') take that wrapper's features.
+pub(crate) trait Body {
+    const FORMAT: &'static Format;
+    /// The activation block the loop reads (`FORMAT.act_elems` weights each).
+    type Act: DecodeAct;
+    /// [`Pass::pass`]'s computation over its operands.
+    /// SAFETY (caller): the calling function has the features the loop's instructions
+    /// need, plus [`Pass::pass`]'s shape.
+    unsafe fn body(args: PassArgs<'_, Self::Act>) -> [f32; PASS_ROWS];
+}
+
+/// One pass's operands ([`Pass::pass`]'s), as a [`Features`] set hands them to the loop.
+pub(crate) struct PassArgs<'a, A> {
+    pub rows: &'a [&'a [u8]; PASS_ROWS],
+    pub ysum: &'a [i32],
+    pub xs: &'a [A],
+}
+
+/// A target-feature set a [`Body`] is compiled under (declared by [`pass_features!`]).
+pub(crate) trait Features {
+    /// `B::body` inside a function with this set's features enabled.
+    /// SAFETY (caller): the CPU has the features, plus [`Pass::pass`]'s shape.
+    unsafe fn run<B: Body>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS];
+}
+
+/// The pass of loop `B` compiled under feature set `F`: every table's [`Pass`].
+pub(crate) struct On<F, B>(PhantomData<(F, B)>);
+
+impl<F: Features, B: Body> Pass for On<F, B> {
+    const FORMAT: &'static Format = B::FORMAT;
+    type Act = B::Act;
+    /// SAFETY (caller): the CPU has `F`'s features (the table holding the entry is
+    /// installed only after they were detected), plus [`Pass::pass`]'s shape.
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS] {
+        // SAFETY: forwarded from the caller.
+        unsafe { F::run::<B>(rows, ysum, xs) }
+    }
+}
+
+/// `pass_features!($set => $run, "features")` makes `$set` a [`Features`] set: its `run`
+/// calls `$run`, a free function with `#[target_feature(enable = "features")]` (none for
+/// a baseline set) whose whole body is `B::body`, so the loop and every
+/// `#[inline(always)]` helper in it compile with those features on. The one forwarder
+/// per set, written once here: `#[target_feature]` never goes on a trait method, nor
+/// together with `#[inline(always)]`.
+macro_rules! pass_features {
+    ($set:ty => $run:ident $(, $features:literal)?) => {
+        /// SAFETY (caller): the CPU has the set's features, plus the pass's shape.
+        $(#[target_feature(enable = $features)])?
+        unsafe fn $run<B: $crate::simd::decode_rows::Body>(
+            a: $crate::simd::decode_rows::PassArgs<'_, B::Act>,
+        ) -> [f32; $crate::simd::decode_rows::PASS_ROWS] {
+            // SAFETY: forwarded from the caller.
+            unsafe { B::body(a) }
+        }
+
+        impl $crate::simd::decode_rows::Features for $set {
+            #[inline(always)]
+            unsafe fn run<B: $crate::simd::decode_rows::Body>(
+                rows: &[&[u8]; $crate::simd::decode_rows::PASS_ROWS],
+                ysum: &[i32],
+                xs: &[B::Act],
+            ) -> [f32; $crate::simd::decode_rows::PASS_ROWS] {
+                // SAFETY: forwarded from the caller.
+                unsafe { $run::<B>($crate::simd::decode_rows::PassArgs { rows, ysum, xs }) }
+            }
+        }
+    };
+}
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_imports))]
+pub(crate) use pass_features;
 
 /// The `decode_rows` registry entry of pass `P`.
 ///

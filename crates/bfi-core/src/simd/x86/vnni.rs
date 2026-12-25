@@ -1,8 +1,10 @@
 //! VNNI passes of the decode kernel ([`crate::simd::decode_rows`]): eight rows · one
 //! `Q8_0` activation row through the same x86 pass loop as the AVX2 passes
-//! (`super::decode_rows::pass`), so only the 8-row integer dot of one 32-weight
-//! sub-block differs. `VPDPBUSD` (u8 × s8, four adjacent products summed into each i32
-//! lane, no intermediate saturation) replaces the AVX2 `maddubs` + `madd` pair.
+//! (`super::decode_rows::Q8Loop`, here compiled under the [`Vex`] / [`Evex`] feature
+//! sets), so only the 8-row integer dot of one 32-weight sub-block differs. `VPDPBUSD`
+//! (u8 × s8, four adjacent products summed into each i32 lane, no intermediate
+//! saturation) replaces the AVX2 `maddubs` + `madd` pair. The K-quant VNNI dots are in
+//! `super::vnni_k`.
 //!
 //! - [`AvxVnni`]: the VEX ymm form (`avxvnni`: Intel Alder Lake / 12th gen and later,
 //!   Sapphire Rapids, AMD Zen 5). `Q8_0` only ([`Q8Vnni`]); its `Q1_0` stays the AVX2
@@ -50,10 +52,9 @@
 use core::arch::x86_64::*;
 use core::marker::PhantomData;
 
-use super::decode_rows::{pass, row_lanes, RowsDot};
+use super::decode_rows::{row_totals, Q8Loop, RowsDot};
 use super::load32;
-use crate::simd::act::BlockQ8_0;
-use crate::simd::decode_rows::{self as dr, Format, Pass, PASS_ROWS};
+use crate::simd::decode_rows::{self as dr, pass_features, Format, On, PASS_ROWS};
 
 /// AVX-VNNI (VEX `vpdpbusd` on ymm), on top of the AVX2 table's features.
 pub(super) fn avx_vnni() -> bool {
@@ -70,13 +71,17 @@ pub(super) fn avx512_vnni() -> bool {
         && is_x86_feature_detected!("avx512vnni")
 }
 
-/// One encoding of `vpdpbusd` on ymm: `src + Σ₄ a(u8) · b(s8)` per i32 lane, exact.
+/// One encoding of the VNNI dots on ymm, exact per i32 lane (no saturation):
+/// `vpdpbusd` (`src + Σ₄ a(u8) · b(s8)`) and `vpdpwssd` (`src + Σ₂ a(i16) · b(i16)`).
+/// Each encoding is also the feature set its passes compile under.
 pub(super) trait Dpbusd {
     /// SAFETY (caller): the encoding's features are enabled in the calling body.
     unsafe fn dpbusd(src: __m256i, a: __m256i, b: __m256i) -> __m256i;
+    /// SAFETY (caller): the encoding's features are enabled in the calling body.
+    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i;
 }
 
-/// The VEX form (`avxvnni`).
+/// The VEX form (`avxvnni`), and the AVX-VNNI feature set (AVX2 + FMA + F16C + it).
 pub(super) struct Vex;
 
 impl Dpbusd for Vex {
@@ -85,9 +90,18 @@ impl Dpbusd for Vex {
         // SAFETY: the caller's body has `avxvnni` on.
         unsafe { _mm256_dpbusd_avx_epi32(src, a, b) }
     }
+
+    #[inline(always)]
+    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: the caller's body has `avxvnni` on.
+        unsafe { _mm256_dpwssd_avx_epi32(src, a, b) }
+    }
 }
 
-/// The EVEX form (`avx512vnni` + `avx512vl`).
+pass_features!(Vex => run_avx_vnni, "avx2,fma,f16c,avxvnni");
+
+/// The EVEX form (`avx512vnni` + `avx512vl`), and the AVX-512 VNNI feature set (AVX2 +
+/// FMA + F16C + AVX-512 F/BW/VL/VNNI).
 pub(super) struct Evex;
 
 impl Dpbusd for Evex {
@@ -96,18 +110,15 @@ impl Dpbusd for Evex {
         // SAFETY: the caller's body has `avx512vnni` + `avx512vl` on.
         unsafe { _mm256_dpbusd_epi32(src, a, b) }
     }
+
+    #[inline(always)]
+    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: the caller's body has `avx512vnni` + `avx512vl` on.
+        unsafe { _mm256_dpwssd_epi32(src, a, b) }
+    }
 }
 
-/// The eight rows' i32 lane vectors (`$d!(r)` is row `r`'s) reduced to one vector, lane
-/// `r` = row `r`'s total: the AVX2 `Q8_0` pass's `hadd` tree, consumed pairwise.
-macro_rules! row_totals {
-    ($d:ident) => {
-        row_lanes(
-            _mm256_hadd_epi32(_mm256_hadd_epi32($d!(0), $d!(1)), _mm256_hadd_epi32($d!(2), $d!(3))),
-            _mm256_hadd_epi32(_mm256_hadd_epi32($d!(4), $d!(5)), _mm256_hadd_epi32($d!(6), $d!(7))),
-        )
-    };
-}
+pass_features!(Evex => run_avx512_vnni, "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni");
 
 /// `Q8_0` on `vpdpbusd` (encoding `D`): sign-flipped codes, the `−128·Σy` offset as the
 /// accumulator's start (see the module doc).
@@ -161,49 +172,13 @@ impl RowsDot for Q1Mask {
     }
 }
 
-/// The AVX-VNNI pass of format `R`, as a table registers it (`decode_rows::entry`).
-pub(super) struct AvxVnni<R>(PhantomData<R>);
+/// The AVX-VNNI pass of format `R`, as a table registers it (`decode_rows::entry`), in a
+/// table installed only after [`avx_vnni`] held.
+pub(super) type AvxVnni<R> = On<Vex, Q8Loop<R>>;
 
-impl<R: RowsDot> Pass for AvxVnni<R> {
-    const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
-    /// SAFETY (caller): [`avx_vnni`] held (the table is installed only after it), plus
-    /// [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-        // SAFETY: forwarded from the caller.
-        unsafe { pass_avx_vnni::<R>(rows, ysum, xs) }
-    }
-}
-
-/// The AVX-512 VNNI pass of format `R`, as a table registers it.
-pub(super) struct Avx512Vnni<R>(PhantomData<R>);
-
-impl<R: RowsDot> Pass for Avx512Vnni<R> {
-    const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
-    /// SAFETY (caller): [`avx512_vnni`] held (the table is installed only after it),
-    /// plus [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-        // SAFETY: forwarded from the caller.
-        unsafe { pass_avx512_vnni::<R>(rows, ysum, xs) }
-    }
-}
-
-/// The shared x86 pass loop compiled with AVX-VNNI on, so `R::dots` inlines with it.
-/// SAFETY (caller): [`avx_vnni`] held, plus the pass's contract.
-#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
-unsafe fn pass_avx_vnni<R: RowsDot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    // SAFETY: forwarded from the caller.
-    unsafe { pass::<R>(rows, ysum, xs) }
-}
-
-/// The shared x86 pass loop compiled with AVX-512 F/BW/VL/VNNI on.
-/// SAFETY (caller): [`avx512_vnni`] held, plus the pass's contract.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn pass_avx512_vnni<R: RowsDot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    // SAFETY: forwarded from the caller.
-    unsafe { pass::<R>(rows, ysum, xs) }
-}
+/// The AVX-512 VNNI pass of format `R`, in a table installed only after [`avx512_vnni`]
+/// held.
+pub(super) type Avx512Vnni<R> = On<Evex, Q8Loop<R>>;
 
 #[cfg(test)]
 #[path = "vnni_tests.rs"]

@@ -1,14 +1,16 @@
-//! The K-quant (`Q4_K`, `Q6_K`) decode-rows checks: the shared "decode rows vs scalar
+//! The K-quant (`Q4_K`, `Q5_K`, `Q6_K`) decode-rows checks: the shared "decode rows vs scalar
 //! reference and vs the 1-row tile" check the per-arch modules ([`crate::simd`]'s
 //! `x86`, `neon`) run on their tables, plus the formats' registry data and the driver
 //! over `Q8_K` activations.
 
-use super::super::act::{BlockQ8K, QK8_0, QK_K};
-use super::super::decode_rows::{drive, DecodeActs, Format, PASS_ROWS, Q1_0, Q4_K, Q6_K, Q8_0};
+use super::super::act::{ActBlock, BlockQ8K, QK8_0, QK_K};
+use super::super::decode_rows::{drive, DecodeActs, Format, PASS_ROWS, Q1_0, Q4_K, Q5_K, Q6_K, Q8_0};
 use super::super::tile::{k_fold, k_fold_merged};
 use super::super::{Kernels, QuantTile, TileFn};
 use super::{bits_of, Rng};
-use bfi_gguf::{lookup_type, synthetic_blocks, unpack_q4_k, unpack_q6_k, KUnpackFn, TYPE_Q4_K, TYPE_Q6_K};
+use bfi_gguf::{
+    lookup_type, synthetic_blocks, unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K,
+};
 
 /// Row counts around the pass width (tails).
 const ROW_COUNTS: [usize; 7] = [1, 2, 7, PASS_ROWS, PASS_ROWS + 1, 17, 33];
@@ -46,6 +48,7 @@ enum Acts {
 fn unpack_of(fmt: &Format) -> KUnpackFn {
     match fmt.type_id {
         TYPE_Q4_K => unpack_q4_k,
+        TYPE_Q5_K => unpack_q5_k,
         TYPE_Q6_K => unpack_q6_k,
         id => panic!("no K unpack for type {id}"),
     }
@@ -158,19 +161,31 @@ fn check(k: &Kernels, fmt: &Format, w: &[u8], nb: usize, xs: &[BlockQ8K], case: 
 /// scales and mins; edge f16 scales; `±127` / `−128` activations) over row counts
 /// around the pass width (tails) and several super-block counts.
 pub(in crate::simd) fn assert_k_decode_rows_match_reference(k: &Kernels) {
-    let name = k.level.name();
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     for fmt in [&Q4_K, &Q6_K] {
-        for codes in [Codes::Random, Codes::Max, Codes::Zero] {
-            for mode in [Acts::Random, Acts::Quantized, Acts::Max, Acts::Min, Acts::Extremes] {
-                for nb in BLOCK_COUNTS {
-                    for n_rows in ROW_COUNTS {
-                        let w = blocks(fmt, n_rows * nb, codes, &mut rng);
-                        // One block of padding past the row's own: the kernel reads only its own.
-                        let xs = acts(nb + 1, mode, &mut rng);
-                        let case = format!("{name} {}: {codes:?} codes, {mode:?} acts, {nb} blocks, {n_rows} rows", fmt.name);
-                        check(k, fmt, &w, nb, &xs, &case);
-                    }
+        assert_format_matches_reference(k, fmt, &mut rng);
+    }
+}
+
+/// [`assert_k_decode_rows_match_reference`]'s check for `Q5_K` (`Q4_K` plus the fifth
+/// bits), on the same random and edge blocks.
+pub(in crate::simd) fn assert_q5_k_decode_rows_match_reference(k: &Kernels) {
+    assert_format_matches_reference(k, &Q5_K, &mut Rng(0x6A09_E667_F3BC_C908));
+}
+
+/// Every case of the K-quant check for one format, its blocks and activations drawn
+/// from `rng`.
+fn assert_format_matches_reference(k: &Kernels, fmt: &Format, rng: &mut Rng) {
+    let name = k.level.name();
+    for codes in [Codes::Random, Codes::Max, Codes::Zero] {
+        for mode in [Acts::Random, Acts::Quantized, Acts::Max, Acts::Min, Acts::Extremes] {
+            for nb in BLOCK_COUNTS {
+                for n_rows in ROW_COUNTS {
+                    let w = blocks(fmt, n_rows * nb, codes, rng);
+                    // One block of padding past the row's own: the kernel reads only its own.
+                    let xs = acts(nb + 1, mode, rng);
+                    let case = format!("{name} {}: {codes:?} codes, {mode:?} acts, {nb} blocks, {n_rows} rows", fmt.name);
+                    check(k, fmt, &w, nb, &xs, &case);
                 }
             }
         }
@@ -201,24 +216,30 @@ fn the_reference_is_the_dequantized_dot_to_float_rounding() {
     // activations: the same sum, up to f32 rounding of the registry's float path.
     let mut rng = Rng(0x0BAD_5EED_1234_5678);
     for fmt in [&Q4_K, &Q6_K] {
-        let ty = lookup_type(fmt.type_id).unwrap();
-        let vd = ty.vec_dot.unwrap();
-        for nb in BLOCK_COUNTS {
-            let w = blocks(fmt, nb, Codes::Random, &mut rng);
-            let xs = acts(nb, Acts::Quantized, &mut rng);
-            let mut got = [0.0f32];
-            reference(fmt, &w, &xs, &mut got);
-            let (mut want, mut mag) = (0.0f64, 0.0f64);
-            for (blk, y) in w.chunks_exact(fmt.block_bytes).zip(&xs) {
-                let yf: Vec<f32> = y.qs.iter().map(|&q| y.d * f32::from(q)).collect();
-                want += f64::from(vd(blk, &yf));
-                let mut wf = vec![0.0f32; QK_K];
-                bfi_gguf::dequant_tensor(ty, blk, &mut wf).unwrap();
-                mag += wf.iter().zip(&yf).map(|(a, b)| f64::from((a * b).abs())).sum::<f64>();
-            }
-            let err = (f64::from(got[0]) - want).abs();
-            assert!(err <= 1e-4 * mag + 1e-30, "{} {nb} blocks: {} vs {want} (Σ|w·y| {mag})", fmt.name, got[0]);
+        assert_reference_is_the_dequantized_dot(fmt, &mut rng);
+    }
+}
+
+/// [`reference`] of `fmt` against the registry `vec_dot` over the dequantized
+/// activations, to f32 rounding of the registry's float path.
+fn assert_reference_is_the_dequantized_dot(fmt: &Format, rng: &mut Rng) {
+    let ty = lookup_type(fmt.type_id).unwrap();
+    let vd = ty.vec_dot.unwrap();
+    for nb in BLOCK_COUNTS {
+        let w = blocks(fmt, nb, Codes::Random, rng);
+        let xs = acts(nb, Acts::Quantized, rng);
+        let mut got = [0.0f32];
+        reference(fmt, &w, &xs, &mut got);
+        let (mut want, mut mag) = (0.0f64, 0.0f64);
+        for (blk, y) in w.chunks_exact(fmt.block_bytes).zip(&xs) {
+            let yf: Vec<f32> = y.qs.iter().map(|&q| y.d * f32::from(q)).collect();
+            want += f64::from(vd(blk, &yf));
+            let mut wf = vec![0.0f32; QK_K];
+            bfi_gguf::dequant_tensor(ty, blk, &mut wf).unwrap();
+            mag += wf.iter().zip(&yf).map(|(a, b)| f64::from((a * b).abs())).sum::<f64>();
         }
+        let err = (f64::from(got[0]) - want).abs();
+        assert!(err <= 1e-4 * mag + 1e-30, "{} {nb} blocks: {} vs {want} (Σ|w·y| {mag})", fmt.name, got[0]);
     }
 }
 
@@ -264,4 +285,27 @@ fn the_k_quant_formats_pick_their_decode_rows_entry() {
             assert!(entry.is_none(), "{}: the {} table keeps the existing path", fmt.name, level().name());
         }
     }
+}
+
+#[test]
+fn q5_k_is_its_ggml_block_and_picks_its_decode_rows_entry() {
+    use super::super::{decode_rows, level, SimdLevel};
+    let ty = lookup_type(TYPE_Q5_K).unwrap();
+    assert_eq!((Q5_K.type_id, Q5_K.block_bytes), (TYPE_Q5_K, ty.block_bytes));
+    assert_eq!((Q5_K.subs, Q5_K.act_elems, Q5_K.subs * Q5_K.act_elems), (1, QK_K, ty.block_elems));
+    // d, dmin, 12 scale bytes, then the codes: 32 `qh` bytes and 128 `qs` to the end.
+    assert_eq!((Q5_K.scale, Q5_K.min, Q5_K.codes), (0, Some(2), 16));
+    assert_eq!(Q5_K.codes + Q5_K.sub_bytes, Q5_K.block_bytes, "the codes fill the block");
+    assert!(!Q5_K.sums);
+    let entry = decode_rows(TYPE_Q5_K);
+    if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
+        assert_eq!(entry.expect("q5_k decode rows").format.name, "q5_k");
+    } else {
+        assert!(entry.is_none(), "the {} table keeps the existing path", level().name());
+    }
+}
+
+#[test]
+fn the_q5_k_reference_is_the_dequantized_dot_to_float_rounding() {
+    assert_reference_is_the_dequantized_dot(&Q5_K, &mut Rng(0x3C6E_F372_FE94_F82B));
 }

@@ -1,8 +1,10 @@
 //! NEON passes of the decode kernel ([`crate::simd::decode_rows`]): eight rows · one
 //! `Q8_0` activation row, generic over the byte dot ([`I8Dot`]: `sdot` or `smull`).
-//! [`pass`] is the one loop (scales, activation loads, two 4-row FMA vectors); each
-//! format supplies only its 8-row integer dot of one 32-weight sub-block ([`RowsDot`]:
-//! [`Q1`], [`Q8`]), reduced by the shared pairwise-add tree ([`row_totals`]).
+//! [`Q8Loop`] is the one loop (scales, activation loads, two 4-row FMA vectors), run
+//! under the byte dot's own feature set ([`Neon`]: `Mull` baseline, `Sdot` with
+//! `dotprod`; `super::i8mm` adds `i8mm`); each format supplies only its 8-row integer
+//! dot of one 32-weight sub-block ([`RowsDot`]: [`Q1`], [`Q8`]), reduced by the shared
+//! pairwise-add tree ([`row_totals`]).
 //!
 //! - `Q1_0` ([`Q1`]): duplicate the sub-block's 4 bit bytes, spread each byte over 8
 //!   lanes (`tbl`), and test each lane's own bit (`cmtst`): a byte mask that is `−1`
@@ -22,7 +24,7 @@ use core::marker::PhantomData;
 use super::idot::{I8Dot, Mull, Sdot};
 use super::q8::{lanes32, ld, Q1_LANE_BIT};
 use crate::simd::act::BlockQ8_0;
-use crate::simd::decode_rows::{self as dr, Format, Pass, PASS_ROWS};
+use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
 
 /// One format's NEON integer dot of one 32-weight sub-block, eight rows at once.
 pub(super) trait RowsDot {
@@ -45,39 +47,15 @@ pub(super) trait RowsDot {
     ) -> [int32x4_t; 2];
 }
 
+// Each byte dot is also the feature set its passes compile under: `smull` is baseline
+// NEON, `sdot` needs `dotprod` (so the instruction inlines into the loop).
+pass_features!(Mull => run_mull);
+pass_features!(Sdot => run_sdot, "dotprod");
+
 /// The NEON pass of format `R` on byte dot `D`, as a table registers it
 /// (`decode_rows::entry`): `Neon<R, Mull>` in the baseline table, `Neon<R, Sdot>` in
-/// the `dotprod` one.
-pub(super) struct Neon<R, D>(PhantomData<(R, D)>);
-
-impl<R: RowsDot> Pass for Neon<R, Mull> {
-    const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
-    /// SAFETY (caller): [`Pass::pass`]'s shape (NEON is baseline on aarch64).
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-        // SAFETY: forwarded from the caller.
-        unsafe { pass::<R, Mull>(rows, ysum, xs) }
-    }
-}
-
-impl<R: RowsDot> Pass for Neon<R, Sdot> {
-    const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
-    /// SAFETY (caller): `dotprod` present (the table is installed only after it was
-    /// detected), plus [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-        // SAFETY: forwarded from the caller.
-        unsafe { pass_sdot::<R>(rows, ysum, xs) }
-    }
-}
-
-/// [`pass`] on `sdot`, compiled with `dotprod` on so the instruction inlines.
-/// SAFETY (caller): `dotprod` present, plus [`pass`]'s contract.
-#[target_feature(enable = "dotprod")]
-unsafe fn pass_sdot<P: RowsDot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    // SAFETY: forwarded from the caller.
-    unsafe { pass::<P, Sdot>(rows, ysum, xs) }
-}
+/// the `dotprod` one (installed only after `dotprod` was detected).
+pub(super) type Neon<R, D> = On<D, Q8Loop<R, D>>;
 
 /// Four f16 (the `u16` lanes of `bits`, lane 0 lowest) widened exactly: `fcvtl`, base
 /// AdvSIMD (the f16 vector type is not stable Rust, so the one instruction is asm).
@@ -118,38 +96,46 @@ pub(super) fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
     }
 }
 
-/// SAFETY (caller): the CPU supports `D`; each row is `xs.len() / subs` whole blocks of
-/// `P::FORMAT`; `ysum.len() == xs.len()` when the format has sums.
-#[inline(always)]
-unsafe fn pass<P: RowsDot, D: I8Dot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
-    let f = P::FORMAT;
-    let nb = xs.len() / f.subs;
-    debug_assert!(
-        (!f.sums || ysum.len() == xs.len()) && rows.iter().all(|r| r.len() == nb * f.block_bytes)
-    );
-    let ptr: [*const u8; PASS_ROWS] = core::array::from_fn(|r| rows[r].as_ptr());
-    // SAFETY: every access is in bounds by the caller's contract (block `b` of every
-    // row, activation block `i < xs.len()`, its sum `i < ysum.len()` with sums).
-    unsafe {
-        let c = P::consts();
-        let mut acc = [vdupq_n_f32(0.0); 2];
-        for b in 0..nb {
-            let dw = row_scales(&ptr, b * f.block_bytes + f.scale);
-            for s in 0..f.subs {
-                let i = f.subs * b + s;
-                let y = xs.get_unchecked(i);
-                let ya = (ld(y.qs.as_ptr()), ld(y.qs.as_ptr().add(16)));
-                let ys = if f.sums { *ysum.get_unchecked(i) } else { 0 };
-                let v = P::dots::<D>(&ptr, f.codes_at(b, s), ya, ys, c);
-                for (acc, (dw, v)) in acc.iter_mut().zip(dw.iter().zip(v)) {
-                    *acc = vfmaq_f32(*acc, vmulq_n_f32(*dw, y.d), vcvtq_f32_s32(v));
+/// The NEON pass loop of format `R` on byte dot `D`, over `Q8_0` activations.
+pub(super) struct Q8Loop<R, D>(PhantomData<(R, D)>);
+
+impl<R: RowsDot, D: I8Dot> Body for Q8Loop<R, D> {
+    const FORMAT: &'static Format = R::FORMAT;
+    type Act = BlockQ8_0;
+    /// SAFETY (caller): the calling body has `D`'s (and `R`'s) features on; each row is
+    /// `xs.len() / subs` whole blocks of `R::FORMAT`; `ysum.len() == xs.len()` when the
+    /// format has sums.
+    #[inline(always)]
+    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_, BlockQ8_0>) -> [f32; PASS_ROWS] {
+        let f = R::FORMAT;
+        let nb = xs.len() / f.subs;
+        debug_assert!(
+            (!f.sums || ysum.len() == xs.len()) && rows.iter().all(|r| r.len() == nb * f.block_bytes)
+        );
+        let ptr: [*const u8; PASS_ROWS] = core::array::from_fn(|r| rows[r].as_ptr());
+        // SAFETY: every access is in bounds by the caller's contract (block `b` of every
+        // row, activation block `i < xs.len()`, its sum `i < ysum.len()` with sums).
+        unsafe {
+            let c = R::consts();
+            let mut acc = [vdupq_n_f32(0.0); 2];
+            for b in 0..nb {
+                let dw = row_scales(&ptr, b * f.block_bytes + f.scale);
+                for s in 0..f.subs {
+                    let i = f.subs * b + s;
+                    let y = xs.get_unchecked(i);
+                    let ya = (ld(y.qs.as_ptr()), ld(y.qs.as_ptr().add(16)));
+                    let ys = if f.sums { *ysum.get_unchecked(i) } else { 0 };
+                    let v = R::dots::<D>(&ptr, f.codes_at(b, s), ya, ys, c);
+                    for (acc, (dw, v)) in acc.iter_mut().zip(dw.iter().zip(v)) {
+                        *acc = vfmaq_f32(*acc, vmulq_n_f32(*dw, y.d), vcvtq_f32_s32(v));
+                    }
                 }
             }
+            let mut out = [0.0f32; PASS_ROWS];
+            vst1q_f32(out.as_mut_ptr(), acc[0]);
+            vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
+            out
         }
-        let mut out = [0.0f32; PASS_ROWS];
-        vst1q_f32(out.as_mut_ptr(), acc[0]);
-        vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
-        out
     }
 }
 

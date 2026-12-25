@@ -168,6 +168,14 @@ fn regression_q6_k_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
 }
 
 #[test]
+fn regression_q5_k_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
+    // regression: the Q5_K decode ran the 1-row K tile once per output row; its 8-row
+    // decode pass (Q4_K's, plus the fifth bits) must keep the multi-token bits, at row
+    // counts off the pass, for every epilogue, and against the repacked group kernels.
+    assert_multi_row_decode_equals_the_multi_token_path_at(DType::Q5_K, &K_SHAPES);
+}
+
+#[test]
 fn regression_a_call_mixing_k_quant_and_q8_0_decode_rows_equals_the_multi_token_path() {
     // regression: Q4_K_M layers mix Q4_K and Q6_K (Q8_K activations) with Q8_0 / Q1_0
     // (Q8_0 activations, Q1_0 with sums) in one call: every weight's decode rows read

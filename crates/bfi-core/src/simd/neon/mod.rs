@@ -8,7 +8,7 @@
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`idot`]: the two byte dots.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
-//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K` and `Q6_K`.
+//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
 
 use bfi_gguf::f16_to_f32;
 
@@ -26,7 +26,7 @@ mod kquant;
 mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
-use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q6K as RowsQ6K};
+use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
@@ -69,6 +69,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
         unsafe { rows_entry::<NeonK<RowsQ4K, Mull>>() },
+        unsafe { rows_entry::<NeonK<RowsQ5K, Mull>>() },
         unsafe { rows_entry::<NeonK<RowsQ6K, Mull>>() },
     ],
 };
@@ -89,6 +90,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
         unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
         unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
     ],
 };
@@ -221,6 +223,15 @@ mod tests {
         assert_k_decode_rows_match_reference(&KERNELS);
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             assert_k_decode_rows_match_reference(&KERNELS_DOTPROD);
+        }
+    }
+
+    #[test]
+    fn neon_q5_k_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+        use super::super::decode_rows_tests::k::assert_q5_k_decode_rows_match_reference;
+        assert_q5_k_decode_rows_match_reference(&KERNELS);
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert_q5_k_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
 
