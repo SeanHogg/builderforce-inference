@@ -1,6 +1,6 @@
 # GPU by default in `bfi serve`
 
-Status: design, for review before coding. Nothing here is built unless it says so.
+Status: design, reviewed once. Step 1 is built (`3b233b5`). The rest is not, unless it says so.
 
 Every figure is labelled:
 
@@ -43,7 +43,7 @@ bfi-runtime's `Engine` stays. It already has batching, the prefix cache, drafts,
 - Natively, a thin `Model` implementation blocks on that core.
 - bfi-web keeps driving the async core through bfi-engine.
 
-**Open question for review:** should bfi-node also move to `Engine`, or keep sharing bfi-engine with bfi-web? Moving it leaves the browser as bfi-engine's only host. This does not block the steps below.
+**Decided:** bfi-node stays on bfi-engine for now. It moves to bfi-runtime's `Engine` as its own step, after qwen3 works on the GPU through `Engine` and before the GPU is on by default (step 7 below). bfi-web then is bfi-engine's only host.
 
 The resident decoder reads the same `Family` data as the CPU decoder. A new architecture adds data and, where needed, a new op. It does not add a branch per architecture. Weight formats stay rows in `RESIDENT_WEIGHT_TYPES`.
 
@@ -52,13 +52,10 @@ The resident decoder reads the same `Family` data as the CPU decoder. A new arch
 Today `SeqState` has public `k`, `v` and `recurrent` host tensors. bfi-prefix and `spec.rs` read them directly, so a GPU state cannot fit. The state becomes opaque and declares what it can do.
 
 ```rust
-// bfi-models. Names are proposals.
 pub struct SeqState { pub n: usize, store: Box<dyn SeqStore> }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateCaps { pub rewind: Rewind, pub snapshot: Snapshot }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rewind {
     /// Drops tokens by moving the length back.
     InPlace,
@@ -66,7 +63,6 @@ pub enum Rewind {
     No,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snapshot {
     /// Rows are host memory: a snapshot is a memcpy.
     Host,
@@ -76,14 +72,30 @@ pub enum Snapshot {
     No,
 }
 
-pub trait SeqStore: Send {
+/// Where a sequence's memory lives. The CPU's tensors are one implementation.
+pub trait SeqStore: Any + Send + Sync {
     fn caps(&self) -> StateCaps;
-    fn rewind(&mut self, from: usize, to: usize) -> bool;
-    fn snapshot(&self, rows: Range<usize>) -> Result<StateRows>;
-    fn restore(&mut self, rows: &StateRows, at: usize) -> Result<()>;
-    /// Bytes `snapshot(rows)` would hold, so a caller can refuse before copying.
-    fn snapshot_bytes(&self, rows: Range<usize>) -> usize;
+    /// The first `n` tokens, copied. `into_snapshot` moves the buffers instead.
+    fn snapshot(&self, n: usize) -> Option<Box<dyn StateRows>>;
+    fn into_snapshot(self: Box<Self>, n: usize) -> Option<Box<dyn StateRows>>;
+    /// Bytes `snapshot(n)` would hold, so a caller can refuse before copying.
+    fn snapshot_bytes(&self, n: usize) -> usize;
+    /// Some rows of an `n`-token sequence on their own (a page), where the store can.
+    fn can_page(&self, n: usize) -> bool;
+    fn page(&self, n: usize, rows: Range<usize>) -> Option<Box<dyn StateRows>>;
+    /// What a rewind cannot bring back, and putting it back.
+    fn checkpoint(&self) -> Option<Saved>;
+    fn roll_back(&mut self, saved: Saved) -> bool;
+    fn clear(&mut self);
+}
+
+/// Snapshotted rows. They rebuild a state without the model.
+pub trait StateRows: Any + Send + Sync {
+    fn caps(&self) -> StateCaps;
     fn bytes(&self) -> usize;
+    fn restore(&self, n: usize) -> SeqState;
+    /// Pages laid end to end, `self` being the last.
+    fn join(&self, pages: &[&dyn StateRows], n: usize) -> Option<SeqState>;
 }
 
 trait Model {
@@ -94,9 +106,11 @@ trait Model {
 }
 ```
 
-`StateRows` records the layout it came from (model shape, KV type, host or device). Restoring into a different layout is a typed error, never a reinterpretation. A store passed to the wrong model is refused the same way.
+- **The length stays outside the store.** An in-place rewind only changes `n`, so a store has nothing to do for it.
+- **A state given to the wrong kind of model is a typed error.** The CPU decoders ask for `state.host_mut()?`.
+- **Transition:** `SeqState` dereferences to the CPU's tensors, so bfi-runtime and the existing tests keep compiling while they still read `state.k` and `state.recurrent`. A device state would panic there. No device state exists before step 3, and the dereference must be removed first.
 
-A recurrent snapshot covers the whole state at one point, not a range of rows. `snapshot` of a partial range on a recurrent state is an error, so the paged cache keeps refusing such states, as it does now.
+A recurrent snapshot covers the whole state at one point, not a range of rows. Such a state cannot be paged, so the paged cache keeps refusing it, as it does now.
 
 ### What each state declares
 
@@ -138,13 +152,24 @@ From the continuity session, checked against `5a078bb`:
 | `engine/draft.rs:31`, `:66` | holds and allocates the draft's state; checks `layout.n_recurrent == 0` | `new_state(n_ctx)?`; check `state_caps().rewind` |
 | `engine/draft.rs:112` | `state.rewind(keep)` | unchanged call |
 | `engine/forward_only.rs:28` | `SeqState::allocate` | `new_state` |
-| `engine/spec.rs:148-199` | clones `state.recurrent`, assigns it back, or calls `rewind` | a `checkpoint()` / `roll_back(checkpoint, keep)` pair on the state. It reports whether tokens must be forwarded again |
+| `engine/spec.rs:148-199` | clones `state.recurrent`, assigns it back, or calls `rewind` | a `checkpoint()` / `roll_back(checkpoint, keep)` pair on the state. It returns how many tokens the state holds; the caller forwards the ones up to `keep` |
 | `engine/generate.rs:253` | `state.rewind(prompt_len)` | unchanged call |
-| `bfi-prefix` `snapshot.rs`, `paged.rs`, `lib.rs` | match on `Storage` and build `SeqState { n, k, v, recurrent }` | `snapshot` / `restore` / `snapshot_bytes` |
+| `bfi-prefix` `snapshot.rs`, `paged.rs`, `lib.rs` | match on `Storage` and build `SeqState { n, k, v, recurrent }` | `snapshot` / `page` / `restore` / `join` / `snapshot_bytes`; the `Storage` matches move to bfi-models |
 | `bfi-engine/src/runner.rs:111` (`restore`) and `cheap_snapshot`, `snapshot_bytes`, `is_recurrent` | match on GPU or CPU | read `StateCaps` and call the state |
-| `bfi-runtime/src/fit.rs` | computes KV and recurrent bytes from header fields | keep the header-only path (it runs before a model loads). Add a test that it equals `SeqStore::bytes()` for each fixture |
+| `bfi-runtime/src/fit.rs` | computes KV and recurrent bytes from header fields | keep the header-only path (it runs before a model loads). Add a test that it equals the allocated state's size for each fixture |
 
 Two tests read state internals and will need an accessor: `draft.rs:84` (`kv_rows`) and the toy model in `decode_tests.rs`.
+
+### Slots and a full device
+
+A CPU state for the full context costs little until it is used, because untouched zero pages are not backed by memory. VRAM has no such rule: a full-context state occupies its full size at once. For a Qwen3-4B shape with 8,192 tokens that is about 1.2 GB (**computed**).
+
+- **Slots are allocated at load, not per request.** bfi-server runs one generation at a time (the engine is behind a mutex), so the GPU starts with one slot. `generate_batch` runs its prompts through that slot in turn instead of allocating one each.
+- **The slot's size is decided at load.** If weights plus one full-context slot do not fit, the context is reduced, as bfi-engine does today, and the load log says so. Below the smallest useful context (2,048 tokens, **estimated**) the load counts as "does not fit".
+- **A request longer than the slot** is refused with the same context-exceeded error as on the CPU. It is not moved to the CPU, because the CPU model has been released.
+- **A request that arrives while the slot is busy** waits, as today.
+- So a request allocates no KV. The working buffers of a forward still come from CubeCL's pools and can run out: that fails the request, and the slot is reset.
+- Prefix snapshots use what is left. When a snapshot does not fit, an older one goes, and if that is not enough the new one is not kept.
 
 ### Prefix cache on the GPU
 
@@ -205,7 +230,7 @@ Order: ship with the full row (correct in every case), measure, then add greedy,
    - no adapter, or a software adapter;
    - an architecture, weight format or KV type the resident path lacks;
    - weights plus the smallest useful KV do not fit the memory estimate.
-2. **Load on both devices.** Weights go to the CPU engine as today, and to the GPU.
+2. **Load on both devices.** Weights go to the CPU engine as today, and to the GPU. See [Memory while probing](#memory-while-probing).
 3. **CPU warm-up, not timed.** One 64-token prefill chunk and one decode step, to bring the weights into memory.
 4. **CPU prefill, timed.** Up to 4 chunks of 64 tokens.
 5. **CPU decode, timed.** Up to 16 steps, each with the host greedy choice.
@@ -215,9 +240,27 @@ Order: ship with the full row (correct in every case), measure, then add greedy,
 
 Tokens are a fixed pattern of valid ids. Prefill and decode are recorded separately.
 
+### Memory while probing
+
+The probe needs the weights and a small KV on each device.
+
+| GPU | What must fit | If it does not |
+|---|---|---|
+| Discrete | one copy in RAM, one in VRAM | the screens above choose the CPU |
+| Integrated | **both copies in system RAM**, plus both KVs and the upload staging | load one after the other |
+
+One after the other means: load the CPU copy, time it, release it, load the GPU copy, time it. If the CPU wins, its weights are loaded again. That costs one more load than the normal probe (**unmeasured**; the file should still be in the OS cache). If even one copy plus its KV does not fit, the model does not load, as today.
+
 ### The decision
 
-Expected time = `prompt / prefill rate + output / decode rate`, with prompt = 1,024 and output = 256 (**estimated**; replace with this server's own history once it has some). The GPU must be at least 15% faster (**estimated** margin). One device serves both phases, because splitting them would copy the KV across.
+The cache stores the four rates (prefill and decode, on each device). It does not store the choice. Every load computes the choice from them:
+
+`time(device) = prompt / prefill_rate(device) + output / decode_rate(device)`
+
+- `prompt` and `output` are inputs. They start at 1,024 and 256 (**estimated**) and are replaced by the averages of this server's own requests once it has some.
+- The GPU is chosen when `time(gpu) × 1.15 <= time(cpu)` (**estimated** margin).
+- So a different workload, or a different margin in a later version, changes the choice at the next load without a new probe. A running server does not switch, because the loser's weights are gone.
+- One device serves both phases, because splitting them would copy the KV across.
 
 An integrated GPU gets no preference and no penalty. It has to win like any other.
 
@@ -238,7 +281,7 @@ There is no total bound until the three unmeasured rows have numbers. They must 
 
 - **Where:** `~/.builderforce/device-choice.json`, resolved with `bf_home::env_or_home` as the model store is. A file that cannot be read or parsed is reported and treated as empty.
 - **Key:** adapter name, vendor id, device id, device type, backend, driver and driver version; the model's shape (architecture, layers, widths, weight formats) and KV type; bfi version; CPU name and thread count.
-- **Value:** the four rates, the CPU load seen before the probe, the choice, the reason and the date.
+- **Value:** the four rates, the CPU load seen before the probe, and the date; or "failed" with the reason. Not the choice (see above).
 
 A new probe runs when:
 
@@ -267,24 +310,36 @@ llama-3-8b    cpu                       Q4_K is not supported on the GPU
 
 ## 4. Adapter choice
 
-wgpu's `HighPerformance` ranks discrete, integrated, other, virtual, then CPU, and takes the first that exists. So it does pick an integrated GPU when that is the only one, and even a software adapter such as lavapipe. That is why software adapters must be identifiable (step 1 below).
+`bfi_core::resident::native_adapter()` reports the adapter as an `AdapterIdentity`: name, kind (discrete, integrated, virtual, software, other), vendor and device id, driver, driver version and backend. **Built** in step 1; on CI's lavapipe it reports a software adapter (**measured**).
+
+wgpu's `HighPerformance` ranks discrete, integrated, other, virtual, then CPU, and takes the first that exists. So it does pick an integrated GPU when that is the only one, and even a software adapter such as lavapipe. That is why the probe checks `is_software()`.
 
 The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is not reachable in the current setup.
 
 ## 5. No silent fallback
 
-`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. Automatic choice logs the device and the reason.
+`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()`; bfi-runtime still calls the older `select_backend()`, which prints the error and then chooses automatically. Automatic choice logs the device and the reason.
 
 ## 6. Failure
 
 | Failure | Behaviour |
 |---|---|
 | Out of memory at load | Retry with a smaller KV (bfi-engine does this today). Then automatic choice loads on the CPU and says why; an explicit GPU request fails with the reason |
-| Out of memory allocating a sequence | The same, for that request |
-| Device lost while serving | If nothing was streamed yet, replay the request from its token ids on the CPU. Otherwise fail it with a clear message. Later requests use the CPU |
-| Fault inside the driver | It kills the process and no in-process code can catch it. A "probe started" marker on disk makes the next start skip the GPU and say so |
+| Out of memory during a request | That request fails with the reason and the slot is reset. Later requests continue on the GPU |
+| Device lost while serving | Every running request fails with a clear message. The key is marked failed, the CPU model is loaded, and later requests use it |
+| Fault inside the driver | It kills the process and no in-process code can catch it. The marker below makes the next start skip the GPU for that model and say so |
 
-- Staying up through a driver crash needs the GPU engine in a child process, or a supervisor. **Open question for review:** is that wanted in the first version? I would leave it out and rely on the marker.
+**Why a lost device does not replay the request on the CPU.** The CPU weights were released after the probe, so a replay means reading the whole model again in the middle of a request, then the whole prompt at CPU speed. That time is **unmeasured**; it is at least one full model load. Failing at once is honest, and the client can retry. The first request after the failure waits for the CPU load, and health reports `loading` with the reason until it is done.
+
+**The marker.** Written just before the probe or a load first touches the GPU, and removed when that work ends, whether it succeeded or returned an error. Only a crash leaves it behind.
+
+- It is one file per cache key, so one model that crashes the driver does not turn the GPU off for the others.
+- It holds the process id. A marker whose process still runs means another bfi is probing, not a crash.
+- A leftover marker turns that key into a failed entry, with the reason "the last attempt ended the process". `--reprobe` or a changed key (a new driver, a new bfi) tries again.
+- It does not cover a crash later, while serving: the GPU is then tried again at the next start.
+
+**Decided:** no child process for the GPU in the first version. The marker is enough while the GPU is opt-in. Look at this again before step 8 if a real driver crash has been seen.
+
 - The process shares one device, and once lost it stays lost. Going back to the GPU needs a restart until the device handle can be replaced.
 - **Memory in `fit`:** it takes one budget and a device label today. It needs a pool: a discrete GPU has its own VRAM budget, while an integrated GPU's weights, KV and staging count against system RAM together with the host's copies. wgpu reports no portable free-VRAM figure, so this remains an estimate, backed by the checked load.
 
@@ -314,14 +369,15 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 
 ## Order of work
 
-1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job.
-2. Opaque sequence state with capabilities, CPU only. No behaviour change; the existing tests prove it.
+1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**, except the one-line change in bfi-runtime.
+2. Opaque sequence state with capabilities, CPU only. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
 3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`.
 4. Readback timing on real GPUs; then the device sampler if it pays.
 5. Q4_K_M and llama.
 6. Probe, cache, fallback and `bfi ps`.
-7. On by default.
-8. The remaining architectures and formats.
+7. bfi-node moves from bfi-engine to `Engine`.
+8. On by default. Before it: the parity runs of section 8 on physical GPUs, a total bound for the probe, and another look at the child process.
+9. The remaining architectures and formats.
 
 | Crate | Work | Lines (**estimated**) | Risk |
 |---|---|---|---|

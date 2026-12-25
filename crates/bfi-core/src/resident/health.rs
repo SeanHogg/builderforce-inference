@@ -39,9 +39,13 @@ impl DeviceHealth {
         self.lost.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    pub(super) fn is_lost(&self) -> bool {
+        self.lost.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
     /// Record a device error (the first one wins until it is read).
     #[cfg(not(target_family = "wasm"))]
-    fn record(&self, why: String) {
+    pub(super) fn record(&self, why: String) {
         self.error.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
     }
 
@@ -88,39 +92,45 @@ impl Gpu {
     #[cfg(not(target_family = "wasm"))]
     pub async fn checked<T>(&self, what: &str, f: impl FnOnce() -> T) -> Result<T, ResidentError> {
         self.ensure_alive()?;
-        // An error from before this call is not this call's.
+        // An error from before this call, a held launch's included, is not this call's.
+        let earlier = self.gate.settle_checked(self).err();
         let _ = self.health.take_error();
         let out = f();
-        let settled = self.gate.settle_checked(&self.client);
+        let settled = self.gate.settle_checked(self);
+        self.gate.keep_error(earlier);
         let flushed = self.client.flush();
         let synced = self.client.sync().await;
         self.ensure_alive()?;
+        // Before the errors: a step that ran out of memory is a peak too.
+        self.sample_memory();
         if let Some(e) = self.health.take_error().or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
         synced.map_err(|e| ResidentError::Allocation(format!("{what}: sync failed: {e:?}")))?;
-        self.sample_memory();
         Ok(out)
     }
 
     #[cfg(target_family = "wasm")]
     pub async fn checked<T>(&self, what: &str, f: impl FnOnce() -> T) -> Result<T, ResidentError> {
         self.ensure_alive()?;
+        // Held launches go first, outside the scopes: their errors are not this call's.
+        let earlier = self.gate.settle_checked(self).err();
         let device = &self.probe_device;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let out = f();
-        let settled = self.gate.settle_checked(&self.client);
+        let settled = self.gate.settle_checked(self);
+        self.gate.keep_error(earlier);
         let flushed = self.client.flush();
         let invalid_err = invalid.pop().await;
         let oom_err = oom.pop().await;
         self.ensure_alive()?;
+        self.sample_memory();
         if let Some(e) = oom_err.or(invalid_err).map(|e| e.to_string()).or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
-        self.sample_memory();
         Ok(out)
     }
 

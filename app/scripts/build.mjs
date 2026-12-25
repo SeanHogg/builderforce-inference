@@ -9,8 +9,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  appRootPath, BFI_DIR, BFI_NOTICES, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
+  appRootPath, BFI_DIR, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
 } from './lib.mjs';
+import { copyNotices } from '../../scripts/notices.mjs';
 import { makeDmg } from './make-dmg.mjs';
 
 // Stages: `fetch` (clone upstream, so CI can read its .nvmrc), `package` (up to the packaged app with the
@@ -139,7 +140,7 @@ function installBfi(bfi, { platform, arch }) {
   const binary = join(dest, bfiBinaryName(platform));
   cpSync(resolve(bfi), binary);
   if (platform !== 'win32') chmodSync(binary, 0o755);
-  for (const notice of BFI_NOTICES) cpSync(join(APP, '..', notice), join(dest, notice));
+  copyNotices(dest);
   console.log(`installed bfi into ${dest}`);
 }
 

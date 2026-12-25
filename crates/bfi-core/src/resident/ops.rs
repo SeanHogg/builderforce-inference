@@ -2,7 +2,7 @@
 //! here waits on the GPU.
 //!
 //! Every launch goes through [`Gpu::launch`], which an open busy scope may hold back
-//! for a moment (`busy.rs`). A launch therefore owns clones of its tensors, so their
+//! for a moment (`busy/`). A launch therefore owns clones of its tensors, so their
 //! device memory cannot be reused before the kernel is enqueued.
 
 use cubecl::prelude::*;

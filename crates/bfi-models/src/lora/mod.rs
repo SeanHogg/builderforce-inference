@@ -21,7 +21,10 @@ mod stream;
 
 use std::collections::BTreeMap;
 
+use bfi_core::Tensor;
 use bfi_gguf::{lookup_type, ModelHeader};
+
+use crate::tutil;
 
 pub use config::LoraConfig;
 pub use error::{LoraError, ADAPTER_ARCHITECTURE_MISMATCH, ADAPTER_BASE_MISSING, ADAPTER_CONFIG_INVALID, ADAPTER_REFUSED};
@@ -91,6 +94,17 @@ impl LoraAdapter {
         self
     }
 
+    /// This adapter with every `lora_A` (`[r, n_in]`) replaced by `f(tensor, A)`, a matrix
+    /// of the same shape.
+    pub(crate) fn with_inputs(&self, f: impl Fn(&str, Tensor) -> anyhow::Result<Tensor>) -> anyhow::Result<Self> {
+        let mut adapter = self.clone();
+        for (tensor, (_, pair)) in &mut adapter.pairs {
+            let a = tutil::f32_tensor(vec![pair.rank, pair.n_in], std::mem::take(&mut pair.a));
+            pair.a = tutil::as_f32(&f(tensor, a)?)?.to_vec();
+        }
+        Ok(adapter)
+    }
+
     pub fn config(&self) -> &LoraConfig {
         &self.config
     }
@@ -130,7 +144,6 @@ impl LoraAdapter {
             let info = header
                 .tensor(tensor)
                 .map_err(|_| LoraError::MissingTensor { tensor: tensor.clone(), key: key.clone() })?;
-            refuse_gated_query(base, tensor, pair, &info.dims)?;
             check_shape(tensor, pair, &info.dims)?;
         }
         Ok(())
@@ -187,26 +200,6 @@ fn pair_of(r: usize, (a_key, a): (&str, StTensor), (b_key, b): (&str, StTensor))
         return Err(LoraError::RankMismatch { key: b_key.to_string(), expected: r, got: b_rank });
     }
     Ok(LoraPair { rank: r, n_in, n_out, a: a.data, b: b.data })
-}
-
-/// The architecture whose full-attention `q_proj` may carry the output gate (HF
-/// Qwen3-Next / Qwen3.5: `q_proj` out = `2 × n_head × head_dim`, query and gate per head).
-const GATED_QUERY_ARCHITECTURE: &str = "qwen35";
-
-/// A qwen35 `attn_q` adapter with twice the base's rows is a query+gate `q_proj` over a base
-/// whose `attn_q` is the query alone. A converted qwen35 holds both (`[query | gate]` head
-/// after head, the HF rows unpermuted), so its adapter has the base's rows and is merged
-/// like any other; this pair does not belong together and is refused by name.
-fn refuse_gated_query(base: &str, tensor: &str, pair: &LoraPair, dims: &[u64]) -> Result<(), LoraError> {
-    let (base_in, base_out) = base_in_out(dims);
-    let gated = base == GATED_QUERY_ARCHITECTURE
-        && tensor.ends_with(".attn_q.weight")
-        && pair.n_in == base_in
-        && Some(pair.n_out) == base_out.checked_mul(2);
-    if gated {
-        return Err(LoraError::GatedQuery { tensor: tensor.to_string(), base: base.to_string(), base_out, adapter_out: pair.n_out });
-    }
-    Ok(())
 }
 
 /// The GGUF `dims` (innermost first) as `(n_in, n_out)`, leading dims folded into `n_out`.

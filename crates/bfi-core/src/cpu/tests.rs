@@ -20,7 +20,6 @@ fn rope_params(n_rot: usize) -> RopeParams {
         beta_fast: 32.0,
         beta_slow: 1.0,
         n_rot,
-        sections: None,
         neox: false,
     }
 }
@@ -167,7 +166,7 @@ fn add_mul_get_rows_smoke() {
 fn select_backend_is_cpu() {
     // Explicit CPU override always lands on CPU, even when a GPU feature
     // compiled and a device is present.
-    assert_eq!(select_backend_from(Some("cpu")).name(), "cpu");
+    assert_eq!(select_backend_from(Some("cpu")).unwrap().name(), "cpu");
     let gpu_present = [
         crate::backend::DeviceKind::Cuda,
         crate::backend::DeviceKind::Rocm,
@@ -178,7 +177,7 @@ fn select_backend_is_cpu() {
     .any(crate::backend::device_available);
     if !gpu_present {
         assert_eq!(select_backend().name(), "cpu");
-        assert_eq!(select_backend_from(Some("cuda")).name(), "cpu");
+        assert!(select_backend_from(Some("cuda")).is_err(), "a GPU that is not there is refused");
     }
 }
 
@@ -210,21 +209,6 @@ fn dtype_ggml_roundtrip() {
         assert_eq!(dt.ggml_id(), id);
     }
     assert!(DType::from_ggml(99).is_none());
-}
-
-#[test]
-fn rope_multi_none_matches_rope() {
-    let data = vec![0.5, -1.25, 2.0, 0.25];
-    let mut a = Tensor::f32(vec![1, 1, 4], data.clone());
-    let mut b = Tensor::f32(vec![1, 1, 4], data);
-    let p = rope_params(4);
-    cpu().rope(&mut a, &[3], &p).unwrap();
-    cpu().rope_multi(&mut b, &[3], &p).unwrap();
-    let aa = a.as_f32().unwrap();
-    let bb = b.as_f32().unwrap();
-    for (x, y) in aa.iter().zip(bb) {
-        assert!((x - y).abs() < 1e-6);
-    }
 }
 
 #[test]

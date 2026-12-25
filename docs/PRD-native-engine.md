@@ -248,7 +248,7 @@ The Tauri sidecar, `bf-local` and its port-11435 supervisor and proxy are gone. 
 | `qwen35` drift (the "rotation" rebuild the HF card mentions) | Treat the fork's `qwen35.cpp` at a pinned commit as the spec. Record the commit SHA in `bfi-models/src/qwen35/SPEC.md`. |
 | Tokenizer edge cases | Corpus parity test (§5.4) runs in CI. |
 | Port 11434 collision with Ollama | Next-free-port, written to `bfi.json`. Synapse never assumes 11434. |
-| Licence hygiene | Ported files carry the MIT header of "The ggml authors". `THIRD-PARTY-NOTICES.md` lists the fork's commit. The repo is dual MIT/Apache-2.0 (change `[workspace.package] license` to `MIT OR Apache-2.0` and add `LICENSE-APACHE`). |
+| Licence hygiene | Ported files carry the MIT header of "The ggml authors". `THIRD_PARTY_NOTICES` lists the ported files, the upstream projects and the Rust crates in the shipped binaries, with their notices. The repo is MIT (`LICENSE`). |
 | GPU driver crash | It kills only the `bfi` child. The supervisor restarts it, and Synapse keeps running. |
 
 ## 11. Blockers that need the owner

@@ -75,7 +75,7 @@ pub(crate) fn lm_head<'a>(output: &'a Option<Tensor>, tok_embd: &'a Tensor) -> &
     output.as_ref().unwrap_or(tok_embd)
 }
 
-/// RMS output norm (`norm`, `eps`), then `lm_head`, one `n_vocab` logit row per row of `x`.
+/// RMS output norm (`norm`, `eps`), then [`logit_head`].
 pub(crate) fn norm_head(
     b: &dyn Backend,
     x: &Tensor,
@@ -84,10 +84,13 @@ pub(crate) fn norm_head(
     lm_head: &Tensor,
     n_vocab: usize,
 ) -> anyhow::Result<Vec<Logits>> {
-    let x = b.rms_norm(x, norm, eps)?;
-    let logits = b.matmul_q(lm_head, &x)?;
-    let rows = tutil::logit_rows(logits, n_vocab)?;
-    ensure!(rows.len() == tutil::shape_of(&x)[0], "lm_head rows {} != hidden rows", rows.len());
+    logit_head(b, &b.rms_norm(x, norm, eps)?, lm_head, n_vocab)
+}
+
+/// `lm_head` over the normed rows `x`, one `n_vocab` logit row per row of `x`.
+pub(crate) fn logit_head(b: &dyn Backend, x: &Tensor, lm_head: &Tensor, n_vocab: usize) -> anyhow::Result<Vec<Logits>> {
+    let rows = tutil::logit_rows(b.matmul_q(lm_head, x)?, n_vocab)?;
+    ensure!(rows.len() == tutil::shape_of(x)[0], "lm_head rows {} != hidden rows", rows.len());
     Ok(rows)
 }
 

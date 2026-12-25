@@ -117,6 +117,25 @@ fn prefill_then_forward_matches_one_forward() {
 }
 
 #[test]
+fn a_busy_scope_changes_no_logit() {
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let bytes = bonsai_toy(false);
+    let decode = |kv_f16| {
+        let mut model = toy_loader(&gpu, &bytes).finish(32, kv_f16, u64::MAX).unwrap();
+        let steps: [&[u32]; 4] = [&[1, 5, 9, 3, 14], &[7], &[2], &[11]];
+        steps.map(|toks| block_on(gpu.read_f32(&model.forward(toks).unwrap())).unwrap())
+    };
+    for kv_f16 in [false, true] {
+        let plain = decode(kv_f16);
+        let scope = gpu.busy_scope();
+        let timed = decode(kv_f16);
+        // `None` where the adapter has no timestamp queries.
+        assert!(block_on(scope.finish()).is_none_or(|t| !t.is_zero()));
+        assert_eq!(timed, plain, "f16 KV {kv_f16}");
+    }
+}
+
+#[test]
 fn assemble_then_allocate_kv_retries_without_reloading() {
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
     let bytes = bonsai_toy(false);

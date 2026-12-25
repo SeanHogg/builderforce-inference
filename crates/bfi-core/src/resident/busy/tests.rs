@@ -2,6 +2,7 @@
 //! The last tests need a wgpu adapter and skip without one.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,18 @@ fn a_coarse_clock_may_read_a_short_pass_as_zero_but_not_the_whole_span() {
     assert_eq!(total(true, &[(100, 100), (200, 200)]), None);
 }
 
+/// A total missing most of its passes was reported as if it were whole.
+#[test]
+fn regression_a_coarse_clock_that_misses_many_runs_has_no_total() {
+    let spans = |zeros: u64, seen: u64| {
+        let at = |i: u64, len| (1000 * (i + 1), 1000 * (i + 1) + len);
+        (0..zeros).map(|i| at(i, 0)).chain((zeros..zeros + seen).map(|i| at(i, 100))).collect::<Vec<_>>()
+    };
+    assert_eq!(total(true, &spans(1, 9)), Some(900), "one run in ten");
+    assert_eq!(total(true, &spans(2, 9)), None);
+    assert_eq!(total(true, &spans(50, 1)), None);
+}
+
 #[test]
 fn ticks_convert_to_nanoseconds_since_the_epoch() {
     let epoch = Instant::now();
@@ -75,6 +88,9 @@ struct Fake {
     segments: Mutex<Vec<usize>>,
     /// Timestamps never arrive on their own (they resolve once awaited to the end).
     slow: bool,
+    /// Else they arrive after this many polls.
+    polls: usize,
+    lost: AtomicBool,
     fail: Mutex<VecDeque<bool>>,
 }
 
@@ -85,13 +101,13 @@ struct Late {
 }
 
 impl std::future::Future for Late {
-    type Output = Interval;
+    type Output = Option<Interval>;
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Interval> {
+    ) -> std::task::Poll<Option<Interval>> {
         if self.left == 0 {
-            return std::task::Poll::Ready(self.at);
+            return std::task::Poll::Ready(Some(self.at));
         }
         self.left -= 1;
         cx.waker().wake_by_ref();
@@ -100,7 +116,17 @@ impl std::future::Future for Late {
 }
 
 impl SegmentTimer for Fake {
-    fn time(&self, launches: Vec<Launch<Self>>, _: Instant) -> Result<DynFut<Interval>, String> {
+    type Queue = Self;
+
+    fn queue(&self) -> &Self {
+        self
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    fn time(&self, launches: Vec<Launch<Self>>, _: Instant) -> Result<Ticks, String> {
         let n = {
             let mut segments = self.segments.lock();
             segments.push(launches.len());
@@ -110,7 +136,7 @@ impl SegmentTimer for Fake {
         if self.fail.lock().pop_front() == Some(true) {
             return Err("kernel would not compile".into());
         }
-        let left = if self.slow { 3 * MAX_PENDING_SEGMENTS } else { 0 };
+        let left = if self.slow { 3 * MAX_PENDING_SEGMENTS } else { self.polls };
         Ok(Box::pin(Late { left, at: Interval { start: n * 100, end: n * 100 + 10 } }))
     }
 }
@@ -216,13 +242,61 @@ fn a_device_error_in_a_segment_reaches_the_next_readback_once() {
     assert_eq!(g.settle_checked(&f), Ok(()));
 }
 
+/// After a loss nothing is timed (CubeCL's timestamp readback would panic), whichever call
+/// reaches the held launches first, and every launch still runs.
+#[test]
+fn regression_a_lost_device_is_never_timed_and_loses_no_launch() {
+    let ends: [(&str, fn(&Gate<Fake>, &Fake)); 4] = [
+        ("the launch that fills the segment", |g, f| launch(g, f, 3..4)),
+        ("a readback", |g, f| g.settle(f)),
+        ("finish", |g, f| assert_eq!(finish(g, f), None)),
+        ("drop", |g, f| g.abandon(f)),
+    ];
+    for (case, end) in ends {
+        let (g, f) = (gate(4, true), Fake::default());
+        assert!(g.open());
+        launch(&g, &f, 0..3);
+        f.lost.store(true, Ordering::Relaxed);
+        end(&g, &f);
+        assert!(f.segments.lock().is_empty(), "{case}: timed on a lost device");
+        assert_eq!(f.ran.lock()[..3], [0, 1, 2], "{case}");
+        assert!(g.close(&f).is_none_or(|r| block_on(r.total()).is_none()), "{case}");
+        assert!(!g.is_open(), "{case}");
+    }
+}
+
+#[test]
+fn an_abandoned_scope_runs_what_it_held_untimed_and_frees_the_gate() {
+    let (g, f) = (gate(4, true), Fake::default());
+    assert!(g.open());
+    launch(&g, &f, 0..3);
+    g.abandon(&f);
+    assert_eq!(*f.ran.lock(), [0, 1, 2]);
+    assert!(f.segments.lock().is_empty() && !g.is_open());
+    assert!(g.open(), "the next scope can open");
+}
+
+/// Unread timestamps keep CubeCL's poll thread spinning, so a readback folds them.
+#[test]
+fn arrived_timestamps_are_folded_without_another_launch() {
+    let f = Fake { polls: 2, ..Fake::default() };
+    let g = gate(1, true);
+    assert!(g.open());
+    launch(&g, &f, 0..1);
+    g.fold();
+    let r = g.close(&f).unwrap();
+    assert_eq!(r.unread(), 0);
+    assert_eq!(block_on(r.total()), Some(Duration::from_nanos(10)));
+}
+
 /// Launches one qwen3 decode step makes with 28 layers (21 per layer, 4 around them).
 const STEP: u32 = 28 * 21 + 4;
 
 /// What timing costs per decode step, counted at three sizes. Off it makes no profile call
-/// and holds nothing. On it makes one per 32 launches, the submits CubeCL would make
-/// anyway; each creates three buffers of at most 16 bytes and reuses a pooled query set
-/// (cubecl-wgpu 0.10 `timings.rs`).
+/// and holds nothing (a launch still clones the tensor handles it owns). On it makes one
+/// per 32 launches; each creates three buffers of at most 16 bytes, reuses a pooled query
+/// set, and adds one submit to the one CubeCL makes every 32 dispatches (cubecl-wgpu 0.10
+/// `timings.rs`, `stream.rs`).
 #[test]
 fn cost_per_step_is_zero_when_off_and_flat_when_on() {
     for steps in [1usize, 10, 100] {
@@ -305,20 +379,10 @@ fn unread_timestamps_do_not_grow_with_the_number_of_steps() {
         for _ in 0..steps {
             chain(&g, STEP as usize);
         }
-        let Some(recorder) = g.gate.close(&g.client) else { return };
+        let Some(recorder) = g.gate.close(&g) else { return };
         eprintln!("unread at once over {steps} steps: {}", recorder.peak_unread);
         assert!(recorder.peak_unread <= 3 * per_step, "{} after {steps} steps", recorder.peak_unread);
     }
-}
-
-#[test]
-fn a_dropped_scope_loses_no_launch() {
-    let Some(g) = gpu() else { return };
-    let a = g.upload_f32(&[1.0, 2.0]);
-    let scope = g.busy_scope();
-    g.add_inplace(&a, &g.upload_f32(&[1.0, 1.0]));
-    drop(scope);
-    assert_eq!(block_on(g.read_f32(&a)).unwrap(), [2.0, 3.0]);
 }
 
 #[test]
