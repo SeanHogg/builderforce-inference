@@ -7,6 +7,7 @@ import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { spawnCapture } from './engines-bench.mjs';
+import { postJson } from './local-server.mjs';
 import { CANDIDATES, CONTROLS, N_PROBS, candidatesOf } from './parity-verdict.mjs';
 
 const PORT = 18080;
@@ -86,15 +87,7 @@ async function waitHealthy(exited, timeoutMs = 300_000) {
   throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
 }
 
-async function post(path, body) {
-  const r = await fetch(`http://127.0.0.1:${PORT}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status} ${await r.text()}`);
-  return r.json();
-}
+const post = (path, body) => postJson(PORT, path, body);
 
 /** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
 async function withServer({ server, threads, context }, gguf, extra, fn) {

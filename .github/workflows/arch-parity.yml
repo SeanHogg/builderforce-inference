@@ -37,6 +37,7 @@ on:
       - 'bench/parity-*.mjs'
       - 'bench/models.mjs'
       - 'bench/gguf-head.mjs'
+      - 'bench/local-server.mjs'
       - 'bench/engines-bench.mjs'
       - '.github/workflows/arch-parity.yml'
 
@@ -47,15 +48,28 @@ concurrency:
   group: arch-parity-${{ github.ref }}
   cancel-in-progress: true
 
+# Models are split over jobs so that a slow one neither delays nor loses the others. `models` are
+# names from bench/models.mjs, which pins each file by revision and SHA256; `prompts` names those of
+# bench/parity-prompts.mjs that run only when asked for.
 jobs:
   parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arch-parity, models: llama llama-spm llama-mistral gemma3 phi3 qwen35 }
+          - { name: arch-parity-bonsai, models: qwen3-bonsai-1.7b qwen35-bonsai2-2b }
+          - { name: arch-parity-bonsai2-4b, models: qwen35-bonsai2-4b }
+          - { name: arch-parity-bonsai2-9b-first8, models: qwen35-bonsai2-9b-first8 }
+          - { name: arch-parity-past-8k, models: qwen3-bonsai-1.7b, prompts: past-8k }
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       LLAMA_TAG: ${{ inputs.llama_tag || 'b13628' }}
       LLAMA_SHA256: ${{ inputs.llama_sha256 || 'd68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959' }}
-      # Names from bench/models.mjs, which pins each file by revision and SHA256.
-      MODELS: llama llama-spm llama-mistral gemma3 phi3 qwen35 qwen3-bonsai-1.7b qwen35-bonsai2-2b qwen35-bonsai2-4b qwen35-bonsai2-9b-first8
+      MODELS: ${{ matrix.models }}
+      PROMPTS: ${{ matrix.prompts }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -69,7 +83,7 @@ jobs:
           toolchain: 1.100.1
 
       - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs
+        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |
@@ -112,7 +126,7 @@ jobs:
           # MODEL_ARGS holds --model name=path pairs without spaces in the paths
           # shellcheck disable=SC2086
           node bench/arch-parity.mjs --server "$LLAMA_SERVER" --bfi "$PWD/target/release/examples/greedy_ids" \
-            --threads "$THREADS" --out parity-out $MODEL_ARGS
+            --threads "$THREADS" --out parity-out --prompts "$PROMPTS" $MODEL_ARGS
 
       - name: Job summary
         if: always()
@@ -121,7 +135,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: arch-parity
+          name: ${{ matrix.name }}
           path: |
             parity-out/
             models.txt
@@ -131,6 +145,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: parity-ratios
+          name: ${{ matrix.name }}-ratios
           path: parity-out/ratios.json
           retention-days: 90
