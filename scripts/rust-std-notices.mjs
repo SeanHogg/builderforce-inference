@@ -32,11 +32,19 @@ export function decode(html) {
   });
 }
 
-/** Markup without its tags. A tag starts with a letter, `/` or `!`, so `<` in a text would have to be `&lt;`. */
+/** The tags of the page. Any other `<…>` is text that was not escaped, such as `<Ann@x.org>`, and would be dropped as a tag. */
+const TAG = /^<(?:!doctype html|\/?(?:html|head|title|meta|body|h[1-6]|p|div|details|summary|br|ul|ol|li|a|b|i|em|strong|code|pre)(?:\s+[a-z-]+(?:="[^"<>]*")?)*\s*\/?)>$/i;
+/** Throws on a `<` that starts no known tag: the parser below, and the check for lost notices, would both miss its text. */
+function checkTags(html) {
+  for (const [tag] of html.matchAll(/<[a-z/!][^>]*>?/gi)) if (!TAG.test(tag)) throw new Error(`not a known HTML tag: ${tag.slice(0, 80)}`);
+  return html;
+}
+
+/** Markup without its tags. */
 const untag = (html) => html.replace(/<[a-z/!][^>]*>/gi, '');
 const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 const PRE = /<pre\b[^>]*>([\s\S]*?)<\/pre>/gi;
-const body = (html) => html.replaceAll('\r\n', '\n').replace(/^[\s\S]*?<body\b[^>]*>/i, '');
+const body = (html) => checkTags(html).replaceAll('\r\n', '\n').replace(/^[\s\S]*?<body\b[^>]*>/i, '');
 
 /** Licence texts, each different one once. Equal means equal after whitespace normalization. */
 export class Texts {
@@ -130,13 +138,18 @@ export function withStd(notices, section) {
   return text;
 }
 
+/** `text` of the file `name`; throws when a build did not add the section to it. */
+export function requireStd(name, text) {
+  if (!splitStd(text).section) throw new Error(`${name} has no Rust standard library section: its job did not run rust-std-notices.mjs add`);
+  return text;
+}
+
 /** The one text of the `files` ([name, text]) that the build jobs of a release uploaded. */
 export function sameNotices(files) {
   if (!files.length) throw new Error('no THIRD_PARTY_NOTICES from the build jobs');
   const [[first, text]] = files;
   for (const [name, other] of files) {
-    if (!splitStd(other).section) throw new Error(`${name} has no Rust standard library section: its job did not run rust-std-notices.mjs add`);
-    if (other !== text) throw new Error(`${first} and ${name} differ, so their jobs built with different toolchains: run all jobs again`);
+    if (requireStd(name, other) !== text) throw new Error(`${first} and ${name} differ, so their jobs built with different toolchains: run all jobs again`);
   }
   return text;
 }

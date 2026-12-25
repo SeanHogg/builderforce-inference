@@ -63,6 +63,15 @@ test('a page without its heading, a short page and an unknown entity fail', () =
   assert.throws(() => decode('&hellip;'), /unknown HTML entity &hellip;/);
 });
 
+test('regression: text in angle brackets that nobody escaped fails, it is not dropped as a tag', () => {
+  // regression: `<Ann@x.org>` was removed by the converter and by the check for lost notices alike.
+  for (const text of ['<Ann@x.org>', '<b@x.org>', '<Ann Lee', '<!-- Copyright Ann -->', '<p@x>']) {
+    assert.throws(() => std(page(`<p>Copyright 2014 Ann ${text}</p>`)), /not a known HTML tag: </, text);
+    assert.throws(() => std(page(`<pre>Copyright 2014 Ann ${text}</pre>`)), /not a known HTML tag: </, text);
+  }
+  assert.match(std(page('<p class="x">1 < 2, Copyright <a href="#a">Ann</a><br/></p>')), /1 < 2, Copyright Ann/);
+});
+
 test('withStd: at the end of the file, and replaced when it is there', () => {
   const once = withStd('hand\r\n', std(PAGE));
   assert.ok(once.startsWith(`hand\n\n\n${STD_BEGIN}\n`));

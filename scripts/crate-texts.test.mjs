@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { completeTexts, EXTRA_FILES, headerOf, NOT_SHIPPED, UPSTREAM } from './crate-texts.mjs';
+import { headerOf, noticesOf, sourceNotices } from './crate-headers.mjs';
+import { completeTexts, EXTRA_FILES, NOT_SHIPPED, UPSTREAM } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
@@ -48,6 +49,42 @@ test('headerOf: the first comment without its marks; a text without a notice sta
   assert.equal(headerOf('// about\nMIT'), '// about\nMIT');
 });
 
+const ISC = 'Permission to use, copy, modify, and/or distribute this software for any purpose';
+const isc = (...holders) => [...holders, '', ISC].map((line) => `// ${line}`.trimEnd()).join('\n');
+
+test('noticesOf: a comment with a copyright line and its permission, also below the top of the file', () => {
+  const source = `use x;\r\n/* ====\r\n * Copyright Ann\r\n * ====\r\n * ${ISC}\r\n */\r\nfn f() {}\r\n// Copyright Bob\r\n// see LICENSE\r\n`;
+  assert.deepEqual(noticesOf(source), [`Copyright Ann\n\n${ISC}`]);
+  assert.deepEqual(noticesOf(`let s = "/* Copyright, ${ISC} */";`), [], 'a string is no comment');
+});
+
+test('sourceNotices: equal permission texts once, with the copyright lines of all files', () => {
+  const { notices, unknown } = sourceNotices([['a.rs', isc('Copyright Ann')], ['b.rs', isc('Copyright Ann', 'Copyright Bob')], ['c.rs', '// Copyright C\n// Permission is hereby granted by C']]);
+  assert.deepEqual(notices.map(({ license, files, text }) => [license, files, text]), [['ISC', ['a.rs', 'b.rs'], `Copyright Ann\nCopyright Bob\n\n${ISC}`]]);
+  assert.deepEqual(unknown, ['c.rs']);
+});
+
+test('regression: a notice that only a source file has is printed, and one of an unknown licence fails', () => {
+  // regression: futures-channel, image, ring and rustls-webpki have notices that cargo-about never reports.
+  const files = { LICENSE: 'A', 'src/q.rs': isc('Copyright Ann'), 'tests/t.rs': isc('Copyright Tom'), 'cipher/c.c': isc('Copyright Zoe') };
+  const notShipped = [{ crate: 'a', version: '1.0.0', file: 'cipher/', reason: 'test' }];
+  const { records, problems } = complete([record(), record({ artefact: 'bfi-node' })], { ...files, 'cipher/LICENSE': 'Z' }, { notShipped });
+  assert.deepEqual(problems, []);
+  assert.deepEqual(records.filter((r) => r.licenseId === 'ISC').map((r) => [r.artefact, r.text, r.note]), ['bfi', 'bfi-node'].map((artefact) => [artefact, `Copyright Ann\n\n${ISC}`, 'notice in its src/q.rs']));
+  assert.match(complete([record()], { LICENSE: 'A', 'x.c': '/* Copyright Ann\nPermission to use, copy and sell */' }).problems.join(), /a 1\.0\.0: x\.c has a notice of a licence/);
+});
+
+test('regression: licence files of every usual name are seen, and a root one is printed unless we do not use it', () => {
+  // regression: the LICENSE of ring that says which part has which licence was not printed, and nothing said so.
+  for (const file of ['LICENSES/MIT.txt', 'vendor/x/NOTICE', 'vendor/x/MIT-LICENSE.txt', 'x/THIRD_PARTY_NOTICES.txt', 'x/THIRD-PARTY-NOTICES', 'x/LICENSE-foo']) {
+    assert.match(complete([record()], { LICENSE: 'A', [file]: 'B' }).problems.join(), /carries .*: add it to EXTRA_FILES/, file);
+  }
+  const files = { 'LICENSE-MIT': 'A', 'LICENSE-foo': 'Foo', LICENSE: 'which is which', 'THIRD_PARTY_NOTICES.txt': 'Bob', 'LICENSE-APACHE': 'Apache', 'license.rs': 'code' };
+  const { records, problems } = complete([record()], files);
+  assert.deepEqual([records.map((r) => r.text), problems], [['A', 'which is which', 'Foo', 'Bob'], []]);
+  assert.deepEqual(records.map((r) => r.note), [undefined, 'its LICENSE', 'its LICENSE-foo', 'its THIRD_PARTY_NOTICES.txt']);
+});
+
 test('regression: a licence file inside a crate is printed, and an unknown one fails', () => {
   // regression: tree-sitter compiles ICU headers covered by src/unicode/LICENSE, and no notice named them.
   const files = { LICENSE: 'A', 'src/unicode/LICENSE': 'ICU text' };
@@ -81,7 +118,14 @@ test('regression: a crate published without a licence file gets the one of its r
   const { records, problems } = complete([record(template)], { 'Cargo.toml': '' }, { upstream, readUpstream: () => 'Real, Ann\r\n' });
   assert.deepEqual([records.map((r) => r.text), problems], [['Real, Ann'], []]);
   assert.equal(records[0].note, 'licence from https://example.com/a/blob/abc/LICENSE');
-  assert.match(texts(complete([record(template)], { 'Cargo.toml': '' })).join(), /published without a licence file/);
+  assert.match(texts(complete([record(template)], { 'Cargo.toml': '' })).join(), /The package a 1\.0\.0 has no licence file/);
+});
+
+test('regression: a licence that the repository added later is printed as such, with where to read more', () => {
+  // regression: the notes said that objc2 and malloc_buf have no licence file, and their repositories have one now.
+  const later = [{ ...upstream[0], later: true, see: 'LICENSE.md' }];
+  const { records } = complete([record(template)], {}, { upstream: later, readUpstream: () => 'Real, Ann\n' });
+  assert.equal(records[0].note, 'licence from https://example.com/a/blob/abc/LICENSE, added after this version was published; see also LICENSE.md there');
 });
 
 test('a repository licence fails when it was edited, its crate is gone, or the crate has its own', () => {

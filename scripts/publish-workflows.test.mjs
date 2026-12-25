@@ -38,6 +38,14 @@ for (const [file, build] of [['bfi-web.yml', 'build'], ['bfi-node.yml', 'addon']
     assert.doesNotMatch(head, /write/);
     assert.match(head, /^ {2}workflow_dispatch:/m);
   });
+
+  test(`regression: ${file} runs when a test file it runs changes`, () => {
+    // regression: crate-texts.test.mjs and rust-std-notices.test.mjs were run but not in the path filter.
+    const { head, jobs } = parse(file);
+    const tests = Object.values(jobs).flatMap((job) => job.match(/scripts\/[\w-]+\.test\.mjs/g) ?? []);
+    assert.ok(tests.length > 0);
+    for (const name of tests) assert.ok(head.includes(`- '${name}'`), name);
+  });
 }
 
 /** The two workflows that make a GitHub release: the input of a dry run, their tags, and the job that refuses. */

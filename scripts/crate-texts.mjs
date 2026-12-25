@@ -1,10 +1,12 @@
 // Which licence texts each shipped crate brings, for scripts/crate-notices.mjs. cargo-about reports the texts it
 // recognises, and those can be the header of a source file or a template. This puts the crate's own licence files
-// first, adds the files of code a crate carries inside it (EXTRA_FILES), and takes the licence of a crate published
-// without one from its repository (crate-license-texts/). A table entry that no longer matches is a problem.
+// first, adds the files of code a crate carries inside it (EXTRA_FILES) and the notices in its sources
+// (crate-headers.mjs), and takes the licence of a crate published without one from its repository
+// (crate-license-texts/). A table entry that no longer matches is a problem.
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { headerOf, isSource, mayCompile, sourceNotices, squeeze } from './crate-headers.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 /** Licence files below a crate's root whose code is compiled in: another project's source inside the crate. */
@@ -20,31 +22,40 @@ export const EXTRA_FILES = [
 
 /** Licence files below a crate's root that we need no notice for. `file` ending in `/` covers a directory. */
 export const NOT_SHIPPED = [
-  { crate: 'libsqlite3-sys', version: '0.30.1', file: 'sqlcipher/LICENSE', reason: 'we build the public-domain sqlite3/, not sqlcipher/' },
+  { crate: 'libsqlite3-sys', version: '0.30.1', file: 'sqlcipher/', reason: 'we build the public-domain sqlite3/, not sqlcipher/' },
   { crate: 'ring', version: '0.17.14', file: 'src/polyfill/once_cell/LICENSE-APACHE', reason: 'used under the MIT licence beside it' },
   { crate: 'tree-sitter-swift', version: '0.7.4', file: 'node_modules/', reason: 'npm tools published by mistake, never compiled' },
   { crate: 'ureq', version: '2.12.1', file: 'src/chunked/LICENSE-APACHE', reason: 'used under the MIT licence beside it' },
 ];
 
 const UPSTREAM_DIR = join(REPO_ROOT, 'scripts', 'crate-license-texts');
-/** `{crates, license, repository, commit, path, file, sha256}`: licences read from the commit a crate was published from. */
+/**
+ * `{crates, license, repository, commit, path, file, sha256}`: licences read from the commit a crate was published from.
+ * `later` says that the repository had none then, and that `commit` is the one that added it.
+ */
 export const UPSTREAM = JSON.parse(readFileSync(join(UPSTREAM_DIR, 'index.json'), 'utf8'));
 
-const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+export const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 export const label = (crate) => `${crate.name} ${crate.version}`;
 const lf = (text) => text.replace(/\r\n?/g, '\n');
 /** LF endings, no trailing blanks: the same text from every crate and every checkout. */
 export const tidy = (text) => lf(text).replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, '');
 
-const LICENSE_FILE = /^(licen[cs]e|copying|copyright|unlicense)/i;
-/** Files beside the licence that name more copyright owners, often of code taken from another project. */
-const MORE_OWNERS = /^copyright|third[-_]?party/i;
-const SOURCE_FILE = /\.(rs|c|cc|cpp|h|hpp|s|js|ts|py)$/i;
+const LICENSE_FILE = /^(licen[cs]es?|copying|copyright|unlicense|(mit|apache|bsd|isc|zlib|boost)[-_]licen[cs]e)/i;
+/** Files that name more copyright owners, often of code taken from another project. */
+const NOTICE_FILE = /^(notice|third[-_]?party)/i;
 const baseName = (path) => path.split(/[\\/]/).pop();
-const isLicenseFile = (path) => LICENSE_FILE.test(baseName(path)) && !SOURCE_FILE.test(path);
+const isLicense = (path) => LICENSE_FILE.test(baseName(path)) && !isSource(path);
+/** A licence or notice by its name, or any file of a `LICENSES/` directory (the REUSE layout). */
+const isLicenseFile = (path) => !isSource(path) && (LICENSE_FILE.test(baseName(path)) || NOTICE_FILE.test(baseName(path)) || /(^|\/)licen[cs]es?\//i.test(path));
 /** How a file name says which licence it holds (`license-mit`, `LICENSE_A2`). */
-const NAMED = { MIT: /mit(?!-?0)/i, 'Apache-2.0': /apache|a2$/i, 'BSL-1.0': /boost|bsl/i, 'CC0-1.0': /cc0/i };
+const NAMED = {
+  MIT: /mit(?!-?0)/i, 'Apache-2.0': /apache|a2$/i, 'BSL-1.0': /boost|bsl/i, 'CC0-1.0': /cc0/i, Unlicense: /unlicense/i,
+  Zlib: /zlib/i, 'BSD-2-Clause': /bsd/i, 'BSD-3-Clause': /bsd/i,
+};
 const OTHER_LICENSE = /mit|apache|a2|boost|bsl|cc0|unlicense|zlib|bsd/i;
+/** Whether a file name says it holds a licence other than the ones we use the crate under. */
+const isUnchosen = (file, licenseIds) => OTHER_LICENSE.test(file) && !licenseIds.some((id) => NAMED[id]?.test(file));
 
 /** The crate's own file for `licenseId` among `files`: the one named for it, else one that names no licence. */
 export function licenseFileFor(files, licenseId) {
@@ -52,14 +63,14 @@ export function licenseFileFor(files, licenseId) {
   return candidates.find((file) => NAMED[licenseId]?.test(file)) ?? candidates.find((file) => !OTHER_LICENSE.test(file)) ?? null;
 }
 
-/** A template text with nobody's name in it is no notice: name the crate's authors instead of the placeholder. */
+/** A template text, which has a placeholder for a copyright line: say whose crate it is, and make up no such line. */
 export function withAuthors(text, crate) {
-  const holders = (crate.authors ?? []).join(', ') || `the ${crate.name} authors`;
+  const authors = (crate.authors ?? []).join(', ');
   return [
-    `(${label(crate)} is published without a licence file. This is the standard text of the licence it declares;`,
-    `authors: ${holders}; source: ${crate.repository ?? `https://crates.io/crates/${crate.name}`})`,
+    `(The package ${label(crate)} has no licence file. This is the standard text of the licence it declares.`,
+    `${authors ? `Authors, by the package: ${authors}` : 'The package names no authors'}. Source: ${crate.repository ?? `https://crates.io/crates/${crate.name}`})`,
     '',
-    text.replace(/^Copyright \(c\) <year> <(?:copyright holders|owner)>\.?$/im, `Copyright (c) ${holders}`),
+    text.replace(/^Copyright \(c\) <year> <(?:copyright holders|owner)>\.?\n+/im, ''),
   ].join('\n');
 }
 
@@ -74,13 +85,6 @@ export function noticeText(record, { readDir = readdirSync, read = (file) => rea
   return [text, ...notices].map(tidy).join('\n\n');
 }
 
-/** The notice at the top of a source file, without comment marks. The whole text when its first comment holds none. */
-export function headerOf(source) {
-  const text = lf(source).trimStart();
-  const comment = /^\/\*([\s\S]*?)\*\//.exec(text)?.[1] ?? /^(?:\/\/.*(?:\n|$))+/.exec(text)?.[0] ?? '';
-  return /copyright/i.test(comment) ? tidy(comment.replace(/^[ \t]*\*?[ \t]*(?:\/\/[/!]?)? ?/gm, '')) : text;
-}
-
 /** Every file below `dir`, as `/`-separated relative paths. */
 function listFiles(dir) {
   return readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -88,12 +92,16 @@ function listFiles(dir) {
     .map((entry) => relative(dir, join(entry.parentPath, entry.name)).replaceAll('\\', '/'));
 }
 
+const repositoryNote = (entry) => `licence from ${entry.repository}/blob/${entry.commit}/${entry.path}${entry.later ? `, added after this version was published${entry.see ? `; see also ${entry.see} there` : ''}` : ''}`;
+const sourceNote = ({ files, statement }) => `notice in its ${files[0]}${files.length > 1 ? ` and ${files.length - 1} more` : ''}${statement ? `; ${statement}` : ''}`;
+
 const covers = (entry, file) => (entry.file.endsWith('/') ? file.startsWith(entry.file) : file === entry.file);
 
 /**
  * The records with their final texts, and what is wrong with the tables. Per artefact, crate and licence: the
- * crate's own licence files, else its repository's, else the declared licence with the authors' names; then the
- * different notices in its source headers, and its COPYRIGHT and THIRD-PARTY files. Each crate's directory is listed once.
+ * crate's own licence file, else its repository's, else the declared licence with the authors' names. Per artefact
+ * and crate: its other licence and notice files, except of a licence we do not use it under, and the notices in its
+ * sources. Each crate's directory is listed once.
  */
 export function completeTexts(records, options = {}) {
   const {
@@ -125,26 +133,34 @@ export function completeTexts(records, options = {}) {
     }
     const nested = new Set([...listed].map(readOwn));
     for (const file of root.filter(isLicenseFile)) nested.delete(readOwn(file));
+    const inSources = sourceNotices(files.filter((file) => mayCompile(file) && !unused.some((entry) => covers(entry, file))).sort(byText).map((file) => [file, read(join(dir, file))]));
+    for (const file of inSources.unknown) problems.push(`${name}: ${file} has a notice of a licence that LICENSES in scripts/crate-headers.mjs does not list`);
     const fromRepository = upstream.filter((entry) => entry.crates.includes(name));
-    if (fromRepository.length && root.some(isLicenseFile)) problems.push(`${name} has its own licence file: remove it from crate-license-texts/index.json`);
+    if (fromRepository.length && root.some(isLicense)) problems.push(`${name} has its own licence file: remove it from crate-license-texts/index.json`);
 
     const own = { readDir: () => root, read };
-    const owners = root.filter((file) => isLicenseFile(file) && MORE_OWNERS.test(file)).sort(byText);
+    const licenseIds = uses.map((use) => use.licenseId);
+    const rootFiles = root.filter((file) => isLicenseFile(file) && !isUnchosen(file, licenseIds)).sort(byText).map((file) => ({ file, text: readOwn(file) }));
+    const printed = [];
     for (const group of Map.groupBy(uses, (use) => `${use.artefact}\n${use.licenseId}`).values()) {
       const [first] = group;
       const reported = group.filter((use) => use.found && !nested.has(tidy(use.text)));
-      const whole = reported.filter((use) => !SOURCE_FILE.test(use.sourcePath ?? ''));
+      const whole = reported.filter((use) => !isSource(use.sourcePath ?? ''));
       const headers = reported.filter((use) => !whole.includes(use)).map((use) => ({ ...use, text: headerOf(use.text) }));
       const repository = fromRepository.filter((entry) => entry.license === first.licenseId);
       const texts = [...whole];
       if (!texts.length && licenseFileFor(root, first.licenseId)) texts.push({ ...first, found: false });
-      if (!texts.length) texts.push(...repository.map((entry) => ({ ...first, found: true, text: upstreamTexts.get(entry), note: `licence from ${entry.repository}/blob/${entry.commit}/${entry.path}` })));
-      texts.push(...headers);
-      if (texts.length) texts.push(...owners.map((file) => ({ ...first, found: true, text: readOwn(file) })));
+      if (!texts.length) texts.push(...repository.map((entry) => ({ ...first, found: true, text: upstreamTexts.get(entry), note: repositoryNote(entry) })));
+      texts.push(...headers.filter((use) => !texts.length || !inSources.texts.has(squeeze(use.text))));
       if (!texts.length) texts.push({ ...first, found: false });
-      out.push(...texts.map((use, i) => ({ ...use, text: i ? tidy(use.text) : noticeText(use, own) })));
+      printed.push(...texts.map((use, i) => ({ ...use, text: i ? tidy(use.text) : noticeText(use, own) })));
     }
+    out.push(...printed);
+    const printedText = printed.map((use) => squeeze(use.text)).join('\n');
+    const unprinted = rootFiles.filter(({ text }) => !printedText.includes(squeeze(text)));
     for (const artefact of new Set(uses.map((use) => use.artefact))) {
+      out.push(...unprinted.map(({ file, text }) => ({ ...uses[0], artefact, text, note: `its ${file}` })));
+      out.push(...inSources.notices.map((notice) => ({ ...uses[0], artefact, licenseId: notice.license, text: notice.text, note: sourceNote(notice) })));
       for (const entry of extras.filter(({ file }) => listed.has(file))) {
         out.push({ ...uses[0], artefact, licenseId: entry.license, text: readOwn(entry.file), note: `licence of code it contains: ${entry.file}` });
       }

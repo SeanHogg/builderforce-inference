@@ -40,9 +40,20 @@
     "license": "MIT",
     "repository": "https://github.com/zakarumych/gpu-descriptor",
     "commit": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
-    "path": "COPYING",
-    "file": "gpu-descriptor.txt",
-    "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613"
+    "path": "license/MIT",
+    "file": "gpu-descriptor-2.txt",
+    "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
+  },
+  {
+    "crates": [
+      "gpu-descriptor-types 0.2.0"
+    ],
+    "license": "MIT",
+    "repository": "https://github.com/zakarumych/gpu-descriptor",
+    "commit": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+    "path": "license/MIT",
+    "file": "gpu-descriptor-2.txt",
+    "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
   },
   {
     "crates": [
@@ -51,9 +62,9 @@
     "license": "MIT",
     "repository": "https://github.com/zakarumych/gpu-descriptor",
     "commit": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
-    "path": "license/MIT",
-    "file": "gpu-descriptor-2.txt",
-    "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
+    "path": "COPYING",
+    "file": "gpu-descriptor.txt",
+    "sha256": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613"
   },
   {
     "crates": [
@@ -68,14 +79,26 @@
   },
   {
     "crates": [
-      "gpu-descriptor-types 0.2.0"
+      "malloc_buf 0.0.6"
     ],
     "license": "MIT",
-    "repository": "https://github.com/zakarumych/gpu-descriptor",
-    "commit": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
-    "path": "license/MIT",
-    "file": "gpu-descriptor-2.txt",
-    "sha256": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
+    "repository": "https://github.com/SSheldon/malloc_buf",
+    "commit": "d9a3e539642bd90e07df458d226b19cdfa606863",
+    "path": "LICENSE",
+    "file": "malloc_buf.txt",
+    "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7",
+    "later": true
+  },
+  {
+    "crates": [
+      "napi-sys 2.4.0"
+    ],
+    "license": "MIT",
+    "repository": "https://github.com/napi-rs/napi-rs",
+    "commit": "f1b8ab5e645e674df33c796ef75aa278cd1b4a31",
+    "path": "crates/sys/LICENSE",
+    "file": "napi-rs-2.txt",
+    "sha256": "cb9560e9740c8ea359aa852a14ebfdffe856c0518da5917b321a3042bc805052"
   },
   {
     "crates": [
@@ -102,14 +125,29 @@
   },
   {
     "crates": [
-      "napi-sys 2.4.0"
+      "block2 0.6.2",
+      "dispatch2 0.3.1",
+      "objc2 0.6.4",
+      "objc2-app-kit 0.3.2",
+      "objc2-av-foundation 0.3.2",
+      "objc2-core-foundation 0.3.2",
+      "objc2-core-graphics 0.3.2",
+      "objc2-core-media 0.3.2",
+      "objc2-core-video 0.3.2",
+      "objc2-encode 4.1.0",
+      "objc2-foundation 0.3.2",
+      "objc2-io-kit 0.3.2",
+      "objc2-metal 0.3.2",
+      "objc2-quartz-core 0.3.2"
     ],
     "license": "MIT",
-    "repository": "https://github.com/napi-rs/napi-rs",
-    "commit": "f1b8ab5e645e674df33c796ef75aa278cd1b4a31",
-    "path": "crates/sys/LICENSE",
-    "file": "napi-rs-2.txt",
-    "sha256": "cb9560e9740c8ea359aa852a14ebfdffe856c0518da5917b321a3042bc805052"
+    "repository": "https://github.com/madsmtm/objc2",
+    "commit": "ee9a7ada2131f5944b8750428e265c15632f2a19",
+    "path": "LICENSE-MIT.txt",
+    "file": "objc2.txt",
+    "sha256": "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+    "later": true,
+    "see": "LICENSE.md"
   },
   {
     "crates": [
@@ -135,22 +173,22 @@
   },
   {
     "crates": [
-      "tree-sitter 0.25.10"
-    ],
-    "license": "MIT",
-    "repository": "https://github.com/tree-sitter/tree-sitter",
-    "commit": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
-    "path": "LICENSE",
-    "file": "tree-sitter.txt",
-    "sha256": "5f9cf9fb6acb1972b35ae29119ce563bb60ec097656bc4b69b9bac2d04c7a147"
-  },
-  {
-    "crates": [
       "tree-sitter-go 0.23.4"
     ],
     "license": "MIT",
     "repository": "https://github.com/tree-sitter/tree-sitter-go",
     "commit": "3c3775faa968158a8b4ac190a7fda867fd5fb748",
+    "path": "LICENSE",
+    "file": "tree-sitter-go.txt",
+    "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1"
+  },
+  {
+    "crates": [
+      "tree-sitter-javascript 0.23.1"
+    ],
+    "license": "MIT",
+    "repository": "https://github.com/tree-sitter/tree-sitter-javascript",
+    "commit": "3a837b6f3658ca3618f2022f8707e29739c91364",
     "path": "LICENSE",
     "file": "tree-sitter-go.txt",
     "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1"
@@ -165,17 +203,6 @@
     "path": "LICENSE",
     "file": "tree-sitter-java.txt",
     "sha256": "52ed137b039cd9c46409bc22e89938af911c95b157feae2d040b51e6084369a7"
-  },
-  {
-    "crates": [
-      "tree-sitter-javascript 0.23.1"
-    ],
-    "license": "MIT",
-    "repository": "https://github.com/tree-sitter/tree-sitter-javascript",
-    "commit": "3a837b6f3658ca3618f2022f8707e29739c91364",
-    "path": "LICENSE",
-    "file": "tree-sitter-go.txt",
-    "sha256": "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1"
   },
   {
     "crates": [
@@ -220,6 +247,17 @@
     "path": "LICENSE",
     "file": "tree-sitter-typescript.txt",
     "sha256": "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559"
+  },
+  {
+    "crates": [
+      "tree-sitter 0.25.10"
+    ],
+    "license": "MIT",
+    "repository": "https://github.com/tree-sitter/tree-sitter",
+    "commit": "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406",
+    "path": "LICENSE",
+    "file": "tree-sitter.txt",
+    "sha256": "5f9cf9fb6acb1972b35ae29119ce563bb60ec097656bc4b69b9bac2d04c7a147"
   },
   {
     "crates": [

@@ -17,6 +17,7 @@ on:
       - 'scripts/crate-license-texts/**'
       - 'scripts/crate-notices*.mjs'
       - 'scripts/crate-texts*.mjs'
+      - 'scripts/crate-headers*.mjs'
       - 'scripts/notices*.mjs'
       - 'scripts/rust-std-notices*.mjs'
       - '.github/actions/crate-notices/**'

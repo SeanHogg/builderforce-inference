@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { completeTexts, label } from './crate-texts.mjs';
+import { byText, completeTexts, label } from './crate-texts.mjs';
 import { REPO_ROOT } from './notices.mjs';
 
 export const CARGO_ABOUT_VERSION = '0.9.3';
@@ -51,8 +51,6 @@ const RULE = '='.repeat(78);
 const LINE = '-'.repeat(78);
 /** The first lines of the generated section; everything above them is written by hand. */
 export const SECTION_START = `${RULE}\nRust crates compiled into the shipped binaries\n${RULE}\n`;
-
-const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** cargo-about's configuration: the accepted list, plus one section per exception. */
 export function aboutConfig(base, exceptions = EXCEPTIONS) {
