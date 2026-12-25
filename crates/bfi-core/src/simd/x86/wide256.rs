@@ -24,15 +24,14 @@ use core::arch::x86_64::*;
 use core::marker::PhantomData;
 
 use super::group::{bcast4, k_fold_block, k_mins, k_store, q8_fold, q8_store};
-use super::load32;
+use super::{load32, repack256};
 use super::vnni::{Dpbusd, Vex};
 use super::vnni_wide::repack_u8;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
-use crate::simd::repack::{put_steps, repack_codes_as, repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0, GROUP_BLOCK_BYTES, GROUP_ELEMS, GROUP_ROWS, K_A, K_GROUP_BYTES, K_Q};
+use crate::simd::repack::{put_steps, repack_codes_as, GROUP_BLOCK_BYTES, GROUP_ELEMS, GROUP_ROWS, K_A, K_GROUP_BYTES, K_Q};
 use crate::simd::wide::{halves, wide_blocks, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
 use bfi_gguf::{
-    pq2_0_codes, ptq1_0_codes, q1_0_codes, q8_0_codes, CodesFn, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES, BLOCK_Q8_0_BYTES, QK1_0,
-    QK8_0, QK_K, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
+    pq2_0_codes, ptq1_0_codes, CodesFn, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, QK_K, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
 /// Tokens per register tile of the tables' kernels.
@@ -41,28 +40,28 @@ const K_TOKENS: usize = 8;
 
 /// The AVX2 groups. SAFETY of both tables: `super::PREFILL` names each beside its check.
 pub(super) static AVX2: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0, r, o), dot: avx2::<Q8<Signed>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(|r, o| plus_one(r, BLOCK_Q1_0_BYTES, QK1_0, q1_0_codes, o), r, o), dot: avx2::<Q8<PlusOne>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(|r, o| unsafe { repack256::q8_0(r, 0, o) }, r, o), dot: avx2::<Q8<Signed>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(|r, o| unsafe { repack256::q1_0(r, 1, o) }, r, o), dot: avx2::<Q8<PlusOne>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(|r, o| plus_one(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), r, o), dot: avx2::<Q8<PlusOne>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(|r, o| plus_one(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), r, o), dot: avx2::<Q8<PlusOne>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(repack_q4_k, r, o), dot: avx2::<K<Pairs<8>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(repack_q5_k, r, o), dot: avx2::<K<Pairs<4>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(repack_q6_k, r, o), dot: avx2::<K<Pairs<2>, true>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| unsafe { repack256::q4_k(r, o) }, r, o), dot: avx2::<K<Pairs<8>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| unsafe { repack256::q5_k(r, o) }, r, o), dot: avx2::<K<Pairs<4>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| unsafe { repack256::q6_k(r, o) }, r, o), dot: avx2::<K<Pairs<2>, true>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
 ];
 
 /// The AVX-VNNI groups.
 pub(super) static AVX_VNNI: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(|r, o| repack_u8::<GROUP_ROWS>(r, BLOCK_Q8_0_BYTES, QK8_0, q8_0_codes, o), r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(|r, o| repack_u8::<GROUP_ROWS>(r, BLOCK_Q1_0_BYTES, QK1_0, q1_0_codes, o), r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(|r, o| unsafe { repack256::q8_0(r, 128, o) }, r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(|r, o| unsafe { repack256::q1_0(r, 128, o) }, r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(|r, o| repack_u8::<GROUP_ROWS>(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(|r, o| repack_u8::<GROUP_ROWS>(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), r, o), dot: avx_vnni::<Q8<Plus128>, Q8_TOKENS>, group_bytes: <Q8<Signed> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(repack_q4_k, r, o), dot: avx_vnni::<K<VnniMadd, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(repack_q5_k, r, o), dot: avx_vnni::<K<VnniMul<8>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(repack_q6_k, r, o), dot: avx_vnni::<K<VnniMul<4>, true>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| unsafe { repack256::q4_k(r, o) }, r, o), dot: avx_vnni::<K<VnniMadd, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| unsafe { repack256::q5_k(r, o) }, r, o), dot: avx_vnni::<K<VnniMul<8>, false>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| unsafe { repack256::q6_k(r, o) }, r, o), dot: avx_vnni::<K<VnniMul<4>, true>, K_TOKENS>, group_bytes: <K<VnniMadd, false> as WideTile>::BYTES },
 ];
 
 /// 8 rows of a format whose codes are at least −1, each stored as the unsigned `w + 1`.
-fn plus_one(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: CodesFn, out: &mut [u8]) {
+pub(super) fn plus_one(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: CodesFn, out: &mut [u8]) {
     fn put(dst: &mut [u8], r: usize, v: &[u8]) {
         let v: [u8; GROUP_ELEMS] = core::array::from_fn(|i| v[i].wrapping_add(1));
         put_steps::<GROUP_ROWS>(dst, r, &v);

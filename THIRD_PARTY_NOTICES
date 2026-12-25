@@ -19,6 +19,8 @@ Files that port from them (crates/); scripts/notices.test.mjs holds this list to
 - bfi-core/src/simd/x86/wide256.rs      16-row groups as two _r8 halves (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/vnni_wide.rs    16-row form of the _r8 interleaved groups (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/repack512.rs    the repacks into it (ik_llama.cpp layouts)
+- bfi-core/src/simd/x86/repack256.rs    the same on an 8-row half (ik_llama.cpp layouts)
+- bfi-core/src/simd/x86/repack_lanes.rs the formats of both (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/decode_rows.rs  the Q8_0 byte dot, eight rows at a time (ggml)
 - bfi-core/src/simd/neon/q8.rs          as x86/q8.rs, NEON (ggml, PrismML fork)
 - bfi-core/src/simd/neon/kquant.rs      as x86/kquant.rs, NEON (ggml, ik_llama.cpp)
