@@ -1,0 +1,188 @@
+# CPU prefill kernels: 16-row groups, multi-row attention, vector softmax / SwiGLU / quantizer (AI-15, 2026-12-25)
+
+Every number here was measured on GitHub-hosted runners by `cpu-kernels.yml`, one run per
+figure, so small differences between two CPUs or two runs mean nothing. Synthetic weights and
+activations. The CI logs expire; this page keeps their figures, with run or job id and commit.
+
+**These are kernel timings. The effect on whole-prompt tok/s is not measured yet**; it will be
+added here from `bench-engines.yml` when it is.
+
+What the columns mean (`crates/bfi-core/src/simd/gmacs_tests.rs`), all on one thread:
+
+- **port limit**: the CPU's byte dot on registers only, nothing loaded or stored.
+- **8-row / 16-row, L1**: one repacked group and one tile of activations, all in L1. The 8-row
+  group is what a prefill ran before; the 16-row group is new. Compare these two with each other.
+- **matmul**: a whole `matmul_q`, 1024×1024 weights × 512 tokens, with quantizing, repacking,
+  cache misses and stores. Compare it only with another matmul.
+
+## GMAC/s
+
+### AMD EPYC 9V45 (Zen 5, AVX-512 VNNI), port limit 575. Run 51753927464, commit e4d0fef
+
+| type | 8-row, L1 | 16-row, L1 | matmul | its ms | repack ms | quantize ms |
+|---|---|---|---|---|---|---|
+| Q8_0 | 212 | 405 | 336 | 1.60 | 0.017 | 0.209 |
+| Q1_0 | 91 | 405 | 338 | 1.59 | 0.010 | 0.209 |
+| Q4_K | 162 | 344 | 297 | 1.81 | 0.024 | 0.198 |
+| Q5_K | 162 | 358 | 302 | 1.78 | 0.026 | 0.199 |
+| Q6_K | 169 | 350 | 305 | 1.76 | 0.020 | 0.199 |
+
+### Arm Neoverse N2 (i8mm), port limit 216. Run 51753927464, commit e4d0fef
+
+| type | 8-row, L1 | 16-row, L1 | matmul | its ms | repack ms | quantize ms |
+|---|---|---|---|---|---|---|
+| Q8_0 | 80 | 96 | 87 | 6.20 | 0.144 | 0.354 |
+| Q1_0 | 80 | 96 | 87 | 6.14 | 0.121 | 0.353 |
+| Q4_K | 30 | 91 | 86 | 6.24 | 0.150 | 0.264 |
+| Q5_K | 30 | 91 | 86 | 6.25 | 0.154 | 0.265 |
+| Q6_K | 32 | 97 | 91 | 5.90 | 0.143 | 0.264 |
+
+The whole matmul before the 16-row groups, on a Neoverse N2 in another job (run 51731435661):
+Q8_0 61, Q4_K 29, Q5_K 29, Q6_K 31.
+
+By tokens per register tile (L1, 2 / 4 / 6 / 8): Q8_0 84 / 93 / 87 / 97, Q4_K 78 / 91 / 87 / 84,
+Q6_K 81 / 97 / 90 / 87. The tables use 8 for the q8 formats and 4 for the K-quants.
+
+### Other AVX-512 VNNI CPUs, on earlier commits of the same 16-row kernels
+
+| CPU | port limit | type | 8-row, L1 | 16-row, L1 | matmul | repack ms |
+|---|---|---|---|---|---|---|
+| Intel Xeon 6975P-C (job 159933547838, d720516) | 487 | Q8_0 | 111 | 287 | 224 | 0.030 |
+| | | Q4_K | 106 | 226 | 182 | 0.064 |
+| | | Q6_K | 114 | 192 | 155 | 0.042 |
+| Intel Xeon Platinum 8573C (job 159931542749, 65fc2c4) | 373 | Q8_0 | 86 | 226 | 153 | 0.549 |
+| | | Q4_K | 85 | 180 | 141 | 0.243 |
+| | | Q6_K | 87 | 150 | 121 | 0.226 |
+| AMD EPYC 9V74 (Zen 4) (job 159921163658, 09816d5) | 233 | Q8_0 | 102 | 188 | 143 | 0.508 |
+| | | Q4_K | 105 | 142 | 128 | 0.255 |
+| | | Q6_K | 110 | 149 | 131 | 0.187 |
+
+The 8573C and 9V74 rows predate the vector repack, so their matmul is not the current one.
+
+### No AVX-512 VNNI: AMD EPYC 7763 (AVX2). Job 159964800947, commit f190a8b
+
+8-row groups only at that commit. L1 / matmul: Q8_0 48 / 46, Q1_0 62 / 54, Q4_K 87 / 73, Q5_K 87 / 73,
+Q6_K 82 / 70. Its port limit was not measured.
+
+### Not measured
+
+- Zen 4 (EPYC 9V74) and the two Intel CPUs on the current code: their numbers above are older.
+- Older Intel VNNI (Ice Lake, Cascade Lake) and every client CPU, at any commit.
+- Softmax and SwiGLU on their own.
+
+## From how many tokens a repacked group pays
+
+`bench/group-thresholds.sh`: group + repack time / 1-row tile time, 3072×1024 weights, medians of 5
+interleaved rounds, all of the runner's threads. Below 1 the groups win. No threshold is 8 or less,
+so that a speculative decode's short verify batches stay on the tiles. Run 51753927464.
+
+EPYC 9V45 (`AVX512_GROUP_MIN_TOKENS`; the AVX2 and AVX-VNNI tables keep theirs):
+
+| type | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | threshold |
+|---|---|---|---|---|---|---|---|---|---|
+| q8_0 | 0.25 | 0.17 | 0.15 | 0.13 | 0.13 | 0.12 | 0.11 | 0.11 | 12 |
+| q1_0 | 0.19 | 0.14 | 0.13 | 0.12 | 0.12 | 0.11 | 0.11 | 0.10 | 12 |
+| pq2 | 4.49 | 2.50 | 1.65 | 1.29 | 0.89 | 0.69 | 0.49 | 0.38 | 24 |
+| ptq1 | 4.76 | 2.95 | 1.85 | 1.51 | 1.03 | 0.79 | 0.55 | 0.44 | 32 |
+| q4_k | 0.64 | 0.47 | 0.38 | 0.36 | 0.34 | 0.32 | 0.29 | 0.28 | 12 |
+| q5_k | 0.63 | 0.47 | 0.37 | 0.34 | 0.32 | 0.29 | 0.27 | 0.26 | 12 |
+| q6_k | 0.48 | 0.40 | 0.31 | 0.30 | 0.30 | 0.27 | 0.26 | 0.24 | 12 |
+
+Neoverse N2 (`I8MM_GROUP_MIN_TOKENS`):
+
+| type | 4 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | threshold |
+|---|---|---|---|---|---|---|---|---|---|
+| q8_0 | 1.01 | 0.71 | 0.56 | 0.51 | 0.44 | 0.40 | 0.37 | 0.35 | 12 |
+| q1_0 | 0.82 | 0.65 | 0.49 | 0.46 | 0.42 | 0.38 | 0.34 | 0.32 | 12 |
+| pq2 | 2.25 | 1.46 | 1.01 | 0.89 | 0.65 | 0.54 | 0.49 | 0.43 | 16 |
+| ptq1 | 5.42 | 3.66 | 2.32 | 1.96 | 1.44 | 1.15 | 0.81 | 0.68 | 48 |
+| q4_k | 1.28 | 0.80 | 0.63 | 0.55 | 0.48 | 0.43 | 0.38 | 0.36 | 12 |
+| q5_k | 1.09 | 0.66 | 0.53 | 0.46 | 0.40 | 0.35 | 0.32 | 0.30 | 12 |
+| q6_k | 0.93 | 0.58 | 0.47 | 0.40 | 0.35 | 0.31 | 0.28 | 0.27 | 12 |
+
+## Attention units (`simd::prefill::AttnRows::min_rows`, `attention_blocks::KEY_BLOCK`)
+
+ns per (query, key) of 128 floats, scoring and accumulating, one thread, run 51753927464.
+"Per pair" is one `dot_f32` and one `axpy` per pair, the loop before.
+
+| CPU | rows | keys | per pair | key block 32 | 64 | 128 | 256 | 512 |
+|---|---|---|---|---|---|---|---|---|
+| EPYC 9V45 | 2 | 512 | 14.6 | 9.7 | 9.6 | 9.8 | 9.4 | 9.5 |
+| | 4 | 512 | 13.8 | 8.0 | 7.9 | 8.0 | 7.6 | 7.5 |
+| | 8 | 512 | 12.7 | 4.4 | 4.2 | 3.9 | 4.0 | 3.8 |
+| | 32 | 512 | 12.3 | 4.8 | 4.5 | 4.5 | 4.5 | 4.3 |
+| | 8 | 2048 | 14.1 | 4.6 | 4.3 | 4.4 | 4.2 | 4.2 |
+| | 32 | 2048 | 12.6 | 8.2 | 8.1 | 7.9 | 7.8 | 7.8 |
+| Neoverse N2 | 2 | 512 | 38.1 | 30.6 | 30.4 | 30.3 | 30.3 | 30.3 |
+| | 4 | 512 | 35.9 | 22.3 | 22.2 | 22.1 | 22.1 | 22.1 |
+| | 8 | 512 | 35.3 | 21.2 | 21.1 | 21.0 | 21.6 | 21.6 |
+| | 32 | 512 | 34.9 | 21.8 | 21.6 | 21.6 | 21.5 | 21.5 |
+| | 8 | 2048 | 38.1 | 23.1 | 23.2 | 23.6 | 23.9 | 23.9 |
+| | 32 | 2048 | 35.2 | 22.8 | 22.6 | 22.5 | 22.5 | 22.8 |
+
+A unit takes this path from 2 rows, a one-token step's too (its rows are the query heads per K/V
+head). One-token attention with 32 query heads of 128 on an F32 cache, µs, median (min-max) of 7
+interleaved rounds, 4 threads, run 51759116307; one attention call, not a model:
+
+| CPU | rows | keys | per pair | here |
+|---|---|---|---|---|
+| Xeon 6975P-C | 4 | 512 | 273 (271-276) | 164 (162-165) |
+| | 4 | 4096 | 1964 (1892-1986) | 1099 (1085-1456) |
+| | 2 | 512 | 399 (394-406) | 254 (252-257) |
+| | 2 | 4096 | 2614 (2578-2664) | 1734 (1681-1804) |
+| | 1 | 512 | 468 (465-474) | 398 (394-402) |
+| | 1 | 4096 | 4612 (4525-4799) | 3787 (3691-4173) |
+| Neoverse N2 | 4 | 512 | 239 (235-252) | 126 (124-130) |
+| | 4 | 4096 | 2086 (1928-2184) | 1048 (1033-1099) |
+| | 2 | 512 | 300 (296-304) | 259 (251-268) |
+| | 2 | 4096 | 2726 (2523-2911) | 2397 (2253-2788) |
+| | 1 | 512 | 417 (402-435) | 335 (323-347) |
+| | 1 | 4096 | 3913 (3433-4155) | 4078 (3914-4708) |
+
+One row stays on the per-pair loop: at 4096 keys its ranges overlap on N2, and on the Xeon with 2
+threads. Prefetching the V rows here as well changed nothing (run 51757400655). The minimum is a
+field of each level's table: 2 for AVX-512 VNNI and for NEON with `i8mm`, the two levels timed.
+NEON without `i8mm` was not timed and keeps the per-pair loop.
+
+### The same run on F16 and Q8_0 caches: slower and faster cells
+
+The F32 cache is the default. F16 and Q8_0 are opt-in (`BFI_KV_TYPE`, or the engine's `kvDtype`),
+so only a user who chose one reaches the cells below. The run also timed those caches at 1 and 2
+tokens. These cells have separate ranges (µs, median (min-max) of 7 rounds, "from 2 rows" is the
+build whose minimum is 2):
+
+| CPU | threads | cache | tokens | keys | K/V heads | per-pair build | from 2 rows |
+|---|---|---|---|---|---|---|---|
+| Xeon 6975P-C | 2 | F16 | 1 | 4096 | 8 | 13322 (13214-13387) | 16713 (16645-16783) |
+| Xeon 6975P-C | 4 | Q8_0 | 2 | 512 | 16 | 601 (597-607) | 708 (680-737) |
+| Neoverse N2 | 4 | Q8_0 | 2 | 512 | 16 | 544 (539-546) | 750 (730-753) |
+| Xeon 6975P-C | 4 | Q8_0 | 2 | 512 | 8 | 520 (514-526) | 470 (460-475) |
+| Neoverse N2 | 4 | Q8_0 | 2 | 512 | 8 | 566 (557-580) | 449 (447-450) |
+
+They are the clearest of each kind, not all: with 2 threads the Xeon's F16 cells are 20 to 28 %
+slower at every size timed. **None of them, slower or faster, is an effect of the several-rows
+kernels**: by the source, a step of at most 16 tokens reads F16 and Q8_0 rows as they are stored,
+and such a unit runs the per-pair loop in every build. The build whose minimum is 1 row took 12703
+(12665-12719) in the first cell, less than the per-pair one. What does differ between the builds
+there is not known; they are being timed again.
+
+## KV store tasks (`kv::STORE_TOKENS`)
+
+µs to store 512 tokens of 4 heads × 128 floats, all of the runner's threads, by tokens per task,
+run 51753927464:
+
+| CPU | cache | 8 | 16 | 32 | 64 | 128 | 512 (one task) |
+|---|---|---|---|---|---|---|---|
+| EPYC 9V45 | F32 | 16.1 | 15.5 | 14.6 | 14.0 | 13.7 | 16.5 |
+| | F16 | 130.4 | 130.8 | 130.6 | 130.9 | 130.0 | 312.7 |
+| | Q8_0 | 39.9 | 39.4 | 38.9 | 38.3 | 37.8 | 80.2 |
+| Neoverse N2 | F32 | 21.3 | 21.1 | 20.4 | 20.2 | 17.7 | 37.9 |
+| | F16 | 70.3 | 68.8 | 67.1 | 66.3 | 65.0 | 226.7 |
+| | Q8_0 | 45.3 | 44.5 | 43.0 | 43.2 | 41.7 | 134.9 |
+
+A task copies F32 rows one at a time. Run 51760037397 timed the former single copy of a task's
+rows in two builds of the same source on EPYC 7763: 25 µs in one, 208 µs in the other, while the
+one-task store took 28 µs in both.
+
+For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
+on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.

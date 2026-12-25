@@ -12,6 +12,9 @@
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
 //! - [`vnni`]: the decode passes' VNNI integer dots; [`vnni_group`]: the VNNI prefill group
 //!   kernels.
+//! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
+//!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
+//!   16-row groups.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -19,17 +22,23 @@
 use core::arch::x86_64::*;
 
 use super::act::{BlockQ8K, BlockQ8_0};
+use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::decode_step::DECODE_STEPS;
+use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
 
+mod attn512;
 mod decode_rows;
+mod exp512;
 mod float;
 mod group;
 mod kquant;
 mod q8;
+mod repack512;
 mod vnni;
 mod vnni_group;
+mod vnni_wide;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
 use group::{k_group, q8_group};
@@ -64,6 +73,26 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
+/// The `simd::prefill` table of this CPU: the AVX-512 ones where [`best`] is the AVX-512
+/// VNNI table, else none.
+pub(super) fn prefill() -> &'static Prefill {
+    if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &NONE }
+}
+
+// SAFETY (every closure): `prefill()` returns this table only after `vnni::avx512_vnni()`
+// detected AVX-512 F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
+static PREFILL_AVX512: Prefill = Prefill {
+    attn: Some(AttnRows {
+        dots: |k, q, out| unsafe { attn_rows::dots::<attn512::Avx512Rows>(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn512::Avx512Rows>(outs, w, v, stride) },
+        min_rows: 2,
+    }),
+    softmax: Some(|row| unsafe { exp512::softmax(row) }),
+    swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
+    quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
+    wide: &vnni_wide::WIDE,
+};
+
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
 const TILE_TOKENS: usize = 8;
@@ -74,22 +103,30 @@ const GROUP_TOKENS: usize = 4;
 /// docs/bench/cpu-kernels-phase3-2026-12-23.md).
 const GROUP_MIN_TOKENS: [usize; 7] = [16, 32, 24, 32, 64, 32, 24];
 
-/// An x86 tile table: the AVX2 1-row tiles, widths and thresholds every x86 table shares,
-/// with the table's own group kernels (in table order).
+/// The same for the AVX-512 VNNI table, whose tasks run 16-row groups (`vnni_wide`): the
+/// smallest measured batch above 8 tokens (spec-decode verifies stay on the tiles) where
+/// they beat the tiles on an EPYC 9V45, CPU kernels run 51751211509, group / tile time at
+/// 8, 12, 16, 24 and 32 tokens: `Q8_0` .19 .16 .14 .14 .13, `Q1_0` .15 .13 .12 .12 .11,
+/// `PQ2_0` 2.52 1.65 1.28 .90 .70, `PTQ1_0` 2.97 1.86 1.52 1.04 .80, `Q4_K` .48 .39 .36 .37
+/// .33, `Q5_K` .48 .40 .36 .34 .30, `Q6_K` .44 .35 .33 .32 .29.
+const AVX512_GROUP_MIN_TOKENS: [usize; 7] = [12, 12, 24, 32, 12, 12, 12];
+
+/// An x86 tile table: the AVX2 1-row tiles and widths every x86 table shares, with the
+/// table's own group kernels and thresholds (in table order).
 macro_rules! x86_tiles {
-    ($($group:ident),* $(,)?) => {
+    ($min_tokens:ident: $($group:ident),* $(,)?) => {
         quant_table!(
             tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
             groups: [$($group),*],
             widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
-            min_tokens: GROUP_MIN_TOKENS
+            min_tokens: $min_tokens
         )
     };
 }
 
 /// The AVX2 tiles and group kernels (AVX2 + FMA + F16C only).
 const TILES: &[QuantDot] =
-    x86_tiles!(group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
+    x86_tiles!(GROUP_MIN_TOKENS: group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
 
 /// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
 /// own group kernels).
@@ -119,6 +156,7 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     // The VNNI group kernels (the `SMALL` AVX2 q8 group keeps Q1_0 / PQ2_0 / PTQ1_0).
     // SAFETY (the VNNI groups): installed only after `vnni::avx_vnni()`.
     tiles: x86_tiles!(
+        GROUP_MIN_TOKENS:
         group_q8_avx_vnni,
         group_q8_small,
         group_q8_small,
@@ -142,6 +180,7 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(
+        AVX512_GROUP_MIN_TOKENS:
         group_q8_avx512_vnni,
         group_q8_small,
         group_q8_small,
