@@ -4,6 +4,10 @@
 # Release-only on purpose: it runs on a `bfi-v*` tag or by hand, never on every push (a
 # three-OS native build on every commit would cost more than it proves).
 #
+# Only main or a `bfi-v*` tag can release. On any other ref the `test` job, which every
+# later job needs, refuses at its first step unless the run is a dry run.
+# scripts/publish-workflows.test.mjs holds the workflow to that, as it does the npm packages'.
+#
 # Tags: the CLI release is `bfi-v<workspace version>`. Plain `v<version>` belongs to the
 # Synapse desktop release (synapse.yml): Builderforce.ai's download resolver
 # (packages/desktop-installers) reads only `v*` releases that carry installers, so a
@@ -15,7 +19,10 @@
 # SHA256SUMS (sha256sum format over every other asset).
 #
 # Dry run: dispatch with dry_run=true. It runs the tests and the four builds and uploads the
-# binaries (and SHA256SUMS) as Actions artifacts only; no release or tag is created.
+# binaries (and SHA256SUMS) as Actions artifacts only; no release or tag is created. From a
+# branch other than main it is the only kind of run:
+#
+#   gh workflow run release.yml --ref <branch> -f dry_run=true
 name: Release
 
 on:
@@ -45,6 +52,11 @@ jobs:
     # headers; 22.04's libpipewire-0.3-dev (0.3.48) fails to compile it.
     runs-on: ubuntu-24.04
     steps:
+      - name: Refuse to release from any ref but main or a bfi-v* tag
+        if: "!inputs.dry_run && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/bfi-v')"
+        run: |
+          echo "::error::${GITHUB_REF} cannot release: dispatch with dry_run=true, or release from main or a bfi-v* tag"
+          exit 1
       - uses: actions/checkout@v4
       # The Builderforce.ai ref the shared golden manifest fixture is read at: a tag build
       # (a release) reads the commit pinned in .github/golden-ref (how to bump it is written
@@ -79,7 +91,7 @@ jobs:
       - run: cargo test -p bfi-server -p bfi-runtime -p bfi
         env:
           BF_MANIFEST_GOLDEN: ${{ github.workspace }}/.parity/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json
-      - run: cargo test -p bf-home -p bfi-models
+      - run: cargo test -p bf-home -p bfi-models -p bfi-engine
       # The GPU host code (cuda/rocm/vulkan/metal) and the resident kernel tests (webgpu) only
       # compile under those features; type-check them here (no device is needed to compile).
       - name: Type-check the GPU paths and their tests
@@ -93,8 +105,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Test the engines-bench scripts (bench-engines.yml runs them), the npm publish script and the notices
-        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs
+      - name: Test the engines-bench scripts (bench-engines.yml runs them), the npm publish script, the publish rules and the notices
+        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
       - name: Verify the native experience binding against the memory engine

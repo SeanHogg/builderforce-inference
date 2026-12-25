@@ -124,10 +124,17 @@ export interface BfiContextShape {
 }
 export interface BfiWebGpuSupport {
   supported: boolean; reason?: string;
-  maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean
+  maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean;
+  /** The GGUF `general.architecture` values this backend's `load` accepts: refuse any other
+   *  before downloading it. Empty only when the backend is not supported here. It covers
+   *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
+   *  have files `load` refuses, with its own error. */
+  architectures: string[]
 }
 export interface BfiCpuSupport {
   supported: true;
+  /** As in {@link BfiWebGpuSupport}. */
+  architectures: string[];
   /** Built with WebAssembly SIMD128. */
   simd: boolean;
   /** Threads the kernels run on (1: single-threaded build). */

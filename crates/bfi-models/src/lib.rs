@@ -22,6 +22,7 @@ mod dense_model;
 mod embed;
 mod family;
 mod hadamard;
+mod header_shape;
 mod host_ops;
 pub mod kv_cache;
 pub mod kv_plan;
@@ -45,11 +46,12 @@ pub use arch::{architecture_for, load_model, load_model_with, ArchReg, Architect
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use decoder::Decoder;
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
-pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
+pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3, STREAMED_ARCHITECTURES};
 #[cfg(feature = "webgpu")]
 pub use qwen3_resident::{Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
 pub use qwen3_stream::Qwen3StreamLoader;
 pub use session::{Session, CONTEXT_EXCEEDED};
+pub use header_shape::check_header_shape;
 pub use kv_plan::{served_context, KvShape};
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use state::{Logits, SeqState, StateLayout};
