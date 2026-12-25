@@ -42,7 +42,7 @@ pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
-pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use device::{native_adapter, native_adapter_missing, native_backend, native_limits, open_native, probe_native, NativeLimits};
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub use device::panic_on_open;
 pub use memory::GpuMemory;
@@ -67,6 +67,16 @@ pub fn check_weight_type(tensor: &str, ggml_type: u32) -> Result<(), ResidentErr
     })
 }
 
+/// Refuse a buffer of `bytes` for `tensor` on a device whose largest is `limit`: for a
+/// caller that has only the header. Uploads are padded to whole words.
+pub fn check_buffer_size(tensor: &str, bytes: u64, limit: u64) -> Result<(), ResidentError> {
+    let bytes = bytes.next_multiple_of(4);
+    if bytes <= limit {
+        return Ok(());
+    }
+    Err(ResidentError::BufferLimit { tensor: tensor.to_string(), bytes, limit })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentError {
     #[error("tensor {tensor} has GGML type {type_name} (id {id}), which the WebGPU engine cannot run")]
@@ -75,6 +85,8 @@ pub enum ResidentError {
         id: u32,
         type_name: String,
     },
+    #[error("tensor {tensor} needs a {bytes}-byte GPU buffer, over this device's {limit}-byte limit")]
+    BufferLimit { tensor: String, bytes: u64, limit: u64 },
     #[error("tensor {tensor}: {msg}")]
     BadShape { tensor: String, msg: String },
     #[error("GPU readback failed: {0}")]

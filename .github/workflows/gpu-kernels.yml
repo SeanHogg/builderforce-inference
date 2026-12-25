@@ -49,6 +49,9 @@ jobs:
         run: npm run build
       - name: Lost device, browser
         run: node crates/bfi-web/device-lost/run.mjs target/tmp/toy.gguf
+      - name: No GPU, or one that fails, browser
+        if: always()
+        run: node crates/bfi-web/no-gpu/run.mjs target/tmp/toy.gguf
       - name: Embeddings name their recipe, browser
         if: always()
         run: node crates/bfi-web/embed/run.mjs target/tmp/toy.gguf
@@ -89,24 +92,27 @@ jobs:
         if: always()
         run: |
           bash scripts/cargo-test-at-least.sh 4 -p bfi-engine --features webgpu --lib -- errors::
-          bash scripts/cargo-test-at-least.sh 2 -p bfi-engine --features test-hooks --test gpu_out_of_memory
+          bash scripts/cargo-test-at-least.sh 3 -p bfi-engine --features test-hooks --test gpu_out_of_memory
       # Also writes the Q4_0 toy the addon's test loads.
       - name: The backend of an auto engine, file by file
         if: always()
-        run: bash scripts/cargo-test-at-least.sh 6 -p bfi-engine --features webgpu --test auto_backend
-      - name: Lost device and embeddings, Node addon
+        run: bash scripts/cargo-test-at-least.sh 8 -p bfi-engine --features webgpu --test auto_backend
+      - name: Lost device, no GPU and embeddings, Node addon
         if: always()
         run: |
+          cargo build -p bfi-node --no-default-features
+          cp target/debug/libbfi_node.so target/tmp/bfi_node_cpu.node
           cargo build -p bfi-node --features test-hooks
           cp target/debug/libbfi_node.so target/tmp/bfi_node_hooks.node
           node --test crates/bfi-node/test/*.test.mjs
         env:
           BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_NODE_CPU_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_cpu.node
           BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
           BFI_TOY_Q4_0_GGUF: ${{ github.workspace }}/target/tmp/toy-q4_0.gguf
       - name: Resident qwen3
         if: always()
-        run: bash scripts/cargo-test-at-least.sh 9 -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+        run: bash scripts/cargo-test-at-least.sh 12 -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
       - name: Backend selection with a GPU present
         if: always()
         run: bash scripts/cargo-test-at-least.sh 11 -p bfi-core --features vulkan --lib --no-fail-fast -- backend

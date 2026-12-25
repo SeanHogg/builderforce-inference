@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { BfiEngine, hooks, options } from './addon.mjs';
+import { BfiEngine, hooks, load, options } from './addon.mjs';
 
 // The driver panics once. The second create would get a GPU if the failure were forgotten.
 test('regression: a driver that panics once while opening settles create and turns the GPU off for good', options, async () => {
@@ -15,5 +15,8 @@ test('regression: a driver that panics once while opening settles create and tur
   }
   const cpu = await BfiEngine.create({ backend: 'auto' });
   assert.equal(cpu.backend, 'cpu');
+  const { fallback } = await load(cpu);
+  assert.equal(fallback.code, 'gpu_unavailable', 'the machine has a GPU');
+  assert.match(fallback.detail, /panicked/);
   cpu.dispose();
 });

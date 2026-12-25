@@ -13,7 +13,7 @@
 
 use std::sync::OnceLock;
 
-use bfi_engine::{AdapterInfo, BackendChoice, CpuInfo, Device, EngineError, HostProfile, Support};
+use bfi_engine::{AdapterInfo, BackendChoice, CpuInfo, Device, EngineError, HostProfile, NoGpu, Support};
 use bfi_models::kv_plan::{ASSUMED_DESKTOP_MEMORY_BYTES, DEVICE_MEMORY_SHARE_DIVISOR};
 
 /// The machine's RAM, in bytes (`None` when the OS will not say).
@@ -74,9 +74,20 @@ fn probe_adapter() -> AdapterInfo {
 const CPU_ONLY: &str = "this bfi-node build is CPU-only";
 
 /// Open the backend `choice` names: the GPU when an adapter exists (and CubeCL opens it),
-/// else the CPU for `auto`.
+/// else the CPU for `auto`, with the reason.
 pub fn open(choice: BackendChoice) -> Result<Device, EngineError> {
-    choice.open(open_gpu)
+    match choice.open(open_gpu) {
+        Ok(Device::CpuInstead(why)) if gpu_missing() => choice.without_gpu(NoGpu::Missing(why.detail)),
+        opened => opened,
+    }
+}
+
+/// No GPU at all, as opposed to one that would not open.
+fn gpu_missing() -> bool {
+    #[cfg(feature = "webgpu")]
+    return bfi_core::resident::native_adapter_missing();
+    #[cfg(not(feature = "webgpu"))]
+    true
 }
 
 #[cfg(feature = "webgpu")]

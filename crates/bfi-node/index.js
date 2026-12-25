@@ -50,7 +50,8 @@ function engineClass(native) {
     }
 
     /** `{ backend?: 'webgpu' | 'cpu' | 'auto' }`; `auto` = the GPU when an adapter exists;
-     *  a file the GPU refuses by its header then loads on the CPU (`info.fallback`). */
+     *  a file the GPU refuses by its header then loads on the CPU. `info.fallback` says why a
+     *  model of an `auto` engine is on the CPU, also when there is no GPU. */
     static create(options) {
       return new Promise((resolve, reject) => {
         let engine;
@@ -201,8 +202,8 @@ function engineClass(native) {
 
     /** One OpenAI `embeddings` request (`{ input: string | string[] }`) → the embeddings JSON:
      *  the model's last-token hidden state, L2-normalised, with `bfi.dimensions` / `bfi.pooling`
-     *  / `bfi.revision` naming the recipe. Needs an engine created with `backend: 'cpu'`;
-     *  rejects `aborted` on `signal`. */
+     *  / `bfi.revision` naming the recipe. Needs a model on the CPU (`engine.backend`
+     *  after the load); rejects `aborted` on `signal`. */
     embed(requestJson, signal) {
       const engine = this.#engine;
       return new Promise((resolve, reject) => {

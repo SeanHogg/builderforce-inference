@@ -18,6 +18,9 @@ pub enum Kind {
     GpuOutOfMemory,
     /// A tensor type the WebGPU engine cannot run (names the tensor).
     UnsupportedType,
+    /// A matrix of the file is over the device's largest buffer (names the tensor): this
+    /// device cannot hold it, however much memory is free.
+    GpuBufferLimit,
     /// Prompt (+ generation) does not fit the loaded context.
     ContextExceeded,
     /// The request's `AbortSignal` fired (or `unload()` was called mid-chat).
@@ -50,6 +53,7 @@ impl Kind {
             Kind::WebgpuUnavailable => "webgpu_unavailable",
             Kind::GpuOutOfMemory => "gpu_out_of_memory",
             Kind::UnsupportedType => "unsupported_type",
+            Kind::GpuBufferLimit => "gpu_buffer_limit",
             Kind::ContextExceeded => "context_exceeded",
             Kind::Aborted => "aborted",
             Kind::InvalidRequest => "invalid_request",
@@ -143,6 +147,7 @@ fn gpu_kind(e: &ResidentError) -> Option<Kind> {
         ResidentError::DeviceLost(_) => Some(Kind::WebgpuUnavailable),
         ResidentError::OutOfMemory(_) => Some(Kind::GpuOutOfMemory),
         ResidentError::UnsupportedType { .. } => Some(Kind::UnsupportedType),
+        ResidentError::BufferLimit { .. } => Some(Kind::GpuBufferLimit),
         ResidentError::BadShape { .. } | ResidentError::Readback(_) | ResidentError::Allocation(_) => None,
     }
 }

@@ -4,8 +4,9 @@
 //! (the tokens + the end token; the LAST token's state after the output norm; L2). This
 //! module owns only the request and response shapes and the loop over the inputs; the
 //! forward pass is [`Runner::embed`], so the browser and the native engine pool the same
-//! way. It needs the CPU backend: the GPU-resident engine reads back logits only, so an
-//! engine made for embeddings is created with `backend: 'cpu'`.
+//! way. It needs a model on the CPU (the GPU-resident engine reads back logits only), so an
+//! engine made for embeddings is created with `backend: 'cpu'`; an `auto` engine embeds too
+//! while its model runs on the CPU.
 //!
 //! Request: `{ "input": "text" | ["text", …] }`. Response: the OpenAI `list` of
 //! `embedding` objects plus `bfi: { dimensions, pooling, normalised, revision }`, which a

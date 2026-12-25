@@ -44,11 +44,11 @@ impl<'a> GpuSink<'a> {
     }
 
     /// Why this device would refuse the file `header` opens, by the checks the load itself
-    /// makes and nothing placed: the family, the adapter, every matrix's type.
+    /// makes and nothing placed: the family, the adapter, every matrix's type and size.
     pub(crate) fn refusal(&self, header: &ModelHeader) -> Option<Fallback> {
         let refused = Qwen3ResidentLoader::check(header, self.lora.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))
-            .and_then(|()| check_merge(&self.lora, header, max_buffer_bytes(self.adapter)));
+            .and_then(|()| check_buffers(&self.lora, header, max_buffer_bytes(self.adapter)));
         let e = refused.err()?;
         let listed = header.architecture().is_some_and(|a| streamed_architectures(StreamBackend::WebGpu).contains(&a));
         let code = if listed { e.kind.prefix() } else { UNSUPPORTED_ARCHITECTURE };
@@ -104,12 +104,12 @@ impl<'a> GpuSink<'a> {
     }
 }
 
-/// Every merged target of `lora` fits one buffer of the device.
-fn check_merge(lora: &Option<Arc<LoraAdapter>>, header: &ModelHeader, max_buffer_bytes: u64) -> Result<(), EngineError> {
-    match lora {
-        Some(lora) => check_gpu_merge(lora, header, Qwen3ResidentLoader::merged_type(), max_buffer_bytes),
-        None => Ok(()),
+/// Every matrix, the merged targets of `lora` included, fits one buffer of the device.
+fn check_buffers(lora: &Option<Arc<LoraAdapter>>, header: &ModelHeader, max_buffer_bytes: u64) -> Result<(), EngineError> {
+    if let Some(lora) = lora {
+        check_gpu_merge(lora, header, Qwen3ResidentLoader::merged_type(), max_buffer_bytes)?;
     }
+    Qwen3ResidentLoader::check_buffers(header, lora.as_deref(), max_buffer_bytes).map_err(|e| gpu_error(Kind::LoadFailed, &e))
 }
 
 impl TensorSink for GpuSink<'_> {
@@ -125,8 +125,8 @@ impl TensorSink for GpuSink<'_> {
     }
 }
 
-/// Create the loader + tokenizer once (checking an adapter's merged targets fit the
-/// device first), then upload the tensors this chunk completed.
+/// Create the loader + tokenizer once (checking that every matrix fits the device first),
+/// then upload the tensors this chunk completed.
 fn place(
     gpu: &Gpu,
     header: &ModelHeader,
@@ -135,7 +135,9 @@ fn place(
     done: Vec<StreamedTensor>,
 ) -> Result<(), EngineError> {
     if pending.is_none() {
-        check_merge(adapter, header, max_buffer_bytes)?;
+        // Only an engine that was told to use the GPU gets here with a matrix that does not fit.
+        check_buffers(adapter, header, max_buffer_bytes)
+            .map_err(|e| e.noting("an engine created with backend 'cpu' or 'auto' has no such limit"))?;
         let loader = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, adapter.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))?;
         *pending = Some((loader, tokenizer_for(header)?));

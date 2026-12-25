@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use bfi_core::resident::{block_on, native_limits, open_native, Gpu};
 use bfi_engine::{
-    AdapterInfo, BackendChoice, ByteSource, Device, EngineError, EngineState, Host, HostProfile, LoadOptions, ModelInfo,
+    AdapterInfo, BackendChoice, ByteSource, Device, EngineError, EngineState, Host, HostProfile, LoadOptions, Loaded, ModelInfo,
 };
 use serde_json::{json, Value};
 
@@ -40,12 +40,18 @@ impl ByteSource for Files {
 /// Load `files` (an adapter, the model, a draft: those that `options` names) and say how
 /// many bytes that read.
 pub fn load(engine: &mut EngineState, profile: &HostProfile, files: &[&[u8]], options: Value) -> (Result<ModelInfo, EngineError>, usize) {
+    let (ended, read) = load_unsettled(engine, profile, files, options);
+    (engine.finish_load(ended), read)
+}
+
+/// [`load`] up to where the engine has yet to hear how it ended.
+pub fn load_unsettled(engine: &mut EngineState, profile: &HostProfile, files: &[&[u8]], options: Value) -> (Result<Loaded, EngineError>, usize) {
     let device = engine.begin_load().unwrap();
     let left = files.iter().map(|f| f.chunks(4096).map(<[u8]>::to_vec).collect()).collect();
     let mut source = Files { left, read: 0 };
     let options = LoadOptions::from_json(Some(&options));
-    let loaded = block_on(EngineState::load(&device, profile, &mut source, 1.0, &mut |_, _| {}, options));
-    (engine.finish_load(loaded), source.read)
+    let ended = block_on(EngineState::load(&device, profile, &mut source, 1.0, &mut |_, _| {}, options));
+    (ended, source.read)
 }
 
 struct Now;

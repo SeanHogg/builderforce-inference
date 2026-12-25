@@ -82,15 +82,20 @@ impl EngineState {
     pub fn finish_load(&mut self, result: Result<Loaded, EngineError>) -> Result<ModelInfo, EngineError> {
         self.busy = false;
         self.serving = result.as_ref().ok().map(|loaded| loaded.model.backend());
-        // A lost device outranks whatever the load returned.
-        self.alive()?;
+        // A lost device outranks whatever the load returned, unless the CPU refused the file:
+        // the GPU had no part in that.
+        if !matches!(&result, Err(e) if e.kind == Kind::CpuMemoryExceeded) {
+            self.alive()?;
+        }
         match result {
             Ok(loaded) if !self.unload_requested => {
                 let info = loaded.info();
                 self.model = Some(loaded);
                 Ok(info)
             }
-            Ok(_) => {
+            Ok(loaded) => {
+                // Before the release, which returns only what nothing uses.
+                drop(loaded);
                 self.serving = None;
                 self.unload_requested = false;
                 self.device.release_unused();

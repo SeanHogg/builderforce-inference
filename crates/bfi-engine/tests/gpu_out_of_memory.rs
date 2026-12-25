@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bfi_core::resident::Gpu;
 use bfi_engine::{BackendChoice, HostProfile};
-use common::{chat, engine, gpu, load};
+use common::{chat, engine, gpu, load, load_unsettled};
 use serde_json::json;
 
 const PROFILE: HostProfile = HostProfile::WASM;
@@ -58,6 +58,23 @@ fn regression_a_full_gpu_is_gpu_out_of_memory_and_the_load_gives_everything_back
         }
         assert_eq!(load(&mut on_gpu, &PROFILE, &[&file], json!({})).0.unwrap().backend, "webgpu");
     }
+}
+
+#[test]
+fn regression_a_load_that_unload_ends_gives_its_memory_back() {
+    let _device = alone();
+    // regression: the unused memory was released while the model still held all of it.
+    let Some((device, facts)) = gpu() else { return };
+    let file = toy::gguf();
+    let mut on_gpu = engine(BackendChoice::Webgpu, (device.clone(), facts));
+    load(&mut on_gpu, &PROFILE, &[&file], json!({})).0.unwrap();
+    on_gpu.unload();
+    let empty = reserved(&device);
+    let ended = load_unsettled(&mut on_gpu, &PROFILE, &[&file], json!({})).0;
+    assert!(reserved(&device) > empty, "the model is on the GPU");
+    on_gpu.unload();
+    assert_eq!(on_gpu.finish_load(ended).unwrap_err().to_string(), "aborted");
+    assert!(reserved(&device) <= empty, "{} bytes kept, {empty} before", reserved(&device));
 }
 
 #[test]

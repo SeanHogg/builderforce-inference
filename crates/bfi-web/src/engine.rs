@@ -32,9 +32,13 @@ export interface BfiModelInfo {
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
   loraAdapter?: BfiLoraAdapterInfo;
-  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
-   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
-   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  /** Present whenever an `auto` engine loaded this file on the CPU, so also with every model of
+   *  one that has no GPU. `code` is why. About the machine: `no_gpu` (the machine, the browser or
+   *  this build offers none: nothing is wrong) or `gpu_unavailable` (there is one, and it did not
+   *  open; `detail` is the error). About the file, which the GPU loader refuses by its header:
+   *  `unsupported_architecture`, `unsupported_type`, `gpu_buffer_limit` (a matrix over the
+   *  device's largest buffer), `adapter_refused` (a merged target over it), or another error
+   *  prefix. A GPU that runs out of memory during the load is not a fallback: see `load`. */
   fallback?: { code: string; detail: string }
 }
 export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }
@@ -170,32 +174,29 @@ export interface BfiSupport {
   /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
    *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
    *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
-   *  WebGPU engine rejects it. Absent in engines older than the field. */
+   *  model on the GPU rejects it. Absent in engines older than the field. */
   embedding?: BfiEmbeddingRecipe
 }
 "#;
 
 /// Open the backend `choice` names. The browser cannot block, so the GPU is opened by
 /// awaiting CubeCL's setup — and only after `requestAdapter()` confirmed an adapter
-/// (CubeCL panics without one, and a wasm panic aborts the module).
+/// (asking for the device alone could not say whether there is a GPU at all).
 async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     if choice == BackendChoice::Cpu {
         return Ok(Device::Cpu);
     }
-    let adapter = support::probe_webgpu().await;
-    if !choice
-        .wants_gpu(adapter.supported, adapter.reason.as_deref())
-        .map_err(js_error)?
-    {
-        return Ok(Device::Cpu);
-    }
+    let adapter = match support::webgpu_adapter().await {
+        Ok(adapter) => adapter,
+        Err(why) => return choice.without_gpu(why).map_err(js_error),
+    };
     #[cfg(feature = "webgpu")]
     {
         let opened = open_webgpu().await;
         choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
     }
     #[cfg(not(feature = "webgpu"))]
-    unreachable!("probe_webgpu reports unsupported in a build without WebGPU")
+    unreachable!("a build without WebGPU found {adapter:?}")
 }
 
 /// bfi in the browser, on WebGPU or the CPU. See `README.md` for the JS contract.
@@ -358,8 +359,9 @@ impl BfiEngine {
 
     /// OpenAI `embeddings` request JSON (`{ input: string | string[] }`) → the embeddings JSON
     /// string: the model's last-token hidden state, L2-normalised, with `bfi.dimensions` /
-    /// `bfi.pooling` / `bfi.revision` naming the recipe. Needs an engine created with
-    /// `backend: 'cpu'`; rejects `aborted` on `signal`.
+    /// `bfi.pooling` / `bfi.revision` naming the recipe. Needs a model on the CPU: an engine
+    /// created with `backend: 'cpu'`, or an `auto` engine whose `backend` is `cpu` after the
+    /// load; rejects `aborted` on `signal`.
     #[wasm_bindgen(unchecked_return_type = "Promise<string>")]
     pub fn embed(
         &self,

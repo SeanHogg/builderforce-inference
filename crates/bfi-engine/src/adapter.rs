@@ -83,7 +83,7 @@ pub(crate) fn check_gpu_merge(
     Err(error(
         Kind::AdapterRefused,
         format!(
-            "the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {max_buffer_bytes}-byte limit ({weights} bytes of weights after the merge); create the engine with backend 'cpu'"
+            "the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {max_buffer_bytes}-byte limit ({weights} bytes of weights after the merge)"
         ),
     ))
 }

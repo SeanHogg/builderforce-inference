@@ -46,7 +46,7 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
 // refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
 // s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
-// It names the recipe; it does not say embed() is available: only a CPU engine embeds.
+// It names the recipe; it does not say embed() is available: only a model on the CPU embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"
@@ -62,10 +62,9 @@ const info = await engine.load(res.body!, Number(res.headers.get("content-length
   (loaded, total) => console.log(loaded / total),
   { kvBudgetBytes: 2 * 2 ** 30 });               // optional; 2 GiB WebGPU / 512 MiB CPU default
 // info = { arch: "qwen3", backend, contextTokens, vocab, params, kvF16, fallback? }
-// fallback = { code, detail }: an "auto" engine with a GPU loaded this file on the CPU, because the
-// GPU loader refuses it by its header (code "unsupported_type", "unsupported_architecture", …).
-// The CPU's memory limit applies ("cpu_memory_exceeded: …"). The GPU device stays open, holding no
-// model, and the engine's next file may use it. "webgpu" never falls back.
+// fallback = { code, detail }: why an "auto" engine loaded this file on the CPU (codes below).
+// The CPU's memory limit applies ("cpu_memory_exceeded: …"). With a GPU, its device stays open,
+// holding no model, and the engine's next file may use it. "webgpu" never falls back.
 
 const ac = new AbortController();
 const final = await engine.chat(JSON.stringify({
@@ -178,8 +177,9 @@ output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the 
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
 before the first `embed`. Inputs are cut at 1024 tokens (tail first,
-end token kept). It needs the CPU backend — create the engine with `{ backend: 'cpu' }`;
-a WebGPU engine rejects `engine_error:` because its kernels read back logits only. It
+end token kept). It needs a model on the CPU — create the engine with `{ backend: 'cpu' }`,
+or use an `auto` engine whose `backend` is `cpu` after the load;
+a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
 claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the
 same method.
 
@@ -229,6 +229,22 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
   currently verifies position by position (its kernels return the last row only),
   so it is correct but not yet faster than plain decode.
 
+### `info.fallback`
+
+`info.fallback` is present whenever an `auto` engine loaded the file on the CPU, so also with every
+model on a machine without a GPU. Its `code`:
+
+| Code | Why the model is on the CPU |
+|---|---|
+| `no_gpu` | the machine, the browser or this build offers no GPU. Nothing is wrong |
+| `gpu_unavailable` | there is a GPU, and it did not open (`detail` is the error) |
+| `unsupported_architecture`, `unsupported_type` | the GPU loader does not run this family, or a matrix of this type |
+| `gpu_buffer_limit`, `adapter_refused` | a matrix, or a merged adapter target, is over the device's largest buffer |
+
+The choice is made from the file's header. A GPU that runs out of memory after that, during the
+upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
+bytes are read once, so the host loads the file again on a `cpu` engine.
+
 ### Errors
 
 `Error.message` starts with a stable prefix:
@@ -236,7 +252,8 @@ const final = JSON.parse(await engine.chat(JSON.stringify({
 | Prefix | When |
 |---|---|
 | `webgpu_unavailable:` | `create({ backend: "webgpu" })` with no `navigator.gpu` / no adapter, or the device was lost (create a new engine) |
-| `gpu_out_of_memory:` | the GPU has no memory left for the weights, the smallest KV cache or a turn. The file is not at fault: load it on a `cpu` engine now, try the GPU again later. A failed `load` has freed what it placed. A lost device stays `webgpu_unavailable:`, a buffer over the device's limit `adapter_refused:` or `load_failed:` |
+| `gpu_out_of_memory:` | the GPU has no memory left for the weights, the smallest KV cache or a turn. The file is not at fault: load it on a `cpu` engine now, try the GPU again later. A failed `load` has freed what it placed. A lost device stays `webgpu_unavailable:`, a buffer over the device's limit `gpu_buffer_limit:` or `adapter_refused:` |
+| `gpu_buffer_limit:` | a matrix of the file is over the device's largest buffer (names the tensor): this GPU cannot hold it, whatever is free. `auto` loads such a file on the CPU |
 | `cpu_memory_exceeded:` | CPU backend: packed weights + KV cache + working set exceed wasm32's 4 GiB (lower `kvBudgetBytes`) |
 | `unsupported_type:` | a tensor type the WebGPU engine cannot run (names the tensor); WebGPU runs `Q1_0`, `Q8_0`, `F16`, `F32` matrices |
 | `context_exceeded:` | the prompt does not fit the loaded context |

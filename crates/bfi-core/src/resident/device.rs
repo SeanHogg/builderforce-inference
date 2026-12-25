@@ -2,17 +2,11 @@
 //!
 //! wasm32: the browser cannot block, so CubeCL's synchronous device init
 //! (`DeviceService::init` → `future::block_on`) would panic. [`open_webgpu`]
-//! instead awaits `cubecl::wgpu::init_setup_async::<WebGpu>`, which requests the
-//! adapter (high performance) and the device with the adapter's own limits and
-//! features (so `shader-f16` is enabled when offered), and registers the server
-//! for `WgpuDevice::DefaultDevice`. `WgpuRuntime::client` then *loads* that
-//! registered server instead of initialising one. CubeCL takes one server per device id,
-//! so a later engine, the one that replaces a lost device say, gets a wgpu device and an id
-//! of its own (`another_device`).
-//!
-//! CubeCL panics (it `expect`s) when no adapter exists, and a wasm panic aborts
-//! the module — so callers must confirm `navigator.gpu.requestAdapter()` first
-//! (`bfi-web` does, and rejects with `webgpu_unavailable:` otherwise).
+//! instead awaits the adapter (high performance) and the device with the adapter's own
+//! limits and features (so `shader-f16` is enabled when offered), and registers a CubeCL
+//! server for them. `WgpuRuntime::client` then *loads* that registered server instead of
+//! initialising one. CubeCL takes one server per device id, so every device gets an id of
+//! its own (`request_device`). A browser that refuses the adapter or the device is an error.
 //!
 //! Native: the same setup, synchronously (`init_setup`), on the graphics API CubeCL
 //! picks ([`native_backend`]: Vulkan, Metal on macOS) — opened ONCE per process and
@@ -39,18 +33,9 @@ use super::Gpu;
 /// `Err` with the reason when no device opens.
 #[cfg(target_family = "wasm")]
 pub async fn open_webgpu() -> Result<Gpu, String> {
-    thread_local! {
-        static DEFAULT_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
     let options = cubecl::wgpu::RuntimeOptions::default();
     let epoch = DeviceEpoch::now(&options);
-    let (id, device) = if DEFAULT_TAKEN.replace(true) {
-        another_device(options).await?
-    } else {
-        let id = WgpuDevice::DefaultDevice;
-        let setup = cubecl::wgpu::init_setup_async::<cubecl::wgpu::WebGpu>(&id, options).await;
-        (id, setup.device)
-    };
+    let (id, device) = request_device(options).await?;
     // Keep the raw device for error-scoped allocations and `device.lost`
     // (health.rs); CubeCL exposes neither.
     let health = super::health::DeviceHealth::default();
@@ -58,10 +43,11 @@ pub async fn open_webgpu() -> Result<Gpu, String> {
     Ok(Gpu::new(WgpuRuntime::client(&id), device, health, epoch))
 }
 
-/// A device beside the default one, asked for as CubeCL asks for that: the adapter's own
-/// limits and features.
+/// A device with an id of its own, asked for as CubeCL asks for its default one: the
+/// adapter's own limits and features. Not through CubeCL, which panics when the browser
+/// refuses it, and a wasm panic ends the module.
 #[cfg(target_family = "wasm")]
-async fn another_device(options: cubecl::wgpu::RuntimeOptions) -> Result<(WgpuDevice, wgpu::Device), String> {
+async fn request_device(options: cubecl::wgpu::RuntimeOptions) -> Result<(WgpuDevice, wgpu::Device), String> {
     let backend = wgpu::Backend::BrowserWebGpu;
     let (instance, adapter) = request_adapter(backend).await?;
     let wanted = wgpu::DeviceDescriptor {
@@ -246,9 +232,21 @@ fn probed_from<D: Clone + Send + 'static, F: Clone + Send + 'static>(
     }
 }
 
+/// Set when wgpu answers that there is no adapter.
+#[cfg(not(target_family = "wasm"))]
+static ADAPTER_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process looked for a GPU and wgpu found none on [`native_backend`]. A
+/// driver that panics, hangs or fails to open a device is a GPU that does not work: false.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_adapter_missing() -> bool {
+    ADAPTER_MISSING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn probe_adapter() -> Result<Facts, String> {
-    let (_, adapter) = super::block_on(request_adapter(native_backend()))?;
+    let (_, adapter) = super::block_on(request_adapter(native_backend()))
+        .inspect_err(|_| ADAPTER_MISSING.store(true, std::sync::atomic::Ordering::SeqCst))?;
     Ok((NativeLimits::of(&adapter.limits(), adapter.features()), adapter.get_info().into()))
 }
 
