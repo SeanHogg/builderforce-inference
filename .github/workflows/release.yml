@@ -94,7 +94,7 @@ jobs:
         with:
           node-version: 22
       - name: Test the engines-bench scripts (bench-engines.yml runs them), the npm publish script and the notices
-        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs
+        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs bench/prefill-lengths.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
       - name: Verify the native experience binding against the memory engine
