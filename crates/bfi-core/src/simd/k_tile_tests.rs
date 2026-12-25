@@ -3,8 +3,8 @@
 //! their tables.
 
 use super::act::{ActBlock, BlockQ8K, QK_K};
-use super::decode_rows_tests::{bits_of, Rng};
-use super::tile::{k_fold, k_fold_merged};
+use super::decode_rows_tests::bits_of;
+use super::kernel_cases::{k_reference, Acts, Rng, EDGE_SCALES};
 use super::{Kernels, QuantTile, TileFn};
 use bfi_gguf::{
     lookup_type, synthetic_blocks, unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K,
@@ -38,10 +38,6 @@ const BLOCK_COUNTS: [usize; 3] = [1, 3, 8];
 /// Rows per case.
 const ROWS: usize = 9;
 
-/// Edge f16 scales some blocks get: zero, the smallest subnormal, `−1`, the largest
-/// finite, and a small normal.
-const EDGE_SCALES: [u16; 5] = [0x0000, 0x0001, 0xBC00, 0x7BFF, 0x2E66];
-
 /// The code and scale bytes of a block (everything but its f16 `d` / `dmin`).
 #[derive(Clone, Copy, Debug)]
 enum Codes {
@@ -50,19 +46,6 @@ enum Codes {
     /// Every byte `0xFF`: the largest codes, scales and mins (`Q6_K`: scale `−1`).
     Max,
     Zero,
-}
-
-/// `Q8_K` activation bytes.
-#[derive(Clone, Copy, Debug)]
-enum Acts {
-    /// Any int8, `−128` included.
-    Random,
-    /// The quantizer's range, `−127..=127`.
-    Quantized,
-    Max,
-    Min,
-    /// `127` and `−128` interleaved.
-    Extremes,
 }
 
 /// A random finite f16: positive or negative, magnitude below 2.
@@ -97,15 +80,9 @@ fn acts(n: usize, mode: Acts, rng: &mut Rng) -> Vec<BlockQ8K> {
     (0..n)
         .map(|i| {
             let mut y = BlockQ8K::ZERO;
-            y.d = if i == 2 { 0.0 } else { (1 + rng.next() % 4000) as f32 * 3.1e-5 };
+            y.d = Acts::scale(i, rng);
             for (k, q) in y.qs.iter_mut().enumerate() {
-                *q = match mode {
-                    Acts::Random => rng.byte() as i8,
-                    Acts::Quantized => ((rng.next() % 255) as i16 - 127) as i8,
-                    Acts::Max => 127,
-                    Acts::Min => -128,
-                    Acts::Extremes => [127, -128][(i + k) % 2],
-                };
+                *q = mode.byte(i, k, rng);
             }
             for (s, q) in y.bsums.iter_mut().zip(y.qs.chunks_exact(16)) {
                 *s = q.iter().map(|&v| i16::from(v)).sum();
@@ -115,25 +92,11 @@ fn acts(n: usize, mode: Acts, rng: &mut Rng) -> Vec<BlockQ8K> {
         .collect()
 }
 
-/// The portable reference every ISA's tile of `fmt` must equal bit for bit: per row,
-/// per super-block in order, the exact `S = Σ_j a_j·Σ u·y` and `M = Σ_j b_j·Σ y` of the
-/// block's `bfi_gguf::KBlock` (`Σ y` from the codes, not the `bsums`), folded in f64 by
-/// `tile::k_fold` (`k_fold_merged` over `S + M` for a format without mins) and rounded
-/// to f32 once.
+/// Each row of `rows` · `xs` through the exact reference ([`k_reference`]).
 fn reference(fmt: &KFormat, rows: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
     let rb = rows.len() / out.len();
     for (o, row) in out.iter_mut().zip(rows.chunks_exact(rb)) {
-        let mut acc = 0.0f64;
-        for (blk, y) in row.chunks_exact(fmt.ty().block_bytes).zip(xs) {
-            let k = (fmt.unpack)(blk);
-            let sub = |j: usize, w: &dyn Fn(usize) -> i32| -> i32 {
-                (16 * j..16 * j + 16).map(|i| w(i) * i32::from(y.qs[i])).sum()
-            };
-            let s: i32 = (0..QK_K / 16).map(|j| i32::from(k.a[j]) * sub(j, &|i| i32::from(k.u[i]))).sum();
-            let m: i32 = (0..QK_K / 16).map(|j| i32::from(k.b[j]) * sub(j, &|_| 1)).sum();
-            acc = if fmt.min.is_some() { k_fold(acc, k.d, k.m, y.d, s, m) } else { k_fold_merged(acc, k.d, y.d, s + m) };
-        }
-        *o = acc as f32;
+        *o = k_reference(fmt.unpack, fmt.min.is_none(), fmt.ty().block_bytes, row, xs);
     }
 }
 
@@ -149,7 +112,7 @@ pub(super) fn assert_k_tiles_match_reference(k: &Kernels) {
             _ => panic!("{name}: {} has no Q8_K tile", ty.name),
         };
         for codes in [Codes::Random, Codes::Max, Codes::Zero] {
-            for mode in [Acts::Random, Acts::Quantized, Acts::Max, Acts::Min, Acts::Extremes] {
+            for mode in Acts::ALL {
                 for nb in BLOCK_COUNTS {
                     let w = blocks(fmt, ROWS * nb, codes, &mut rng);
                     // One block of padding past the row's own: the tile reads only its own.
@@ -170,7 +133,7 @@ pub(super) fn assert_k_tiles_match_reference(k: &Kernels) {
 #[test]
 fn the_k_quant_formats_decode_on_their_tiles() {
     // regression: the K-quants ran an 8-row decode pass that measured slower than the
-    // 1-row tile on both ISAs (`simd::decode_rows`), so no table registers one.
+    // 1-row tile (where: `simd::decode_rows`), so no table registers one.
     for fmt in &FORMATS {
         assert!(super::decode_rows(fmt.type_id).is_none(), "{} has a multi-row decode entry", fmt.ty().name);
     }

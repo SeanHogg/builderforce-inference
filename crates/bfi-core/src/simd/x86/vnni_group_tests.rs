@@ -16,8 +16,9 @@ use crate::simd::repack::{
     repack_pq2_0, repack_ptq1_0, repack_q1_0, repack_q4_k, repack_q5_k, repack_q6_k, repack_q8_0, RepackFn,
     GROUP_BLOCK_BYTES, GROUP_ELEMS, GROUP_ROWS, K_A, K_GROUP_BYTES,
 };
+use crate::simd::kernel_cases::k_reference;
 use crate::simd::tests::skip_note;
-use crate::simd::tile::{k_fold, k_fold_merged, MAX_TILE_TOKENS};
+use crate::simd::tile::MAX_TILE_TOKENS;
 use crate::simd::GroupFn;
 
 width_dispatch!(group vex_q8, BlockQ8_0, q8_group_avx_vnni);
@@ -171,24 +172,6 @@ fn q8_reference(id: u32, codes: CodesFn, row: &[u8], xs: &[BlockQ8_0]) -> u32 {
     acc.to_bits()
 }
 
-/// Row · token as every k group kernel folds it: the exact `S`, `M` per block through
-/// `tile::k_fold` (or `k_fold_merged`), rounded once.
-fn k_reference(unpack: KUnpackFn, merge: bool, block_bytes: usize, row: &[u8], xs: &[BlockQ8K]) -> u32 {
-    let mut acc = 0.0f64;
-    for (blk, x) in row.chunks_exact(block_bytes).zip(xs) {
-        let k = unpack(blk);
-        let s: i32 = (0..16)
-            .map(|j| {
-                let dot: i32 = (16 * j..16 * j + 16).map(|i| i32::from(k.u[i]) * i32::from(x.qs[i])).sum();
-                i32::from(k.a[j]) * dot
-            })
-            .sum();
-        let m: i32 = (0..16).map(|j| i32::from(k.b[j]) * i32::from(x.bsums[j])).sum();
-        acc = if merge { k_fold_merged(acc, k.d, x.d, s + m) } else { k_fold(acc, k.d, k.m, x.d, s, m) };
-    }
-    (acc as f32).to_bits()
-}
-
 /// The q8-layout formats: (format, codes, the AVX2 group).
 fn q8_formats() -> [(Fmt, CodesFn, GroupFn<BlockQ8_0>); 4] {
     [
@@ -256,7 +239,7 @@ fn assert_k_groups(name: &str, pair: GroupFn<BlockQ8K>, merged: GroupFn<BlockQ8K
                             for (t, lanes) in got.iter().enumerate() {
                                 for (r, &bits) in lanes.iter().enumerate() {
                                     let row = &w[r * nb * ty.block_bytes..(r + 1) * nb * ty.block_bytes];
-                                    let want = k_reference(unpack, merge, ty.block_bytes, row, &xs[t * stride..t * stride + nb]);
+                                    let want = k_reference(unpack, merge, ty.block_bytes, row, &xs[t * stride..t * stride + nb]).to_bits();
                                     assert_eq!(bits, want, "{case}: row {r} token {t} vs reference");
                                 }
                             }

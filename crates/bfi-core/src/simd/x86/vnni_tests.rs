@@ -11,15 +11,12 @@ use super::{avx512_vnni, avx_vnni, Avx512Vnni, AvxVnni, Evex, Q1Mask, Q8Vnni, Ve
 use crate::simd::act::{quantize_rows, BlockQ8_0, QK8_0};
 use crate::simd::decode_rows::{act_sums, drive, entry, DecodeRows, Format, Pass, PASS_ROWS, Q1_0, Q8_0};
 use crate::simd::tests::skip_note;
+use crate::simd::kernel_cases::EDGE_SCALES;
 use crate::simd::Kernels;
 use bfi_gguf::{synthetic_blocks, synthetic_floats};
 
 /// Row counts around the 8-row pass (tails).
 const ROW_COUNTS: [usize; 7] = [1, 2, 7, 8, 9, 17, 33];
-
-/// Edge f16 scales every 7th weight block gets: zero, the smallest subnormal, `−1`, the
-/// largest finite.
-const EDGE_SCALES: [u16; 4] = [0x0000, 0x0001, 0xBC00, 0x7BFF];
 
 /// Code-byte patterns, by byte index (`None`: keep the generator's random byte).
 /// `0x80` / `0x7F` / `0x81` are the `Q8_0` codes `−128` / `127` / `−127`; for `Q1_0`

@@ -2,7 +2,7 @@
 //! `Q8_0` activation row, generic over the byte dot ([`I8Dot`]: `sdot` or `smull`).
 //! [`Q8Loop`] is the one loop (scales, activation loads, two 4-row FMA vectors), run
 //! under the byte dot's own feature set ([`Neon`]: `Mull` baseline, `Sdot` with
-//! `dotprod`; `super::i8mm` adds `i8mm`); each format supplies only its 8-row integer
+//! `dotprod`); each format supplies only its 8-row integer
 //! dot of one 32-weight sub-block ([`RowsDot`]: [`Q1`], [`Q8`]), reduced by the shared
 //! pairwise-add tree ([`row_totals`]).
 //!

@@ -6,10 +6,11 @@
 //! loaded once, the rows' integer dots reduce together (one transposing tree), and the
 //! rows' float accumulators sit in vectors, so their FMA chains run side by side. The cost
 //! is the read order: the rows of a GGUF weight lie one after another, so a pass reads
-//! eight streams at once. The K-quants (`Q4_K`, `Q5_K`, `Q6_K`) had passes too; their tiles
-//! read one row after another and measured faster, so they have no entry (Qwen3-0.6B
-//! Q4_K_M, pass against tile: AMD EPYC 9V74 26.6 against 60.2 tok/s, Neoverse N2 60.9
-//! against 64.4, ranges apart, CI run 51721454556).
+//! eight streams at once. The K-quants have no entry: their tiles read one row after
+//! another. Measured for `Q4_K` and `Q6_K` (Qwen3-0.6B Q4_K_M, pass against tile, CI run
+//! 51721454556, ranges apart) on the AVX-512 VNNI table (AMD EPYC 9V74, 26.6 against 60.2
+//! tok/s) and the i8mm table (Neoverse N2, 60.9 against 64.4). Not measured: `Q5_K`, and
+//! the AVX2, AVX-VNNI, `dotprod`-only and baseline NEON tables.
 //!
 //! This module is the format-independent part: the shape ([`Format`], registry data), the
 //! activations a pass reads ([`DecodeActs`]), the driver every ISA's pass runs under
@@ -237,8 +238,9 @@ pub(crate) fn sums_scratch() -> &'static crate::scratch::Slot<i32> {
 pub(crate) type PassFn<'a> = &'a dyn Fn(&[&[u8]; PASS_ROWS], &[i32], &[BlockQ8_0]) -> [f32; PASS_ROWS];
 
 /// The shared driver of every format's and ISA's [`RowsFn`]: check the shape against
-/// `fmt` and run `pass` over the rows [`PASS_ROWS`] at a time. A short last pass repeats its last row in the unused slots (their results
-/// are dropped), so every pass is full width and no tail kernel exists.
+/// `fmt` and run `pass` over the rows [`PASS_ROWS`] at a time. A short last pass repeats
+/// its last row in the unused slots (their results are dropped), so every pass is full
+/// width and no tail kernel exists.
 pub(crate) fn drive(fmt: &Format, rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32], pass: PassFn<'_>) {
     let n = out.len();
     if n == 0 {

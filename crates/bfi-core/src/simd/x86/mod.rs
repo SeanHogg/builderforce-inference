@@ -96,9 +96,8 @@ pub(super) static KERNELS: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-VNNI decode passes: `Q8_0` on VEX `vpdpbusd` (`Q1_0` keeps the
-/// AVX2 pass: its bit expansion costs the same either way); the `Q8_0` and K-quant
-/// prefill groups on VEX `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
+/// AVX-VNNI decode passes: `Q8_0` on VEX `vpdpbusd` (`Q1_0` keeps the AVX2 pass: its bit
+/// expansion costs the same either way); the `Q8_0` and K-quant prefill groups on VEX `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
 pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     // The VNNI group kernels (the `SMALL` AVX2 q8 group keeps Q1_0 / PQ2_0 / PTQ1_0).
     // SAFETY (the VNNI groups): installed only after `vnni::avx_vnni()`.
@@ -121,8 +120,7 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX
-/// `vpdpbusd` (ymm); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(
