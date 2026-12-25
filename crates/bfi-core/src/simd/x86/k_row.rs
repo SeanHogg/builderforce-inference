@@ -252,6 +252,81 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench"]
+    fn time_group_kernels_by_size() {
+        use super::super::layout512::layouts;
+        use crate::simd::layout::{LayoutDot, LAYOUT_ROWS};
+        type Row = unsafe fn(&[u8], &[BlockQ8K], &mut [f32]);
+        let rows: [(u32, Row); 2] = [(TYPE_Q4_K, q4_k_row), (TYPE_Q6_K, q6_k_row)];
+        for k in layouts() {
+            let l = k.layout;
+            let Some(&(id, zmm)) = rows.iter().find(|r| r.0 == l.type_id) else { continue };
+            let (LayoutDot::Q8K(dot), LayoutDot::Q8K(ahead)) = (k.dot, k.dot_ahead) else { unreachable!() };
+            let nb = 10;
+            let (rb, gb) = (nb * l.block_bytes, LAYOUT_ROWS * nb * l.block_bytes);
+            let xs: Vec<BlockQ8K> = quantize_rows(&synthetic_floats(nb * BlockQ8K::ELEMS, 3), 1, nb * BlockQ8K::ELEMS);
+            let big = synthetic_blocks(id, (384 << 20) / gb * LAYOUT_ROWS * nb, 5).unwrap();
+            let mut groups = vec![1u8; big.len()];
+            for (name, write) in [("scalar", l.write), ("this CPU's", k.write)] {
+                let mut t: Vec<f64> = (0..5)
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        for (g, o) in big.chunks_exact(gb).zip(groups.chunks_exact_mut(gb)) {
+                            l.write_group(write, &core::array::from_fn(|r| &g[r * rb..(r + 1) * rb]), o);
+                        }
+                        big.len() as f64 / t0.elapsed().as_nanos() as f64
+                    })
+                    .collect();
+                t.sort_by(f64::total_cmp);
+                println!("WRITE | {id} | {name} | {:.2} ({:.2}-{:.2}) GB/s", t[2], t[0], t[4]);
+            }
+            for threads in [1usize, 2] {
+                for size in [128usize << 10, 4 << 20, 384 << 20] {
+                    let part = size.min(big.len() / threads) / gb * gb;
+                    let reps = ((1usize << 30) / part).max(2);
+                    let mut t = [const { Vec::new() }; 4];
+                    for _ in 0..5 {
+                        for (v, t) in t.iter_mut().enumerate() {
+                            let t0 = std::time::Instant::now();
+                            std::thread::scope(|s| {
+                                for n in 0..threads {
+                                    let (w, g, xs) = (&big[n * part..(n + 1) * part], &groups[n * part..(n + 1) * part], &xs);
+                                    s.spawn(move || {
+                                        let mut sum = 0.0f32;
+                                        for _ in 0..reps {
+                                            if v < 2 {
+                                                for row in w.chunks_exact(rb) {
+                                                    if v == 1 {
+                                                        fetch_row(row.as_ptr(), rb, w.as_ptr_range().end);
+                                                    }
+                                                    let mut y = [0.0f32];
+                                                    // SAFETY: `layouts` is empty without the features.
+                                                    unsafe { zmm(row, xs, &mut y) };
+                                                    sum += y[0];
+                                                }
+                                            } else {
+                                                for g in g.chunks_exact(gb) {
+                                                    let mut y = [0.0f32; LAYOUT_ROWS];
+                                                    if v == 2 { dot(g, xs, &mut y) } else { ahead(g, xs, &mut y) }
+                                                    sum += y[0];
+                                                }
+                                            }
+                                        }
+                                        std::hint::black_box(sum);
+                                    });
+                                }
+                            });
+                            t.push((threads * reps * part) as f64 / t0.elapsed().as_nanos() as f64);
+                        }
+                    }
+                    let m: Vec<String> = t.iter_mut().map(|t| { t.sort_by(f64::total_cmp); format!("{:.1} ({:.1}-{:.1})", t[2], t[0], t[4]) }).collect();
+                    println!("SIZE | {id} | {threads} threads | {} KB each | row {} | row+pf {} | groups {} | groups+pf {} GB/s", part >> 10, m[0], m[1], m[2], m[3]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn regression_the_zmm_k_rows_equal_the_avx2_tiles_bit_for_bit() {
         if !avx512_vnni() {
             skip_test("AVX-512 VNNI/BW/VL not detected; zmm K-row test skipped");
