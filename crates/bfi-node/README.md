@@ -25,7 +25,8 @@ feature, which must not unify into the native `bfi` binary in a bare `cargo buil
 
 ```js
 const { loadBfiNode } = require('@seanhogg/bfi-node');
-const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_node.node')
+const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_node.node'); an addon
+                                                // of another build throws with code 'addon_mismatch'
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
 support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']

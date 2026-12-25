@@ -15,10 +15,22 @@ function addonFileName(platform = process.platform, arch = process.arch) {
   return `bfi_node.${platform}-${arch}.node`;
 }
 
-/** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). */
+/** The addon interface this file calls: the `INTERFACE` of `src/lib.rs`. Both change together,
+ *  with every change to what the addon exports. */
+const INTERFACE = 2;
+
+/** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). Throws an
+ *  Error with `code` 'addon_mismatch' when that addon is from another build and has another
+ *  interface. */
 function loadBfiNode(addonPath) {
+  const file = addonPath ?? path.join(__dirname, addonFileName());
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const native = require(addonPath ?? path.join(__dirname, addonFileName()));
+  const native = require(file);
+  const found = native.INTERFACE ?? 1;
+  if (found !== INTERFACE) {
+    const why = `${file} has addon interface ${found}, but index.js needs ${INTERFACE}: they are from different builds of @seanhogg/bfi-node. Install both from the same build.`;
+    throw Object.assign(new Error(`engine_error: ${why}`), { code: 'addon_mismatch' });
+  }
   return { BfiEngine: engineClass(native) };
 }
 
@@ -32,9 +44,9 @@ function failure(kind, payload) {
 }
 
 function engineClass(native) {
-  /** The probe every `support()` call made meanwhile shares: it can wait seconds for a
-   *  driver, on one of the few threads Node has for files, DNS and the like. So a call may
-   *  get an answer from just before it was made, such as "supported" for a GPU lost since. */
+  /** The probe every `support()` call made meanwhile shares, as the addon does between
+   *  workers: it can wait seconds for a driver. So a call may get an answer from just before
+   *  it was made, such as "supported" for a GPU lost since. */
   let probing;
   class BfiEngine {
     #engine;
@@ -68,7 +80,9 @@ function engineClass(native) {
 
     /** The capability record (`BfiSupport`): a wgpu adapter probe — never a device. */
     static async support() {
-      probing ??= native.support().finally(() => {
+      probing ??= new Promise((resolve, reject) => {
+        native.support((kind, payload) => (kind === 'done' ? resolve(payload) : reject(failure(kind, payload))));
+      }).finally(() => {
         probing = undefined;
       });
       return JSON.parse(await probing);
