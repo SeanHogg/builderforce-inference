@@ -144,3 +144,13 @@ fn with_sequential_turns_parallelism_off_and_restores_it() {
     });
     assert_eq!(parallel(), cfg!(any(not(target_arch = "wasm32"), target_feature = "atomics")));
 }
+
+#[test]
+fn empty_region_runs_on_either_pool_and_any_task_count() {
+    // `decode_profile` times these: the team (a decode step) and rayon (a prefill).
+    for n_tokens in [1, DECODE_MAX_TOKENS + 1] {
+        for n_tasks in [0, 1, 2, current_threads(), 4 * current_threads()] {
+            empty_region(n_tokens, n_tasks);
+        }
+    }
+}

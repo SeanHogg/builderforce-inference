@@ -5,10 +5,13 @@
 //! to decode at depth; `BFI_KV_TYPE` picks the cache format), then times
 //! `n_decode` single-token forwards. "outside the backend" is the forward's wall time
 //! minus every timed op: the model's own copies (residual clones, KV prefix copies,
-//! reshapes, the logits row). Also prints the cost of one empty rayon fork-join and of
-//! the greedy sampler's full-vocab copies, so the synchronisation and logits overheads
-//! can be read against the per-token time. A matmul row's GB/s is the weight bytes it
-//! streamed over its time, to compare with the runner's memory bandwidth.
+//! reshapes, the logits row). Also prints the cost of one empty parallel region on each
+//! pool, through the same `par::for_each_task` the kernels call: the spinning team, which
+//! runs every region of a decode step, and rayon, which runs a prefill's. (It used to
+//! time only a rayon fork-join and call it "empty fork-join", a cost no decode region
+//! pays.) Then the greedy sampler's full-vocab copies, so the synchronisation and logits
+//! overheads can be read against the per-token time. A matmul row's GB/s is the weight
+//! bytes it streamed over its time, to compare with the runner's memory bandwidth.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -182,7 +185,12 @@ fn main() -> anyhow::Result<()> {
     }
     let outside = forward.saturating_sub(in_ops);
     println!("| outside the backend (copies, KV prefix, logits row) | - | {:.3} | {:.1} | - |", per(outside), 100.0 * outside.as_secs_f64() / forward.as_secs_f64());
-    println!("empty fork-join over {threads} chunks: {:.2} us", fork_join_us(threads));
+    // `4 × threads` tasks is a GEMV's split (`par::TASKS_PER_THREAD` tasks per thread).
+    let team = |n_tasks| median_region_us(|| bfi_core::empty_region(1, n_tasks));
+    let (one_each, gemv_split) = (team(threads), team(4 * threads));
+    println!("empty team region (every decode region) over {threads} tasks: {one_each:.2} us, over {} tasks: {gemv_split:.2} us", 4 * threads);
+    let prefill = median_region_us(|| bfi_core::empty_region(usize::MAX, threads));
+    println!("empty rayon fork-join (prefill regions only) over {threads} tasks: {prefill:.2} us");
     Ok(())
 }
 
@@ -201,15 +209,13 @@ fn greedy_like_the_runtime(logits: &[f32]) -> u32 {
     best.0
 }
 
-/// Median of 2000 empty `for_each_chunk_indexed` calls over `threads` one-element chunks
-/// (a backend op's parallel region with no work).
-fn fork_join_us(threads: usize) -> f64 {
-    let mut buf = vec![0u32; threads.max(1)];
+/// Median µs of 2000 back-to-back calls of `region` (one empty parallel region each, as a
+/// decode step's regions run: back to back, workers still spinning).
+fn median_region_us(region: impl Fn()) -> f64 {
     let mut samples: Vec<f64> = (0..2000)
         .map(|_| {
             let t0 = Instant::now();
-            use rayon::prelude::*;
-            buf.par_chunks_mut(1).enumerate().for_each(|(i, c)| c[0] = i as u32);
+            region();
             t0.elapsed().as_secs_f64() * 1e6
         })
         .collect();

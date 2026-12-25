@@ -145,6 +145,15 @@ pub fn for_each_task<T: Send>(pool: Pool, mut tasks: Vec<T>, f: impl Fn(T) + Syn
     tasks.into_iter().for_each(f);
 }
 
+/// One [`for_each_task`] region of `n_tasks` empty tasks on the pool of an `n_tokens`-token
+/// step (the team when [`decode_sized`], else rayon): what a backend op's parallel region
+/// costs when it has no work. `decode_profile` times it on both pools.
+pub fn empty_region(n_tokens: usize, n_tasks: usize) {
+    for_each_task(Pool::for_tokens(n_tokens), (0..n_tasks).collect(), |i| {
+        std::hint::black_box(i);
+    });
+}
+
 /// [`for_each_task`]'s tasks, each taken by exactly one team task.
 #[cfg(not(target_arch = "wasm32"))]
 struct TaskSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
