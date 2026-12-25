@@ -1,7 +1,7 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, N_TOKENS } from './arch-parity.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, warningsOf, N_TOKENS } from './arch-parity.mjs';
 import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
@@ -142,9 +142,25 @@ test('regression: a control far further off than the plain run is an error, not 
   assert.equal(judged(llama, sameIds(0.1), 0.1, off(0.1 * MAX_CONTROL_SPREAD - 0.01)).verdict, 'identical');
 });
 
-test("bfi's largest single error is shown, as a warning when llama.cpp has none as large", () => {
-  assert.match(md(judged(base(0.02), sameIds(0.01), 0.05)), /\| 0\.0400 \|\n/);
-  assert.match(md(judged(base(0.02), sameIds(-0.01), 0.05)), /\| WARNING 0\.0600 > llama\.cpp's 0\.0500 \|\n/);
+test("bfi's largest single error is shown, without a warning when llama.cpp has none as large", () => {
+  const larger = md(judged(base(0.02), sameIds(-0.01), 0.05));
+  assert.match(larger, /\| 0\.0600 \|\n/);
+  assert.doesNotMatch(larger, /WARNING/);
+});
+
+test('a step warns over 4 x and fails over 7 x of llama.cpp\'s error, and not below', () => {
+  const at = (ratio) => {
+    const r = judged(fullRun, oneStepOff(ratio * 0.1), 0.1);
+    return [failed(r), warningsOf({ ...r, name: 'llama/code' })];
+  };
+  const warning = (ratio) => [`llama/code: bfi's error at step 4 is ${ratio} x llama.cpp's (warns over 4 x, fails over 7 x)`];
+  assert.deepEqual([ERROR_FACTORS.stepWarning, ERROR_FACTORS.step], [4, 7]);
+  assert.deepEqual(at(3.9), [false, []]);
+  assert.deepEqual(at(4.1), [false, warning('4.10')]);
+  assert.deepEqual(at(6.9), [false, warning('6.90')]);
+  assert.deepEqual(at(7.1), [true, warning('7.10')]);
+  assert.match(md(judged(fullRun, oneStepOff(0.5), 0.1)), /\n- WARNING m: bfi's error at step 4 is 5\.00 x/);
+  assert.deepEqual(warningsOf({ name: 'm', error: 'no server' }), []);
 });
 
 test('regression: a control bit-identical to the plain run is reported as not exercised', () => {
