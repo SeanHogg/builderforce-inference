@@ -26,8 +26,8 @@ use super::i8mm::smmla;
 use super::i8mm_group::{by_tokens, q8_tile, store, TokenPairs, PAIRS};
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
-use crate::simd::repack::{put_mm, repack_pq2_0_mm, repack_ptq1_0_mm, repack_q1_0_mm, repack_q8_0_mm, RepackFn, GROUP_BLOCK_BYTES, GROUP_ROWS, MM_CHUNK};
-use crate::simd::wide::{wide_blocks, PanelBlock, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
+use crate::simd::repack::{put_mm, repack_pq2_0_mm, repack_ptq1_0_mm, repack_q1_0_mm, repack_q8_0_mm, GROUP_BLOCK_BYTES, GROUP_ROWS, MM_CHUNK};
+use crate::simd::wide::{halves, wide_blocks, PanelBlock, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
 use bfi_gguf::{
     unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, QK_K, TYPE_PQ2_0, TYPE_PTQ1_0,
     TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -66,14 +66,6 @@ pub(super) static WIDE: [WideGroup; 7] = [
     WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8) },
     WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16) },
 ];
-
-/// The 16 rows as two 8-row groups of `repack`, one after the other.
-fn halves(repack: RepackFn, rows: &[&[u8]], out: &mut [u8]) {
-    let half = out.len() / 2;
-    for (rows, out) in rows.chunks_exact(GROUP_ROWS).zip(out.chunks_exact_mut(half)) {
-        repack(rows, out);
-    }
-}
 
 /// 8 rows of a K-quant into [`KBytes`] blocks of `SUBS` scaled sub-blocks, `zero`
 /// subtracted from every code.

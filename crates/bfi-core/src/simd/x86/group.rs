@@ -68,42 +68,40 @@ pub(super) fn q8_group<const SMALL: bool, const T: usize>(
             }
         }
         // SAFETY: AVX2 + FMA are on; `p` is block b's group block (8 f32 scales first).
-        unsafe { q8_fold(p, xs, stride, b, &sum, &mut acc) };
+        unsafe { q8_fold(p, core::array::from_fn(|t| xs[t * stride + b].d), &sum, &mut acc) };
     }
     // SAFETY: AVX is on.
-    unsafe { q8_store(&acc, out) };
+    unsafe { q8_store(&acc, 0, out) };
 }
 
-/// Block `b`'s q8 group epilogue, shared by the AVX2 and VNNI kernels: per token `t`,
-/// `acc[t] = fma(d_w · d_y, Σ, acc[t])` lane by lane, `s[t]` the rows' exact `Σ w·y`.
-/// SAFETY (caller): AVX2 + FMA enabled in the calling body; `p` is block `b`'s group
+/// A block's q8 group epilogue, shared by the ymm kernels: per token `t`,
+/// `acc[t] = fma(d_w · dy[t], Σ, acc[t])` lane by lane, `s[t]` the rows' exact `Σ w·y`.
+/// SAFETY (caller): AVX2 + FMA enabled in the calling body; `p` is the block's group
 /// block (its 8 f32 scales first).
 #[inline(always)]
 pub(super) unsafe fn q8_fold<const T: usize>(
     p: *const u8,
-    xs: &[BlockQ8_0],
-    stride: usize,
-    b: usize,
+    dy: [f32; T],
     s: &[__m256i; T],
     acc: &mut [__m256; T],
 ) {
     // SAFETY: the caller guarantees the features and the 8 scales at `p`.
     unsafe {
         let d = _mm256_loadu_ps(p as *const f32);
-        for (t, (acc, &s)) in acc.iter_mut().zip(s).enumerate() {
-            let scale = _mm256_mul_ps(d, _mm256_set1_ps(xs[t * stride + b].d));
+        for ((acc, &s), dy) in acc.iter_mut().zip(s).zip(dy) {
+            let scale = _mm256_mul_ps(d, _mm256_set1_ps(dy));
             *acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(s), *acc);
         }
     }
 }
 
-/// The q8 group accumulators to `out` (token `t`'s eight rows).
+/// The q8 group accumulators to `out` (token `t`'s eight rows, from column `row`).
 /// SAFETY (caller): AVX enabled in the calling body.
 #[inline(always)]
-pub(super) unsafe fn q8_store<const T: usize>(acc: &[__m256; T], out: &mut [[f32; GROUP_ROWS]]) {
+pub(super) unsafe fn q8_store<const T: usize, const R: usize>(acc: &[__m256; T], row: usize, out: &mut [[f32; R]]) {
     for (o, a) in out.iter_mut().zip(acc) {
-        // SAFETY: `o` is 8 floats; the caller guarantees AVX.
-        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), *a) };
+        // SAFETY: the slice is 8 floats; the caller guarantees AVX.
+        unsafe { _mm256_storeu_ps(o[row..row + GROUP_ROWS].as_mut_ptr(), *a) };
     }
 }
 
@@ -148,44 +146,43 @@ pub(super) fn k_group<const SUM4: bool, const MERGE: bool, const T: usize>(
         }
         // SAFETY: AVX2 + FMA are on; `g` is block b's group block.
         unsafe {
-            let m = k_mins::<T>(g, xs, stride, b);
-            k_fold_block::<MERGE, T>(g, xs, stride, b, &s, &m, &mut acc);
+            let m = k_mins::<T>(g, |pr, t| xs[t * stride + b].bsums.as_ptr().add(2 * pr).cast());
+            k_fold_block::<MERGE, T>(g, core::array::from_fn(|t| xs[t * stride + b].d), &s, &m, &mut acc);
         }
     }
     // SAFETY: AVX is on.
-    unsafe { k_store(&acc, out) };
+    unsafe { k_store(&acc, 0, out) };
 }
 
-/// Block `b`'s exact offset sums `M` per token, shared by the AVX2 and VNNI kernels:
-/// lane `r` = `Σ_q b_q · bsums_q` of row `r`.
-/// SAFETY (caller): AVX2 enabled in the calling body; `g` is block `b`'s k group block.
+/// A block's exact offset sums `M` per token, shared by the ymm kernels: lane `r` =
+/// `Σ_q b_q · bsums_q` of row `r`; `sums(pr, t)` points at token `t`'s `bsums[2pr..2pr + 2]`.
+/// SAFETY (caller): AVX2 enabled in the calling body; `g` is the block's k group block and
+/// `sums` gives 4 readable bytes.
 #[inline(always)]
-pub(super) unsafe fn k_mins<const T: usize>(g: *const u8, xs: &[BlockQ8K], stride: usize, b: usize) -> [__m256i; T] {
-    // SAFETY: pair pr's offsets at K_B + 32pr are inside the group block, and
-    // `bsums[2pr..2pr + 2]` is 4 bytes of the 32; the caller enables AVX2.
+pub(super) unsafe fn k_mins<const T: usize>(g: *const u8, sums: impl Fn(usize, usize) -> *const i8) -> [__m256i; T] {
+    // SAFETY: pair pr's offsets at K_B + 32pr are inside the group block; the rest is the
+    // caller's.
     unsafe {
         let mut m = [_mm256_setzero_si256(); T];
         for pr in 0..8 {
             let bv = load32(g.add(K_B + 32 * pr));
             for (t, m) in m.iter_mut().enumerate() {
-                let bs = bcast4(xs[t * stride + b].bsums.as_ptr().add(2 * pr) as *const i8);
-                *m = _mm256_add_epi32(*m, _mm256_madd_epi16(bv, bs));
+                *m = _mm256_add_epi32(*m, _mm256_madd_epi16(bv, bcast4(sums(pr, t))));
             }
         }
         m
     }
 }
 
-/// Block `b`'s k group epilogue, shared by the AVX2 and VNNI kernels: the per-lane
-/// operations of `tile::k_fold` (or `k_fold_merged` when `MERGE`) on the exact `s`, `m`.
-/// SAFETY (caller): AVX2 + FMA enabled in the calling body; `g` is block `b`'s k group
+/// A block's k group epilogue, shared by the ymm kernels: the per-lane operations of
+/// `tile::k_fold` (or `k_fold_merged` when `MERGE`) on the exact `s`, `m`, with the tokens'
+/// scales `dy`.
+/// SAFETY (caller): AVX2 + FMA enabled in the calling body; `g` is the block's k group
 /// block (d[8] then m[8], f32).
 #[inline(always)]
 pub(super) unsafe fn k_fold_block<const MERGE: bool, const T: usize>(
     g: *const u8,
-    xs: &[BlockQ8K],
-    stride: usize,
-    b: usize,
+    dy: [f32; T],
     s: &[__m256i; T],
     m: &[__m256i; T],
     acc: &mut [[__m256d; 2]; T],
@@ -195,7 +192,7 @@ pub(super) unsafe fn k_fold_block<const MERGE: bool, const T: usize>(
         let (d, mv) = (_mm256_loadu_ps(g.add(K_D) as *const f32), _mm256_loadu_ps(g.add(K_M) as *const f32));
         let (d, mv) = (wide_ps(d), wide_ps(mv));
         for t in 0..T {
-            let dy = _mm256_set1_pd(f64::from(xs[t * stride + b].d));
+            let dy = _mm256_set1_pd(f64::from(dy[t]));
             if MERGE {
                 let sm = wide_epi32(_mm256_add_epi32(s[t], m[t]));
                 for h in 0..2 {
@@ -212,15 +209,15 @@ pub(super) unsafe fn k_fold_block<const MERGE: bool, const T: usize>(
     }
 }
 
-/// The k group's f64 accumulators, rounded once, to `out` (token `t`'s eight rows).
-/// SAFETY (caller): AVX enabled in the calling body.
+/// The k group's f64 accumulators, rounded once, to `out` (token `t`'s eight rows,
+/// from column `row`). SAFETY (caller): AVX enabled in the calling body.
 #[inline(always)]
-pub(super) unsafe fn k_store<const T: usize>(acc: &[[__m256d; 2]; T], out: &mut [[f32; GROUP_ROWS]]) {
+pub(super) unsafe fn k_store<const T: usize, const R: usize>(acc: &[[__m256d; 2]; T], row: usize, out: &mut [[f32; R]]) {
     for (o, a) in out.iter_mut().zip(acc) {
-        // SAFETY: `o` is 8 floats; the caller guarantees AVX.
+        // SAFETY: the slice is 8 floats; the caller guarantees AVX.
         unsafe {
             let v = _mm256_set_m128(_mm256_cvtpd_ps(a[1]), _mm256_cvtpd_ps(a[0]));
-            _mm256_storeu_ps(o.as_mut_ptr(), v);
+            _mm256_storeu_ps(o[row..row + GROUP_ROWS].as_mut_ptr(), v);
         }
     }
 }

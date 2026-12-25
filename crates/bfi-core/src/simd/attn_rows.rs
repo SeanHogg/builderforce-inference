@@ -35,9 +35,6 @@ pub(super) trait RowKernels {
     unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize);
 }
 
-/// Registers per output row of a wide strip; what is left of a row takes one at a time.
-const WIDE: usize = 4;
-
 /// `out[r] = dot(key, queries[r · d..][..d])`, `d = key.len()`, bit for bit.
 /// SAFETY (caller): the CPU has `K`'s features.
 pub(super) unsafe fn dots<K: RowKernels>(key: &[f32], queries: &[f32], out: &mut [f32]) {
@@ -57,9 +54,11 @@ pub(super) unsafe fn dots<K: RowKernels>(key: &[f32], queries: &[f32], out: &mut
 }
 
 /// Per row `r`, in key order: `axpy(outs[r], w, values[s · stride..][..d])` for every key
-/// `s` with a nonzero `w = weights[r][s]`, bit for bit.
+/// `s` with a nonzero `w = weights[r][s]`, bit for bit. A wide strip is `WIDE` registers per
+/// output row (what the level's register file holds for [`ADD_ROWS`] rows); what is left of a
+/// row takes one at a time.
 /// SAFETY (caller): the CPU has `K`'s features.
-pub(super) unsafe fn add_rows<K: RowKernels>(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize) {
+pub(super) unsafe fn add_rows<K: RowKernels, const WIDE: usize>(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize) {
     assert!(outs.len() == weights.len() && outs.len() <= ADD_ROWS, "add_rows: {} rows, {} weight rows", outs.len(), weights.len());
     let Some(d) = outs.first().map(|o| o.len()) else { return };
     let most = weights.iter().map(|w| w.len()).max().unwrap_or(0);
@@ -71,10 +70,10 @@ pub(super) unsafe fn add_rows<K: RowKernels>(outs: &mut [&mut [f32]], weights: &
     // SAFETY: the caller's; the slices were checked above.
     let done = unsafe {
         match outs.len() {
-            1 => common_keys::<K, 1>(outs, weights, values, stride, common),
-            2 => common_keys::<K, 2>(outs, weights, values, stride, common),
-            3 => common_keys::<K, 3>(outs, weights, values, stride, common),
-            _ => common_keys::<K, ADD_ROWS>(outs, weights, values, stride, common),
+            1 => common_keys::<K, 1, WIDE>(outs, weights, values, stride, common),
+            2 => common_keys::<K, 2, WIDE>(outs, weights, values, stride, common),
+            3 => common_keys::<K, 3, WIDE>(outs, weights, values, stride, common),
+            _ => common_keys::<K, ADD_ROWS, WIDE>(outs, weights, values, stride, common),
         }
     };
     // What the strips left: the common keys' last elements, then the few keys more that
@@ -94,7 +93,7 @@ pub(super) unsafe fn add_rows<K: RowKernels>(outs: &mut [&mut [f32]], weights: &
 /// whole strips cover; returns that many.
 /// SAFETY (caller): `K`'s features; every row is `d` floats, every weight row holds `keys`
 /// weights and every key's `d` values are inside `values`.
-unsafe fn common_keys<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize, keys: usize) -> usize {
+unsafe fn common_keys<K: RowKernels, const R: usize, const WIDE: usize>(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize, keys: usize) -> usize {
     let d = outs[0].len();
     let pw: [*const f32; R] = core::array::from_fn(|r| weights[r].as_ptr());
     // A zero weight skips its key. Only a call that holds one pays for the test.

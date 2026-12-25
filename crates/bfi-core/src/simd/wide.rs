@@ -2,14 +2,15 @@
 //!
 //! On x86_64 a 16-row group is a [`super::repack`] step layout at twice the rows: 4 weights
 //! of each of 16 rows fill one 512-bit vector, one row per 32-bit lane, so one 4-byte
-//! activation broadcast feeds all of it. On aarch64 it is two 8-row groups in the mm
-//! layout, one after the other (`neon::mm_wide`). Activations are laid out for that: a [`panel`] holds up to
+//! activation broadcast feeds all of it. On 256-bit x86 and on aarch64 it is two 8-row
+//! groups one after the other ([`halves`]), in the step layout (`x86::wide256`) and the mm
+//! layout (`neon::mm_wide`). Activations are laid out for that: a [`panel`] holds up to
 //! [`WIDE_TOKENS`] tokens' blocks interleaved in reading order, so a kernel walks one
 //! pointer and folds each broadcast into its multiply. A panel is written once per
 //! matmul and read by every group.
 
 use super::act::{ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
-use super::repack::RepackFn;
+use super::repack::{RepackFn, GROUP_ROWS};
 
 /// Rows per wide group.
 pub(crate) const WIDE_ROWS: usize = 16;
@@ -28,6 +29,14 @@ pub(crate) struct WideGroup {
     pub dot: WideFn,
     /// Repacked bytes per activation block.
     pub group_bytes: usize,
+}
+
+/// The 16 rows as two 8-row groups of `repack`, one after the other.
+pub(crate) fn halves(repack: RepackFn, rows: &[&[u8]], out: &mut [u8]) {
+    let half = out.len() / 2;
+    for (rows, out) in rows.chunks_exact(GROUP_ROWS).zip(out.chunks_exact_mut(half)) {
+        repack(rows, out);
+    }
 }
 
 /// 32-bit words of one token's codes that stay together in a panel: what one weight

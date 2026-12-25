@@ -1,9 +1,9 @@
-//! The active [`super::prefill`] table against what each entry stands for: the level's own
-//! per-row kernels, the scalar quantizer, and the 1-row tiles, bit for bit. A level
-//! without an entry has nothing to check.
+//! Every [`super::prefill`] table this CPU runs, not only the one it picks, against what each
+//! entry stands for: the level's own per-row kernels, the scalar quantizer, and the 1-row
+//! tiles, bit for bit. A level without an entry has nothing to check.
 
 use super::act::{quantize_into, quantize_rows, ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
-use super::prefill::{active, ADD_ROWS};
+use super::prefill::{runnable, AttnRows, Prefill, ADD_ROWS};
 use super::tests::skip_note;
 use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{axpy, dot_f32, quant_dot, QuantTile, TileFn};
@@ -20,9 +20,24 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
+/// `check` on `entry` of every table this CPU runs.
+fn each<E>(entry: impl Fn(&'static Prefill) -> Option<E>, check: impl Fn(E)) {
+    let mut checked = 0;
+    for e in runnable().filter_map(entry) {
+        check(e);
+        checked += 1;
+    }
+    if checked == 0 {
+        skip_note("no such kernel at this level");
+    }
+}
+
 #[test]
 fn dots_equal_the_levels_dot_per_row() {
-    let Some(a) = active().attn else { return skip_note("no multi-row attention at this level") };
+    each(|p| p.attn, check_dots);
+}
+
+fn check_dots(a: AttnRows) {
     for d in [1, 16, 32, 40, 64, 96, 128, 200] {
         for n in 1..=19 {
             let (k, q) = (floats(d, 5), floats(n * d, 6 + n as u32));
@@ -36,7 +51,10 @@ fn dots_equal_the_levels_dot_per_row() {
 
 #[test]
 fn add_rows_equal_the_levels_axpy_per_key_with_zero_weights_skipped() {
-    let Some(a) = active().attn else { return skip_note("no multi-row attention at this level") };
+    each(|p| p.attn, check_add_rows);
+}
+
+fn check_add_rows(a: AttnRows) {
     for d in [1, 16, 40, 64, 100, 128, 144] {
         for rows in 1..=ADD_ROWS {
             for keys in [0, 1, 2, 9, 33] {
@@ -71,7 +89,10 @@ fn add_rows_equal_the_levels_axpy_per_key_with_zero_weights_skipped() {
 #[test]
 fn regression_the_quantizer_equals_the_scalar_one_on_every_block() {
     // regression: activations were quantized by the scalar loop at every level.
-    let Some(f) = active().quantize else { return skip_note("no vector quantizer at this level") };
+    each(|p| p.quantize, check_quantizer);
+}
+
+fn check_quantizer(f: fn(&[f32], &mut [i8]) -> f32) {
     let check = |x: &[f32], what: &str| {
         let (mut got, mut want) = (vec![9i8; x.len()], vec![7i8; x.len()]);
         let (d, e) = (f(x, &mut got), quantize_into(x, &mut want));
@@ -153,10 +174,11 @@ fn check_wide<B: PanelBlock>(g: &WideGroup, tile: TileFn<B>) {
 
 #[test]
 fn every_wide_group_equals_the_one_row_tile_bit_for_bit() {
-    if active().wide.is_empty() {
+    let groups: Vec<_> = runnable().flat_map(|p| p.wide).collect();
+    if groups.is_empty() {
         return skip_note("no 16-row groups at this level");
     }
-    for g in active().wide {
+    for g in groups {
         match quant_dot(g.type_id).expect("a wide type is a tiled type").tile {
             QuantTile::Q8K(tile, _) => check_wide::<BlockQ8K>(g, tile),
             QuantTile::Q8_0(tile, _) => check_wide::<BlockQ8_0>(g, tile),
@@ -166,7 +188,11 @@ fn every_wide_group_equals_the_one_row_tile_bit_for_bit() {
 
 #[test]
 fn a_short_panel_is_refused() {
-    let Some(g) = active().wide.first() else { return skip_note("no 16-row groups at this level") };
-    let call = || (g.dot)(&vec![0u8; 2 * g.group_bytes], &[0u32; 7], &mut [[0.0; WIDE_ROWS]; 2]);
-    assert_refused(call, "wide group shape");
+    each(
+        |p| p.wide.first(),
+        |g| {
+            let call = || (g.dot)(&vec![0u8; 2 * g.group_bytes], &[0u32; 7], &mut [[0.0; WIDE_ROWS]; 2]);
+            assert_refused(call, "wide group shape");
+        },
+    );
 }

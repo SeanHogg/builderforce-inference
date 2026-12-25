@@ -2,7 +2,7 @@
 //! sigmoid, softplus, the gated delta net's decay) gives the same bits whichever table runs
 //! and whatever libm the platform has. Its other libm calls are still the platform's:
 //! softplus's `ln_1p` and the rotary angles' `sin_cos`. The scalar loops call [`exp`], and
-//! the vector kernels (`x86::exp512`, `neon::expf`) are the same f64 operations
+//! the vector kernels (`x86::exp256`, `x86::exp512`, `neon::expf`) are the same f64 operations
 //! lane by lane.
 //!
 //! It is the published table-driven `expf` of Arm's optimized-routines: `x·32/ln 2 = k + r`,

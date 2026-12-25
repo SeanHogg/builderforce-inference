@@ -1,7 +1,9 @@
-//! The active level's softmax and SwiGLU kernels (`simd::prefill`) against the scalar
-//! loops, bit for bit on every platform: both compute `simd::expf`.
+//! The softmax and SwiGLU kernels of every `simd::prefill` table this CPU runs, and the
+//! dispatchers over the active one, against the scalar loops, bit for bit on every
+//! platform: all compute `simd::expf`.
 
 use super::*;
+use crate::simd::prefill::runnable;
 use bfi_gguf::synthetic_floats;
 
 fn assert_same(got: &[f32], want: &[f32], what: &str) {
@@ -19,10 +21,16 @@ fn regression_swiglu_equals_the_scalar_silu_over_the_whole_range() {
     x.extend(x.clone().iter().map(|v| -v));
     x.push(f32::NAN);
     let up = synthetic_floats(x.len(), 3);
-    let (mut got, mut want) = (x.clone(), x);
-    swiglu_into(&mut got, &up);
+    let mut want = x.clone();
     swiglu_scalar(&mut want, &up);
+    let mut got = x.clone();
+    swiglu_into(&mut got, &up);
     assert_same(&got, &want, "swiglu");
+    for f in runnable().filter_map(|p| p.swiglu) {
+        got.copy_from_slice(&x);
+        f(&mut got, &up);
+        assert_same(&got, &want, "a table's swiglu");
+    }
 }
 
 #[test]
@@ -40,6 +48,11 @@ fn regression_softmax_equals_the_scalar_loop_at_every_length() {
                 softmax_row(&mut got);
                 softmax_row_scalar(&mut want);
                 assert_same(&got, &want, &format!("softmax n={n} spread={spread} {special:?}"));
+                for f in runnable().filter_map(|p| p.softmax) {
+                    got.copy_from_slice(&row);
+                    f(&mut got);
+                    assert_same(&got, &want, &format!("a table's softmax n={n} spread={spread} {special:?}"));
+                }
             }
         }
     }

@@ -44,20 +44,20 @@ const BY_16: u8 = 2;
 pub(super) static WIDE: [WideGroup; 7] = [
     WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
     WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
+    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8::<WIDE_ROWS>(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
+    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8::<WIDE_ROWS>(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
     WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES },
     WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES },
     WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.
-pub(super) fn repack_u8(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: bfi_gguf::CodesFn, out: &mut [u8]) {
-    fn put(dst: &mut [u8], r: usize, v: &[u8]) {
+pub(super) fn repack_u8<const R: usize>(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: bfi_gguf::CodesFn, out: &mut [u8]) {
+    fn put<const R: usize>(dst: &mut [u8], r: usize, v: &[u8]) {
         let v: [u8; GROUP_ELEMS] = core::array::from_fn(|i| v[i] ^ 0x80);
-        put_steps::<WIDE_ROWS>(dst, r, &v);
+        put_steps::<R>(dst, r, &v);
     }
-    repack_codes_as::<WIDE_ROWS>(rows, block_bytes, block_elems, codes, put, out)
+    repack_codes_as::<R>(rows, block_bytes, block_elems, codes, put::<R>, out)
 }
 
 /// A [`crate::simd::wide::WideFn`] over a const-width kernel.

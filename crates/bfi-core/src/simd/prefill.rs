@@ -47,10 +47,18 @@ pub(crate) struct Prefill {
 /// No entry: every caller runs its own loop.
 pub(crate) static NONE: Prefill = Prefill { attn: None, softmax: None, swiglu: None, quantize: None, wide: &[] };
 
+/// A table and whether this CPU runs it.
+pub(crate) type Detected = (fn() -> bool, &'static Prefill);
+
 /// The active level's table ([`NONE`] under `BFI_SIMD=scalar`).
 pub(crate) fn active() -> &'static Prefill {
     static ACTIVE: OnceLock<&'static Prefill> = OnceLock::new();
-    ACTIVE.get_or_init(|| if super::level() == super::SimdLevel::Scalar { &NONE } else { best() })
+    ACTIVE.get_or_init(|| if super::level() == super::SimdLevel::Scalar { &NONE } else { runnable().next().unwrap_or(&NONE) })
+}
+
+/// Every table this CPU runs, the fastest first.
+pub(crate) fn runnable() -> impl Iterator<Item = &'static Prefill> {
+    tables().iter().filter(|(detected, _)| detected()).map(|&(_, table)| table)
 }
 
 /// The active 16-row group kernel for GGML type `type_id`, if this level has one.
@@ -58,17 +66,12 @@ pub(crate) fn wide(type_id: u32) -> Option<&'static WideGroup> {
     active().wide.iter().find(|w| w.type_id == type_id)
 }
 
-#[cfg(target_arch = "x86_64")]
-fn best() -> &'static Prefill {
-    super::x86::prefill()
-}
-
-#[cfg(target_arch = "aarch64")]
-fn best() -> &'static Prefill {
-    super::neon::prefill()
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn best() -> &'static Prefill {
-    &NONE
+/// This architecture's tables, the fastest first.
+fn tables() -> &'static [Detected] {
+    #[cfg(target_arch = "x86_64")]
+    return &super::x86::PREFILL;
+    #[cfg(target_arch = "aarch64")]
+    return &super::neon::PREFILL;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    &[]
 }

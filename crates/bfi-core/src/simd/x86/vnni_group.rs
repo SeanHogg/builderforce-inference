@@ -106,9 +106,9 @@ unsafe fn q8_body<D: Dpbusd, const T: usize>(
             for s in &mut sum {
                 *s = _mm256_sub_epi32(*s, corr);
             }
-            q8_fold(p, xs, stride, b, &sum, &mut acc);
+            q8_fold(p, core::array::from_fn(|t| xs[t * stride + b].d), &sum, &mut acc);
         }
-        q8_store(&acc, out);
+        q8_store(&acc, 0, out);
     }
 }
 
@@ -183,9 +183,9 @@ pub(super) unsafe fn q8_group_avx512_vnni<const T: usize>(
             for (s, &z) in s8.iter_mut().zip(&sum) {
                 *s = _mm256_sub_epi32(halves(z), corr);
             }
-            q8_fold(p, xs, stride, b, &s8, &mut acc);
+            q8_fold(p, core::array::from_fn(|t| xs[t * stride + b].d), &s8, &mut acc);
         }
-        q8_store(&acc, out);
+        q8_store(&acc, 0, out);
     }
 }
 
@@ -229,10 +229,10 @@ unsafe fn k_body<D: Dpbusd, const PAIR: bool, const MERGE: bool, const T: usize>
                     *s = _mm256_add_epi32(*s, _mm256_mullo_epi32(x, a));
                 }
             }
-            let m = k_mins::<T>(g, xs, stride, b);
-            k_fold_block::<MERGE, T>(g, xs, stride, b, &s, &m, &mut acc);
+            let m = k_mins::<T>(g, |pr, t| xs[t * stride + b].bsums.as_ptr().add(2 * pr).cast());
+            k_fold_block::<MERGE, T>(g, core::array::from_fn(|t| xs[t * stride + b].d), &s, &m, &mut acc);
         }
-        k_store(&acc, out);
+        k_store(&acc, 0, out);
     }
 }
 

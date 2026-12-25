@@ -84,6 +84,35 @@ pub(super) fn quantize_into(x: &[f32], qs: &mut [i8]) -> f32 {
     1.0 / iscale
 }
 
+/// A level's two vector loops under [`quantize_by`], both over whole `STEP`s of floats.
+/// SAFETY (both functions, caller): the level's features are enabled in the calling body.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(super) trait QuantizeLanes {
+    const STEP: usize;
+    /// `max |x|`, or a non-finite value when `x` holds one.
+    unsafe fn maximum(x: &[f32]) -> f32;
+    /// `qs[i] = round(iscale · x[i])`, ties to even, in ±127.
+    unsafe fn codes(x: &[f32], iscale: f32, qs: &mut [i8]);
+}
+
+/// [`quantize_into`] over a level's vector loops. What they do not cover is the scalar's: a
+/// length that is not whole steps, and a block with nothing to scale by a finite factor
+/// (zeros, a non-finite value, a maximum so small that `127 / max` overflows).
+/// SAFETY (caller): `L`'s.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+#[inline(always)]
+pub(super) unsafe fn quantize_by<L: QuantizeLanes>(x: &[f32], qs: &mut [i8]) -> f32 {
+    assert_eq!(x.len(), qs.len(), "quantize: floats vs codes");
+    // SAFETY (both calls): the caller's.
+    let amax = unsafe { L::maximum(x) };
+    let iscale = 127.0 / amax;
+    if !x.len().is_multiple_of(L::STEP) || !amax.is_finite() || !iscale.is_finite() {
+        return quantize_into(x, qs);
+    }
+    unsafe { L::codes(x, iscale, qs) };
+    1.0 / iscale
+}
+
 /// [`quantize_into`] through the level's own kernel where it has one (the same bits).
 #[inline]
 fn quantize_active(x: &[f32], qs: &mut [i8]) -> f32 {

@@ -18,11 +18,11 @@
 
 use bfi_gguf::f16_to_f32;
 
-use super::act::{BlockQ8K, BlockQ8_0};
-use super::attn_rows;
+use super::act::{quantize_by, BlockQ8K, BlockQ8_0};
+use super::{attn_rows, float_lanes};
 use super::decode_rows::entry as rows_entry;
 use super::repack::GROUP_ROWS;
-use super::prefill::{self, AttnRows, Prefill};
+use super::prefill::{AttnRows, Detected, Prefill};
 use super::{Kernels, SimdLevel};
 
 mod attn;
@@ -61,22 +61,21 @@ pub(super) fn best() -> &'static Kernels {
     }
 }
 
-/// The level's multi-token kernels (`simd::prefill`).
-pub(super) fn prefill() -> &'static Prefill {
-    // SAFETY (every closure): NEON is baseline on aarch64.
-    static NEON: Prefill = Prefill {
-        attn: Some(AttnRows {
-            dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
-            add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
-        }),
-        softmax: Some(|row| unsafe { expf::softmax(row) }),
-        swiglu: Some(|gate, up| unsafe { expf::swiglu(gate, up) }),
-        quantize: Some(quantize::quantize),
-        ..prefill::NONE
-    };
-    static I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..NEON };
-    if has_i8mm() { &I8MM } else { &NEON }
-}
+/// The multi-token tables (`simd::prefill`).
+pub(super) static PREFILL: [Detected; 2] = [(has_i8mm, &PREFILL_I8MM), (|| true, &PREFILL_NEON)];
+
+static PREFILL_I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..PREFILL_NEON };
+// SAFETY (every closure): NEON is baseline on aarch64.
+static PREFILL_NEON: Prefill = Prefill {
+    attn: Some(AttnRows {
+        dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows, 4>(outs, w, v, stride) },
+    }),
+    softmax: Some(|row| unsafe { float_lanes::softmax::<expf::Neon4, 4>(row) }),
+    swiglu: Some(|gate, up| unsafe { float_lanes::swiglu::<expf::Neon4, 4>(gate, up) }),
+    quantize: Some(|x, qs| unsafe { quantize_by::<quantize::Neon>(x, qs) }),
+    wide: &[],
+};
 
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.
 /// Measured on the ARM runner (`.github/workflows/cpu-kernels.yml`, sdot table, pp512

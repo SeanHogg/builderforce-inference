@@ -1,12 +1,11 @@
-//! AVX-512 softmax, SwiGLU and activation quantizer: the scalar loops of
-//! `cpu::elementwise` and `simd::act` 16 elements at a time, the same float operations per
-//! element in the same order (the softmax's sum stays one running sum in key order).
-//!
-//! `exp` is computed as `simd::expf` describes it.
+//! AVX-512's sixteen f32 lanes under the shared softmax and SwiGLU (`simd::float_lanes`),
+//! with `exp` as `simd::expf` describes it, and the activation quantizer.
 
 use core::arch::x86_64::*;
 
+use crate::simd::act::QuantizeLanes;
 use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32, SHIFT};
+use crate::simd::float_lanes::FloatLanes;
 
 /// `exp` of 8 f64 values in `[EXP_LO, 0]` (a NaN stays NaN), before the rounding to f32.
 #[inline]
@@ -40,106 +39,92 @@ pub(super) fn exp_nonpositive(x: __m512) -> __m512 {
     _mm512_castpd_ps(_mm512_insertf64x4::<1>(_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi)))
 }
 
-/// The lanes of the `n ≤ 16` elements left.
-#[inline(always)]
-fn lanes(n: usize) -> __mmask16 {
-    if n >= 16 { !0 } else { (1 << n) - 1 }
-}
+/// Sixteen f32.
+pub(super) struct Zmm;
 
-/// `cpu::elementwise::softmax_row_scalar`.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn softmax(row: &mut [f32]) {
-    let least = _mm512_set1_ps(f32::NEG_INFINITY);
-    let mut max = least;
-    for c in row.chunks(16) {
-        // SAFETY (every masked load / store here): only the chunk's own lanes are touched.
-        let v = unsafe { _mm512_mask_loadu_ps(least, lanes(c.len()), c.as_ptr()) };
-        // A NaN in `v` keeps `max` (the second operand), as `v > max` does.
-        max = _mm512_max_ps(v, max);
+// SAFETY (every function): the trait's callers enable AVX-512 F/BW/VL/VNNI.
+impl FloatLanes<16> for Zmm {
+    type V = __m512;
+    #[inline(always)]
+    unsafe fn splat(x: f32) -> __m512 {
+        unsafe { _mm512_set1_ps(x) }
     }
-    let mut m = [0.0f32; 16];
-    // SAFETY: 16 floats.
-    unsafe { _mm512_storeu_ps(m.as_mut_ptr(), max) };
-    let max = _mm512_set1_ps(m.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a }));
-    let inf = _mm512_set1_ps(f32::INFINITY);
-    let mut sum = 0.0f32;
-    for c in row.chunks_mut(16) {
-        let on = lanes(c.len());
-        // SAFETY: as above.
-        unsafe {
-            let v = _mm512_maskz_loadu_ps(on, c.as_ptr());
-            // Non-finite scores weigh 0; adding that 0 leaves the running sum's bits.
-            let finite = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(_mm512_abs_ps(v), inf);
-            let e = _mm512_maskz_mov_ps(finite, exp_nonpositive(_mm512_sub_ps(v, max)));
-            _mm512_mask_storeu_ps(c.as_mut_ptr(), on, e);
-        }
-        for &e in c.iter() {
-            sum += e;
-        }
+    #[inline(always)]
+    unsafe fn load(x: &[f32; 16]) -> __m512 {
+        unsafe { _mm512_loadu_ps(x.as_ptr()) }
     }
-    if sum > 0.0 {
-        for s in row.iter_mut() {
-            *s /= sum;
-        }
+    #[inline(always)]
+    unsafe fn store(v: __m512, out: &mut [f32; 16]) {
+        unsafe { _mm512_storeu_ps(out.as_mut_ptr(), v) }
     }
-}
-
-/// `gate[i] = silu_f(gate[i]) · up[i]`: `exp(−|x|)` serves both branches of `sigmoid_f`.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn swiglu(gate: &mut [f32], up: &[f32]) {
-    assert_eq!(gate.len(), up.len(), "swiglu: gate vs up");
-    let (one, sign) = (_mm512_set1_ps(1.0), _mm512_castps_si512(_mm512_set1_ps(-0.0)));
-    for (g, u) in gate.chunks_mut(16).zip(up.chunks(16)) {
-        let on = lanes(g.len());
-        // SAFETY: only the chunks' own lanes are touched (equal lengths, checked above).
-        unsafe {
-            let x = _mm512_maskz_loadu_ps(on, g.as_ptr());
-            let z = exp_nonpositive(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(x), sign)));
-            // `1 / (1 + z)` for x ≥ 0, else (and for a NaN) `z / (1 + z)`.
-            let up_side = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(x, _mm512_setzero_ps());
-            let sig = _mm512_div_ps(_mm512_mask_blend_ps(up_side, z, one), _mm512_add_ps(one, z));
-            let y = _mm512_mul_ps(_mm512_mul_ps(x, sig), _mm512_maskz_loadu_ps(on, u.as_ptr()));
-            _mm512_mask_storeu_ps(g.as_mut_ptr(), on, y);
-        }
+    #[inline(always)]
+    unsafe fn add(a: __m512, b: __m512) -> __m512 {
+        unsafe { _mm512_add_ps(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn sub(a: __m512, b: __m512) -> __m512 {
+        unsafe { _mm512_sub_ps(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul(a: __m512, b: __m512) -> __m512 {
+        unsafe { _mm512_mul_ps(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn div(a: __m512, b: __m512) -> __m512 {
+        unsafe { _mm512_div_ps(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn max(v: __m512, m: __m512) -> __m512 {
+        // `max` returns its second operand when either is NaN.
+        unsafe { _mm512_max_ps(v, m) }
+    }
+    #[inline(always)]
+    unsafe fn where_finite(v: __m512, e: __m512) -> __m512 {
+        unsafe { _mm512_maskz_mov_ps(_mm512_cmp_ps_mask::<_CMP_LT_OQ>(_mm512_abs_ps(v), _mm512_set1_ps(f32::INFINITY)), e) }
+    }
+    #[inline(always)]
+    unsafe fn where_nonnegative(x: __m512, a: __m512, b: __m512) -> __m512 {
+        unsafe { _mm512_mask_blend_ps(_mm512_cmp_ps_mask::<_CMP_GE_OQ>(x, _mm512_setzero_ps()), b, a) }
+    }
+    #[inline(always)]
+    unsafe fn neg_abs(x: __m512) -> __m512 {
+        unsafe { _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(x), _mm512_set1_epi32(i32::MIN))) }
+    }
+    #[inline(always)]
+    unsafe fn exp_nonpositive(x: __m512) -> __m512 {
+        unsafe { exp_nonpositive(x) }
     }
 }
 
-/// `act::quantize_into`: the same scale and, per element, `nearest_int`'s own bit
-/// operations and clamp.
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn quantize(x: &[f32], qs: &mut [i8]) -> f32 {
-    assert_eq!(x.len(), qs.len(), "quantize: floats vs codes");
-    let inf = _mm512_set1_ps(f32::INFINITY);
-    let mut amax = _mm512_setzero_ps();
-    let mut finite: __mmask16 = !0;
-    for c in x.chunks(16) {
-        // SAFETY: only the chunk's own lanes are read.
-        let a = _mm512_abs_ps(unsafe { _mm512_maskz_loadu_ps(lanes(c.len()), c.as_ptr()) });
-        finite &= _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, inf);
-        amax = _mm512_max_ps(a, amax);
+// SAFETY (both functions): the trait's callers have the features on.
+impl QuantizeLanes for Zmm {
+    /// Every activation block is a multiple of it.
+    const STEP: usize = 16;
+
+    /// `max |x|` over whole steps; an infinity or a NaN when `x` holds one: as integers, the
+    /// bits of `|x|` order as the floats do, those two last.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    unsafe fn maximum(x: &[f32]) -> f32 {
+        let (magnitude, mut m) = (_mm512_set1_epi32(i32::MAX), _mm512_setzero_si512());
+        for c in x.chunks_exact(Self::STEP) {
+            // SAFETY: `c` is 16 floats.
+            m = _mm512_max_epi32(m, _mm512_and_si512(magnitude, unsafe { _mm512_loadu_si512(c.as_ptr().cast()) }));
+        }
+        f32::from_bits(_mm512_reduce_max_epi32(m) as u32)
     }
-    if finite != !0 {
-        qs.fill(0);
-        return f32::NAN;
-    }
-    let amax = _mm512_reduce_max_ps(amax);
-    if amax == 0.0 {
-        qs.fill(0);
-        return 0.0;
-    }
-    let iscale = 127.0 / amax;
-    let (scale, round) = (_mm512_set1_ps(iscale), _mm512_set1_ps(12_582_912.0));
-    let (mantissa, bias) = (_mm512_set1_epi32(0x007F_FFFF), _mm512_set1_epi32(0x0040_0000));
-    let (lo, hi) = (_mm512_set1_epi32(-127), _mm512_set1_epi32(127));
-    for (q, c) in qs.chunks_mut(16).zip(x.chunks(16)) {
-        let on = lanes(c.len());
-        // SAFETY: only the chunks' own lanes are touched (equal lengths, checked above).
-        unsafe {
-            let v = _mm512_add_ps(_mm512_mul_ps(scale, _mm512_maskz_loadu_ps(on, c.as_ptr())), round);
-            let i = _mm512_sub_epi32(_mm512_and_si512(_mm512_castps_si512(v), mantissa), bias);
-            let i = _mm512_max_epi32(lo, _mm512_min_epi32(hi, i));
-            _mm512_mask_cvtepi32_storeu_epi8(q.as_mut_ptr(), on, i);
+
+    /// `qs[i] = round(iscale · x[i])`, ties to even, in ±127.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    unsafe fn codes(x: &[f32], iscale: f32, qs: &mut [i8]) {
+        let (scale, least) = (_mm512_set1_ps(iscale), _mm512_set1_epi32(-127));
+        for (c, q) in x.chunks_exact(Self::STEP).zip(qs.chunks_exact_mut(Self::STEP)) {
+            // SAFETY: `c` is 16 floats and `q` 16 bytes.
+            unsafe {
+                let i = _mm512_cvtps_epi32(_mm512_mul_ps(scale, _mm512_loadu_ps(c.as_ptr())));
+                _mm_storeu_si128(q.as_mut_ptr().cast(), _mm512_cvtsepi32_epi8(_mm512_max_epi32(least, i)));
+            }
         }
     }
-    1.0 / iscale
 }

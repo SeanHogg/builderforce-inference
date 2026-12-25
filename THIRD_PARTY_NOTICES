@@ -16,6 +16,7 @@ Files that port from them (crates/); scripts/notices.test.mjs holds this list to
 - bfi-core/src/simd/x86/q8.rs           Q8_0 / Q1_0 / PQ2_0 / PTQ1_0 integer dots (ggml, PrismML fork)
 - bfi-core/src/simd/x86/kquant.rs       Q4_K / Q5_K / Q6_K integer dots (ggml), multi-token tiles (ik_llama.cpp)
 - bfi-core/src/simd/x86/group.rs        8-row interleaved GEMM tiles (ik_llama.cpp _r8 kernels)
+- bfi-core/src/simd/x86/wide256.rs      16-row groups as two _r8 halves (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/vnni_wide.rs    16-row form of the _r8 interleaved groups (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/repack512.rs    the repacks into it (ik_llama.cpp layouts)
 - bfi-core/src/simd/x86/decode_rows.rs  the Q8_0 byte dot, eight rows at a time (ggml)

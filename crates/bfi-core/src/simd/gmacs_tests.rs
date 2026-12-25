@@ -1,7 +1,7 @@
 //! How far each integer prefill kernel is from this CPU's limit, in GMAC/s on one thread
 //! (`cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture`):
 //!
-//! - **port limit**: the ISA's widest stable byte dot on registers only, every
+//! - **port limit**: each byte dot of the CPU's tables on registers only, every
 //!   accumulator independent.
 //! - **L1**: a kernel over one repacked group and one tile of activations, all of it in
 //!   L1. Limit → L1 is what the tile loses (loads, scales, folds, register spills).
@@ -98,7 +98,9 @@ fn packing<B: PanelBlock>(g: &GroupDot<B>, wide: Option<&WideGroup>, (w, row): (
 #[test]
 #[ignore]
 fn time_prefill_gmacs() {
-    println!("port limit ({}): {:.0} GMAC/s on one thread", port::NAME, port::limit());
+    for (name, limit) in port::limits() {
+        println!("port limit ({name}): {limit:.0} GMAC/s on one thread");
+    }
     println!("| type | 8-row group, L1 | 16-row group, L1 | matmul 1024x1024 x 512 tokens | its ms | repack ms | quantize ms |");
     println!("|---|---|---|---|---|---|---|");
     for (type_id, kind) in [(TYPE_Q8_0, DType::Q8_0), (TYPE_Q1_0, DType::Q1_0), (TYPE_Q4_K, DType::Q4_K), (TYPE_Q5_K, DType::Q5_K), (TYPE_Q6_K, DType::Q6_K)] {
@@ -125,53 +127,67 @@ fn time_prefill_gmacs() {
 }
 
 /// Dots per call of the port-limit loops, and their independent accumulators.
-const DOTS: usize = 16 * 256;
+const DOTS: usize = 16 * 12 * 24;
 
 #[cfg(target_arch = "x86_64")]
 mod port {
     use super::*;
     use core::arch::x86_64::*;
 
-    pub const NAME: &str = "vpdpbusd zmm; not measured without AVX-512 VNNI";
-
-    pub fn limit() -> f64 {
+    pub fn limits() -> Vec<(&'static str, f64)> {
+        let mut all = Vec::new();
+        // SAFETY (every closure): its features are detected just before.
         if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512f") {
-            // SAFETY: detected just above.
-            gmacs(64 * DOTS, 2000, || unsafe { vnni() })
-        } else {
-            f64::NAN
+            all.push(("vpdpbusd zmm", gmacs(64 * DOTS, 2000, || unsafe { vnni512() })));
         }
+        if is_x86_feature_detected!("avxvnni") {
+            all.push(("vpdpbusd ymm", gmacs(32 * DOTS, 2000, || unsafe { vnni256() })));
+        }
+        if is_x86_feature_detected!("avx2") {
+            // Q8_0 needs i32 sums; the smaller codes sum in i16.
+            all.push(("vpmaddubsw + vpmaddwd ymm, i32 sums", gmacs(32 * DOTS, 2000, || unsafe { madd_i32() })));
+            all.push(("vpmaddubsw ymm, i16 sums", gmacs(32 * DOTS, 2000, || unsafe { madd_i16() })));
+        }
+        all
     }
 
-    #[target_feature(enable = "avx512f,avx512vnni")]
-    fn vnni() {
-        let (a, b) = (_mm512_set1_epi8(black_box(3)), _mm512_set1_epi8(black_box(5)));
-        let mut s = [_mm512_setzero_si512(); 16];
-        for _ in 0..DOTS / 16 {
-            for s in &mut s {
-                *s = _mm512_dpbusd_epi32(*s, a, b);
+    /// [`DOTS`] steps `$s = $step` over `$accs` accumulators, a divisor of it (what the register file holds
+    /// beside the operands).
+    macro_rules! port_loop {
+        ($name:ident, $features:literal, $accs:literal, $zero:ident, $set:ident, |$s:ident, $a:ident, $b:ident| $step:expr) => {
+            #[target_feature(enable = $features)]
+            fn $name() {
+                let ($a, $b) = ($set(black_box(3)), $set(black_box(5)));
+                let mut sums = [$zero(); $accs];
+                for _ in 0..DOTS / $accs {
+                    for s in &mut sums {
+                        let $s = *s;
+                        *s = $step;
+                    }
+                }
+                black_box(sums);
             }
-        }
-        black_box(s);
+        };
     }
+    port_loop!(vnni512, "avx512f,avx512vnni", 16, _mm512_setzero_si512, _mm512_set1_epi8, |s, a, b| _mm512_dpbusd_epi32(s, a, b));
+    port_loop!(vnni256, "avx2,avxvnni", 12, _mm256_setzero_si256, _mm256_set1_epi8, |s, a, b| _mm256_dpbusd_avx_epi32(s, a, b));
+    // The sum is an operand too: a product of constants would be computed once.
+    port_loop!(madd_i32, "avx2", 12, _mm256_setzero_si256, _mm256_set1_epi8, |s, a, b| _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(a, s), b)));
+    port_loop!(madd_i16, "avx2", 12, _mm256_setzero_si256, _mm256_set1_epi8, |s, a, _b| _mm256_add_epi16(s, _mm256_maddubs_epi16(a, s)));
 }
 
 #[cfg(target_arch = "aarch64")]
 mod port {
     use super::*;
 
-    pub const NAME: &str = "smmla, or sdot without i8mm";
-
-    pub fn limit() -> f64 {
-        super::super::neon::port_tests::port_dots(DOTS / 16).map_or(f64::NAN, |(macs, f)| gmacs(macs, 2000, f))
+    pub fn limits() -> Vec<(&'static str, f64)> {
+        super::super::neon::port_tests::port_dots(DOTS / 16).map(|(macs, f)| ("smmla, or sdot without i8mm", gmacs(macs, 2000, f))).into_iter().collect()
     }
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod port {
-    pub const NAME: &str = "not measured";
-
-    pub fn limit() -> f64 {
-        f64::NAN
+    pub fn limits() -> Vec<(&'static str, f64)> {
+        Vec::new()
     }
 }
