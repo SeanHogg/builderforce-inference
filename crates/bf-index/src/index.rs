@@ -21,9 +21,12 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod clean_up;
+mod complaint;
+mod follow;
 mod vectors;
 
 pub use clean_up::CleanUp;
+use complaint::Complaint;
 
 const CANDIDATES: usize = 60;
 const MAX_LIMIT: usize = 25;
@@ -95,11 +98,13 @@ pub struct Index {
     recipe: OnceLock<String>,
     /// Whether the stored vectors were compared with their chunks since this index opened.
     checked_vectors: AtomicBool,
-    /// The store's `data_version` when the watcher last looked, and at the last clean-up.
+    /// The store's `data_version` when the watcher last looked.
     followed_version: AtomicI64,
-    cleaned_version: Mutex<Option<i64>>,
-    /// The last error `embed_or_report` printed.
-    embed_error: Mutex<Option<String>>,
+    /// The store's `data_version` and contents after the last clean-up.
+    cleaned: Mutex<Option<(i64, String)>>,
+    /// Why the vectors are not all there, and why the file was not shrunk.
+    embed_error: Complaint,
+    no_room: Complaint,
     phase: RwLock<Phase>,
     vectors: RwLock<Option<Arc<Vec<Vector>>>>,
     /// Bumped on every content change; keys the repo-map cache.
@@ -125,8 +130,9 @@ impl Index {
             recipe: OnceLock::new(),
             checked_vectors: AtomicBool::new(false),
             followed_version,
-            cleaned_version: Mutex::new(None),
-            embed_error: Mutex::new(None),
+            cleaned: Mutex::new(None),
+            embed_error: Complaint::default(),
+            no_room: Complaint::default(),
             phase: RwLock::new(Phase::Scanning { done: 0, total: 0 }),
             vectors: RwLock::new(None),
             generation: AtomicU64::new(1),
@@ -191,22 +197,6 @@ impl Index {
         Ok(touched)
     }
 
-    /// The watcher's reaction to changed files. Another process that watches the same tree
-    /// may have indexed them first: then the store has the new chunks already, and this
-    /// index still has to drop what it holds in memory and to embed them.
-    pub fn follow(&self, paths: &[PathBuf]) {
-        if let Err(e) = self.reindex_paths(paths) {
-            eprintln!("bf-index: indexing changes of {} failed: {e:#}", self.root.display());
-        }
-        let version = self.store.lock().unwrap().data_version();
-        match version {
-            Ok(v) if self.followed_version.swap(v, Ordering::SeqCst) == v => {}
-            Ok(_) => self.changed(),
-            Err(e) => eprintln!("bf-index: {} cannot tell whether its index changed: {e:#}", self.root.display()),
-        }
-        self.embed_or_report();
-    }
-
     /// Returns whether the file's content changed (and was re-chunked).
     fn index_file(&self, abs: &Path, key: &str) -> Result<bool> {
         let Ok(bytes) = std::fs::read(abs) else { return Ok(false) };
@@ -221,8 +211,7 @@ impl Index {
     }
 
     fn changed(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.forget_vectors();
+        self.forget_contents();
         let t = now();
         self.last_indexed_at.store(t, Ordering::SeqCst);
         let _ = self.store.lock().unwrap().set_meta("last_indexed_at", &t.to_string());

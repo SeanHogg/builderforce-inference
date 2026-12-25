@@ -81,14 +81,18 @@ impl Store {
         Ok(())
     }
 
-    /// Record that `fingerprint` is in use.
+    /// Record that `fingerprint` is in use. Writes nothing when that is on record already:
+    /// this is called often, and other processes notice every write.
     pub fn use_recipe(&self, fingerprint: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO recipes(fingerprint, used_at)
-             VALUES(?1, COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?2), 0))
-             ON CONFLICT(fingerprint) DO UPDATE SET used_at = excluded.used_at",
-            [fingerprint, OBSERVED],
-        )?;
+        let now = self.meta(OBSERVED)?.and_then(|v| v.parse().ok()).unwrap_or(0i64);
+        let known = "SELECT EXISTS(SELECT 1 FROM recipes WHERE fingerprint = ?1 AND used_at = ?2)";
+        if !self.conn.query_row(known, params![fingerprint, now], |r| r.get::<_, bool>(0))? {
+            self.conn.execute(
+                "INSERT INTO recipes(fingerprint, used_at) VALUES(?1, ?2)
+                 ON CONFLICT(fingerprint) DO UPDATE SET used_at = excluded.used_at",
+                params![fingerprint, now],
+            )?;
+        }
         Ok(())
     }
 

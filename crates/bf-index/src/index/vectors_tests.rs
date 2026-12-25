@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use super::*;
 use crate::embed::stub::HashEmbedder;
@@ -10,28 +10,28 @@ use crate::embed::Embedder;
 use crate::index::now;
 use crate::store::Store;
 
-const MINE: &str = "test/hash-64";
+pub(in crate::index) const MINE: &str = "test/hash-64";
 const OTHER: &str = "other";
-const DAY: i64 = 24 * 3600;
+pub(in crate::index) const DAY: i64 = 24 * 3600;
 const LEGACY: &str = "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL";
 
-fn open(dir: &Path, embedder: impl Embedder + 'static) -> Index {
+pub(in crate::index) fn open(dir: &Path, embedder: impl Embedder + 'static) -> Index {
     let index = Index::open(dir, &dir.join("i.db"), Some(Arc::new(embedder))).unwrap();
     index.scan().unwrap();
     index
 }
 
-fn sql(dir: &Path) -> rusqlite::Connection {
+pub(in crate::index) fn sql(dir: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(dir.join("i.db")).unwrap()
 }
 
-fn write(dir: &Path, file: &str, name: &str) {
+pub(in crate::index) fn write(dir: &Path, file: &str, name: &str) {
     fs::write(dir.join(file), format!("export function {name}() {{}}\n")).unwrap();
 }
 
 /// An index of `files` files, with vectors of its own, of another recipe, and in the
 /// column of the old releases.
-fn three_sets(dir: &Path, files: usize) -> Index {
+pub(in crate::index) fn three_sets(dir: &Path, files: usize) -> Index {
     (0..files).for_each(|i| write(dir, &format!("f{i}.ts"), &format!("name{i}")));
     let index = open(dir, HashEmbedder);
     index.embed_pending().unwrap();
@@ -45,12 +45,12 @@ fn three_sets(dir: &Path, files: usize) -> Index {
 }
 
 /// A file that an old release made: it gives no page back until it is written anew.
-fn old_file(dir: &Path) {
+pub(in crate::index) fn old_file(dir: &Path) {
     sql(dir).execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
     assert_eq!(pragma(dir, "auto_vacuum"), "0");
 }
 
-fn pragma(dir: &Path, name: &str) -> String {
+pub(in crate::index) fn pragma(dir: &Path, name: &str) -> String {
     let value = sql(dir).query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
     match value {
         rusqlite::types::Value::Integer(n) => n.to_string(),
@@ -60,7 +60,7 @@ fn pragma(dir: &Path, name: &str) -> String {
 }
 
 /// The vectors that are left: own, of the other recipe, in the old releases' column.
-fn left(dir: &Path) -> [usize; 3] {
+pub(in crate::index) fn left(dir: &Path) -> [usize; 3] {
     let store = Store::open(&dir.join("i.db")).unwrap();
     let legacy = sql(dir).query_row(LEGACY, [], |r| r.get(0)).unwrap();
     [store.embedded(MINE).unwrap(), store.embedded(OTHER).unwrap(), legacy]
@@ -196,8 +196,43 @@ fn regression_a_stale_check_that_failed_is_done_again() {
     assert_eq!(index.embed_pending().unwrap(), 1, "the changed chunk is found this time");
 }
 
+/// An embedder during whose first `left` calls every chunk gets another text.
+struct Overtaken {
+    dir: std::path::PathBuf,
+    left: Arc<AtomicUsize>,
+}
+
+impl Embedder for Overtaken {
+    fn fingerprint(&self) -> String {
+        HashEmbedder.fingerprint()
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if let Ok(left) = self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)) {
+            sql(&self.dir).execute("UPDATE chunks SET text = 'text ' || ?1", [left])?;
+        }
+        HashEmbedder.embed(texts)
+    }
+}
+
 #[test]
-fn an_old_file_is_written_anew_once_nobody_else_writes() {
+fn regression_a_text_that_changed_while_it_was_embedded_is_embedded_again() {
+    // regression: a pass that stored nothing was taken for the end, with the chunk pending.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.ts", "alpha");
+    let left = Arc::new(AtomicUsize::new(100));
+    let index = open(dir.path(), Overtaken { dir: dir.path().into(), left: left.clone() });
+    let error = index.embed_pending().unwrap_err().to_string();
+    assert!(error.contains("changed while they were embedded"), "{error}");
+    assert_eq!(left.load(Ordering::SeqCst), 100 - PASSES_IN_VAIN, "and it does not go on for ever");
+
+    left.store(1, Ordering::SeqCst);
+    assert_eq!(index.embed_pending().unwrap(), 1);
+    assert_eq!(index.status().phase, crate::index::Phase::Ready);
+}
+
+#[test]
+fn regression_the_space_waits_while_another_process_writes() {
+    // regression: an old release gave its scan up when a vacuum kept it from writing.
     let dir = tempfile::tempdir().unwrap();
     old_file(dir.path());
     let index = three_sets(dir.path(), 100);
