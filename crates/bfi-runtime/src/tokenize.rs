@@ -10,6 +10,7 @@ use bfi_gguf::ModelHeader;
 use crate::byte_level;
 
 mod bpe;
+mod ends;
 mod merge;
 mod meta;
 mod pretok;
@@ -17,8 +18,9 @@ mod specials;
 mod spm;
 
 use bpe::Merges;
+pub(crate) use ends::EndTokens;
 use merge::Merger;
-use meta::{meta_bool, meta_u32, parse_byte_token, token_types};
+use meta::{meta_bool, meta_u32, parse_byte_token, token_types, CONTROL_TOKEN_TYPE, USER_DEFINED_TOKEN_TYPE};
 use pretok::PreTok;
 use specials::{Special, Specials};
 use spm::Spm;
@@ -26,7 +28,7 @@ use spm::Spm;
 /// GGUF `tokenizer.ggml.token_type` values that are matched verbatim in text
 /// (llama.cpp's special cache: `LLAMA_TOKEN_TYPE_UNKNOWN` / `CONTROL` / `USER_DEFINED`),
 /// e.g. `<unk>`, `<|im_start|>`.
-const SPECIAL_TOKEN_TYPES: [i64; 3] = [2, 3, 4];
+const SPECIAL_TOKEN_TYPES: [i64; 3] = [2, CONTROL_TOKEN_TYPE, USER_DEFINED_TOKEN_TYPE];
 
 /// Specials that llama.cpp does *not* mark RSTRIP for a Phi-3 model.
 const PHI3_KEEP_SPACE: [&str; 3] = ["<unk>", "<s>", "<|endoftext|>"];
@@ -55,6 +57,8 @@ pub struct Tokenizer {
     spm: Option<Spm>,
     /// Control / user-defined tokens, matched before BPE / SPM.
     specials: Specials,
+    /// The tokens that end an answer.
+    ends: EndTokens,
 }
 
 impl Tokenizer {
@@ -104,7 +108,11 @@ impl Tokenizer {
             })
             .collect();
 
+        let turn_ends = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].map(|key| meta_u32(h, key));
+        let typed = h.get("tokenizer.ggml.token_type").map(|_| types.as_slice());
+        let built = Self::build(tokens, &merges);
         Ok(Self {
+            ends: EndTokens::new(&built.token_to_id, typed, eos_id.into_iter().chain(turn_ends.into_iter().flatten())),
             bos_id,
             eos_id,
             pad_id,
@@ -117,7 +125,7 @@ impl Tokenizer {
             ignore_merges: pre.ignore_merges(),
             spm,
             specials: Specials::new(specials),
-            ..Self::build(tokens, &merges)
+            ..built
         })
     }
 
@@ -145,6 +153,7 @@ impl Tokenizer {
         }
 
         Self {
+            ends: EndTokens::new(&token_to_id, None, None),
             tokens,
             token_to_id,
             merges: Merges::new(merges),
@@ -231,6 +240,17 @@ impl Tokenizer {
         self.eos_id
     }
 
+    /// Whether token `id` ends an answer: the one check of every decode loop. Such a token is
+    /// never part of the answer and never fed back.
+    pub fn is_end(&self, id: u32) -> bool {
+        self.ends.contains(id)
+    }
+
+    /// The tokens [`Self::is_end`] is true for.
+    pub(crate) fn ends(&self) -> &EndTokens {
+        &self.ends
+    }
+
     pub fn pad(&self) -> Option<u32> {
         self.pad_id
     }
@@ -275,13 +295,15 @@ impl Tokenizer {
 #[cfg(test)]
 mod differential_tests;
 #[cfg(test)]
+pub(crate) mod ends_tests;
+#[cfg(test)]
 mod reference;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod pretok_tests;
 #[cfg(test)]
-mod spm_tests;
+pub(crate) mod spm_tests;
 #[cfg(test)]
 mod timing_tests;
 #[cfg(test)]
