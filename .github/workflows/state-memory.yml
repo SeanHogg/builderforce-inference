@@ -1,0 +1,19 @@
+name: state-memory
+on:
+  push:
+    branches: ['bench/state-memory']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          curl -fL --retry 5 -o m.gguf https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf
+          echo '0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c  m.gguf' | sha256sum -c
+          cargo build --release -p bfi-models --example state_memory
+          for n in 4096 32768; do for s in both kind; do ./target/release/examples/state_memory m.gguf $s $n; done; done
