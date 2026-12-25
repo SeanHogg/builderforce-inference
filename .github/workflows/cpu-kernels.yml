@@ -64,6 +64,27 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi))$' | tr '\n' ' '
       - run: cargo test -p bfi-core -p bfi-gguf
+      # The models on those kernels, and the embedding recipe's readers.
+      - run: cargo test -p bfi-models -p bfi-engine
+      - run: cargo test -p bf-context
+      - run: cargo test -p bf-index
+
+  # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
+  test-wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-wasm
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
+      - run: wasm-pack test --node crates/bfi-core
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
 
   test-aarch64:
     runs-on: ubuntu-24.04-arm

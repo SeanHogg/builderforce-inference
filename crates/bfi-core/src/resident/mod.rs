@@ -46,6 +46,7 @@ pub use device::{native_adapter, native_adapter_missing, native_backend, native_
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub use device::panic_on_open;
 pub use memory::GpuMemory;
+pub use ops::RopeTable;
 pub use crate::resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 #[cfg(not(target_family = "wasm"))]
 pub use wait::block_on;

@@ -8,7 +8,9 @@ use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, norm, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy};
+use crate::test_fixtures::{
+    bonsai_toy, bonsai_toy_f32, bonsai_toy_yarn, norm, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy,
+};
 use crate::SeqState;
 
 #[test]
@@ -206,15 +208,26 @@ fn assemble_then_allocate_kv_retries_without_reloading() {
     assert_eq!((model.n_ctx(), model.n_past()), (0, 0));
 }
 
+#[test]
+fn regression_resident_matches_cpu_on_a_yarn_model() {
+    // regression: the resident engine built its own frequencies from the base alone, so a
+    // fix of the CPU path would not have reached it.
+    toys_agree(bonsai_toy_yarn(), false, 2e-3, u64::MAX);
+}
+
 fn resident_vs_cpu(kv_f16: bool, tol: f32, max_binding: u64) {
+    toys_agree([bonsai_toy(false), bonsai_toy_f32(false)], kv_f16, tol, max_binding);
+}
+
+/// The GPU on `bytes` gives the CPU's logits on their F32 `twin`, for a prompt and a step.
+fn toys_agree([bytes, twin]: [Vec<u8>; 2], kv_f16: bool, tol: f32, max_binding: u64) {
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
-    let bytes = bonsai_toy(false);
 
     // The reference is the CPU over the same weights in F32: the resident GPU multiplies
     // raw f32 activations, while the CPU's Q1_0 integer path multiplies a Q8_0 copy of
     // them (pinned per GEMV by bfi-core's `activation_error_bound`), which alone moves
     // this toy's logits ~7e-3.
-    let file = GgufFile::from_bytes("toy.gguf", bonsai_toy_f32(false)).unwrap();
+    let file = GgufFile::from_bytes("toy.gguf", twin).unwrap();
     let cpu_model = crate::load_model(&file, Arc::new(CpuBackend)).unwrap();
     let mut state = SeqState::allocate(&cpu_model.state_layout());
     let prompt = [1u32, 5, 9, 3, 14];

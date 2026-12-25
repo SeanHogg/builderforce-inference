@@ -1,0 +1,149 @@
+//! The index's vectors: the background embedder, and the ranking by meaning.
+
+use super::{dense_bucket, Index, CANDIDATES};
+use crate::embed;
+use crate::store::{TextHash, Vector};
+use anyhow::{bail, Result};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+const EMBED_BATCH: usize = 64;
+/// Vectors compared with their chunks in one go, and the pause that lets a search in.
+const CHECK_BATCH: usize = 500;
+const CHECK_PAUSE: Duration = Duration::from_millis(1);
+
+impl Index {
+    /// The embedder's fingerprint, once it has one: a model file that could not be read is
+    /// tried again.
+    pub(super) fn find_recipe(&self) -> Result<Option<&str>> {
+        if self.recipe.get().is_none() {
+            let found = self.embedder.as_ref().map(|e| e.fingerprint()).filter(|fp| !fp.is_empty());
+            let Some(found) = found else { return Ok(None) };
+            self.store.lock().unwrap().use_recipe(&found)?;
+            let _ = self.recipe.set(found);
+        }
+        Ok(self.recipe.get().map(String::as_str))
+    }
+
+    /// Embed every chunk still lacking a vector. The store lock is released while the
+    /// model runs so searches are never blocked behind an embedding batch.
+    pub fn embed_pending(&self) -> Result<usize> {
+        let Some(embedder) = self.embedder.clone() else { return Ok(0) };
+        let Some(recipe) = self.find_recipe()? else {
+            // This gives the reason that the model's file cannot be read.
+            embedder.embed(&[String::new()])?;
+            bail!("the embedding model has no fingerprint");
+        };
+        if !self.checked_vectors.load(Ordering::SeqCst) {
+            self.delete_stale_vectors(recipe)?;
+            self.checked_vectors.store(true, Ordering::SeqCst);
+        }
+        let mut total = 0;
+        // Again from the start until nothing is found: a chunk can change while it is embedded.
+        loop {
+            let embedded = self.embed_once(embedder.as_ref(), recipe)?;
+            if embedded == 0 {
+                break;
+            }
+            total += embedded;
+        }
+        *self.phase.write().unwrap() = self.settled_phase();
+        Ok(total)
+    }
+
+    fn embed_once(&self, embedder: &dyn embed::Embedder, recipe: &str) -> Result<usize> {
+        let (mut after, mut total) = (i64::MIN, 0);
+        loop {
+            let batch = self.store.lock().unwrap().unembedded(recipe, after, EMBED_BATCH)?;
+            let Some(last) = batch.last() else { return Ok(total) };
+            after = last.id;
+            let texts: Vec<String> = batch.iter().map(|c| c.embedding_text()).collect();
+            let vectors = embedder.embed(&texts)?;
+            if vectors.len() != batch.len() {
+                bail!("the embedder gave {} vectors for {} texts", vectors.len(), batch.len());
+            }
+            let rows: Vec<_> = batch.into_iter().zip(vectors).collect();
+            {
+                let _w = self.write_lock.lock().unwrap();
+                total += self.store.lock().unwrap().set_embeddings(recipe, &rows)?;
+            }
+            self.forget_vectors();
+        }
+    }
+
+    /// Delete the vectors that were made from another text than their chunk's.
+    fn delete_stale_vectors(&self, recipe: &str) -> Result<()> {
+        let mut after = i64::MIN;
+        loop {
+            let (last, stale) = self.store.lock().unwrap().stale_vectors(recipe, after, CHECK_BATCH)?;
+            let Some(last) = last else { return Ok(()) };
+            after = last;
+            if !stale.is_empty() {
+                let _w = self.write_lock.lock().unwrap();
+                self.store.lock().unwrap().delete_stale_vectors(recipe, &stale)?;
+            }
+            std::thread::sleep(CHECK_PAUSE);
+        }
+    }
+
+    /// [`Index::embed_pending`] for a caller with nobody to give its error to: the error is
+    /// printed, once while it stays the same, and the index is Ready without the vectors.
+    pub fn embed_or_report(&self) {
+        let error = self.embed_pending().err().map(|e| format!("{e:#}"));
+        if error.is_some() {
+            self.embedding_unavailable();
+        }
+        let mut reported = self.embed_error.lock().unwrap();
+        if let Some(e) = error.as_ref().filter(|e| reported.as_ref() != Some(e)) {
+            eprintln!("bf-index: {} is searched without embeddings: {e}", self.root.display());
+        }
+        *reported = error;
+    }
+
+    /// The chunks nearest to `query`, each with the hash of the text its vector was made
+    /// from: the caller drops a chunk whose text is another one by now.
+    pub(super) fn vector_candidates(&self, query: &str, prefix: Option<&str>) -> Result<Vec<(i64, TextHash)>> {
+        let Some(embedder) = &self.embedder else { return Ok(Vec::new()) };
+        let cache = self.vector_cache()?;
+        if cache.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q = embedder.embed(&[query.to_string()])?.pop().unwrap_or_default();
+        // The shared total order (builderforce-memory `compareHits`): score descending,
+        // quantized to 1e-4 so float noise cannot flip a near-tie, then path, then id.
+        let mut scored: Vec<(i64, &Vector)> = cache
+            .iter()
+            .filter(|v| prefix.map(|p| v.path.starts_with(p)).unwrap_or(true))
+            .map(|v| (dense_bucket(embed::cosine(&q, &v.values)), v))
+            .collect();
+        scored.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.path.cmp(&y.path)).then_with(|| x.chunk.cmp(&y.chunk)));
+        Ok(scored.into_iter().take(CANDIDATES).map(|(_, v)| (v.chunk, v.hash)).collect())
+    }
+
+    fn vector_cache(&self) -> Result<Arc<Vec<Vector>>> {
+        if let Some(c) = self.vectors.read().unwrap().as_ref() {
+            return Ok(c.clone());
+        }
+        // Held while loading: whoever changes the store clears what this loads, not before it.
+        let mut cache = self.vectors.write().unwrap();
+        if let Some(c) = cache.as_ref() {
+            return Ok(c.clone());
+        }
+        let loaded = Arc::new(match self.recipe.get() {
+            Some(recipe) => self.store.lock().unwrap().vectors(recipe)?,
+            None => Vec::new(),
+        });
+        *cache = Some(loaded.clone());
+        Ok(loaded)
+    }
+
+    /// The next search reads the vectors from the store again.
+    pub(super) fn forget_vectors(&self) {
+        *self.vectors.write().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+#[path = "vectors_tests.rs"]
+mod tests;

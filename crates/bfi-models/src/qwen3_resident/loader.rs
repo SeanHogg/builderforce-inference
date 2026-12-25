@@ -172,11 +172,7 @@ impl Qwen3ResidentLoader {
 
         let kv_row = self.cfg.n_head_kv * self.cfg.head_dim;
         ensure!(!kv_f16 || kv_row.is_multiple_of(2), "f16 KV needs an even n_head_kv·head_dim, got {kv_row}");
-        let half = self.cfg.n_rot.min(self.cfg.head_dim) / 2;
-        let inv: Vec<f32> = (0..half)
-            .map(|i| 1.0 / self.cfg.rope_freq_base.powf((2 * i) as f32 / (2 * half) as f32))
-            .collect();
-        let inv_freq = self.gpu.upload_f32(&inv);
+        let rope = self.gpu.rope_table(&self.cfg.rope(), self.cfg.head_dim);
 
         Ok(Qwen3Resident {
             gpu: self.gpu,
@@ -186,7 +182,7 @@ impl Qwen3ResidentLoader {
             max_binding_bytes,
             prefill_chunk: 1,
             params: self.params,
-            inv_freq,
+            rope,
             tok_embd,
             output,
             output_norm,

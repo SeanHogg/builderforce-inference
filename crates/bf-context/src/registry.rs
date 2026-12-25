@@ -13,6 +13,25 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The first round after the one on opening: soon, since a clean-up gives space back only
+/// when nobody wrote since the round before, and many sessions are short.
+const CLEAN_UP_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// Far under the time after which unused vectors are deleted.
+const CLEAN_UP_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        eprintln!("bf-context: could not start {name}: {e}");
+    }
+}
+
+fn clean_up(index: &Index) {
+    if let Err(e) = index.clean_up() {
+        eprintln!("bf-context: clean-up of the index of {} failed: {e:#}", index.root().display());
+    }
+}
 
 struct Entry {
     index: Arc<Index>,
@@ -57,11 +76,20 @@ impl Registry {
         })
     }
 
-    /// Warm the embedder and resume every persisted workspace, off the caller's thread.
+    /// Warm the embedder and resume every persisted workspace, off the caller's thread; then
+    /// keep the stored vectors of the open workspaces in use for as long as this registry is.
     pub fn start_background(self: &Arc<Self>) {
+        let registry = Arc::downgrade(self);
+        let mut pause = CLEAN_UP_AGAIN;
+        in_background("bf-index-clean-up", move || loop {
+            std::thread::sleep(std::mem::replace(&mut pause, CLEAN_UP_EVERY));
+            let Some(registry) = registry.upgrade() else { return };
+            let open: Vec<Arc<Index>> = registry.workspaces.lock().unwrap().values().map(|e| e.index.clone()).collect();
+            open.iter().for_each(|index| clean_up(index));
+        });
         if self.embedder.configured() {
             let e = self.embedder.clone();
-            let _ = std::thread::Builder::new().name("bf-embedder-load".into()).spawn(move || e.warm());
+            in_background("bf-embedder-load", move || e.warm());
         }
         for root in self.persisted_roots() {
             if let Err(e) = self.ensure(&root) {
@@ -107,9 +135,8 @@ impl Registry {
                 eprintln!("bf-context: scan of {} failed: {e:#}", bg.root().display());
                 return;
             }
-            if bg.embed_pending().is_err() {
-                bg.embedding_unavailable();
-            }
+            bg.embed_or_report();
+            clean_up(&bg);
         })?;
         ws.insert(root.clone(), Entry { index: index.clone(), _watch: watch });
         drop(ws);
@@ -131,8 +158,9 @@ impl Registry {
     pub fn rescan(self: &Arc<Self>, root: &Path) -> Result<()> {
         let index = self.ensure(root)?;
         std::thread::Builder::new().name("bf-index-rescan".into()).spawn(move || {
-            if index.scan().is_ok() && index.embed_pending().is_err() {
-                index.embedding_unavailable();
+            match index.scan() {
+                Ok(()) => index.embed_or_report(),
+                Err(e) => eprintln!("bf-context: scan of {} failed: {e:#}", index.root().display()),
             }
         })?;
         Ok(())

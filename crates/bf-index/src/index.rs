@@ -5,25 +5,29 @@
 //! ranking as the embedder catches up. Nothing waits on the embedder.
 
 use crate::chunk;
-use crate::embed::{self, Embedder};
+use crate::embed::Embedder;
 use crate::refs::{self, CodeRef, RefKind};
 use crate::repo_map::{self, RepoMapOptions};
 use crate::search::{self, Source};
-use crate::store::{ChunkRow, Store};
+use crate::store::{ChunkRow, Store, TextHash, Vector};
 use crate::terms;
 use crate::walk;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod clean_up;
+mod vectors;
+
+pub use clean_up::CleanUp;
 
 const CANDIDATES: usize = 60;
 const MAX_LIMIT: usize = 25;
 const SNIPPET_MAX_LINES: usize = 80;
-const EMBED_BATCH: usize = 64;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -68,8 +72,6 @@ pub struct RefReport {
     pub missing: Vec<CodeRef>,
 }
 
-type VectorCache = Arc<Vec<(i64, String, Vec<f32>)>>;
-
 /// A cosine score's 1e-4 bucket — `Math.round(score / 1e-4)` as builderforce-memory's
 /// `quantizeScore` computes it (half rounds up). NaN sorts last.
 fn dense_bucket(score: f32) -> i64 {
@@ -81,12 +83,25 @@ fn dense_bucket(score: f32) -> i64 {
 
 pub struct Index {
     root: PathBuf,
+    /// The index file; empty for one in memory.
+    db: PathBuf,
     store: Mutex<Store>,
-    /// Serialises writers (initial scan vs watcher batches); readers only take `store`.
+    /// Serialises writers (scan, watcher batches, embedder, vacuum); readers only take
+    /// `store`. Taken before `store`.
     write_lock: Mutex<()>,
     embedder: Option<Arc<dyn Embedder>>,
+    /// The embedder's fingerprint: its vectors, and no others, are read and written. Empty
+    /// while its model's file cannot be read: then no vector is touched.
+    recipe: OnceLock<String>,
+    /// Whether the stored vectors were compared with their chunks since this index opened.
+    checked_vectors: AtomicBool,
+    /// The store's `data_version` when the watcher last looked, and at the last clean-up.
+    followed_version: AtomicI64,
+    cleaned_version: Mutex<Option<i64>>,
+    /// The last error `embed_or_report` printed.
+    embed_error: Mutex<Option<String>>,
     phase: RwLock<Phase>,
-    vectors: RwLock<Option<VectorCache>>,
+    vectors: RwLock<Option<Arc<Vec<Vector>>>>,
     /// Bumped on every content change; keys the repo-map cache.
     generation: AtomicU64,
     map_cache: Mutex<Option<(u64, String, String)>>,
@@ -95,29 +110,31 @@ pub struct Index {
 
 impl Index {
     pub fn open(root: &Path, db_path: &Path, embedder: Option<Arc<dyn Embedder>>) -> Result<Self> {
-        Self::with_store(root, Store::open(db_path)?, embedder)
+        Self::with_store(root, db_path, Store::open(db_path)?, embedder)
     }
 
-    fn with_store(root: &Path, store: Store, embedder: Option<Arc<dyn Embedder>>) -> Result<Self> {
-        if let Some(e) = &embedder {
-            let fp = e.fingerprint();
-            if store.meta("embedder")?.as_deref() != Some(fp.as_str()) {
-                store.clear_embeddings()?;
-                store.set_meta("embedder", &fp)?;
-            }
-        }
+    fn with_store(root: &Path, db: &Path, store: Store, embedder: Option<Arc<dyn Embedder>>) -> Result<Self> {
         let last = store.meta("last_indexed_at")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Self {
+        let followed_version = AtomicI64::new(store.data_version()?);
+        let index = Self {
             root: root.to_path_buf(),
+            db: db.to_path_buf(),
             store: Mutex::new(store),
             write_lock: Mutex::new(()),
             embedder,
+            recipe: OnceLock::new(),
+            checked_vectors: AtomicBool::new(false),
+            followed_version,
+            cleaned_version: Mutex::new(None),
+            embed_error: Mutex::new(None),
             phase: RwLock::new(Phase::Scanning { done: 0, total: 0 }),
             vectors: RwLock::new(None),
             generation: AtomicU64::new(1),
             map_cache: Mutex::new(None),
             last_indexed_at: AtomicI64::new(last),
-        })
+        };
+        index.find_recipe()?;
+        Ok(index)
     }
 
     pub fn root(&self) -> &Path {
@@ -174,6 +191,22 @@ impl Index {
         Ok(touched)
     }
 
+    /// The watcher's reaction to changed files. Another process that watches the same tree
+    /// may have indexed them first: then the store has the new chunks already, and this
+    /// index still has to drop what it holds in memory and to embed them.
+    pub fn follow(&self, paths: &[PathBuf]) {
+        if let Err(e) = self.reindex_paths(paths) {
+            eprintln!("bf-index: indexing changes of {} failed: {e:#}", self.root.display());
+        }
+        let version = self.store.lock().unwrap().data_version();
+        match version {
+            Ok(v) if self.followed_version.swap(v, Ordering::SeqCst) == v => {}
+            Ok(_) => self.changed(),
+            Err(e) => eprintln!("bf-index: {} cannot tell whether its index changed: {e:#}", self.root.display()),
+        }
+        self.embed_or_report();
+    }
+
     /// Returns whether the file's content changed (and was re-chunked).
     fn index_file(&self, abs: &Path, key: &str) -> Result<bool> {
         let Ok(bytes) = std::fs::read(abs) else { return Ok(false) };
@@ -189,42 +222,21 @@ impl Index {
 
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *self.vectors.write().unwrap() = None;
+        self.forget_vectors();
         let t = now();
         self.last_indexed_at.store(t, Ordering::SeqCst);
         let _ = self.store.lock().unwrap().set_meta("last_indexed_at", &t.to_string());
     }
 
     fn settled_phase(&self) -> Phase {
-        let pending = self.embedder.is_some()
-            && self.store.lock().unwrap().counts().map(|c| c.embedded < c.chunks).unwrap_or(false);
+        let store = self.store.lock().unwrap();
+        let pending = self.recipe.get().is_some()
+            && store.counts().map(|c| self.embedded(&store) < c.chunks).unwrap_or(false);
         if pending {
             Phase::Embedding
         } else {
             Phase::Ready
         }
-    }
-
-    /// Embed every chunk still lacking a vector. The store lock is released while the
-    /// model runs so searches are never blocked behind an embedding batch.
-    pub fn embed_pending(&self) -> Result<usize> {
-        let Some(embedder) = self.embedder.clone() else { return Ok(0) };
-        let mut total = 0;
-        loop {
-            let batch = self.store.lock().unwrap().unembedded(EMBED_BATCH)?;
-            if batch.is_empty() {
-                break;
-            }
-            let texts: Vec<String> =
-                batch.iter().map(|c| embed::chunk_embedding_text(&c.path, c.symbol.as_deref(), &c.text)).collect();
-            let vectors = embedder.embed(&texts)?;
-            let rows: Vec<(i64, Vec<f32>)> = batch.iter().map(|c| c.id).zip(vectors).collect();
-            total += rows.len();
-            self.store.lock().unwrap().set_embeddings(&rows)?;
-            *self.vectors.write().unwrap() = None;
-        }
-        *self.phase.write().unwrap() = self.settled_phase();
-        Ok(total)
     }
 
     /// The embedder could not run: the index is complete as keyword + structure, so it is
@@ -233,15 +245,23 @@ impl Index {
         *self.phase.write().unwrap() = Phase::Ready;
     }
 
+    /// How many chunks have a vector of this index's recipe.
+    fn embedded(&self, store: &Store) -> usize {
+        self.recipe.get().and_then(|r| store.embedded(r).ok()).unwrap_or(0)
+    }
+
     pub fn status(&self) -> IndexStatus {
-        let counts = self.store.lock().unwrap().counts().unwrap_or_default();
+        let (counts, embedded) = {
+            let store = self.store.lock().unwrap();
+            (store.counts().unwrap_or_default(), self.embedded(&store))
+        };
         let last = self.last_indexed_at.load(Ordering::SeqCst);
         IndexStatus {
             root: self.root.to_string_lossy().into_owned(),
             phase: self.phase.read().unwrap().clone(),
             files: counts.files,
             chunks: counts.chunks,
-            embedded: counts.embedded,
+            embedded: embedded.min(counts.chunks),
             symbols: counts.symbols,
             embeddings_enabled: self.embedder.is_some(),
             last_indexed_at: (last > 0).then_some(last),
@@ -260,10 +280,16 @@ impl Index {
         let vector = self.vector_candidates(query, prefix.as_deref()).unwrap_or_default();
         let mut rows: HashMap<i64, ChunkRow> = HashMap::new();
         {
-            let ids: Vec<i64> = keyword.iter().chain(vector.iter()).copied().collect();
+            let ids: Vec<i64> = keyword.iter().copied().chain(vector.iter().map(|(id, _)| *id)).collect();
             for row in self.store.lock().unwrap().chunks_by_ids(&ids)? {
                 rows.insert(row.id, row);
             }
+        }
+        let current = |id: &i64, hash: &TextHash| rows.get(id).is_some_and(|r| r.embedding_hash() == *hash);
+        let found = vector.len();
+        let vector: Vec<i64> = vector.iter().filter(|(id, hash)| current(id, hash)).map(|(id, _)| *id).collect();
+        if vector.len() < found {
+            self.forget_vectors();
         }
         let words: Vec<String> = terms::identifiers(query, 2).map(|w| w.to_ascii_lowercase()).collect();
         let fused = search::fuse(&keyword, &vector, &words, |id| rows.get(&id).and_then(|r| r.symbol.clone()));
@@ -284,33 +310,6 @@ impl Index {
             })
             .take(limit)
             .collect())
-    }
-
-    fn vector_candidates(&self, query: &str, prefix: Option<&str>) -> Result<Vec<i64>> {
-        let Some(embedder) = &self.embedder else { return Ok(Vec::new()) };
-        let cache = self.vector_cache()?;
-        if cache.is_empty() {
-            return Ok(Vec::new());
-        }
-        let q = embedder.embed(&[query.to_string()])?.pop().unwrap_or_default();
-        // The shared total order (builderforce-memory `compareHits`): score descending,
-        // quantized to 1e-4 so float noise cannot flip a near-tie, then path, then id.
-        let mut scored: Vec<(i64, &str, i64)> = cache
-            .iter()
-            .filter(|(_, path, _)| prefix.map(|p| path.starts_with(p)).unwrap_or(true))
-            .map(|(id, path, v)| (dense_bucket(embed::cosine(&q, v)), path.as_str(), *id))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(&b.2)));
-        Ok(scored.into_iter().take(CANDIDATES).map(|(_, _, id)| id).collect())
-    }
-
-    fn vector_cache(&self) -> Result<VectorCache> {
-        if let Some(c) = self.vectors.read().unwrap().as_ref() {
-            return Ok(c.clone());
-        }
-        let loaded: VectorCache = Arc::new(self.store.lock().unwrap().all_embeddings()?);
-        *self.vectors.write().unwrap() = Some(loaded.clone());
-        Ok(loaded)
     }
 
     /// The repo map, cached per content generation (it only changes when files do).
@@ -373,180 +372,9 @@ fn snippet(text: &str) -> String {
     s
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::embed::stub::HashEmbedder;
-    use std::fs;
-
-    fn workspace() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(
-            src.join("membership.ts"),
-            "export function resolveMembership(userId: string) {\n  return tenantRoles(userId);\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            src.join("limits.ts"),
-            "export class PlanLimits {\n  check(seats: number) {\n    return seats < 5;\n  }\n}\n",
-        )
-        .unwrap();
-        fs::write(src.join("use.ts"), "import { PlanLimits } from './limits';\nnew PlanLimits().check(3);\n").unwrap();
-        fs::create_dir_all(dir.path().join("node_modules/x")).unwrap();
-        fs::write(dir.path().join("node_modules/x/index.js"), "function resolveMembership() {}\n").unwrap();
-        dir
-    }
-
-    fn index(dir: &Path, embed: bool) -> Index {
-        let emb: Option<Arc<dyn Embedder>> = if embed { Some(Arc::new(HashEmbedder)) } else { None };
-        let idx = Index::with_store(dir, Store::in_memory().unwrap(), emb).unwrap();
-        idx.scan().unwrap();
-        idx.embed_pending().unwrap();
-        idx
-    }
-
-    #[test]
-    fn keyword_search_finds_split_identifier_and_skips_node_modules() {
-        let dir = workspace();
-        let idx = index(dir.path(), false);
-        let hits = idx.search("where is membership resolved", 5, None).unwrap();
-        assert_eq!(hits[0].path, "src/membership.ts");
-        assert_eq!(hits[0].symbol.as_deref(), Some("resolveMembership"));
-        assert!(hits.iter().all(|h| !h.path.contains("node_modules")));
-        assert_eq!(idx.status().phase, Phase::Ready);
-    }
-
-    #[test]
-    fn vectors_join_ranking_and_prefix_filters() {
-        let dir = workspace();
-        let idx = index(dir.path(), true);
-        let st = idx.status();
-        assert_eq!(st.embedded, st.chunks);
-        let hits = idx.search("PlanLimits seats", 5, Some("src/limits")).unwrap();
-        assert!(!hits.is_empty());
-        assert!(hits.iter().all(|h| h.path == "src/limits.ts"));
-        assert!(hits.iter().any(|h| h.source == Source::Hybrid));
-    }
-
-    /// An on-disk index with every chunk embedded, its recorded fingerprint then rewritten
-    /// to `recorded` — what an earlier release left behind.
-    fn stored_index(dir: &Path, db: &Path, recorded: &str) {
-        let idx = Index::open(dir, db, Some(Arc::new(HashEmbedder))).unwrap();
-        idx.scan().unwrap();
-        idx.embed_pending().unwrap();
-        assert_eq!(idx.status().embedded, idx.status().chunks);
-        drop(idx);
-        Store::open(db).unwrap().set_meta("embedder", recorded).unwrap();
-    }
-
-    #[test]
-    fn regression_a_store_with_a_legacy_fingerprint_loads_and_is_re_embedded() {
-        let dir = workspace();
-        let db = dir.path().join("legacy.db");
-        // What this index wrote before the one fingerprint policy.
-        stored_index(dir.path(), &db, "fastembed/bge-small-en-v1.5");
-
-        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
-        assert!(idx.status().chunks > 0, "the chunks load");
-        assert_eq!(idx.status().embedded, 0, "the legacy vectors are dropped, never compared");
-        idx.embed_pending().unwrap();
-        assert_eq!(idx.status().embedded, idx.status().chunks);
-    }
-
-    #[test]
-    fn regression_a_store_with_no_fingerprint_loads_and_is_re_embedded() {
-        let dir = workspace();
-        let db = dir.path().join("none.db");
-        // Built with no embedder at all: no fingerprint was ever recorded.
-        let bare = Index::open(dir.path(), &db, None).unwrap();
-        bare.scan().unwrap();
-        assert_eq!(bare.store.lock().unwrap().meta("embedder").unwrap(), None);
-        drop(bare);
-
-        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
-        assert!(idx.status().chunks > 0);
-        assert_eq!(idx.status().embedded, 0);
-        idx.embed_pending().unwrap();
-        assert_eq!(idx.status().embedded, idx.status().chunks);
-    }
-
-    #[test]
-    fn the_same_fingerprint_keeps_its_vectors() {
-        let dir = workspace();
-        let db = dir.path().join("same.db");
-        stored_index(dir.path(), &db, "test/hash-64");
-        let idx = Index::open(dir.path(), &db, Some(Arc::new(HashEmbedder))).unwrap();
-        assert_eq!(idx.status().embedded, idx.status().chunks);
-    }
-
-    #[test]
-    fn repo_map_ranks_referenced_file_and_caches() {
-        let dir = workspace();
-        let idx = index(dir.path(), false);
-        let map = idx.repo_map(500, &[]).unwrap();
-        assert!(map.find("src/limits.ts").unwrap() < map.find("src/membership.ts").unwrap());
-        assert_eq!(idx.repo_map(500, &[]).unwrap(), map);
-    }
-
-    #[test]
-    fn repo_map_resolves_same_named_definitions_through_imports() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("app")).unwrap();
-        fs::create_dir_all(root.join("core")).unwrap();
-        fs::write(root.join("app/config.ts"), "export class Config {
-  legacy = true;
-}
-").unwrap();
-        fs::write(root.join("core/config.ts"), "export class Config {
-  port = 1;
-}
-").unwrap();
-        for i in 0..3 {
-            fs::write(
-                root.join(format!("core/user{i}.ts")),
-                format!("import {{ Config }} from './config';
-export function start{i}() {{
-  return new Config();
-}}
-"),
-            )
-            .unwrap();
-        }
-        let idx = index(root, false);
-        let map = idx.repo_map(2000, &[]).unwrap();
-        assert!(map.find("core/config.ts").unwrap() < map.find("app/config.ts").unwrap(), "{map}");
-
-        // A task naming a file pulls it up, and the query is part of the cache key.
-        let q = idx
-            .repo_map_with(&RepoMapOptions { max_tokens: 2000, focus: &[], query: Some("why does user2 fail") })
-            .unwrap();
-        assert!(q.find("core/user2.ts").unwrap() < q.find("core/user0.ts").unwrap(), "{q}");
-        assert_ne!(q, map);
-    }
-
-    #[test]
-    fn reindex_detects_deleted_symbol_for_reference_check() {
-        let dir = workspace();
-        let idx = index(dir.path(), false);
-        let memory = vec!["Always call `resolveMembership()` in src/membership.ts before `PlanLimits`.".to_string()];
-        let before = idx.check_references(&memory).unwrap();
-        assert!(before[0].missing.is_empty(), "{:?}", before[0].missing);
-        assert_eq!(before[0].checked, 3);
-
-        let f = dir.path().join("src/membership.ts");
-        fs::remove_file(&f).unwrap();
-        assert_eq!(idx.reindex_paths(&[f]).unwrap(), 1);
-        let after = idx.check_references(&memory).unwrap();
-        let missing: Vec<_> = after[0].missing.iter().map(|m| m.reference.as_str()).collect();
-        assert!(missing.contains(&"resolveMembership"));
-        assert!(missing.contains(&"src/membership.ts"));
-        assert!(!missing.contains(&"PlanLimits"));
-    }
-}
+mod tests;

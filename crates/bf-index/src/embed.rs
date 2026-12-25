@@ -9,16 +9,15 @@ pub const FINGERPRINT_TAG: &str = "emb1";
 /// The canonical embedding fingerprint, `emb1|vendor|model|revision|dimension|pooling|l2|raw`:
 /// the one format every vector store records (builderforce-memory's
 /// `formatEmbeddingFingerprint` is its TypeScript twin, and both are held to the same
-/// case). A store recording any other string — none, or the `fastembed/bge-small-en-v1.5`
-/// this index wrote before — is stale and is re-embedded, never compared.
+/// case). Vectors stored under any other string, or none, are never compared.
 pub fn embedding_fingerprint(vendor: &str, model: &str, revision: &str, dimension: usize, pooling: &str, normalised: bool) -> String {
     format!("{FINGERPRINT_TAG}|{vendor}|{model}|{revision}|{dimension}|{pooling}|{}", if normalised { "l2" } else { "raw" })
 }
 
 pub trait Embedder: Send + Sync {
     /// Model identity (`embedding_fingerprint`). Vectors are only comparable within one
-    /// fingerprint; a change invalidates every stored vector rather than mixing two
-    /// models' spaces.
+    /// fingerprint, so an index keeps a set for each. Empty when the model cannot be read:
+    /// the index then neither reads nor writes vectors.
     fn fingerprint(&self) -> String;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 }
@@ -88,8 +87,8 @@ mod tests {
         // The same cases are held in builderforce-memory's tests/embedding-fingerprint.test.ts:
         // the two repos cannot read each other's files in CI, so each hard-codes them.
         assert_eq!(
-            embedding_fingerprint("bfi", "bonsai-4b-q1_0", "r1", 2560, "last-token", true),
-            "emb1|bfi|bonsai-4b-q1_0|r1|2560|last-token|l2"
+            embedding_fingerprint("bfi", "bonsai-4b-q1_0", "r2", 2560, "last-token", true),
+            "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2"
         );
         assert_eq!(
             embedding_fingerprint("cloudflare", "@cf/baai/bge-m3", "r1", 1024, "vendor", false),

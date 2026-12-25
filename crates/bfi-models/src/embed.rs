@@ -7,9 +7,10 @@
 //! [`embed_ids`] — none pools on its own.
 //!
 //! The recipe has a revision. Anything that changes the vector for the same text (the
-//! pooling, the end token, the norm) bumps [`EMBED_RECIPE_REVISION`], and the TypeScript
-//! fingerprint (`embedderChain.ts` in builderforce-memory) bumps its own `revision` with it,
-//! so a store of the old vectors reads as stale.
+//! pooling, the end token, the norm, how a model's positions are rotated) bumps
+//! [`EMBED_RECIPE_REVISION`], and the TypeScript fingerprint (`embedderChain.ts` in
+//! builderforce-memory) bumps its own `revision` with it, so a store of the old vectors
+//! reads as stale.
 
 use anyhow::{ensure, Result};
 
@@ -18,7 +19,9 @@ use crate::state::SeqState;
 
 /// The recipe's revision. Mirrors the `revision` of the declared Bonsai link in
 /// builderforce-memory's `EMBEDDER_CHAIN`.
-pub const EMBED_RECIPE_REVISION: &str = "r1";
+///
+/// - `r2`: a model's RoPE scaling is applied (Bonsai asks for YaRN). `r1` ignored it.
+pub const EMBED_RECIPE_REVISION: &str = "r2";
 /// How the per-token states become one vector.
 pub const EMBED_POOLING: &str = "last-token";
 /// Whether [`Model::embed_last`] returns unit vectors.
@@ -73,6 +76,52 @@ mod tests {
         let mut v = vec![0.0, 0.0, 0.0];
         l2_normalise(&mut v);
         assert_eq!(v, vec![0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn regression_the_rope_recipe_belongs_to_the_revision() {
+        // regression: r1 vectors were made with the YaRN keys ignored. A change to what a
+        // model rotates by changes every vector, so it needs a new revision: when this
+        // fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
+        use crate::rope_scaling::tests::{bonsai, gguf};
+        let mut keys = bonsai();
+        keys.push(("rope.freq_base", bfi_gguf::MetaValue::F32(5_000_000.0)));
+        let rope = crate::qwen3::dense_config(gguf("qwen3", &keys, &[]).header()).unwrap().rope();
+        // The header of Bonsai 4B, the default embedder: 5e6^(-i/64), a quarter of it from pair 30 on,
+        // and (2/3 + 1/3 / 4) of it at pair 20, a third of the way from 15 to 30.
+        let inv = rope.pairs(128).inv_freq();
+        let recipe = (EMBED_RECIPE_REVISION, [0, 15, 20, 30, 63].map(|i| inv[i]), rope.magnitude());
+        let r2 = [1.0, 0.026_910_942, 0.006_048_297, 0.000_181_049_7, 6.362_699e-8];
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 2e-6;
+        assert_eq!(recipe.0, "r2");
+        assert!(recipe.1.iter().zip(r2).all(|(&a, b)| near(a, b)) && near(recipe.2, 1.138_629_4), "{recipe:?}");
+    }
+
+    #[test]
+    fn the_pooling_the_end_token_and_the_norm_belong_to_the_revision() {
+        // When this fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
+        assert_eq!((EMBED_RECIPE_REVISION, EMBED_POOLING, EMBED_NORMALISED), ("r2", "last-token", true));
+        let ids = embed_input_ids(&[1, 5], Some(9), 32);
+        assert_eq!(ids, [1, 5, 9], "one end token, no begin token");
+
+        let file = bfi_gguf::GgufFile::from_bytes("toy.gguf", crate::test_fixtures::bonsai_toy_f32(true)).unwrap();
+        let model = crate::load_model(&file, std::sync::Arc::new(bfi_core::CpuBackend)).unwrap();
+        let mut state = SeqState::allocate(&model.state_layout());
+        let v = embed_ids(model.as_ref(), &ids, &mut state).unwrap();
+        let length = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((length(&v) - 1.0).abs() < 1e-5, "{}", length(&v));
+
+        // A tied head multiplies the last token's state after the output norm by the token
+        // table, so the table times the vector is that token's logits, but for the length.
+        state.rewind_or_clear(0);
+        let mut logits = model.forward(&ids, &[0, 1, 2], &mut state).unwrap().as_slice().to_vec();
+        let table = file.dequant_f32("token_embd.weight").unwrap();
+        let mut scores: Vec<f32> =
+            table.chunks(v.len()).map(|row| row.iter().zip(&v).map(|(a, b)| a * b).sum()).collect();
+        l2_normalise(&mut logits);
+        l2_normalise(&mut scores);
+        assert_eq!(scores.len(), logits.len());
+        assert!(scores.iter().zip(&logits).all(|(a, b)| (a - b).abs() < 1e-4), "{scores:?} {logits:?}");
     }
 
     #[test]
