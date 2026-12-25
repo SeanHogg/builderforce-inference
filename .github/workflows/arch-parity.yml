@@ -52,7 +52,9 @@ concurrency:
 
 # Models are split over jobs so that a slow one neither delays nor loses the others. `models` are
 # names from bench/models.mjs, which pins each file by revision and SHA256; `prompts` names those of
-# bench/parity-prompts.mjs that run only when asked for.
+# bench/parity-prompts.mjs, without which a model runs all but the separate ones. A runner that is
+# lost takes its job's rows and log with it, so the 4B, for which llama.cpp needs over a second per
+# token, runs its longest prompt apart. The two 4B jobs and past-8k come first: they take longest.
 jobs:
   # Seconds long, so a broken script costs no hours of model runs.
   unit:
@@ -75,11 +77,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { name: arch-parity-bonsai2-4b, models: qwen35-bonsai2-4b, prompts: prose code multibyte chat }
+          - { name: arch-parity-bonsai2-4b-long, models: qwen35-bonsai2-4b, prompts: long }
+          - { name: arch-parity-past-8k, models: qwen3-bonsai-1.7b, prompts: past-8k }
           - { name: arch-parity, models: llama llama-spm llama-mistral gemma3 phi3 qwen35 }
           - { name: arch-parity-bonsai, models: qwen3-bonsai-1.7b qwen35-bonsai2-2b }
-          - { name: arch-parity-bonsai2-4b, models: qwen35-bonsai2-4b }
           - { name: arch-parity-bonsai2-9b-first8, models: qwen35-bonsai2-9b-first8 }
-          - { name: arch-parity-past-8k, models: qwen3-bonsai-1.7b, prompts: past-8k }
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
