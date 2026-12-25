@@ -127,3 +127,43 @@ fn gpt2_runs_merges_and_no_default_bos() {
     assert_eq!(tok.encode("hello hello", false).unwrap(), vec![5, 6, 3, 4, 5, 6, 3]);
     assert_eq!(tok.encode("hello", true).unwrap(), vec![5, 6, 3]);
 }
+
+#[test]
+fn llama_cpp_group_names_map_to_their_pre_types() {
+    for name in ["starcoder", "minerva-7b"] {
+        assert_eq!(PreTok::from_name(name), PreTok::Smollm, "{name}");
+    }
+    for name in ["falcon-h1", "midm-2.0", "lfm2"] {
+        assert_eq!(PreTok::from_name(name), PreTok::Llama3, "{name}");
+    }
+    for name in ["gigachat", "jina-v1-en", "jina-v2-es", "jina-v2-de"] {
+        assert_eq!(PreTok::from_name(name), PreTok::Gpt2, "{name}");
+    }
+}
+
+#[test]
+fn regression_qwen_names_are_exact_not_substrings() {
+    // regression: `contains("qwen")` sent any name with "qwen" in it to the Qwen regex.
+    assert_eq!(PreTok::from_name("qwen2"), PreTok::Qwen);
+    assert_eq!(PreTok::from_name("deepseek-r1-qwen"), PreTok::Qwen);
+    assert_eq!(PreTok::from_name("qwen35"), PreTok::Qwen);
+    assert_eq!(PreTok::from_name("not-a-qwen-pre"), PreTok::Gpt2);
+}
+
+#[test]
+fn regression_from_header_empty_pre_runs_the_default_chain() {
+    // regression: an empty `tokenizer.ggml.pre` runs llama.cpp DEFAULT (punctuation,
+    // GPT-2, digit runs, then digits in threes), not GPT-2 alone.
+    let tok = bpe_tok("");
+    assert_eq!(tok.pre, PreTok::Default);
+    assert_eq!(tok.pre.split("x=1234").unwrap(), strs(&["x", "=", "123", "4"]));
+    assert_eq!(bpe_tok("default").pre, PreTok::Default);
+}
+
+#[test]
+fn regression_from_header_unknown_pre_runs_gpt2() {
+    // regression: an unknown name falls back to GPT-2 (digit runs kept whole).
+    let tok = bpe_tok("no-such-pre");
+    assert_eq!(tok.pre, PreTok::Gpt2);
+    assert_eq!(tok.pre.split("x=1234").unwrap(), strs(&["x", "=", "1234"]));
+}

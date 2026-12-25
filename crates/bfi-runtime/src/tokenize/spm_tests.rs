@@ -139,3 +139,17 @@ fn phi3_specials_strip_following_whitespace() {
     assert_eq!(phi3.encode("<|user|>\nhe", false).unwrap(), vec![USER, SP_HE]);
     assert_eq!(phi3.encode("<s>\nhe", false).unwrap(), vec![BOS, SPACE, NL, HE]);
 }
+
+#[test]
+fn regression_phi3_rstrip_drops_vertical_tab_like_c_isspace() {
+    // regression: RSTRIP stopped at `\v` (Rust's ASCII whitespace omits it; C isspace has it).
+    let phi3 = spm_tok(vec![("general.name", MetaValue::String("Phi3".into()))]);
+    assert_eq!(phi3.encode("<|user|>\u{0B}\nhe", false).unwrap(), vec![USER, SP_HE]);
+}
+
+#[test]
+fn regression_unknown_type_token_is_matched_as_a_special() {
+    // regression: llama.cpp's special cache includes UNKNOWN (type 2) tokens, so `<unk>`
+    // in text is the one token, not its characters.
+    assert_eq!(no_prefix().encode("he<unk>he", false).unwrap(), vec![HE, UNK, HE]);
+}

@@ -17,8 +17,14 @@ use pretok::PreTok;
 use spm::Spm;
 
 /// GGUF `tokenizer.ggml.token_type` values that are matched verbatim in text
-/// (llama.cpp `LLAMA_TOKEN_TYPE_CONTROL` / `USER_DEFINED`), e.g. `<|im_start|>`.
-const SPECIAL_TOKEN_TYPES: [i64; 2] = [3, 4];
+/// (llama.cpp's special cache: `LLAMA_TOKEN_TYPE_UNKNOWN` / `CONTROL` / `USER_DEFINED`),
+/// e.g. `<unk>`, `<|im_start|>`.
+const SPECIAL_TOKEN_TYPES: [i64; 3] = [2, 3, 4];
+
+/// The bytes a RSTRIP special drops after it: C `isspace` (ASCII whitespace plus `\v`).
+fn is_c_space(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0B
+}
 
 /// Specials that llama.cpp does *not* mark RSTRIP for a Phi-3 model.
 const PHI3_KEEP_SPACE: [&str; 3] = ["<unk>", "<s>", "<|endoftext|>"];
@@ -276,7 +282,7 @@ impl Tokenizer {
                 out.push((&text[i..i + s.len()], Some(*id)));
                 i += s.len();
                 if *rstrip {
-                    let ws = text.as_bytes()[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                    let ws = text.as_bytes()[i..].iter().take_while(|b| is_c_space(**b)).count();
                     i += ws;
                 }
                 start = i;

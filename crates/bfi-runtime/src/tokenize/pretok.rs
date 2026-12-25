@@ -38,14 +38,14 @@ impl PreTok {
     /// llama.cpp refuses to load) falls back to GPT-2, warning once.
     pub(super) fn from_name(pre: &str) -> PreTok {
         let lower = pre.to_ascii_lowercase();
-        if lower.contains("qwen") {
-            return PreTok::Qwen;
-        }
         match lower.as_str() {
             "" | "default" => PreTok::Default,
-            "gpt-2" | "gpt2" | "phi-2" | "mpt" | "olmo" | "jais" | "jina-es" | "jina-de" => PreTok::Gpt2,
-            "smollm" | "refact" | "command-r" | "codeshell" | "exaone" => PreTok::Smollm,
-            "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "pixtral" => PreTok::Llama3,
+            "gpt-2" | "gpt2" | "phi-2" | "mpt" | "olmo" | "jais" | "jina-es" | "jina-de" | "gigachat" | "jina-v1-en"
+            | "jina-v2-es" | "jina-v2-de" => PreTok::Gpt2,
+            "smollm" | "refact" | "command-r" | "codeshell" | "exaone" | "starcoder" | "minerva-7b" => PreTok::Smollm,
+            "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "pixtral" | "falcon-h1" | "midm-2.0" | "lfm2" => PreTok::Llama3,
+            // qwen35 kept on the Qwen2 regex it ran before the exact-name table.
+            "qwen2" | "deepseek-r1-qwen" | "qwen35" => PreTok::Qwen,
             other => {
                 static WARN: Once = Once::new();
                 WARN.call_once(|| {
