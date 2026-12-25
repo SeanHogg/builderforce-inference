@@ -7,7 +7,7 @@
 //! "Before" is [`super::reference`]. The vocab is trained here on this crate's sources and
 //! a Chinese sample, byte-level with the Qwen pre-tokenizer and 26 `<|…|>` specials.
 
-use super::reference::{Reference, Vocab};
+use super::reference::{byte_alphabet, Reference, Vocab};
 use super::*;
 use crate::sample::Rng;
 use std::hint::black_box;
@@ -46,15 +46,7 @@ fn unspaced(len: usize) -> String {
 /// A byte-level BPE vocab trained on `corpus`.
 fn train(corpus: &str) -> Vocab {
     let mut v = Vocab { model: Some("gpt2"), pre: "qwen2", ..Vocab::default() };
-    (0..=0x7Fu8).for_each(|b| v.push(byte_level::encode_bytes(&char::from(b).to_string()).collect::<String>(), 1, 0.0));
-    // Every byte 0x80..=0xFF occurs in some character's UTF-8 or is never needed.
-    for c in ('\u{80}'..'\u{800}').chain('\u{800}'..'\u{FFFF}').chain(['\u{10000}', '\u{40000}', '\u{100000}']) {
-        for t in byte_level::encode_bytes(c.encode_utf8(&mut [0; 4])) {
-            if v.tokens.len() < 256 && !v.tokens.contains(&t.to_string()) {
-                v.push(t, 1, 0.0);
-            }
-        }
-    }
+    byte_alphabet().into_iter().for_each(|c| v.push(c, 1, 0.0));
     let mut counts: HashMap<String, usize> = HashMap::new();
     for piece in PreTok::Qwen.split(corpus).unwrap() {
         *counts.entry(piece).or_default() += 1;

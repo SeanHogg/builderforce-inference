@@ -216,6 +216,35 @@ fn a_device_error_in_a_segment_reaches_the_next_readback_once() {
     assert_eq!(g.settle_checked(&f), Ok(()));
 }
 
+/// Launches one qwen3 decode step makes with 28 layers (21 per layer, 4 around them).
+const STEP: u32 = 28 * 21 + 4;
+
+/// What timing costs per decode step, counted at three sizes. Off it makes no profile call
+/// and holds nothing. On it makes one per 32 launches, the submits CubeCL would make
+/// anyway; each creates three buffers of at most 16 bytes and reuses a pooled query set
+/// (cubecl-wgpu 0.10 `timings.rs`).
+#[test]
+fn cost_per_step_is_zero_when_off_and_flat_when_on() {
+    for steps in [1usize, 10, 100] {
+        let (g, f) = (gate(32, true), Fake::default());
+        let decode = || {
+            for _ in 0..steps {
+                launch(&g, &f, 0..STEP);
+                g.settle(&f);
+            }
+        };
+        decode();
+        assert_eq!(f.ran.lock().len(), steps * STEP as usize);
+        assert_eq!(f.segments.lock().len(), 0, "off, {steps} steps");
+
+        assert!(g.open());
+        decode();
+        let recorder = g.close(&f).unwrap();
+        assert_eq!(f.segments.lock().len(), steps * STEP.div_ceil(32) as usize, "on, {steps} steps");
+        assert_eq!(recorder.peak_unread, 0, "timestamps that arrived are not kept");
+    }
+}
+
 fn gpu() -> Option<Gpu> {
     crate::gpu_or_skip(open_native(), "the busy scope tests")
 }
@@ -264,6 +293,22 @@ fn regression_busy_time_grows_past_the_first_compute_pass() {
     measure(32);
     let (Some(one), Some(many)) = (measure(32), measure(32 * 16)) else { return };
     assert!(many > one * 4, "16 passes took {many:?}, one took {one:?}");
+}
+
+/// Unread readback buffers follow one decode step, not the length of the reply.
+#[test]
+fn unread_timestamps_do_not_grow_with_the_number_of_steps() {
+    let Some(g) = gpu() else { return };
+    let per_step = STEP.div_ceil(32) as usize;
+    for steps in [1usize, 8, 64] {
+        assert_eq!(g.gate.open(), g.client.properties().timing_method == TimingMethod::Device);
+        for _ in 0..steps {
+            chain(&g, STEP as usize);
+        }
+        let Some(recorder) = g.gate.close(&g.client) else { return };
+        eprintln!("unread at once over {steps} steps: {}", recorder.peak_unread);
+        assert!(recorder.peak_unread <= 3 * per_step, "{} after {steps} steps", recorder.peak_unread);
+    }
 }
 
 #[test]

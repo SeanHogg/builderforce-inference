@@ -1,7 +1,7 @@
 //! Randomised (fixed seed) comparison of the encoder with [`super::reference`]: every
 //! pre-tokenizer, byte-level and plain-character BPE, and SentencePiece.
 
-use super::reference::{Reference, Vocab};
+use super::reference::{byte_alphabet, Reference, Vocab};
 use super::*;
 use crate::sample::Rng;
 
@@ -54,20 +54,20 @@ fn random_vocab(rng: &mut Rng, model: Option<&'static str>, pre: &'static str) -
     if model == Some("llama") || chance(rng, 0.8) {
         v.unk = Some(0);
     }
-    for b in 0..=255u8 {
-        let byte = String::from_utf8(vec![b]);
-        match (model, byte) {
-            (Some("gpt2"), _) => {
-                if chance(rng, 0.98) {
-                    v.push(byte_level::encode_bytes(&char::from(b).to_string()).last().unwrap(), 1, -1.0);
-                }
+    if model == Some("gpt2") {
+        for c in byte_alphabet() {
+            if chance(rng, 0.98) {
+                v.push(c, 1, -1.0);
             }
-            (_, Ok(ascii)) if chance(rng, 0.7) => v.push(ascii, 1, -1.0),
-            _ if chance(rng, 0.9) => v.push(format!("<0x{b:02X}>"), 6, 0.0),
-            _ => {}
         }
-    }
-    if model != Some("gpt2") {
+    } else {
+        for b in 0..=255u8 {
+            if b.is_ascii() && chance(rng, 0.7) {
+                v.push(char::from(b), 1, -1.0);
+            } else if chance(rng, 0.9) {
+                v.push(format!("<0x{b:02X}>"), 6, 0.0);
+            }
+        }
         for c in "東京好é👩\u{200D}\u{2581}".chars() {
             v.push(c, 1, -1.0);
         }

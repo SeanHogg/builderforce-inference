@@ -13,18 +13,20 @@ use crate::byte_level;
 #[derive(Debug, Clone)]
 pub(super) struct Merges {
     /// Merged text → (byte length of its left part, rank) of each merge that forms it.
-    by_text: HashMap<String, Vec<(usize, u32)>>,
+    by_text: HashMap<String, Vec<(u32, u32)>>,
 }
 
 impl Merges {
     /// `merges` are `"left right"` pairs in rank order; a repeated pair keeps its first rank.
     pub(super) fn new(merges: &[String]) -> Self {
-        let mut by_text: HashMap<String, Vec<(usize, u32)>> = HashMap::with_capacity(merges.len());
+        let mut by_text: HashMap<String, Vec<(u32, u32)>> = HashMap::with_capacity(merges.len());
         for (rank, merge) in merges.iter().enumerate() {
             let Some((left, right)) = merge.split_once(' ') else { continue };
-            let splits = by_text.entry(format!("{left}{right}")).or_default();
-            if splits.iter().all(|&(len, _)| len != left.len()) {
-                splits.push((left.len(), rank as u32));
+            let left_len = left.len() as u32;
+            // Nearly every text is formed by one merge: room for one, not `Vec`'s first four.
+            let splits = by_text.entry(format!("{left}{right}")).or_insert_with(|| Vec::with_capacity(1));
+            if splits.iter().all(|&(len, _)| len != left_len) {
+                splits.push((left_len, rank as u32));
             }
         }
         Self { by_text }
@@ -33,7 +35,7 @@ impl Merges {
     /// The rank of merging `pair[..left_len]` with `pair[left_len..]` (lower merges first).
     pub(super) fn rank(&self, pair: &str, left_len: usize) -> Option<u32> {
         let splits = self.by_text.get(pair)?;
-        splits.iter().find(|&&(len, _)| len == left_len).map(|&(_, rank)| rank)
+        splits.iter().find(|&&(len, _)| len as usize == left_len).map(|&(_, rank)| rank)
     }
 }
 

@@ -54,6 +54,18 @@ impl Vocab {
     }
 }
 
+/// The byte-level alphabet character of every byte that occurs in UTF-8 text, by byte.
+pub(super) fn byte_alphabet() -> Vec<char> {
+    // One character per lead byte, and U+0080..U+00C0 for every continuation byte.
+    let two = (0x80..0x800).step_by(0x40).chain(0x80..0xC0);
+    let more = (0x800..0x1_0000).step_by(0x800).chain([0x1_0000, 0x4_0000, 0x8_0000, 0xC_0000, 0x10_0000]);
+    let chars: String = (0..0x80).chain(two).chain(more).filter_map(char::from_u32).collect();
+    let mut bytes: Vec<(u8, char)> = chars.bytes().zip(byte_level::encode_bytes(&chars)).collect();
+    bytes.sort_unstable();
+    bytes.dedup();
+    bytes.into_iter().map(|(_, c)| c).collect()
+}
+
 /// The previous encoder over `tok`'s vocab, counting its work.
 pub(super) struct Reference<'a> {
     tok: &'a Tokenizer,

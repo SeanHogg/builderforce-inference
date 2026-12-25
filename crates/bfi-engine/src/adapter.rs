@@ -324,6 +324,7 @@ mod tests {
             metadata: [("general.architecture".to_string(), MetaValue::String("qwen3".into()))].into_iter().collect(),
             tensors: vec![TensorInfo { name: "blk.0.attn_q.weight".into(), dims: vec![4, 2], ggml_type: TYPE_F32, offset: 0 }],
             tensor_data_offset: 0,
+            index: Default::default(),
         }
     }
 
