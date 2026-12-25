@@ -160,12 +160,13 @@ impl Store {
         )?;
         {
             let mut ins_chunk = tx.prepare(
-                "INSERT INTO chunks(path, start_line, end_line, symbol, kind, text) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO chunks(path, start_line, end_line, symbol, kind, text, hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             let mut ins_fts = tx.prepare("INSERT INTO chunks_fts(rowid, symbol, path, body) VALUES(?1, ?2, ?3, ?4)")?;
             let path_terms = terms::search_terms(path).join(" ");
             for c in &fc.chunks {
-                ins_chunk.execute(params![path, c.start_line as i64, c.end_line as i64, c.symbol, c.kind, c.text])?;
+                let hash = vectors::text_hash(path, c.symbol.as_deref(), &c.text);
+                ins_chunk.execute(params![path, c.start_line as i64, c.end_line as i64, c.symbol, c.kind, c.text, hash])?;
                 let id = tx.last_insert_rowid();
                 let sym_terms = c.symbol.as_deref().map(|s| terms::search_terms(s).join(" ")).unwrap_or_default();
                 ins_fts.execute(params![id, sym_terms, path_terms, terms::search_terms(&c.text).join(" ")])?;

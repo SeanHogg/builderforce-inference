@@ -217,6 +217,22 @@ fn regression_a_vector_is_not_used_for_a_chunk_that_took_over_its_id() {
 }
 
 #[test]
+fn a_changed_text_beside_its_old_hash_is_not_searched_by_the_old_vector() {
+    // No release changes a text in place. If one did, with the triggers gone, the hash on
+    // the chunk's row would be wrong: the search itself still sees that the text is another.
+    let w = Workspace::new();
+    w.open(R2).embed_pending().unwrap();
+    let index = Index::open(w.root(), &w.db(), Some(Arc::new(R2))).unwrap();
+    w.sql()
+        .execute_batch(
+            "DROP TRIGGER chunks_delete_vectors; DROP TRIGGER chunks_change_hash;
+             UPDATE chunks SET path='zeta.ts', text='beta', symbol=NULL WHERE path='alpha.ts';",
+        )
+        .unwrap();
+    assert!(index.search("wanted", 5, None).unwrap().iter().all(|h| h.path != "zeta.ts"));
+}
+
+#[test]
 fn regression_an_old_release_that_drops_the_tables_leaves_no_vector_in_use() {
     // regression: a release with another schema number drops the chunks and their trigger,
     // and the new ones are numbered from 1 again.

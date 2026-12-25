@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const EMBED_BATCH: usize = 64;
+/// Chunks compared with their vectors in one go, and the pause that lets a search in.
+const CHECK_BATCH: usize = 500;
+const CHECK_PAUSE: Duration = Duration::from_millis(1);
 /// Vectors deleted in one transaction, and the pause after it: another process waits a few
 /// milliseconds for its turn to write, never the seconds after which it would give up.
 const CLEAN_UP_BATCH: usize = 200;
@@ -26,7 +29,13 @@ impl Index {
             bail!("the embedding model had no fingerprint when the index was opened");
         };
         if !self.checked_vectors.swap(true, Ordering::SeqCst) {
-            self.store.lock().unwrap().delete_stale_vectors(recipe)?;
+            let mut after = i64::MIN;
+            loop {
+                let last = self.store.lock().unwrap().check_vectors(recipe, after, CHECK_BATCH)?;
+                let Some(last) = last else { break };
+                after = last;
+                std::thread::sleep(CHECK_PAUSE);
+            }
         }
         let mut total = 0;
         loop {
