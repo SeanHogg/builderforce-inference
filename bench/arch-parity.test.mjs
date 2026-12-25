@@ -1,7 +1,7 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, templateCheck, warningsOf, withEveryRow, N_TOKENS, TEMPLATE_GAPS } from './arch-parity.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, templateCheck, warningsOf, N_TOKENS, TEMPLATE_GAPS } from './arch-parity.mjs';
 import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_FLIP_MARGIN, MAX_REFERENCE_DISTANCE, STEP_SUPPORT, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
@@ -12,19 +12,6 @@ test('parseParityArgs takes the server, the bfi example and name=path models', (
   assert.throws(() => parseParityArgs(['--engine', 'x']), /unknown option --engine/);
   assert.throws(() => parseParityArgs(['--n']), /missing value/);
   assert.throws(() => parseParityArgs(['stray']), /unexpected argument/);
-});
-
-test('regression: rows that were done stay when a later step fails, and the rest have no result', async () => {
-  // regression: a request that timed out on one long prompt lost the model's other prompts.
-  const rows = async function* () {
-    yield { name: 'm/prose', verdict: 'identical' };
-    throw new Error('/completion: no answer within 2700 s');
-  };
-  const got = [];
-  for await (const r of withEveryRow(['m/prose', 'm/long', 'm/chat'], rows())) got.push(r);
-  const none = (name) => ({ name, error: '/completion: no answer within 2700 s' });
-  assert.deepEqual(got, [{ name: 'm/prose', verdict: 'identical' }, none('m/long'), none('m/chat')]);
-  assert.ok(failed(none('m/long')), 'no result is not a pass');
 });
 
 test('firstDivergence is the first differing index, a length difference included', () => {
@@ -297,6 +284,10 @@ test("bfi's choice is judged even when it is outside the compared candidates", (
   const bfi = { tokenized: [1], generated: [CANDIDATES], forced: [{ argmax: CANDIDATES, argmax_logprob: -0.5, logprobs: top.slice(0, CANDIDATES).map(([, lp]) => lp) }] };
   const r = judged(llama, bfi, 0.1);
   assert.deepEqual([r.verdict, r.closeness.bfi.compared, r.closeness.bfi.maxId], ['different', CANDIDATES + 1, CANDIDATES]);
+  // regression: llama.cpp's error on bfi's choice was part of what bfi's limits are multiples of
+  const ref = reference(llama, 0.1);
+  ref.steps[0].top[CANDIDATES].logprob += 9;
+  near(compareRun('m', llama, bfi, [], ref).closeness.worstMean, 0.1);
 });
 
 test('missing numbers never pass', () => {
@@ -327,12 +318,15 @@ test('the chat rendering names which of llama.cpp\'s it equals', () => {
 });
 
 test('regression: a known template gap warns while it is there, and fails once the renderings match', () => {
-  const llama = { ...base(0.02), messages: ['m'], renderings: { 'thinking on': 'a', 'thinking off': 'a' } };
+  const llama = { ...base(0.02), messages: [{ role: 'user', content: 'hi' }], renderings: { 'thinking on': 'a', 'thinking off': 'a' } };
+  const known = '\n\n<|user|>\nhi\n\n\n<|assistant|>\n\n';
   const row = (rendered) => compareRun('llama-spm/chat', llama, { ...sameIds(0.05), rendered }, [], reference(llama, 0.05));
-  assert.deepEqual([failed(row('x')), failed(row('a'))], [false, true]);
-  assert.match(warningsOf(row('x')).join(), /llama-spm\/chat: bfi renders the chat unlike llama\.cpp \(bug: .*eos_token/);
+  assert.deepEqual([failed(row(known)), failed(row('a'))], [false, true]);
+  // regression: any other text passed too, an empty one included
+  assert.deepEqual(['', null, `${known}x`].map((r) => [failed(row(r)), row(r).template.label, warningsOf(row(r))]), Array(3).fill([true, 'DIFFERENT', []]));
+  assert.match(warningsOf(row(known)).join(), /llama-spm\/chat: bfi renders the chat unlike llama\.cpp \(bug: .*eos_token/);
   assert.match(md(row('a')), /identical, but listed in TEMPLATE_GAPS/);
-  for (const why of Object.values(TEMPLATE_GAPS)) assert.match(why, /^(bug|policy): /);
+  for (const { why } of Object.values(TEMPLATE_GAPS)) assert.match(why, /^(bug|policy): /);
 });
 
 test('bfi passes that disagree in the same context are an error, not a verdict', () => {

@@ -19,8 +19,9 @@
 //        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--prompts past-8k] [--n 32]
 //        [--out parity-out]
 // A row that could not be measured (a server that died, a time limit, runs that cannot be judged
-// by) is NO RESULT: neither a pass nor a difference. It fails the run too. Every row is printed
-// and saved when it is done, so what follows cannot lose it.
+// by) is NO RESULT: neither a pass nor a difference. It fails the run too. The report lists every
+// expected row from the start and is saved after each one, so a run that is stopped says which
+// rows it did not get to.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,23 +39,30 @@ export const N_TOKENS = 32;
 const BFI_LIMIT_MS = 60 * 60_000;
 
 /**
- * Models whose chat bfi is known to render unlike llama.cpp, and why. Such a row warns; it fails
- * once the renderings match, so that a fixed gap leaves this list.
+ * Models whose chat bfi is known to render unlike llama.cpp: `why`, and what bfi `renders` for
+ * one user message. Such a row warns. It fails on any other wrong rendering, and once the
+ * renderings match, so that a fixed gap leaves this list.
  */
 export const TEMPLATE_GAPS = {
-  'llama-spm': 'bug: bfi-runtime chat.rs gives the template an empty eos_token and does not trim block lines',
-  'llama-mistral': 'policy: the GGUF has no chat template, for which llama.cpp uses ChatML and bfi plain "role: content" lines',
+  'llama-spm': {
+    why: 'bug: bfi-runtime chat.rs gives the template an empty eos_token and does not trim block lines',
+    renders: (content) => `\n\n<|user|>\n${content}\n\n\n<|assistant|>\n\n`,
+  },
+  'llama-mistral': {
+    why: 'policy: the GGUF has no chat template, for which llama.cpp uses ChatML and bfi plain "role: content" lines',
+    renders: (content) => `user: ${content}\nassistant:\n`,
+  },
 };
 
 /**
  * How bfi's rendering of `llama`'s chat compares: `{ label, ok, gap }`. `label` names the
- * rendering of llama.cpp's it equals, and `gap` is why a listed model differs.
+ * rendering of llama.cpp's it equals, and `gap` is why a listed model differs, in the way listed.
  */
 export function templateCheck(name, llama, bfi, gaps = TEMPLATE_GAPS) {
   if (!llama.messages) return { label: '-', ok: true };
   const same = Object.entries(llama.renderings).filter(([, text]) => text === bfi.rendered).map(([which]) => which);
   const gap = gaps[name.split('/')[0]];
-  if (!same.length) return { label: gap ? 'KNOWN GAP' : 'DIFFERENT', ok: Boolean(gap), gap };
+  if (!same.length) return gap?.renders(llama.messages[0].content) === bfi.rendered ? { label: 'KNOWN GAP', ok: true, gap: gap.why } : { label: 'DIFFERENT', ok: false };
   const label = same.length === Object.keys(llama.renderings).length ? 'identical' : `identical (${same.join(', ')})`;
   return gap ? { label: `${label}, but listed in TEMPLATE_GAPS`, ok: false } : { label, ok: true };
 }
@@ -168,28 +176,36 @@ export function describe(r) {
   return [`${r.llama.prompt.length} prompt tokens`, ...out].map((line) => `- ${r.name}: ${line}`);
 }
 
-async function bfiRun(o, gguf, llama) {
+/** What greedy_ids says of `llama`'s prompt and ids; throws unless it ran on exactly those. */
+export async function bfiRun(o, gguf, llama, run = spawnCapture) {
   const candidates = candidatesOf(llama.steps).map((step) => step.map((t) => t.id).join(','));
   const args = [gguf, '--prompt', llama.text, '--ids', llama.prompt.join(','), '-n', String(o.n)];
   args.push('--force', llama.generated.join(','), '--candidates', candidates.join(';'));
   if (llama.messages) args.push('--messages', JSON.stringify(llama.messages));
-  const r = await spawnCapture(o.bfi, args, process.env, BFI_LIMIT_MS);
+  const r = await run(o.bfi, args, process.env, BFI_LIMIT_MS);
   if (r.code === null) throw new Error(`greedy_ids was killed after ${Math.round(r.seconds)} s (at most ${BFI_LIMIT_MS / 1000})`);
   if (r.code !== 0) throw new Error(`greedy_ids exited ${r.code}: ${r.err.trim().slice(-400)}`);
-  return JSON.parse(r.out.trim().split('\n').pop());
+  const bfi = JSON.parse(r.out.trim().split('\n').pop());
+  const at = firstDivergence(llama.prompt, bfi.input);
+  if (at !== -1) throw new Error(`greedy_ids ran on another prompt: token ${at} is ${bfi.input[at]}, given ${llama.prompt[at]}`);
+  if (bfi.generated.length !== o.n || bfi.forced.length !== o.n) throw new Error(`greedy_ids gave ${bfi.generated.length} ids and ${bfi.forced.length} forced steps, ${o.n} asked for`);
+  return bfi;
 }
 
+/** What modelResults runs the engines with. */
+const TOOLS = { llamaRuns, controlRuns, referenceRun, bfiRun };
+
 /** One model over `prompts`, a result each as it is done: `{ name, error }` for a prompt without one. */
-async function* modelResults(options, model, gguf, prompts, scratch) {
+export async function* modelResults(options, model, gguf, prompts, scratch, tools = TOOLS) {
   const o = { ...options, context: contextFor(prompts) };
-  const llamas = await llamaRuns(o, gguf, prompts);
-  const controls = await controlRuns(o, gguf, llamas);
-  const reference = await referenceRun(o, gguf, llamas, scratch);
+  const llamas = await tools.llamaRuns(o, gguf, prompts);
+  const controls = await tools.controlRuns(o, gguf, llamas);
+  const reference = await tools.referenceRun(o, gguf, llamas, scratch);
   for (const [i, llama] of llamas.entries()) {
     const name = `${model}/${llama.name}`;
     const own = { controls: controls.map((c) => ({ name: c.name, steps: c.steps[i] })), reference: { type: reference.type, steps: reference.steps[i] } };
     try {
-      const bfi = await bfiRun(o, gguf, llama);
+      const bfi = await tools.bfiRun(o, gguf, llama);
       yield { ...compareRun(name, llama, bfi, own.controls, own.reference), ...own };
     } catch (e) {
       yield { name, error: e.message };
@@ -197,17 +213,19 @@ async function* modelResults(options, model, gguf, prompts, scratch) {
   }
 }
 
-/** The results of `rows`, and `{ name, error }` for each of `names` that had none when it threw. */
+/** The results of `rows`, and `{ name, error }` for each of `names` that had none when it threw or ended. */
 export async function* withEveryRow(names, rows) {
   const left = new Set(names);
+  let error = 'the run ended without this row';
   try {
     for await (const r of rows) {
       left.delete(r.name);
       yield r;
     }
   } catch (e) {
-    for (const name of left) yield { name, error: e.message };
+    error = e.message;
   }
+  for (const name of left) yield { name, error };
 }
 
 /** One result on the console, its ids too where the engines differ. */
@@ -231,33 +249,36 @@ function save(o, results, seconds) {
   writeFileSync(join(o.out, 'results.md'), `${toMarkdown(results, meta)}\n${detection}\n`);
 }
 
-async function main() {
-  const o = parseParityArgs(process.argv.slice(2));
+/** Every model over its prompts, saved to `o.out` as it goes. Whether all rows passed. */
+export async function runParity(o, rowsOf = modelResults) {
   const prompts = promptsFor(o.prompts);
+  const nameOf = (model) => (p) => `${model}/${p.name}`;
   mkdirSync(o.out, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'arch-parity-'));
-  const results = [];
+  // A row that is not there when the run is stopped has no result, and the report says so.
+  const rows = new Map(o.model.flatMap(([model]) => prompts.map(nameOf(model))).map((name) => [name, { name, error: 'the run was stopped before this row was done' }]));
   const seconds = {};
+  const saveAll = () => save(o, [...rows.values()], seconds);
+  saveAll();
   for (const [model, gguf] of o.model) {
     const t0 = Date.now();
-    for await (const r of withEveryRow(prompts.map((p) => `${model}/${p.name}`), modelResults(o, model, gguf, prompts, scratch))) {
+    for await (const r of withEveryRow(prompts.map(nameOf(model)), rowsOf(o, model, gguf, prompts, scratch))) {
       seconds[model] = Math.round((Date.now() - t0) / 1000);
       print(r);
-      results.push(r);
-      save(o, results, seconds);
+      rows.set(r.name, r);
+      saveAll();
     }
     console.log(`${model}: ${seconds[model]} s`);
   }
   rmSync(scratch, { recursive: true, force: true });
+  const results = [...rows.values()];
   const [none, bad] = [results.filter((r) => r.error), results.filter((r) => !r.error && failed(r))];
   if (none.length) console.error(`no result: ${none.map((r) => r.name).join(', ')}`);
   if (bad.length) console.error(`parity failed: ${bad.map((r) => r.name).join(', ')}`);
-  if (none.length + bad.length) process.exit(1);
+  return none.length + bad.length === 0;
 }
 
 if (process.argv[1]?.endsWith('arch-parity.mjs')) {
-  main().catch((e) => {
-    console.error(e);
-    process.exit(1);
-  });
+  const passed = await runParity(parseParityArgs(process.argv.slice(2)));
+  process.exit(passed ? 0 : 1);
 }

@@ -1,6 +1,6 @@
 // Where the ERROR_FACTORS of bench/parity-verdict.mjs come from, and what they catch
-// (COM-G042). Reads the ratios.json (or results.json) of arch-parity runs, the artifact
-// parity-ratios of every CI run: the more CPUs among them the better.
+// (COM-G042). Reads the ratios.json (or results.json) of arch-parity runs, one per CI job in
+// its artifact <job>-ratios: the more CPUs among them the better.
 //
 // Without --detect it uses llama.cpp's numbers only: each of its runs judged against its other
 // runs (selfRatios), the tail of those ratios, and per limit how many failures of a correct

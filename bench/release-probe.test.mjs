@@ -64,8 +64,8 @@ test('the report has the build, the text of a run and the error of a failure', (
     ],
     { label: 't', kind: 'cli', hash: 'h1', commit: 'c1', required: ['a'] },
   );
-  assert.match(md, /## t \(cli\)\n\nsha256 h1, built from c1\./);
-  assert.match(md, /\| a \| a\.gguf \| yes \| runs \| 0 \| Paris \/x \| - \|/);
-  assert.match(md, /\| b \| b\.gguf \| no \| DOES NOT RUN \| 1 \| - \| error: missing tensor q \|/);
-  assert.match(md, /\| c \| c\.gguf \| no \| DOES NOT RUN \| killed \| - \| - \|/);
+  assert.match(md, /## t \(cli\)\n\nsha256 h1, built from c1\..*the text is not checked/);
+  assert.match(md, /\| a \| a\.gguf \| yes \| ran \| 0 \| Paris \/x \| - \|/);
+  assert.match(md, /\| b \| b\.gguf \| no \| DID NOT RUN \| 1 \| - \| error: missing tensor q \|/);
+  assert.match(md, /\| c \| c\.gguf \| no \| DID NOT RUN \| killed \| - \| - \|/);
 });

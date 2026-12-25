@@ -2,6 +2,7 @@
 // read its raw log-probabilities one step at a time, and do so again under each control
 // configuration of bench/parity-verdict.mjs and on the float reference.
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { rmSync, statfsSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -70,28 +71,42 @@ export function topOf(response, step) {
   return top.map(({ id, logprob }) => ({ id, logprob }));
 }
 
-async function waitHealthy(exited, timeoutMs = 300_000) {
+/** Throw unless a `/completion` response is one token after all of the `sent` prompt ids. */
+export function checkCompletion(response, sent, step) {
+  const { tokens_evaluated: read, tokens_predicted: made, truncated } = response;
+  if (truncated !== false || read !== sent || made !== 1) throw new Error(`/completion at step ${step} read ${read} of ${sent} tokens and made ${made} (truncated: ${truncated})`);
+}
+
+/** Throw unless the server that answered with `props` (`/props`) was started as `alias`. */
+export function checkOwn(props, alias) {
+  if (props.model_alias !== alias) throw new Error(`port ${PORT} is another server's (model ${props.model_alias ?? 'unknown'})`);
+}
+
+async function waitHealthy(exited, alias, timeoutMs = 300_000) {
   const t0 = Date.now();
+  const get = (path) => fetch(`http://127.0.0.1:${PORT}${path}`);
   let last = 'no response';
   while (Date.now() - t0 < timeoutMs) {
     if (exited.why) throw new Error(`llama-server ${exited.why} before it was healthy`);
     try {
-      const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-      if (r.ok) return;
+      const r = await get('/health');
+      if (r.ok) break;
       last = `HTTP ${r.status}`;
     } catch (e) {
       last = e.message; // not listening yet (model loading); kept for the timeout error
     }
     await new Promise((res) => setTimeout(res, 500));
   }
-  throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
+  if (Date.now() - t0 >= timeoutMs) throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
+  checkOwn(await (await get('/props')).json(), alias);
 }
 
 const post = (path, body) => postJson(PORT, path, body);
 
 /** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
 async function withServer({ server, threads, context }, gguf, extra, fn) {
-  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(context), '-np', '1', '--no-warmup', ...extra];
+  const alias = `parity-${randomUUID()}`;
+  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(context), '-np', '1', '--no-warmup', '--alias', alias, ...extra];
   const proc = spawn(server, args, { stdio: ['ignore', 'inherit', 'inherit'] });
   const exited = { why: '' };
   const gone = new Promise((resolve) => {
@@ -103,7 +118,7 @@ async function withServer({ server, threads, context }, gguf, extra, fn) {
     proc.on('error', (e) => done(`did not start: ${e.message}`));
   });
   try {
-    await waitHealthy(exited);
+    await waitHealthy(exited, alias);
     return await fn();
   } finally {
     proc.kill('SIGKILL');
@@ -116,7 +131,9 @@ export async function decodeSteps({ prompt, sampled }, n, forced, send = post) {
   const steps = [];
   const ids = [...prompt];
   for (let i = 0; i < n; i++) {
-    const top = topOf(await send('/completion', stepRequest([...ids], sampled)), i);
+    const response = await send('/completion', stepRequest([...ids], sampled));
+    checkCompletion(response, ids.length, i);
+    const top = topOf(response, i);
     const id = forced ? forced[i] : top[0].id;
     steps.push({ id, top });
     ids.push(id);
@@ -131,7 +148,7 @@ export function checkCandidates(steps) {
 }
 
 /** llama.cpp's ids of `text`, special tokens in it included, as `{ id, piece }`. */
-const tokenize = async (text) => (await post('/tokenize', { content: text, add_special: true, parse_special: true, with_pieces: true })).tokens;
+const tokenize = async (text, send = post) => (await send('/tokenize', { content: text, add_special: true, parse_special: true, with_pieces: true })).tokens;
 
 /**
  * A chat as the GGUF's template renders it with enable_thinking set, llama-server's default, and
@@ -143,10 +160,10 @@ export async function renderBoth(messages, send = post) {
 }
 
 /** `prompt` (PROMPTS) as text and as this model's ids. */
-async function readPrompt({ name, text, messages, minTokens = 1 }) {
-  const renderings = messages && (await renderBoth(messages));
+export async function readPrompt({ name, text, messages, minTokens = 1 }, send = post) {
+  const renderings = messages && (await renderBoth(messages, send));
   const used = renderings ? renderings['thinking on'] : text;
-  const ids = (await tokenize(used)).map((t) => t.id);
+  const ids = (await tokenize(used, send)).map((t) => t.id);
   if (ids.length < minTokens) throw new Error(`prompt ${name} has ${ids.length} tokens in this model, ${minTokens} needed`);
   return { name, messages, renderings, text: used, prompt: ids };
 }
