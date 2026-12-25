@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Every embed response of `pkg/` in a real browser names the recipe's revision, as the
- * addon's does (crates/bfi-node/test/embed-revision.test.mjs).
+ * support() and every embed response of `pkg/` in a real browser name the recipe's revision,
+ * as the addon's do (crates/bfi-node/test/embed-revision.test.mjs).
  *
  *   npm run build && node embed/run.mjs <toy.gguf>
  *
@@ -25,6 +25,7 @@ const result = { responses: [] };
 try {
   const { default: init, BfiEngine } = await import('/pkg/bfi_web.js');
   await init({ module_or_path: '/pkg/bfi_web_bg.wasm' });
+  result.support = await BfiEngine.support();
   const engine = await BfiEngine.create({ backend: 'cpu' });
   const file = await fetch('/model/${basename(toy)}');
   await engine.load(file.body, Number(file.headers.get('content-length')));
@@ -35,11 +36,11 @@ try {
 await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
 </script>`;
 
-const { error, responses } = await inChrome({
+const { error, support, responses } = await inChrome({
   pages: { '/': PAGE },
   dirs: { '/pkg/': inCrate('pkg'), '/model/': dirname(toy) },
 });
 assert.equal(error, undefined);
 assert.equal(responses.length, INPUTS.length);
-INPUTS.forEach((input, i) => checkEmbedResponse(input, responses[i]));
-console.log(`embed ok: ${responses.length} responses report the recipe's revision`);
+INPUTS.forEach((input, i) => checkEmbedResponse(support, input, responses[i]));
+console.log(`embed ok: ${responses.length} responses report the revision support() names`);
