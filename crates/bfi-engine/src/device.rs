@@ -1,11 +1,14 @@
-//! Which backend an engine runs on, chosen once at `BfiEngine.create`.
+//! Which backend an engine runs on, chosen at `BfiEngine.create` and, under `auto`, once
+//! more per file.
 //!
 //! - `webgpu`: the GPU-resident engine (`Qwen3Resident`) on bfi-core's wgpu runtime —
 //!   the browser's WebGPU on wasm32, wgpu on Vulkan / Metal / DX12 natively; rejects
 //!   `webgpu_unavailable` without an adapter.
-//! - `cpu`: the host-tensor engine (`Qwen3StreamLoader` → `Session`) on bfi-core's
+//! - `cpu`: the host-tensor engine (`StreamLoader` → `Session`) on bfi-core's
 //!   `CpuBackend` — the native `bfi`'s kernels, in wasm memory or natively.
-//! - `auto` (default): the GPU when an adapter exists, else the CPU.
+//! - `auto` (default): the GPU when an adapter exists, else the CPU. With a GPU, a file its
+//!   loader refuses by the header (its family, a tensor type) still loads on the CPU
+//!   (`crate::load_auto`); the GPU stays open for the engine's next file.
 //!
 //! Opening the GPU is the host's (an awaited browser setup, or a native wgpu instance);
 //! the host hands the opened [`Device`] to [`crate::EngineState::new`].
@@ -49,6 +52,7 @@ impl BackendChoice {
         let opened = catch_unwind(AssertUnwindSafe(gpu))
             .unwrap_or_else(|panic| Err(format!("opening the GPU panicked: {}", bfi_core::panic_message(&*panic))));
         match opened {
+            Ok(device) if self == Self::Auto => Ok(device.or_cpu()),
             Ok(device) => Ok(device),
             Err(_) if self == Self::Auto => Ok(Device::Cpu),
             Err(why) => Err(error(Kind::WebgpuUnavailable, why)),
@@ -73,15 +77,38 @@ impl BackendChoice {
 pub enum Device {
     #[cfg(feature = "webgpu")]
     Gpu { gpu: Gpu, adapter: AdapterInfo },
+    /// Opened by `auto`: the GPU, or the CPU for a file the GPU loader refuses.
+    #[cfg(feature = "webgpu")]
+    Auto { gpu: Gpu, adapter: AdapterInfo },
     Cpu,
 }
 
 impl Device {
-    /// `"webgpu"` or `"cpu"` — `BfiModelInfo.backend` and `BfiEngine.backend`.
+    /// This device for an `auto` engine: a GPU gains the CPU as its second choice.
+    fn or_cpu(self) -> Self {
+        match self {
+            #[cfg(feature = "webgpu")]
+            Self::Gpu { gpu, adapter } => Self::Auto { gpu, adapter },
+            other => other,
+        }
+    }
+
+    /// Where the draft of a target running on `backend` loads: beside it. An `auto` engine
+    /// does not run a CPU draft under a GPU target; the GPU refuses that draft by name.
+    pub(crate) fn for_draft(&self, backend: &str) -> Self {
+        match self {
+            _ if backend == Self::Cpu.name() => Self::Cpu,
+            #[cfg(feature = "webgpu")]
+            Self::Auto { gpu, adapter } => Self::Gpu { gpu: gpu.clone(), adapter: adapter.clone() },
+            other => other.clone(),
+        }
+    }
+
+    /// `"webgpu"` or `"cpu"`: what the engine opened (a loaded model has its own answer).
     pub fn name(&self) -> &'static str {
         match self {
             #[cfg(feature = "webgpu")]
-            Self::Gpu { .. } => "webgpu",
+            Self::Gpu { .. } | Self::Auto { .. } => "webgpu",
             Self::Cpu => "cpu",
         }
     }
@@ -90,7 +117,7 @@ impl Device {
     pub fn lost(&self) -> Option<String> {
         match self {
             #[cfg(feature = "webgpu")]
-            Self::Gpu { gpu, .. } => gpu.lost(),
+            Self::Gpu { gpu, .. } | Self::Auto { gpu, .. } => gpu.lost(),
             Self::Cpu => None,
         }
     }
@@ -99,7 +126,7 @@ impl Device {
     /// model frees its memory for reuse).
     pub fn release_unused(&self) {
         #[cfg(feature = "webgpu")]
-        if let Self::Gpu { gpu, .. } = self {
+        if let Self::Gpu { gpu, .. } | Self::Auto { gpu, .. } = self {
             gpu.release_unused();
         }
     }

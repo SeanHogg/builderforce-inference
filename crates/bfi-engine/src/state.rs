@@ -1,7 +1,8 @@
 //! The engine's state machine: it owns its backend and at most one loaded model;
 //! `load` / `chat` are exclusive (a second call while one runs is `busy:`), `unload`
 //! during either aborts it, and once a GPU device is lost the model is dropped and every
-//! later `load` / `chat` is `webgpu_unavailable:` — create a new engine.
+//! later `load` / `chat` is `webgpu_unavailable:` — create a new engine. A model an `auto`
+//! engine loaded on the CPU outlives that loss until the next `load`, which is refused.
 //!
 //! The awaits are the glue's (a browser promise, a native engine thread), so each
 //! operation is split into a `begin_*` that claims the engine and a `finish_*` that
@@ -14,6 +15,8 @@ use crate::loader::{Loaded, ModelInfo};
 pub struct EngineState {
     device: Device,
     model: Option<Loaded>,
+    /// The backend of the loaded model, also while a chat holds it.
+    serving: Option<&'static str>,
     busy: bool,
     unload_requested: bool,
 }
@@ -23,27 +26,37 @@ impl EngineState {
         Self {
             device,
             model: None,
+            serving: None,
             busy: false,
             unload_requested: false,
         }
     }
 
-    /// `"webgpu"` or `"cpu"`.
+    /// `"webgpu"` or `"cpu"`: where the loaded model runs, else what the engine opened.
     pub fn backend(&self) -> &'static str {
-        self.device.name()
+        self.serving.unwrap_or(self.device.name())
+    }
+
+    /// Why the engine's work cannot go on: a lost device, unless the loaded model runs on
+    /// the CPU (its draft then does too).
+    fn lost(&self) -> Option<String> {
+        self.device.lost().filter(|_| self.serving != Some(Device::Cpu.name()))
+    }
+
+    /// Drop the loaded model; whether there was one.
+    fn drop_model(&mut self) -> bool {
+        self.serving = None;
+        self.model.take().is_some()
     }
 
     /// `Err(webgpu_unavailable)` once the device is lost; drops the model (its buffers
     /// belong to the dead device, so there is nothing to release).
     fn alive(&mut self) -> Result<(), EngineError> {
-        let Some(why) = self.device.lost() else {
+        let Some(why) = self.lost() else {
             return Ok(());
         };
-        self.model = None;
-        Err(error(
-            Kind::WebgpuUnavailable,
-            format!("the GPU device was lost ({why}); create a new BfiEngine"),
-        ))
+        self.drop_model();
+        Err(lost_device(&why))
     }
 
     /// Claim the engine for a load: drops any model already loaded, and returns the
@@ -53,9 +66,13 @@ impl EngineState {
             return Err(error(Kind::Busy, "another load or chat is running"));
         }
         self.alive()?;
+        if let Some(why) = self.device.lost() {
+            self.drop_model();
+            return Err(lost_device(&why));
+        }
         self.busy = true;
         self.unload_requested = false;
-        if self.model.take().is_some() {
+        if self.drop_model() {
             self.device.release_unused();
         }
         Ok(self.device.clone())
@@ -64,6 +81,7 @@ impl EngineState {
     /// Settle a load: keep the model unless `unload` arrived meanwhile.
     pub fn finish_load(&mut self, result: Result<Loaded, EngineError>) -> Result<ModelInfo, EngineError> {
         self.busy = false;
+        self.serving = result.as_ref().ok().map(|loaded| loaded.model.backend());
         // A lost device outranks whatever the load returned.
         self.alive()?;
         match result {
@@ -73,6 +91,7 @@ impl EngineState {
                 Ok(info)
             }
             Ok(_) => {
+                self.serving = None;
                 self.unload_requested = false;
                 self.device.release_unused();
                 Err(error(Kind::Aborted, ""))
@@ -99,7 +118,7 @@ impl EngineState {
 
     /// Whether a running turn must stop at its next step: `unload` or a lost device.
     pub fn should_stop(&self) -> bool {
-        self.unload_requested || self.device.lost().is_some()
+        self.unload_requested || self.lost().is_some()
     }
 
     /// Settle a chat: the model comes back unless `unload` or a lost device ended it.
@@ -110,6 +129,7 @@ impl EngineState {
             drop(loaded);
             // Lost: reject webgpu_unavailable (nothing to release on a dead device).
             self.alive()?;
+            self.serving = None;
             self.device.release_unused();
         } else {
             self.model = Some(loaded);
@@ -124,7 +144,7 @@ impl EngineState {
             self.unload_requested = true;
             return;
         }
-        if self.model.take().is_some() {
+        if self.drop_model() {
             self.device.release_unused();
         }
     }
@@ -161,6 +181,10 @@ impl EngineState {
     ) -> Result<Loaded, EngineError> {
         crate::loader::load(device, profile, source, total_bytes, on_progress, opts).await
     }
+}
+
+fn lost_device(why: &str) -> EngineError {
+    error(Kind::WebgpuUnavailable, format!("the GPU device was lost ({why}); create a new BfiEngine"))
 }
 
 #[cfg(test)]

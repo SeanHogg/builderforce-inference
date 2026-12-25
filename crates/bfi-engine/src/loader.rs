@@ -19,6 +19,7 @@ use crate::adapter::{LoraSpec, LoraSummary};
 use crate::device::Device;
 use crate::draft::{check_vocab, Draft, DraftSpec, DraftStatus};
 use crate::errors::{classify, EngineError, Kind};
+use crate::fallback::Fallback;
 use crate::host::HostProfile;
 use crate::runner::Runner;
 use crate::stream::ByteSource;
@@ -153,7 +154,7 @@ impl LoadOptions {
 }
 
 /// What `load` resolves with: `{ arch, backend, contextTokens, vocab, params, kvF16 }`;
-/// `contextTokens` is what was actually allocated.
+/// `contextTokens` is what was actually allocated, `backend` where the model runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub arch: &'static str,
@@ -166,6 +167,8 @@ pub struct ModelInfo {
     pub draft: Option<DraftStatus>,
     /// The merged LoRA adapter (`None` when `load` was not given one).
     pub lora: Option<LoraSummary>,
+    /// Why an `auto` engine with a GPU loaded this file on the CPU.
+    pub fallback: Option<Fallback>,
 }
 
 impl ModelInfo {
@@ -183,6 +186,9 @@ impl ModelInfo {
         }
         if let Some(lora) = &self.lora {
             info["loraAdapter"] = lora.to_json();
+        }
+        if let Some(why) = &self.fallback {
+            info["fallback"] = why.to_json();
         }
         info
     }
@@ -203,6 +209,8 @@ pub struct Loaded {
     pub draft_status: Option<DraftStatus>,
     /// The LoRA adapter merged into `model` (`None` = none was requested).
     pub lora: Option<LoraSummary>,
+    /// Why `auto` took the CPU for this file although it has a GPU.
+    pub fallback: Option<Fallback>,
     pieces: Option<Arc<Vec<String>>>,
 }
 
@@ -220,6 +228,7 @@ impl Loaded {
             draft: None,
             draft_status: None,
             lora: None,
+            fallback: None,
             pieces: None,
         }
     }
@@ -260,6 +269,7 @@ impl Loaded {
             params: m.params(),
             draft: self.draft_status.clone(),
             lora: self.lora.clone(),
+            fallback: self.fallback.clone(),
         }
     }
 }
@@ -273,7 +283,8 @@ pub fn tokenizer_for(header: &ModelHeader) -> Result<(Tokenizer, Option<String>)
 
 /// Load the model from `source`, then — when `opts.draft_model` is set — the draft model
 /// from the bytes that follow on the same source. A draft that fails to load or does not
-/// share the vocabulary is refused (see [`Loaded::draft_status`]), never a failed load.
+/// share the vocabulary is refused (see [`Loaded::draft_status`]), never a failed load. It
+/// loads where the primary runs ([`Device::for_draft`]).
 /// With `opts.lora_adapter`, the adapter's bytes come first on the source and it is merged
 /// into the primary model (on the GPU: merged on the CPU, then uploaded); a refused adapter
 /// fails the load (`adapter_refused:`).
@@ -295,7 +306,8 @@ pub async fn load(
     let mut loaded = load_one(device, profile, source, total_bytes, on_progress, opts, adapter.clone()).await?;
     loaded.lora = adapter.as_deref().map(LoraSummary::of);
     if let Some(spec) = draft {
-        match load_one(device, profile, source, spec.total_bytes, on_progress, draft_opts, None).await {
+        let beside = device.for_draft(loaded.model.backend());
+        match load_one(&beside, profile, source, spec.total_bytes, on_progress, draft_opts, None).await {
             Ok(draft) => loaded.attach_draft(draft),
             Err(e) => loaded.draft_status = Some(DraftStatus::Refused(e)),
         }
@@ -316,6 +328,10 @@ async fn load_one(
         #[cfg(feature = "webgpu")]
         Device::Gpu { gpu, adapter: info } => {
             crate::load_gpu::load(gpu, info, source, total_bytes, on_progress, opts, adapter).await
+        }
+        #[cfg(feature = "webgpu")]
+        Device::Auto { gpu, adapter: info } => {
+            crate::load_auto::load((gpu, info), profile, source, total_bytes, on_progress, opts, adapter).await
         }
         Device::Cpu => crate::load_host::load(profile, source, total_bytes, on_progress, opts, adapter).await,
     }

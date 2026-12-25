@@ -88,8 +88,8 @@ mod tests {
         // The same cases are held in builderforce-memory's tests/embedding-fingerprint.test.ts:
         // the two repos cannot read each other's files in CI, so each hard-codes them.
         assert_eq!(
-            embedding_fingerprint("bfi", "bonsai-4b-q1_0", "r1", 2560, "last-token", true),
-            "emb1|bfi|bonsai-4b-q1_0|r1|2560|last-token|l2"
+            embedding_fingerprint("bfi", "bonsai-4b-q1_0", "r2", 2560, "last-token", true),
+            "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2"
         );
         assert_eq!(
             embedding_fingerprint("cloudflare", "@cf/baai/bge-m3", "r1", 1024, "vendor", false),

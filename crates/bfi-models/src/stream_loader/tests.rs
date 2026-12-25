@@ -1,4 +1,4 @@
-//! The streaming CPU load (the browser engine without WebGPU) against the file load the
+//! The streaming CPU load (`BfiEngine` without a GPU) against the file load the
 //! native `bfi` runs: same backend, same `assemble`, so the logits must be IDENTICAL.
 
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use bfi_gguf::{GgufFile, TensorStream};
 
 use super::*;
 use crate::session::CONTEXT_EXCEEDED;
-use crate::test_fixtures::bonsai_toy;
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn, bonsai_toy_yarn_from};
 use crate::{load_model, SeqState};
 
 fn cpu() -> Arc<dyn Backend> {
@@ -16,13 +16,13 @@ fn cpu() -> Arc<dyn Backend> {
 }
 
 /// Stream `bytes` into a loader in `chunk`-byte pieces, as `ReadableStream` chunks arrive.
-fn streamed(bytes: &[u8], chunk: usize) -> Qwen3StreamLoader {
+fn streamed(bytes: &[u8], chunk: usize) -> StreamLoader {
     let mut stream = TensorStream::new();
-    let mut loader: Option<Qwen3StreamLoader> = None;
-    let feed = |stream: &TensorStream, loader: &mut Option<Qwen3StreamLoader>, done: Vec<bfi_gguf::StreamedTensor>| {
+    let mut loader: Option<StreamLoader> = None;
+    let feed = |stream: &TensorStream, loader: &mut Option<StreamLoader>, done: Vec<bfi_gguf::StreamedTensor>| {
         if loader.is_none() {
             if let Some(h) = stream.header() {
-                *loader = Some(Qwen3StreamLoader::new(cpu(), h).unwrap());
+                *loader = Some(StreamLoader::new(cpu(), h).unwrap());
             }
         }
         for t in done {
@@ -115,6 +115,43 @@ fn embed_is_a_unit_vector_of_n_embd_and_ignores_what_was_cached() {
 }
 
 #[test]
+fn regression_a_streamed_yarn_model_runs_scaled_like_the_file_load() {
+    // regression: no qwen3 loader read the scaling keys. The streamed model gives the file
+    // load's bits, one token at a time gives the prompt's, and the plain toy gives others.
+    let [scaled, _] = bonsai_toy_yarn();
+    let prompt = [1u32, 5, 9, 3, 14];
+    let of_file = |bytes: Vec<u8>| {
+        let model = load_model(&GgufFile::from_bytes("toy.gguf", bytes).unwrap(), cpu()).unwrap();
+        let mut state = SeqState::allocate(&model.state_layout());
+        model.forward(&prompt, &[0, 1, 2, 3, 4], &mut state).unwrap().as_slice().to_vec()
+    };
+    let want = of_file(scaled.clone());
+    let mut whole = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
+    assert_eq!(whole.forward(&prompt).unwrap().as_slice(), want);
+    let mut steps = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
+    let last = prompt.map(|t| steps.forward(&[t]).unwrap().as_slice().to_vec());
+    assert_eq!(last[4], want);
+    assert_ne!(of_file(bonsai_toy(true)), want);
+}
+
+#[test]
+fn regression_a_smaller_cache_does_not_change_a_yarn_models_logits() {
+    // regression: the served context is set on the config before the model is built from it.
+    // Without an original context in the header YaRN stretches the trained one (32), so a
+    // cache of 8 must rotate as one of 32 does, not as a model trained on 8.
+    let logits = |original: Option<u32>, n_ctx: usize| {
+        let [bytes, _] = bonsai_toy_yarn_from(original);
+        let mut s = streamed(&bytes, 4096).finish(n_ctx, DType::F32).unwrap();
+        assert_eq!(s.n_ctx(), n_ctx);
+        s.forward(&[1, 5, 9, 3, 14]).unwrap()
+    };
+    let whole = logits(None, 32);
+    assert_eq!(logits(None, 8), whole);
+    assert_eq!(logits(Some(32), 8), whole);
+    assert_ne!(logits(Some(8), 8), whole, "the toy must tell the two apart");
+}
+
+#[test]
 fn embed_matches_the_model_pass_and_refuses_an_overflowing_input() {
     let bytes = bonsai_toy(true);
     let file = GgufFile::from_bytes("toy.gguf", bytes.clone()).unwrap();
@@ -143,6 +180,6 @@ fn rejects_out_of_vocab_tokens_and_other_architectures() {
     let mut stream = TensorStream::new();
     stream.push(&other).unwrap();
     stream.flush_header().unwrap();
-    let err = Qwen3StreamLoader::new(cpu(), stream.header().unwrap()).err().unwrap().to_string();
+    let err = StreamLoader::new(cpu(), stream.header().unwrap()).err().unwrap().to_string();
     assert!(err.contains("llama"), "{err}");
 }

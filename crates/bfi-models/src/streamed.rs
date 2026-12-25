@@ -1,0 +1,95 @@
+//! The model families `BfiEngine` streams, as ONE table: which `general.architecture` each
+//! of its backends accepts, and how the CPU loader (`crate::stream_loader`) opens and
+//! assembles it. The loaders' check ([`accepted`]) and `BfiEngine.support()`
+//! ([`streamed_architectures`]) read the same rows. The file loader
+//! ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`crate::ArchReg`].
+//!
+//! Before a backend is added to a family's row, a real file of that family must have run on
+//! it with the output checked. Accepting a family does not promise every file of it: a load
+//! still refuses the tensor types, RoPE scalings and adapters it cannot run.
+
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail};
+use bfi_core::{resident_supports, Backend, DType, Tensor};
+use bfi_gguf::{ModelHeader, TYPES};
+
+use crate::arch::Model;
+use crate::qwen3::{self, Qwen3Config};
+
+/// One of `BfiEngine`'s backends, each with its own loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamBackend {
+    Cpu,
+    WebGpu,
+}
+
+/// Gives the named tensor, or `None` for one the GGUF does not carry.
+pub(crate) type Take<'a> = dyn FnMut(&dyn Backend, &str) -> anyhow::Result<Option<Tensor>> + 'a;
+
+/// A family's parsed header, ready to become a model once its tensors have arrived.
+pub(crate) trait StreamedConfig: Send {
+    /// The attention config, whose served context and KV type the load sets.
+    fn attention(&mut self) -> &mut Qwen3Config;
+
+    /// Build the model from the tensors `take` gives.
+    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>>;
+}
+
+/// One row: a family and the backends that load it.
+pub(crate) struct StreamedFamily {
+    /// `general.architecture`.
+    name: &'static str,
+    backends: &'static [StreamBackend],
+    open: fn(&ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>>,
+}
+
+static FAMILIES: &[StreamedFamily] =
+    &[StreamedFamily { name: qwen3::ARCH_NAME, backends: &[StreamBackend::Cpu, StreamBackend::WebGpu], open: open_qwen3 }];
+
+fn open_qwen3(header: &ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>> {
+    Ok(Box::new(qwen3::dense_config(header)?))
+}
+
+impl StreamedFamily {
+    /// Parse `header` (whose `general.architecture` is this family), refusing what the
+    /// family's file load refuses.
+    pub(crate) fn open(&self, header: &ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>> {
+        (self.open)(header)
+    }
+}
+
+/// The `general.architecture` values `backend`'s loader accepts.
+pub fn streamed_architectures(backend: StreamBackend) -> Vec<&'static str> {
+    FAMILIES.iter().filter(|f| f.backends.contains(&backend)).map(|f| f.name).collect()
+}
+
+/// The tensor types `backend`'s loader accepts for a weight matrix, by GGML name (`Q4_K`,
+/// not the file-level `Q4_K_M`), read from the check each loader makes. A tensor of one
+/// dimension (a norm) is widened to f32 on both backends, so it may have any type a GGUF
+/// here can hold; the token embedding and the output head are matrices like the others.
+pub fn streamed_weight_types(backend: StreamBackend) -> Vec<&'static str> {
+    let runs: fn(u32) -> bool = match backend {
+        StreamBackend::Cpu => |id| DType::from_ggml(id).is_some(),
+        StreamBackend::WebGpu => resident_supports,
+    };
+    TYPES.iter().filter(|t| runs(t.id)).map(|t| t.name).collect()
+}
+
+/// The family of a streamed `header`, refusing one `backend` does not accept: the check both
+/// streaming loaders start with. `engine` names the loader in the refusal.
+pub(crate) fn accepted(header: &ModelHeader, backend: StreamBackend, engine: &str) -> anyhow::Result<&'static StreamedFamily> {
+    let arch = header
+        .architecture()
+        .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
+    match FAMILIES.iter().find(|f| f.name == arch && f.backends.contains(&backend)) {
+        Some(family) => Ok(family),
+        None => bail!(
+            "architecture '{arch}' is not supported by the {engine} ({} only)",
+            streamed_architectures(backend).join(", ")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests;

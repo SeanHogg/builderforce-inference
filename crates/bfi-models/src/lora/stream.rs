@@ -1,5 +1,5 @@
 //! An adapter merged into a STREAMED base: the bookkeeping both streaming loaders share
-//! (the CPU `Qwen3StreamLoader` and the WebGPU `Qwen3ResidentLoader`), and the GPU path's
+//! (the CPU `StreamLoader` and the WebGPU `Qwen3ResidentLoader`), and the GPU path's
 //! CPU-side merge.
 //!
 //! The GPU uploads what the stream hands it, so a target is merged on the CPU first —

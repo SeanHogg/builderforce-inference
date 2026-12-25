@@ -3,7 +3,7 @@
 # greedy tokens and their log-probabilities. bfi passes when it is as close as llama.cpp is to
 # the same weights run as floats, whether or not the ids are identical (the rule and the
 # verdicts: bench/parity-verdict.mjs). bfi's own tokenization of the prompt is checked against
-# llama.cpp's too (bench/arch-parity.mjs reports the two verdicts apart).
+# llama.cpp's too, and its rendering of a chat (bench/arch-parity.mjs reports them apart).
 #
 # llama.cpp is the official prebuilt release (llama-server), as in bench-engines.yml. Models
 # are pinned by Hugging Face revision and SHA256 (the LFS oids at those revisions).
@@ -16,6 +16,10 @@ on:
         description: 'llama.cpp release tag (prebuilt llama-server)'
         required: true
         default: 'b13628'
+      llama_sha256:
+        description: 'SHA256 of its llama-<tag>-bin-ubuntu-x64.tar.gz'
+        required: true
+        default: 'd68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959'
   push:
     branches: [main]
     paths:
@@ -26,11 +30,16 @@ on:
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/Cargo.toml'
+      - 'crates/bfi-runtime/src/chat.rs'
+      - 'crates/bfi-runtime/src/jinja_compat.rs'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
       - 'crates/bfi-runtime/examples/greedy_ids.rs'
       - 'bench/arch-parity*.mjs'
       - 'bench/parity-*.mjs'
+      - 'bench/models.mjs'
+      - 'bench/gguf-head.mjs'
+      - 'bench/local-server.mjs'
       - 'bench/engines-bench.mjs'
       - '.github/workflows/arch-parity.yml'
 
@@ -41,24 +50,51 @@ concurrency:
   group: arch-parity-${{ github.ref }}
   cancel-in-progress: true
 
+# Models are split over jobs so that a slow one neither delays nor loses the others. `models` are
+# names from bench/models.mjs, which pins each file by revision and SHA256; `prompts` names those of
+# bench/parity-prompts.mjs, without which a model runs all but the separate ones. A runner that is
+# lost takes its job's rows and log with it, so the 4B, for which llama.cpp needs over a second per
+# token, runs its longest prompt apart. The two 4B jobs and past-8k come first: they take longest.
 jobs:
-  parity:
+  # Seconds long, so a broken script costs no hours of model runs.
+  unit:
+    name: arch-parity-unit-tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the parity script
+        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
+
+  parity:
+    needs: unit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arch-parity-bonsai2-4b, models: qwen35-bonsai2-4b, prompts: prose code multibyte chat }
+          - { name: arch-parity-bonsai2-4b-long, models: qwen35-bonsai2-4b, prompts: long }
+          - { name: arch-parity-past-8k, models: qwen3-bonsai-1.7b, prompts: past-8k }
+          - { name: arch-parity, models: llama llama-spm llama-mistral gemma3 phi3 qwen35 }
+          - { name: arch-parity-bonsai, models: qwen3-bonsai-1.7b qwen35-bonsai2-2b }
+          - { name: arch-parity-bonsai2-9b-first8, models: qwen35-bonsai2-9b-first8 }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
       LLAMA_TAG: ${{ inputs.llama_tag || 'b13628' }}
-      # family | file | repo | revision | sha256
-      MODELS: |
-        llama|SmolLM2-135M-Instruct-Q8_0.gguf|bartowski/SmolLM2-135M-Instruct-GGUF|09816acd5d99df7be770d85ea30822623dab342c|5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
-        llama-spm|tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf|TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF|52e7645ba7c309695bec7ac98f4f005b139cf465|9fecc3b3cd76bba89d504f29b616eedf7da85b96540e490ca5824d3f7d2776a0
-        mistral|tinymistral-248m.q8_0.gguf|afrideva/TinyMistral-248M-GGUF|0f29010c4bb4fb72d9df79e7b3212b3987cbd84d|dc363a8e84cd930b4ab25265ae147a2b9724381fc51d055fa05366565275ebd0
-        gemma3|gemma-3-270m-it-Q8_0.gguf|ggml-org/gemma-3-270m-it-GGUF|e7647be17ae1108f2f605ed061ca0608b171afff|0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
-        phi3|Phi-3-mini-4k-instruct-q4.gguf|microsoft/Phi-3-mini-4k-instruct-gguf|a64113399c2f6b8ad3e11c394733a2ddadaa7f33|8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef
-        qwen35|Qwen3.5-0.8B-Q8_0.gguf|unsloth/Qwen3.5-0.8B-GGUF|6ab461498e2023f6e3c1baea90a8f0fe38ab64d0|0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c
+      LLAMA_SHA256: ${{ inputs.llama_sha256 || 'd68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959' }}
+      MODELS: ${{ matrix.models }}
+      PROMPTS: ${{ matrix.prompts }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -66,9 +102,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.1
-
-      - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |
@@ -80,66 +113,59 @@ jobs:
       - name: Official prebuilt llama.cpp (CPU)
         run: |
           set -euo pipefail
+          [[ "$LLAMA_TAG" =~ ^b[0-9]+$ ]] || { echo "not a llama.cpp release tag: $LLAMA_TAG"; exit 1; }
           mkdir -p llama-dl llama-prebuilt
           curl -fL --retry 5 -o llama-dl/llama.tar.gz \
             "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_SHA256  llama-dl/llama.tar.gz" | sha256sum -c --strict
           tar -xzf llama-dl/llama.tar.gz -C llama-prebuilt
           SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)
           test -n "$SERVER"
           echo "LLAMA_SERVER=$SERVER" >> "$GITHUB_ENV"
           "$SERVER" --version 2>&1 | tail -3 || true
 
-      - name: Model cache key
-        id: key
-        run: echo "key=arch-parity-models-$(echo "$MODELS" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: models
-          key: ${{ steps.key.outputs.key }}
+          key: arch-parity-models-${{ env.MODELS }}-${{ hashFiles('bench/models.mjs') }}
 
       - name: Download models (pinned by HF revision and SHA256)
         run: |
           set -euo pipefail
-          mkdir -p models
-          : > models.sha256
-          ARGS=""
-          while IFS='|' read -r family file repo rev sha; do
-            [ -n "$family" ] || continue
-            [ -s "models/$file" ] || curl -fL --retry 5 -C - -o "models/$file" "https://huggingface.co/$repo/resolve/$rev/$file"
-            printf '%s  %s\n' "$sha" "models/$file" >> models.sha256
-            ARGS="$ARGS --model $family=$PWD/models/$file"
-          done <<< "$MODELS"
-          sha256sum -c models.sha256
-          echo "MODEL_ARGS=$ARGS" >> "$GITHUB_ENV"
+          # shellcheck disable=SC2086
+          node bench/models.mjs models $MODELS > models.txt
+          echo "MODEL_ARGS=$(sed 's/^/--model /' models.txt | tr '\n' ' ')" >> "$GITHUB_ENV"
           ls -l models
 
-      - name: Greedy equivalence (32 tokens, fixed prompt)
+      # Its own limits add up to more than the job may take. Stopped here, the steps below still
+      # report the rows that were done and name the others.
+      - name: Greedy equivalence (32 tokens per prompt)
+        timeout-minutes: 150
         run: |
           set -euo pipefail
           THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
           # MODEL_ARGS holds --model name=path pairs without spaces in the paths
           # shellcheck disable=SC2086
           node bench/arch-parity.mjs --server "$LLAMA_SERVER" --bfi "$PWD/target/release/examples/greedy_ids" \
-            --threads "$THREADS" --out parity-out $MODEL_ARGS
+            --threads "$THREADS" --out parity-out --prompts "$PROMPTS" $MODEL_ARGS
 
       - name: Job summary
         if: always()
         run: if [ -f parity-out/results.md ]; then cat parity-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: arch-parity
+          name: ${{ matrix.name }}
           path: |
             parity-out/
-            models.sha256
+            models.txt
 
       # The runner's CPU model and every error ratio, small enough to collect over many runs: a run
       # on a CPU not seen before adds to the calibration (bench/parity-calibrate.mjs).
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: parity-ratios
+          name: ${{ matrix.name }}-ratios
           path: parity-out/ratios.json
           retention-days: 90

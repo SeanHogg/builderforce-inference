@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::backend::RopeParams;
+use crate::rope::RopePairs;
 use crate::{par, scratch};
 
 /// Tables a thread keeps: a gemma3 step alternates between two (its windowed and its
@@ -47,12 +48,11 @@ pub(super) enum Pairing {
 }
 
 /// The rotated dims of every head, paired by `pairing`: `half` pairs, pair `i`'s angle
-/// `pos · freq_scale / denom[i]`.
+/// `pos · scale[i] / denom[i]`.
 pub(super) struct Span {
     pub half: usize,
     pub pairing: Pairing,
-    /// `freq_base^(2i / n_rot)` per pair.
-    denom: Vec<f32>,
+    pairs: RopePairs,
 }
 
 /// Everything besides the positions that a table depends on (floats by bit pattern).
@@ -60,10 +60,18 @@ pub(super) struct Span {
 struct Key {
     /// Cut to the head.
     n_rot: usize,
-    freq_base: u32,
-    freq_scale: u32,
-    attn: u32,
     neox: bool,
+    n_ctx: usize,
+    /// Base, scale, YaRN's extrapolation factor and betas, and the magnitude.
+    floats: [u32; 6],
+}
+
+impl Key {
+    fn new(params: &RopeParams, head_dim: usize) -> Self {
+        let p = params;
+        let floats = [p.freq_base, p.freq_scale, p.ext_factor, p.beta_fast, p.beta_slow, p.magnitude()];
+        Self { n_rot: p.rotated_dims(head_dim), neox: p.neox, n_ctx: p.n_ctx, floats: floats.map(f32::to_bits) }
+    }
 }
 
 /// The table of one (params, positions).
@@ -71,7 +79,7 @@ pub(super) struct Angles {
     key: Key,
     pos: Vec<i32>,
     pub span: Span,
-    /// Per token, each pair's `(sin, cos)` (times `attn_factor`).
+    /// Per token, each pair's `(sin, cos)`, times the magnitude.
     table: Vec<(f32, f32)>,
 }
 
@@ -85,11 +93,11 @@ impl Angles {
         std::mem::size_of_val(self.table.as_slice())
     }
 
-    fn new(key: Key, pos: &[i32]) -> Self {
-        let span = Span::new(&key);
+    fn new(key: Key, params: &RopeParams, pos: &[i32]) -> Self {
+        let span = Span::new(params, key.n_rot);
         let pairs = span.half;
         let mut table = vec![(0.0, 0.0); pos.len() * pairs];
-        let (fs, attn) = (f32::from_bits(key.freq_scale), f32::from_bits(key.attn));
+        let magnitude = params.magnitude();
         if pairs > 0 {
             // One position per token of the step (`rope_impl` checks it).
             let n_tokens = pos.len();
@@ -97,10 +105,10 @@ impl Angles {
             par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), &mut table, per_task * pairs, |c, part| {
                 for (j, row) in part.chunks_exact_mut(pairs).enumerate() {
                     let p = pos[c * per_task + j] as f32;
-                    for (sc, &den) in row.iter_mut().zip(&span.denom) {
-                        let theta = (p * fs) / den;
+                    for ((sc, &scale), &den) in row.iter_mut().zip(&span.pairs.scale).zip(&span.pairs.denom) {
+                        let theta = (p * scale) / den;
                         let (sin, cos) = theta.sin_cos();
-                        *sc = (sin * attn, cos * attn);
+                        *sc = (sin * magnitude, cos * magnitude);
                     }
                 }
             });
@@ -116,20 +124,12 @@ impl Angles {
 /// other positions (the next step's) drops it. As in [`scratch::with`], the kept
 /// tables are taken out of their cell and put back, so no borrow is held.
 pub(super) fn angles(head_dim: usize, params: &RopeParams, pos: &[i32]) -> Rc<Angles> {
-    let n_rot = if params.n_rot > 0 { params.n_rot } else { params.n_dims };
-    let attn = if params.attn_factor == 0.0 { 1.0 } else { params.attn_factor };
-    let key = Key {
-        n_rot: n_rot.min(head_dim),
-        freq_base: params.freq_base.to_bits(),
-        freq_scale: params.freq_scale.to_bits(),
-        attn: attn.to_bits(),
-        neox: params.neox,
-    };
+    let key = Key::new(params, head_dim);
     let mut recent = RECENT.with(Cell::take);
     recent.retain(|a| a.bytes() <= scratch::RETAIN_BYTES || a.pos == pos);
     let found = match recent.iter().position(|a| a.key == key && a.pos == pos) {
         Some(i) => recent.remove(i),
-        None => Rc::new(Angles::new(key, pos)),
+        None => Rc::new(Angles::new(key, params, pos)),
     };
     recent.truncate(KEPT - 1);
     recent.insert(0, Rc::clone(&found));
@@ -138,14 +138,10 @@ pub(super) fn angles(head_dim: usize, params: &RopeParams, pos: &[i32]) -> Rc<An
 }
 
 impl Span {
-    /// The span of `key`'s first `n_rot` dims (adjacent: cut to whole pairs).
-    fn new(key: &Key) -> Self {
-        let (pairing, n_rot) = match key.neox {
-            true => (Pairing::Neox, key.n_rot),
-            false => (Pairing::Adjacent, key.n_rot - key.n_rot % 2),
-        };
-        let (half, base) = (n_rot / 2, f32::from_bits(key.freq_base));
-        let denom = (0..half).map(|i| base.powf((2 * i) as f32 / n_rot as f32)).collect();
-        Self { half, pairing, denom }
+    /// The span of the first `n_rot` dims of a head.
+    fn new(params: &RopeParams, n_rot: usize) -> Self {
+        let pairing = if params.neox { Pairing::Neox } else { Pairing::Adjacent };
+        let pairs = params.pairs(n_rot);
+        Self { half: pairs.denom.len(), pairing, pairs }
     }
 }

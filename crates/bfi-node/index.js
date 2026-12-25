@@ -38,14 +38,19 @@ function engineClass(native) {
   let probing;
   class BfiEngine {
     #engine;
-    #backend;
+    #opened;
+    /** The loaded model's backend. */
+    #serving;
+    /** The last load, until `unload`: an answer that arrives later changes nothing. */
+    #claim;
 
-    constructor(engine, backend) {
+    constructor(engine, opened) {
       this.#engine = engine;
-      this.#backend = backend;
+      this.#opened = opened;
     }
 
-    /** `{ backend?: 'webgpu' | 'cpu' | 'auto' }`; `auto` = the GPU when an adapter exists. */
+    /** `{ backend?: 'webgpu' | 'cpu' | 'auto' }`; `auto` = the GPU when an adapter exists;
+     *  a file the GPU refuses by its header then loads on the CPU (`info.fallback`). */
     static create(options) {
       return new Promise((resolve, reject) => {
         let engine;
@@ -73,8 +78,9 @@ function engineClass(native) {
       return native.contextFor(JSON.stringify(shape ?? {}));
     }
 
+    /** Where the loaded model runs, else what `create` opened. */
     get backend() {
-      return this.#backend;
+      return this.#serving ?? this.#opened;
     }
 
     /** Load a GGUF the host streams; resolves with `BfiModelInfo`. `options.draftModel`
@@ -102,6 +108,7 @@ function engineClass(native) {
       const done = new Promise((resolve, reject) => {
         settle = { resolve, reject };
       });
+      const claim = {};
       // Claimed synchronously: a `busy:` (or disposed) engine throws HERE, before the
       // stream is touched — its bytes must never reach the load that is running, and
       // (as in bfi-web) the caller keeps its stream.
@@ -113,9 +120,14 @@ function engineClass(native) {
           } catch {
             // A progress callback's failure is the host's, never the load's.
           }
-        } else if (kind === 'done') settle.resolve(JSON.parse(payload));
-        else settle.reject(failure(kind, payload));
+        } else if (kind === 'done') {
+          const info = JSON.parse(payload);
+          if (this.#claim === claim) this.#serving = info.backend;
+          settle.resolve(info);
+        } else settle.reject(failure(kind, payload));
       });
+      this.#claim = claim;
+      this.#serving = undefined;
       // One chunk in flight: each push settles when the engine takes it. A stream that
       // cannot be read (already locked) fails the claimed load rather than leaving it
       // waiting for a chunk that never comes.
@@ -214,6 +226,7 @@ function engineClass(native) {
 
     /** Drop the model; a running chat ends `aborted`. */
     unload() {
+      this.#claim = this.#serving = undefined;
       this.#engine.unload();
     }
 
