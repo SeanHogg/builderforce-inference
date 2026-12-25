@@ -2,35 +2,11 @@
 //! `cpu::elementwise` and `simd::act` 16 elements at a time, the same float operations per
 //! element in the same order (the softmax's sum stays one running sum in key order).
 //!
-//! `exp` is the published table-driven `expf` of Arm's optimized-routines, which glibc's
-//! `expf` (what `f32::exp` calls on Linux) also is: `x·32/ln 2 = k + r`, a 32-entry table
-//! of `2^(k/32)` and a cubic in `r`, all in f64, rounded once to f32. Its f64 result is
-//! within 1e-10 relative, so the f32 is the same as any libm's but for near-ties; against
-//! glibc, whose operations these are, it is the same outright. The constants are from
-//! optimized-routines (MIT); see `THIRD_PARTY_NOTICES` at the repository root.
+//! `exp` is computed as `simd::expf` describes it.
 
 use core::arch::x86_64::*;
 
-/// `bits(2^(i/32)) − (i << 47)`: adding `k << 47` gives `2^(k/32)` for `i = k mod 32`.
-static EXP2_32: [u64; 32] = [
-    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
-    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
-    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
-    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
-    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
-    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
-    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
-    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
-];
-/// `32 / ln 2`, and the cubic's coefficients for `r` in 1/32 units.
-const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
-const C0: f64 = f64::from_bits(0x3ebc_6af8_4b91_2394);
-const C1: f64 = f64::from_bits(0x3f2e_bfce_50fa_c4f3);
-const C2: f64 = f64::from_bits(0x3f96_2e42_ff0c_52d6);
-/// `1.5 · 2^52`: adding it rounds to an integer held in the low mantissa bits.
-const SHIFT: f64 = 6_755_399_441_055_744.0;
-/// Below `ln(2^-150)`, where every `exp` rounds to 0; keeps `k` in the table's range.
-const EXP_LO: f32 = -110.0;
+use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32, SHIFT};
 
 /// `exp` of 8 f64 values in `[EXP_LO, 0]` (a NaN stays NaN), before the rounding to f32.
 #[inline]

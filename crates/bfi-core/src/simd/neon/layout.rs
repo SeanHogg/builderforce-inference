@@ -84,6 +84,23 @@ pub(super) unsafe fn six(p: *const u8) -> [uint8x16_t; 4] {
     }
 }
 
+/// The 6-bit codes of 16 bytes of a `Q6_K` double step (`simd::layout`): `v0`, `v1` the two
+/// steps' nibbles, `top` their high bits. `[rows r step 0, r + 8 step 0, r step 1, r + 8 step 1]`.
+#[inline(always)]
+pub(super) fn six_bit_codes(v0: uint8x16_t, v1: uint8x16_t, top: uint8x16_t) -> [uint8x16_t; 4] {
+    // SAFETY: baseline NEON.
+    unsafe {
+        let (m4, m6) = (vdupq_n_u8(15), vdupq_n_u8(63));
+        // The nibble under two bits of `top` shifted to bits 4..6.
+        [
+            vandq_u8(vbslq_u8(m4, v0, vshlq_n_u8::<4>(top)), m6),
+            vandq_u8(vsriq_n_u8::<4>(vshlq_n_u8::<2>(top), v0), m6),
+            vandq_u8(vbslq_u8(m4, v1, top), m6),
+            vsriq_n_u8::<4>(vshrq_n_u8::<2>(top), v1),
+        ]
+    }
+}
+
 /// `tbl` indices that widen bytes `4i..4i + 4` to u32 lanes (255 gives 0).
 static WIDEN: [[u8; 16]; LANES] = {
     let mut t = [[255u8; 16]; LANES];
@@ -97,7 +114,7 @@ static WIDEN: [[u8; 16]; LANES] = {
 
 /// Four rows' f16 at `p`, widened exactly. SAFETY (caller): 8 bytes at `p`.
 #[inline(always)]
-unsafe fn scales4(p: *const u8) -> float32x4_t {
+pub(super) unsafe fn scales4(p: *const u8) -> float32x4_t {
     // SAFETY: the caller guarantees the 8 bytes.
     f16x4(u64::from_le_bytes(unsafe { p.cast::<[u8; 8]>().read_unaligned() }))
 }
@@ -185,7 +202,6 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
     // SAFETY (whole body): `check` gives a whole 3360-byte block per activation block, and
     // every offset below is inside it; the caller guarantees the features.
     unsafe {
-        let (m4, m6) = (vdupq_n_u8(15), vdupq_n_u8(63));
         let mut acc = [[vdupq_n_f64(0.0); 2]; LANES];
         for (g, x) in g.chunks_exact(fmt::Q6_K.group_bytes()).zip(x) {
             let g = g.as_ptr();
@@ -201,11 +217,7 @@ unsafe fn q6_k(g: &[u8], x: &[BlockQ8K], out: &mut [f32; LAYOUT_ROWS]) {
                         let q = g.add(Q6_K_CODES + Q6_K_STEP2 * (2 * j + $c));
                         for h in 0..2 {
                             let (v0, v1, top) = (vld1q_u8(q.add(16 * h)), vld1q_u8(q.add(32 + 16 * h)), vld1q_u8(q.add(64 + 16 * h)));
-                            // The nibble under two bits of `top` shifted to bits 4..6.
-                            let e0 = vandq_u8(vbslq_u8(m4, v0, vshlq_n_u8::<4>(top)), m6);
-                            let e1 = vandq_u8(vsriq_n_u8::<4>(vshlq_n_u8::<2>(top), v0), m6);
-                            let o0 = vandq_u8(vbslq_u8(m4, v1, top), m6);
-                            let o1 = vsriq_n_u8::<4>(vshrq_n_u8::<2>(top), v1);
+                            let [e0, e1, o0, o1] = six_bit_codes(v0, v1, top);
                             t[h] = sdot_lane::<$odd>(sdot_lane::<$even>(t[h], vreinterpretq_s8_u8(e0), y), vreinterpretq_s8_u8(o0), y);
                             t[2 + h] = sdot_lane::<$odd>(sdot_lane::<$even>(t[2 + h], vreinterpretq_s8_u8(e1), y), vreinterpretq_s8_u8(o1), y);
                         }

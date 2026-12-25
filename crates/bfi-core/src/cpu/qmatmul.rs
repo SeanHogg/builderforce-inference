@@ -9,7 +9,8 @@
 //!   kernel's `max_tokens` tokens. A task's leftover rows, and shorter prefills, run the
 //!   1-row tiles of up to the tile's `max_tokens` tokens. A level with 16-row groups
 //!   (`simd::wide`) runs a task's rows through those first (`super::qmatmul_wide`); the
-//!   8-row groups then take what is left.
+//!   8-row groups then take what is left. A weight stored in 16-row groups (`simd::layout`)
+//!   is packed from those, where the level can (`WideGroup::expand`).
 //! - Several weights that read one activation format (gate and up) run in ONE region
 //!   ([`matmul_tiled_fused`]): the activations are quantized once, a task computes its
 //!   rows of every weight and applies the call's [`Epilogue`] to those rows in place.
@@ -29,15 +30,16 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::gemv::Epilogue;
-use super::qmatmul_wide::{run_wide, with_panels};
-use super::weight_rows::WeightRows;
+use super::qmatmul_wide::{run_wide, with_activations};
 use super::swiglu_into;
-use crate::simd::act::{quantize_rows_into, ActBlock};
+use super::weight_rows::WeightRows;
+use crate::interleaved::Interleaved;
+use crate::simd::act::ActBlock;
 use crate::simd::layout::{LayoutBlock, LAYOUT_ROWS};
 use crate::simd::prefill;
 use crate::simd::repack::GROUP_ROWS;
 use crate::simd::tile::{group_min_tokens, MAX_TILE_TOKENS};
-use crate::simd::wide::{PanelBlock, WideGroup, WIDE_ROWS};
+use crate::simd::wide::{ExpandFn, PanelBlock, WideGroup, WIDE_ROWS};
 use crate::simd::{tile_width, GroupDot, QuantDot, QuantTile, TileFn};
 use crate::{par, scratch};
 
@@ -80,6 +82,20 @@ struct Operand<'a, B: 'static> {
     rows: WeightRows<'a>,
 }
 
+/// A stored group is a wide group's rows.
+const _: () = assert!(LAYOUT_ROWS == WIDE_ROWS);
+
+impl<'a, B> Operand<'a, B> {
+    /// An interleaved weight whose stored groups the wide kernel's `expand` takes as they
+    /// are, the last one with its zero rows.
+    fn stored_groups(&self) -> Option<(&'static WideGroup, ExpandFn, &'a Interleaved)> {
+        match (self.wide, self.rows) {
+            (Some(g), WeightRows::Interleaved(w)) => Some((g, g.expand.as_ref()?.expand, w)),
+            _ => None,
+        }
+    }
+}
+
 /// `out = x · Wᵀ` (`bytes`: `n_out` packed rows of `row_bytes`) through `q`'s kernels.
 pub(super) fn matmul_tiled(
     q: &QuantDot,
@@ -118,12 +134,16 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
     ws.iter()
         .map(|w| {
             let (tile, group) = pick(&w.q.tile)?;
-            let group = Some(group).filter(|g| n_tokens >= group_min_tokens(g.min_tokens));
+            let wide = prefill::wide(w.q.type_id);
+            // Until then a stored weight runs its one-token kernel token by token.
+            let stored = wide.and_then(|g| g.expand.as_ref()).filter(|_| matches!(w.rows, WeightRows::Interleaved(_)));
+            let min_tokens = stored.map_or(group.min_tokens, |e| e.min_tokens);
+            let group = Some(group).filter(|_| n_tokens >= group_min_tokens(min_tokens));
             Some(Operand {
                 tile,
                 tile_max: tile_width(w.q.max_tokens),
                 group,
-                wide: group.and_then(|_| prefill::wide(w.q.type_id)),
+                wide: group.and(wide),
                 rows: w.rows,
             })
         })
@@ -135,33 +155,38 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
     // The second weight's products (swiglu's `up`), consumed by the epilogue: every
     // entry a task's epilogue reads, that task's tiles wrote first.
     let n_second = if ops.len() > 1 { s.n_tokens * s.n_out } else { 0 };
-    scratch::with(&SECOND, n_second, 0.0, |second| scratch::with(B::scratch(), s.n_tokens * stride, B::ZERO, |xs| {
-        quantize_rows_into(x, s.n_tokens, s.n_in, xs);
-        let mut rows = task_rows(s.n_out, par::current_threads());
-        for g in ops.iter().filter_map(|op| op.group) {
-            rows = pack_rows(rows, stride * g.group_bytes);
-        }
-        let any_wide = ops.iter().any(|op| op.wide.is_some());
-        if any_wide {
-            rows = rows.next_multiple_of(WIDE_ROWS);
-        }
-        if ops.iter().any(|op| matches!(op.rows, WeightRows::Interleaved(_))) {
-            rows = rows.next_multiple_of(LAYOUT_ROWS);
-        }
+    let any_wide = ops.iter().any(|op| op.wide.is_some());
+    let all_wide = ops.iter().all(|op| op.wide.is_some() && (op.stored_groups().is_some() || s.n_out.is_multiple_of(WIDE_ROWS)));
+    let stored = ops.iter().any(|op| matches!(op.rows, WeightRows::Interleaved(_)));
+    // What 8 rows of each repacking weight take in a task's scratch.
+    let packs = ops.iter().filter_map(|op| match (op.wide, op.group) {
+        (Some(g), _) => Some(stride * g.group_bytes / (WIDE_ROWS / GROUP_ROWS)),
+        (None, g) => g.map(|g| stride * g.group_bytes),
+    });
+    let rows = packed_task_rows(task_rows(s.n_out, par::current_threads()), packs, any_wide || stored);
+    scratch::with(&SECOND, n_second, 0.0, |second| {
         let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
-        with_panels(any_wide, xs, stride, |panels| {
+        with_activations(x, (s.n_tokens, s.n_in), (!all_wide, any_wide), |xs: &[B], panels| {
             let task = |c: usize| {
                 let r = c * rows..((c + 1) * rows).min(s.n_out);
                 for (op, col) in ops.iter().zip(&cols) {
                     if op.group.is_none() && op.rows.run_groups_by_token(r.clone(), xs, stride, col) {
                         continue;
                     }
+                    if let Some((g, expand, w)) = op.stored_groups() {
+                        run_wide::<B>(g, &|r0, dst| expand(w.group(r0 / LAYOUT_ROWS), dst), r.clone(), panels, (stride, s.n_tokens), col);
+                        continue;
+                    }
                     op.rows.with(r.clone(), |row| {
                         let mut at = r.start;
                         if let Some(g) = op.wide {
-                            let n = r.len() / WIDE_ROWS * WIDE_ROWS;
-                            run_wide::<B>(g, row, at, n, panels, (stride, s.n_tokens), col);
-                            at += n;
+                            let end = at + r.len() / WIDE_ROWS * WIDE_ROWS;
+                            let repack = |r0: usize, dst: &mut [u8]| {
+                                let rows: [&[u8]; WIDE_ROWS] = core::array::from_fn(|k| row(r0 + k));
+                                (g.repack)(&rows, dst);
+                            };
+                            run_wide::<B>(g, &repack, at..end, panels, (stride, s.n_tokens), col);
+                            at = end;
                         }
                         if let Some(g) = op.group {
                             let n = (r.end - at) / GROUP_ROWS * GROUP_ROWS;
@@ -181,7 +206,15 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
             // team like the 1-token GEMV and that step's attention; prefill on rayon.
             par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
         });
-    }));
+    });
+}
+
+/// `rows` per task cut to what each weight's repack (`packs`: bytes per 8 rows) leaves in
+/// [`MAX_PACK_BYTES`], in whole groups: of [`WIDE_ROWS`] when a weight runs those, else of
+/// [`GROUP_ROWS`]. At least one group, the only case that can exceed the budget.
+fn packed_task_rows(rows: usize, packs: impl Iterator<Item = usize>, wide: bool) -> usize {
+    let group = if wide { WIDE_ROWS } else { GROUP_ROWS };
+    packs.fold(rows.next_multiple_of(group), pack_rows).max(group) / group * group
 }
 
 /// Rows per prefill task: [`par::task_len_for`]'s share, rounded up to whole groups, at

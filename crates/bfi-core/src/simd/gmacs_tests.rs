@@ -27,7 +27,7 @@ pub(super) fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
 }
 
 /// Median seconds per call of `f` over 9 samples of `calls` calls.
-fn seconds(calls: usize, mut f: impl FnMut()) -> f64 {
+pub(crate) fn seconds(calls: usize, mut f: impl FnMut()) -> f64 {
     f();
     let mut v: Vec<f64> = (0..9)
         .map(|_| {

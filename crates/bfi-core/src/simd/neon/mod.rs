@@ -9,6 +9,7 @@
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`layout`]: the one-token kernels over interleaved 16-row groups.
+//! - [`attn`], [`expf`]: a prefill's attention rows; softmax and SwiGLU.
 //! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
 //!   activation quantizer.
 //! - [`idot`]: the two byte dots; [`i8mm`]: `smmla`; [`i8mm_group`]: the q8 prefill group
@@ -17,13 +18,16 @@
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
 
 use super::act::{BlockQ8K, BlockQ8_0};
+use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::decode_step::DECODE_STEPS;
 use super::repack::GROUP_ROWS;
-use super::prefill::{self, Prefill};
+use super::prefill::{self, AttnRows, Prefill};
 use super::{Kernels, SimdLevel};
 
+mod attn;
 mod decode_rows;
+mod expf;
 mod float;
 mod group;
 mod i8mm;
@@ -31,6 +35,7 @@ mod i8mm_group;
 mod idot;
 mod kquant;
 mod layout;
+mod mm_expand;
 mod mm_wide;
 #[cfg(test)]
 pub(super) mod port_tests;
@@ -68,7 +73,17 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
 
 /// The level's multi-token kernels (`simd::prefill`).
 pub(super) fn prefill() -> &'static Prefill {
-    static NEON: Prefill = Prefill { quantize: Some(quantize::quantize), ..prefill::NONE };
+    // SAFETY (every closure): NEON is baseline on aarch64.
+    static NEON: Prefill = Prefill {
+        attn: Some(AttnRows {
+            dots: |k, q, out| unsafe { attn_rows::dots::<attn::NeonRows>(k, q, out) },
+            add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
+        }),
+        softmax: Some(|row| unsafe { expf::softmax(row) }),
+        swiglu: Some(|gate, up| unsafe { expf::swiglu(gate, up) }),
+        quantize: Some(quantize::quantize),
+        ..prefill::NONE
+    };
     static I8MM: Prefill = Prefill { wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
 }
@@ -91,6 +106,14 @@ const GROUP_TOKENS: usize = 4;
 /// `BFI_GROUP_MIN_TOKENS`, 3072x1024, see docs/bench/cpu-kernels-phase3-2026-12-23.md).
 /// The vmull table shares them; it was not measured separately.
 const GROUP_MIN_TOKENS: [usize; 7] = [12, 48, 64, 64, 32, 24, 12];
+
+/// The same for the i8mm table, whose tasks run 16-row `smmla` groups (`mm_wide`): the
+/// smallest measured batch above 8 tokens (spec-decode verifies stay on the tiles) where
+/// they beat the tiles on Neoverse N2, CPU kernels run 51745503243, group / tile time at
+/// 8, 12, 16, 32 and 48 tokens: `Q8_0` .72 .56 .51 .44 .39, `Q1_0` .65 .50 .48 .40 .36,
+/// `PQ2_0` 1.48 1.04 .91 .61 .60, `PTQ1_0` 3.63 2.29 1.96 1.10 .83, `Q4_K` .80 .63 .55 .45
+/// .39, `Q5_K` .67 .54 .46 .37 .33, `Q6_K` .58 .47 .40 .33 .29.
+const I8MM_GROUP_MIN_TOKENS: [usize; 7] = [12, 12, 16, 48, 12, 12, 12];
 
 pub(super) static KERNELS: Kernels = Kernels {
     level: SimdLevel::Neon,
@@ -144,7 +167,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
         tiles: [sdot_q8_0, sdot_q1_0, sdot_pq2_0, sdot_ptq1_0, sdot_q4_k, sdot_q5_k, sdot_q6_k],
         groups: [i8mm_gq8, i8mm_gq8, i8mm_gq8, i8mm_gq8, sdot_gk, sdot_gk, sdot_gk6],
         widths: (TILE_TOKENS, K_TILE_TOKENS, GROUP_TOKENS),
-        min_tokens: GROUP_MIN_TOKENS,
+        min_tokens: I8MM_GROUP_MIN_TOKENS,
         q8_repacks: [
             super::repack::repack_q8_0_mm,
             super::repack::repack_q1_0_mm,

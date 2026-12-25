@@ -14,14 +14,18 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-core/src/simd/act.rs              block_q8_K / block_q8_0 layout and rounding (ggml)
 - bfi-core/src/simd/mod.rs              the vec_dot_*_q8_* integer-dot scheme (ggml)
 - bfi-core/src/simd/repack.rs           q8_0_r8 / q4_k_r8-style 8-row interleaved repacks (ik_llama.cpp)
+- bfi-core/src/simd/wide.rs             the interleaved groups at 16 rows (ik_llama.cpp _r8 layout)
 - bfi-core/src/cpu/recurrent.rs         causal conv and gated delta net (ggml)
 - bfi-core/src/simd/x86/q8.rs           Q8_0 / Q1_0 / PQ2_0 / PTQ1_0 integer dots (ggml, PrismML fork)
 - bfi-core/src/simd/x86/kquant.rs       Q4_K / Q5_K / Q6_K integer dots (ggml), multi-token tiles (ik_llama.cpp)
 - bfi-core/src/simd/x86/group.rs        8-row interleaved GEMM tiles (ik_llama.cpp _r8 kernels)
+- bfi-core/src/simd/x86/repack512.rs    vector repack into the 16-row interleaved groups (ik_llama.cpp _r8 layout)
+- bfi-core/src/simd/x86/vnni_wide.rs    16-row interleaved GEMM tiles (ik_llama.cpp _r8 layout)
 - bfi-core/src/simd/x86/decode_rows.rs  the Q8_0 byte dot, eight rows at a time (ggml)
 - bfi-core/src/simd/neon/q8.rs          as x86/q8.rs, NEON (ggml, PrismML fork)
 - bfi-core/src/simd/neon/kquant.rs      as x86/kquant.rs, NEON (ggml, ik_llama.cpp)
 - bfi-core/src/simd/neon/group.rs       as x86/group.rs, NEON (ik_llama.cpp)
+- bfi-core/src/simd/neon/mm_wide.rs     smmla kernels over two 8-row interleaved groups (ik_llama.cpp _r8 layout)
 - bfi-core/src/cpu/attention.rs         sliding-window attention mask (llama.cpp)
 - bfi-core/src/kernels/bytes.rs         Q8_0 / Q1_0 block decoding on the GPU (ggml, PrismML fork)
 - bfi-gguf/src/types/mod.rs             the GGML type table: ids, block sizes (ggml, PrismML fork)
@@ -108,7 +112,7 @@ SOFTWARE.
 
 ------------------------------------------------------------------------------
 Arm optimized-routines — https://github.com/ARM-software/optimized-routines
-(the expf algorithm and constants in crates/bfi-core/src/simd/x86/exp512.rs)
+(the expf algorithm and constants in crates/bfi-core/src/simd/expf.rs)
 ------------------------------------------------------------------------------
 
 MIT License

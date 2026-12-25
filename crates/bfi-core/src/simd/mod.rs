@@ -62,12 +62,18 @@ mod kernel_cases;
 mod k_tile_tests;
 pub(crate) mod repack;
 pub(crate) mod prefill;
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod attn_rows;
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) mod expf;
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) mod wide;
 #[cfg(test)]
-mod gmacs_tests;
+pub(crate) mod gmacs_tests;
 #[cfg(test)]
 mod prefill_tests;
+#[cfg(test)]
+mod expand_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]

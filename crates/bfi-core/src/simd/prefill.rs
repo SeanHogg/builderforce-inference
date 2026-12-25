@@ -7,7 +7,7 @@
 //! - [`AttnRows::dots`] is the level's `dot_f32` per query row;
 //! - [`AttnRows::add_rows`] is the level's `axpy` per key, in key order, zeros skipped;
 //! - `softmax`, `swiglu` and `quantize` are the scalar loops' float operations per
-//!   element, with `exp` computed as glibc's `expf` computes it (`x86::exp512`);
+//!   element (`exp` is `simd::expf::exp`);
 //! - a [`WideGroup`] is the type's 1-row tile per (row, token).
 #![cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 

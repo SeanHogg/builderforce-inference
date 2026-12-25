@@ -1,4 +1,4 @@
-//! A prefill unit of [`super::attention`] over F32 K/V, several query rows per kernel call
+//! A unit of [`super::attention`] over F32 K/V, several query rows per kernel call
 //! (`simd::prefill::AttnRows`): each key row is dotted with all the unit's queries at
 //! once, and the output rows are summed [`ADD_ROWS`] at a time in registers. The kernels
 //! give the per-pair loop's bits (`dot_f32`, and `axpy` in key order, zero weights
@@ -6,17 +6,32 @@
 
 use std::cell::Cell;
 
-use super::attention::key_runs;
+use super::attention::{key_runs, Piece};
 use super::attention_prefetch::prefetch_ahead;
 use crate::scratch;
 use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 
-/// Fewest query rows a unit needs to come here: a decode step's units stay on the
-/// per-pair loop.
-const MIN_ROWS: usize = 8;
+/// Fewest query rows a unit needs to come here, a decode step's (its query heads per K/V
+/// head) as a prefill's. One-token attention, 32 query heads of 128 on an F32 cache, µs per
+/// pair → here (Attention A/B, run 51759116307, 4 threads, medians of 7 interleaved rounds):
+///
+/// | rows | keys | Xeon 6975P-C | Neoverse N2 |
+/// |---|---|---|---|
+/// | 4 | 512 | 273 → 164 | 239 → 126 |
+/// | 4 | 4096 | 1964 → 1099 | 2086 → 1048 |
+/// | 2 | 512 | 399 → 254 | 300 → 259 |
+/// | 2 | 4096 | 2614 → 1734 | 2726 → 2397 (ranges overlap) |
+///
+/// One row gains at 512 keys (468 → 398, 416 → 335) but at 4096 its ranges overlap on both
+/// CPUs at 2 threads, so it stays on the per-pair loop. The V rows are not prefetched here:
+/// run 51757400655 timed that too, and it changed nothing.
+const MIN_ROWS: usize = 2;
 /// Keys whose V rows meet every output row before the next ones are read, so a long
 /// context's V rows are fetched once per unit rather than once per [`ADD_ROWS`] rows.
-const KEY_BLOCK: usize = 128;
+/// From 32 to 512 the size changes little: 8 rows over 2048 keys take 4.9 / 4.6 / 4.5 / 4.4 /
+/// 4.5 ns at 32 / 64 / 128 / 256 / 512 on EPYC 9V45, 23.1 / 23.2 / 23.4 / 23.5 / 24.0 on
+/// Neoverse N2 (the same run; `super::prefill_sizes_tests` prints the table).
+pub(super) const KEY_BLOCK: usize = 128;
 
 thread_local! {
     /// One unit's query rows, back to back.
@@ -65,26 +80,30 @@ pub(super) fn score(
     });
 }
 
-/// `outs[r] += Σ_s weights(r)[s] · value s` over the keys from `first` on (no row's window
-/// starts before it), in key order, zero weights skipped; the V rows are laid out as
+/// `out[r] += Σ_s weights(r)[s] · value s` for every output row `r` of `pieces`, over the keys from `first` on (no row's window
+/// starts before it), `BLOCK` keys at a time, in key order, zero weights skipped; the V rows are laid out as
 /// [`score`]'s keys.
-pub(super) fn accumulate<'w>(a: AttnRows, mut outs: Vec<&mut [f32]>, first: usize, weights: impl Fn(usize) -> &'w [f32], (values, h, hkv, d): (&[f32], usize, usize, usize)) {
-    let n_keys = (0..outs.len()).map(|r| weights(r).len()).max().unwrap_or(0);
-    for s0 in (first..n_keys).step_by(KEY_BLOCK) {
-        for (c, block) in outs.chunks_mut(ADD_ROWS).enumerate() {
+pub(super) fn accumulate<'w, const BLOCK: usize>(a: AttnRows, pieces: &mut [Piece<'_>], first: usize, weights: impl Fn(usize) -> &'w [f32], (values, h, hkv, d): (&[f32], usize, usize, usize)) {
+    let n_rows = pieces.iter().map(|p| p.out.len() / d).sum::<usize>();
+    let n_keys = (0..n_rows).map(|r| weights(r).len()).max().unwrap_or(0);
+    for s0 in (first..n_keys).step_by(BLOCK) {
+        let mut outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
+        for r0 in (0..n_rows).step_by(ADD_ROWS) {
+            let n = (n_rows - r0).min(ADD_ROWS);
+            let mut block: [&mut [f32]; ADD_ROWS] = core::array::from_fn(|_| outs.next().unwrap_or_default());
             let mut ws: [&[f32]; ADD_ROWS] = [&[]; ADD_ROWS];
-            for (i, w) in ws[..block.len()].iter_mut().enumerate() {
-                let row = weights(c * ADD_ROWS + i);
-                *w = &row[s0.min(row.len())..(s0 + KEY_BLOCK).min(row.len())];
+            for (i, w) in ws[..n].iter_mut().enumerate() {
+                let row = weights(r0 + i);
+                *w = &row[s0.min(row.len())..(s0 + BLOCK).min(row.len())];
             }
-            (a.add_rows)(block, &ws[..block.len()], &values[(s0 * hkv + h) * d..], hkv * d);
+            (a.add_rows)(&mut block[..n], &ws[..n], &values[(s0 * hkv + h) * d..], hkv * d);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::attention::{attention_rows, MAX_UNIT_TOKENS};
+    use super::super::attention::{attention_rows, Plan, IN_PLACE_UNITS_PER_THREAD, MAX_UNIT_TOKENS};
     use super::*;
     use bfi_gguf::synthetic_floats;
 
@@ -116,8 +135,15 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_unit_keeps_the_per_pair_loop() {
+    fn a_decode_unit_comes_here_from_min_rows() {
+        // Query heads per K/V head, K/V heads: Qwen3-0.6B's step and larger groups.
+        for (reps, hkv, rows) in [(2, 8, 2), (4, 8, 4), (32, 1, 4)] {
+            for tk in [512, 4096] {
+                let plan = Plan::new((1, reps, tk, hkv), 8, IN_PLACE_UNITS_PER_THREAD);
+                assert_eq!(plan, Plan { tokens: 1, rows }, "{reps} heads over each of {hkv}");
+                assert_eq!(kernels(plan.rows).is_some(), prefill::active().attn.is_some(), "{reps} heads over each of {hkv}, {tk} keys");
+            }
+        }
         assert!(kernels(MIN_ROWS - 1).is_none());
-        assert_eq!(kernels(MIN_ROWS).is_some(), prefill::active().attn.is_some());
     }
 }

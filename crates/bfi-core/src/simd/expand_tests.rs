@@ -1,0 +1,89 @@
+//! A stored group (`super::layout`) packed for the wide kernels by `WideGroup::expand`
+//! against the repack of the GGUF rows it holds.
+
+use super::layout::{of_type, Layout, LAYOUT_ROWS};
+use super::prefill::active;
+use super::prefill_tests::assert_refused;
+use super::tests::skip_note;
+use super::wide::{ExpandFn, WideGroup};
+use bfi_gguf::synthetic_blocks;
+
+/// The active wide kernels a stored group feeds, with the layout and the `expand`.
+fn expands() -> Vec<(&'static WideGroup, &'static Layout, ExpandFn)> {
+    active().wide.iter().filter_map(|g| Some((g, of_type(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
+}
+
+/// `bytes` (16 rows) as a stored group, and packed by the level's repack over a fill of
+/// 0xAA, which stays wherever the repack writes nothing.
+fn stored_and_packed(g: &WideGroup, l: &Layout, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let row = bytes.len() / LAYOUT_ROWS;
+    let rows: [&[u8]; LAYOUT_ROWS] = core::array::from_fn(|r| &bytes[r * row..(r + 1) * row]);
+    let (mut stored, mut packed) = (vec![0; bytes.len()], vec![0xAA; row / l.block_bytes * l.block_elems / act_elems(g) * g.group_bytes]);
+    l.write_group(&rows, &mut stored);
+    (g.repack)(&rows, &mut packed);
+    (stored, packed)
+}
+
+/// Weights per activation block of the type's kernel.
+fn act_elems(g: &WideGroup) -> usize {
+    match super::quant_dot(g.type_id).expect("a wide type is a tiled type").tile {
+        super::QuantTile::Q8K(..) => super::act::QK_K,
+        super::QuantTile::Q8_0(..) => super::act::QK8_0,
+    }
+}
+
+#[test]
+fn a_stored_group_expands_to_the_repack_of_its_rows_byte_for_byte() {
+    let all = expands();
+    if all.is_empty() {
+        return skip_note("no stored group feeds a wide kernel at this level");
+    }
+    for (g, l, expand) in all {
+        for blocks in [1, 2, 5] {
+            let mut bytes = synthetic_blocks(l.type_id, LAYOUT_ROWS * blocks, 31 + blocks as u32).unwrap();
+            for case in ["synthetic", "every bit pattern", "zero rows"] {
+                match case {
+                    // Scales that are not finite too: only the bytes count here.
+                    "every bit pattern" => bytes.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 167 + i / 251 * 13 + 5) as u8),
+                    "zero rows" => bytes[3 * blocks * l.block_bytes..].fill(0),
+                    _ => {}
+                }
+                let (stored, want) = stored_and_packed(g, l, &bytes);
+                let mut got = vec![0xAA; want.len()];
+                expand(&stored, &mut got);
+                let at = got.iter().zip(&want).position(|(a, b)| a != b);
+                assert_eq!(at, None, "type {} blocks {blocks} {case}: first other byte", l.type_id);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_expand_into_the_wrong_size_is_refused() {
+    for (g, l, expand) in expands() {
+        let (stored, packed) = stored_and_packed(g, l, &synthetic_blocks(l.type_id, 2 * LAYOUT_ROWS, 3).unwrap());
+        let mut out = vec![0; packed.len()];
+        assert_refused(|| expand(&stored, &mut out[1..]), "expand: a group");
+        assert_refused(|| expand(&stored[1..], &mut out), "expand: a group");
+    }
+}
+
+/// `cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn time_prefill_gmacs_repack_and_expand() {
+    println!("| type | 1024x1024 repacked from GGUF rows, ms | expanded from stored groups, ms |\n|---|---|---|");
+    for (g, l, expand) in expands() {
+        let bytes = synthetic_blocks(l.type_id, 1024 * 1024 / l.block_elems, 5).unwrap();
+        let row = bytes.len() / 1024;
+        let groups: Vec<_> = bytes.chunks_exact(LAYOUT_ROWS * row).map(|b| (b.chunks_exact(row).collect::<Vec<_>>(), stored_and_packed(g, l, b))).collect();
+        // One task's rows at a time, as the matmul packs them.
+        let len = groups[0].1 .1.len();
+        let mut out = vec![0; 4 * len];
+        let mut time = |pack: &dyn Fn(usize, &mut [u8])| {
+            1e3 * super::gmacs_tests::seconds(20, || (0..groups.len()).for_each(|i| pack(i, std::hint::black_box(&mut out[i % 4 * len..][..len]))))
+        };
+        let (repack, expand) = (time(&|i, out| (g.repack)(&groups[i].0, out)), time(&|i, out| expand(&groups[i].1 .0, out)));
+        println!("| {} | {repack:.3} | {expand:.3} |", bfi_gguf::lookup_type(l.type_id).unwrap().name);
+    }
+}

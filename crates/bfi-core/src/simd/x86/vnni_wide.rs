@@ -1,6 +1,8 @@
-//! AVX-512 VNNI 16-row group kernels ([`crate::simd::wide`]): 16 repacked weight rows ×
+//! AVX-512 VNNI 16-row group kernels ([`crate::simd::wide`]; the interleaving is
+//! after ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`): 16 repacked weight rows ×
 //! `T` tokens on zmm `vpdpbusd`, one row per lane, the activation dword broadcast from the
-//! token panel as the instruction's memory operand. Against the 8-row kernels in
+//! token panel as the instruction's memory operand. The rows are interleaved as in
+//! ik_llama.cpp's `_r8` groups (see `THIRD_PARTY_NOTICES`), at twice the width. Against the 8-row kernels in
 //! [`super::vnni_group`] that is twice the rows per multiply, no activation permute and
 //! one weight load per 8 tokens instead of 4.
 //!
@@ -41,13 +43,13 @@ const BY_16: u8 = 2;
 /// The wide kernels, by type. SAFETY of the table and its closures: `super::prefill` returns it only after
 /// `vnni::avx512_vnni()` held.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES, expand: None },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.

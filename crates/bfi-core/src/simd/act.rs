@@ -168,11 +168,16 @@ pub fn quantize_rows_into<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize,
         return;
     }
     par::for_each_chunk_indexed(par::Pool::for_tokens(n_rows), out, per_row, |t, blocks| {
-        let xr = &x[t * row_len..(t + 1) * row_len];
-        for (b, xs) in blocks.iter_mut().zip(xr.chunks_exact(B::ELEMS)) {
-            *b = B::quantize(xs);
-        }
+        quantize_blocks(&x[t * row_len..(t + 1) * row_len], blocks);
     });
+}
+
+/// `out[b]` = the block of `x[b · B::ELEMS..][..B::ELEMS]`.
+pub(crate) fn quantize_blocks<B: ActBlock>(x: &[f32], out: &mut [B]) {
+    debug_assert_eq!(x.len(), out.len() * B::ELEMS);
+    for (b, xs) in out.iter_mut().zip(x.chunks_exact(B::ELEMS)) {
+        *b = B::quantize(xs);
+    }
 }
 
 /// [`quantize_rows_into`] a fresh Vec (tests and references).

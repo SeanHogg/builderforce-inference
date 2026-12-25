@@ -1,6 +1,7 @@
 //! The 16-row group kernel's shape, and the activation panels it reads.
 //!
-//! On x86_64 a 16-row group is a [`super::repack`] step layout at twice the rows: 4 weights
+//! On x86_64 a 16-row group is a [`super::repack`] step layout at twice the rows
+//! (after ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`): 4 weights
 //! of each of 16 rows fill one 512-bit vector, one row per 32-bit lane, so one 4-byte
 //! activation broadcast feeds all of it. On aarch64 it is two 8-row groups in the mm
 //! layout, one after the other (`neon::mm_wide`). Activations are laid out for that: a [`panel`] holds up to
@@ -20,6 +21,18 @@ pub(crate) const WIDE_TOKENS: usize = 8;
 /// `out[t][r]` is row `r`'s dot with token `t`, the 1-row tile's result bit for bit.
 pub(crate) type WideFn = fn(packed: &[u8], panel: &[u32], out: &mut [[f32; WIDE_ROWS]]);
 
+/// A stored 16-row group (`simd::layout`) into whole group blocks: the bytes
+/// [`WideGroup::repack`] makes of its rows, without the rows in between.
+pub(crate) type ExpandFn = fn(group: &[u8], out: &mut [u8]);
+
+/// How a weight stored in groups reaches the wide kernel.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // No other level has one yet.
+pub(crate) struct Expand {
+    pub expand: ExpandFn,
+    /// Fewest tokens for which that beats the stored group's one-token kernel per token.
+    pub min_tokens: usize,
+}
+
 /// One weight type's wide kernel and the repack that feeds it.
 pub(crate) struct WideGroup {
     pub type_id: u32,
@@ -28,6 +41,8 @@ pub(crate) struct WideGroup {
     pub dot: WideFn,
     /// Repacked bytes per activation block.
     pub group_bytes: usize,
+    /// `None`: no layout of the type, or its groups go back to rows first.
+    pub expand: Option<Expand>,
 }
 
 /// 32-bit words of one token's codes that stay together in a panel: what one weight

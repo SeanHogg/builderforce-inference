@@ -110,12 +110,12 @@ impl Plan {
 }
 
 /// A unit's share of one (token, K/V head) group: query heads `r0..` of token `t`.
-struct Piece<'o> {
+pub(super) struct Piece<'o> {
     /// (K/V head, token block, head chunk): the unit it belongs to.
-    unit: (usize, usize, usize),
-    t: usize,
-    r0: usize,
-    out: &'o mut [f32],
+    pub(super) unit: (usize, usize, usize),
+    pub(super) t: usize,
+    pub(super) r0: usize,
+    pub(super) out: &'o mut [f32],
 }
 
 /// `q` `[tq, hq, d]` against `tk` key/value rows `[tk, hkv, d]` (shapes already
@@ -312,8 +312,7 @@ fn attend_unit(
                     }
                 }
                 if let (Values::F32(v), Some(a)) = (values, blocks) {
-                    let outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d)).collect();
-                    attention_blocks::accumulate(a, outs, rows.first().map_or(0, |r| r.2), |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, h, hkv, d));
+                    attention_blocks::accumulate::<{ attention_blocks::KEY_BLOCK }>(a, pieces, rows.first().map_or(0, |r| r.2), |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, h, hkv, d));
                     return;
                 }
                 // The unit's output rows: one piece's slice as it is (every unit of a decode),

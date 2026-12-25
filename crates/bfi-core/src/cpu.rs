@@ -21,6 +21,8 @@ pub use gemv::row_gemv;
 mod hadamard;
 mod kv;
 mod matmul;
+#[cfg(test)]
+mod prefill_sizes_tests;
 mod qmatmul;
 mod qmatmul_wide;
 mod recurrent;
