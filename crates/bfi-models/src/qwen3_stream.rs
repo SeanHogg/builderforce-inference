@@ -19,7 +19,7 @@ use crate::session::Session;
 use crate::weights::adapted_weight;
 
 /// The engine named when a streamed header is refused ([`streamed_base`]).
-const ENGINE: &str = "browser engine";
+const ENGINE: &str = "CPU engine";
 
 pub struct Qwen3StreamLoader {
     backend: Arc<dyn Backend>,

@@ -124,6 +124,14 @@ export interface BfiContextShape {
   maxBufferBytes?: number;
 }
 
+export interface BfiBackendArchitectures {
+  /** The GGUF `general.architecture` values this backend's `load` accepts: refuse any other
+   *  before downloading it. Empty only when the backend is not supported here. It covers
+   *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
+   *  have files `load` refuses, with its own error. */
+  architectures: string[];
+}
+
 export interface BfiSupport {
   contractVersion: 2;
   supported: boolean;
@@ -134,8 +142,8 @@ export interface BfiSupport {
   requestedPowerPreference: 'high-performance';
   f16: boolean;
   backends: {
-    webgpu: { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
-    cpu: { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
+    webgpu: BfiBackendArchitectures & { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
+    cpu: BfiBackendArchitectures & { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
   };
 }
 

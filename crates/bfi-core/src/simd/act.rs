@@ -67,7 +67,7 @@ fn nearest_int(v: f32) -> i32 {
 /// A block holding a NaN or ±inf gets `d = NaN`, so the non-finite value propagates into
 /// every dot it feeds (as it would on the f32 path) instead of silently quantizing to 0.
 #[inline]
-fn quantize_into(x: &[f32], qs: &mut [i8]) -> f32 {
+pub(super) fn quantize_into(x: &[f32], qs: &mut [i8]) -> f32 {
     if x.iter().any(|v| !v.is_finite()) {
         qs.fill(0);
         return f32::NAN;
@@ -84,6 +84,15 @@ fn quantize_into(x: &[f32], qs: &mut [i8]) -> f32 {
     1.0 / iscale
 }
 
+/// [`quantize_into`] through the level's own kernel where it has one (the same bits).
+#[inline]
+fn quantize_active(x: &[f32], qs: &mut [i8]) -> f32 {
+    match super::prefill::active().quantize {
+        Some(f) => f(x, qs),
+        None => quantize_into(x, qs),
+    }
+}
+
 impl ActBlock for BlockQ8K {
     const ELEMS: usize = QK_K;
     const ZERO: Self = BlockQ8K {
@@ -95,7 +104,7 @@ impl ActBlock for BlockQ8K {
     fn quantize(x: &[f32]) -> Self {
         debug_assert_eq!(x.len(), QK_K);
         let mut b = Self::ZERO;
-        b.d = quantize_into(x, &mut b.qs);
+        b.d = quantize_active(x, &mut b.qs);
         for (s, q) in b.bsums.iter_mut().zip(b.qs.chunks_exact(16)) {
             *s = q.iter().map(|&v| v as i16).sum();
         }
@@ -125,7 +134,7 @@ impl ActBlock for BlockQ8_0 {
     fn quantize(x: &[f32]) -> Self {
         debug_assert_eq!(x.len(), QK8_0);
         let mut b = Self::ZERO;
-        b.d = quantize_into(x, &mut b.qs);
+        b.d = quantize_active(x, &mut b.qs);
         b
     }
 
@@ -159,11 +168,16 @@ pub fn quantize_rows_into<B: ActBlock>(x: &[f32], n_rows: usize, row_len: usize,
         return;
     }
     par::for_each_chunk_indexed(par::Pool::for_tokens(n_rows), out, per_row, |t, blocks| {
-        let xr = &x[t * row_len..(t + 1) * row_len];
-        for (b, xs) in blocks.iter_mut().zip(xr.chunks_exact(B::ELEMS)) {
-            *b = B::quantize(xs);
-        }
+        quantize_blocks(&x[t * row_len..(t + 1) * row_len], blocks);
     });
+}
+
+/// `out[b]` = the block of `x[b · B::ELEMS..][..B::ELEMS]`.
+pub(crate) fn quantize_blocks<B: ActBlock>(x: &[f32], out: &mut [B]) {
+    debug_assert_eq!(x.len(), out.len() * B::ELEMS);
+    for (b, xs) in out.iter_mut().zip(x.chunks_exact(B::ELEMS)) {
+        *b = B::quantize(xs);
+    }
 }
 
 /// [`quantize_rows_into`] a fresh Vec (tests and references).
