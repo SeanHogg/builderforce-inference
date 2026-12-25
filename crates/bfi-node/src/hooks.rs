@@ -14,7 +14,7 @@ pub fn lose_device() {
     }
 }
 
-/// The process's GPU device panics when it opens.
+/// The process's GPU device panics the next time it opens, and only then.
 #[napi(js_name = "testPanicOnOpen")]
 pub fn panic_on_open() {
     bfi_core::resident::panic_on_open();

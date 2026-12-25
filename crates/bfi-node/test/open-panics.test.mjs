@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BfiEngine, hooks, options } from './addon.mjs';
 
-test('regression: a driver that panics while opening settles create and turns the GPU off', options, async () => {
+// The driver panics once. The second create would get a GPU if the failure were forgotten.
+test('regression: a driver that panics once while opening settles create and turns the GPU off for good', options, async () => {
   assert.equal((await BfiEngine.support()).backends.webgpu.supported, true);
   hooks.testPanicOnOpen();
   const refused = { message: /^webgpu_unavailable: opening the GPU device panicked: / };
