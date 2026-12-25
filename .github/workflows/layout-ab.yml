@@ -1,0 +1,85 @@
+# Throwaway (branches bench/ai15-prefill-layab*): the interleaved weight layout with prompt packing
+# (NEW) against main, and against the same binary on GGUF rows; llama.cpp for decode.
+name: Layout A/B
+on:
+  push:
+    branches: ["bench/ai15-prefill-layab*"]
+env:
+  CARGO_TERM_COLOR: never
+  MAIN: da0ee0b
+  NEW: d4ea811
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04], n: [1, 2, 3] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Builds and models
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | $(lscpu | grep -oE 'avx512_vnni|i8mm' | sort -u | tr '\n' ' ')"
+          command -v /usr/bin/time > /dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq time; }
+          for x in main:$MAIN new:$NEW; do git checkout -q -f ${x#*:}; echo "HOST ${x%%:*} $(git rev-parse HEAD)"; cargo build --release -p bfi; cp target/release/bfi bfi-${x%%:*}; done
+          git clone -q --depth 1 --branch b13628 https://github.com/ggml-org/llama.cpp ../llama
+          cmake -S ../llama -B llama -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DBUILD_SHARED_LIBS=OFF > /dev/null
+          cmake --build llama --target llama-bench -j"$(nproc)" > /dev/null
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+          curl -fsSL --retry 5 -o 4B-Q4_K_M.gguf https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf; sha256sum 4B-Q4_K_M.gguf | sed 's/^/HOST /'
+      - name: Packing threshold on an AMD CPU with AVX-512 VNNI, 1 to 16 tokens
+        run: |
+          grep -q AuthenticAMD /proc/cpuinfo && grep -q avx512_vnni /proc/cpuinfo || exit 0
+          for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for shape in "3072 1024" "9728 2560"; do for t in 1 2 3 4 5 6 8 16; do
+            [ $((r % 2)) = 1 ] && order="token:1000000 pack:1" || order="pack:1 token:1000000"
+            for v in $order; do
+              BFI_GROUP_MIN_TOKENS=${v#*:} ./bfi-new bench-kernel --dtype $d --n-out ${shape% *} --n-in ${shape#* } --tokens $t --iters 20 | awk -F= -v k="$d-${shape% *}x${shape#* } $t ${v%:*}" '/^backend_matmul_us=/{print "K", k, $2}'
+            done; done; done; done; done > k.txt
+          python3 - <<'PY'
+          import collections,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('k.txt'):
+              _,q,t,v,us=l.split(); d[(q,int(t))][v].append(float(us))
+          for k,v in d.items(): print('RES us',*k,*(f"| {n} {s.median(x):.0f} ({min(x):.0f}-{max(x):.0f})" for n,x in sorted(v.items(),reverse=True)))
+          PY
+      - name: Whole models, one process per cell, engine order rotated
+        run: |
+          python3 - <<'PY'
+          import collections,json,os,re,statistics as s,subprocess as sp
+          core={l for l in sp.check_output(['lscpu','-p=CORE,SOCKET'],text=True).splitlines() if l[0]!='#'}
+          T=str(len(core)); print('HOST threads',T,flush=True)
+          E=['main','new','new-gguf','llama']
+          cells=[('Q4_K_M',p,g) for p,g in ((2,16),(4,16),(8,16),(32,16),(128,16),(512,128),(2048,16))]
+          cells+=[('Q8_0',p,g) for _,p,g in cells]+[('4B-Q4_K_M',512,32)]
+          d=collections.defaultdict(lambda: collections.defaultdict(list)); bad=0
+          for r in range(8):
+              for q,p,g in cells:
+                  if (p==2048 or q[0]=='4') and r>=5: continue
+                  for i in range(4):
+                      e=E[(i+r)%4]
+                      if e=='llama':
+                          if p!=512: continue
+                          o=sp.run(['llama/bin/llama-bench','-m',q+'.gguf','-p',str(p),'-n',str(g),'-t',T,'-r','1','-o','json'],capture_output=True,text=True)
+                          try:
+                              for x in json.loads(o.stdout): d[(q,p,g)][(('pp' if x['n_prompt'] else 'tg'),e)].append(x['avg_ts'])
+                          except Exception as x: bad+=1; print('HOST bad',e,q,p,x,flush=True)
+                          continue
+                      env=dict(os.environ,BFI_THREADS=T,**({'BFI_WEIGHT_LAYOUT':'gguf'} if e=='new-gguf' else {}))
+                      o=sp.run(['/usr/bin/time','-f','MAXKB %M','./bfi-'+e.split('-')[0],'bench',q+'.gguf','--pp',str(p),'--tg',str(g),'--metrics-json'],capture_output=True,text=True,env=env)
+                      try:
+                          j=json.loads([l for l in o.stdout.splitlines() if l.startswith('{')][-1]); c=d[(q,p,g)]
+                          if not (r or i): print('HOST json',json.dumps(j)[:900],flush=True)
+                          c[('pp',e)].append(j['ppTokensPerSec']); c[('tg',e)].append(j['tgTokensPerSec'])
+                          c[('loadms',e)].append(next(float(v) for k,v in j.items() if re.fullmatch(r'load_?[mM]s',k)))
+                          c[('peakMB',e)].append(int(re.search(r'MAXKB (\d+)',o.stderr)[1])/1024)
+                      except Exception as x: bad+=1; print('HOST bad',e,q,p,repr(x),(o.stdout+o.stderr)[-300:].replace('\n',' / '),flush=True)
+          f=lambda v: f"{s.median(v):.1f} ({min(v):.1f}-{max(v):.1f})" if v else '-'
+          for (q,p,g),c in d.items():
+              for m in ('pp','tg','loadms','peakMB'):
+                  if m!='pp' and p!=512: continue
+                  print('RES',q,f'{m}{p if m=="pp" else g if m=="tg" else ""}',*(f'| {e} {f(c[(m,e)])}' for e in E if c[(m,e)]))
+          print('HOST bad runs',bad)
+          PY
