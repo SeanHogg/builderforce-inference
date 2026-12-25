@@ -11,8 +11,12 @@
 //!   it). The zmm kernel takes two 4-weight steps (64 bytes, all 8 rows) per `vpdpbusd`.
 //! - [`k_group_avx_vnni`] (VEX ymm) and [`k_group_avx512_vnni`] (EVEX ymm): the k layout
 //!   (`Q4_K`, `Q5_K`, `Q6_K`). ymm on AVX-512 too: the K kernels are bound by the
-//!   multiply pipes, Zen 4 runs a zmm op as two 256-bit halves, and a zmm form would add
-//!   two lane-crossing activation permutes per 16 weights for no fewer multiplies.
+//!   multiply pipes, Zen 4 runs a zmm op as two 256-bit halves, and a zmm form of an 8-row
+//!   group would add two lane-crossing activation permutes per 16 weights.
+//!
+//! On AVX-512 VNNI these kernels take what [`super::vnni_wide`]'s 16-row groups leave (fewer
+//! than 16 rows of a task): there 16 rows fill a zmm, so it needs no permute, and halves the
+//! multiplies.
 //!
 //! # q8: the swapped offset form, and why it equals the AVX2 kernel
 //!

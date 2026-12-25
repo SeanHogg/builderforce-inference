@@ -153,6 +153,45 @@ fn a_task_repack_stays_within_the_pack_budget() {
 }
 
 #[test]
+fn regression_a_wide_task_stays_within_the_pack_budget_after_rounding() {
+    // regression: a task's rows were cut to the budget in 8-row groups and then rounded UP
+    // to 16-row ones, past it.
+    for per_group in [11_520, 40_000, 32 * 2880, 100_000, MAX_PACK_BYTES / 2] {
+        for rows in [GROUP_ROWS, 24, MAX_TASK_ROWS] {
+            let r = packed_task_rows(rows, [per_group, 9_216].into_iter(), true);
+            assert!(r.is_multiple_of(WIDE_ROWS) && r > 0, "{per_group}: {r}");
+            assert!(r / GROUP_ROWS * per_group <= MAX_PACK_BYTES, "{per_group} B per 8 rows: {r} rows");
+        }
+    }
+    // n_in 12288 Q4_K: one 16-row group alone is 277 KB, and a task holds at least one.
+    assert_eq!(packed_task_rows(64, [48 * 2880].into_iter(), true), WIDE_ROWS);
+    assert_eq!(packed_task_rows(64, [48 * 2880].into_iter(), false), GROUP_ROWS);
+}
+
+#[test]
+fn regression_a_prefill_keeps_its_bits_with_and_without_the_row_order_activations() {
+    // regression: a call whose rows all go through 16-row groups quantizes its tokens
+    // straight into the panels; one with rows left over keeps the row-order blocks too.
+    // Each token must be its own 1-token decode either way.
+    let (n_in, n_tokens) = (512, 99);
+    let x = synthetic_floats(n_tokens * n_in, 21);
+    for id in TYPES {
+        let Some(q) = quant_dot(id) else { continue };
+        let ty = lookup_type(id).unwrap();
+        let row_bytes = n_in / ty.block_elems * ty.block_bytes;
+        for n_out in [15, 16, 40, 64] {
+            let w = synthetic_blocks(id, n_out * n_in / ty.block_elems, 22).unwrap();
+            let all = run(q, &w, &x, n_tokens, n_out, n_in, row_bytes);
+            for t in [0, 7, 8, n_tokens - 1] {
+                let one = run(q, &w, &x[t * n_in..(t + 1) * n_in], 1, n_out, n_in, row_bytes);
+                let same = all[t * n_out..(t + 1) * n_out].iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "{} n_out={n_out} token {t}", ty.name);
+            }
+        }
+    }
+}
+
+#[test]
 fn regression_spec_decode_verify_batches_stay_on_the_tiles() {
     // regression: group thresholds of 3-5 tokens made spec-decode verify batches and
     // small chunked prefills repack a group per task; measured, the tiles win there.

@@ -13,7 +13,8 @@ pub(crate) const MAX_TILE_TOKENS: usize = 8;
 /// The tile width a matmul uses for an entry whose kernel takes up to `max_tokens`:
 /// that, capped by `BFI_TILE_TOKENS` (1..=8) when set — an A/B and tuning knob, read
 /// once per process. Results do not depend on it (each token's bits are the same at
-/// any width).
+/// any width). It does not reach the 16-row groups, whose tokens come in panels of
+/// `simd::wide::WIDE_TOKENS`.
 pub(crate) fn tile_width(max_tokens: usize) -> usize {
     use std::sync::OnceLock;
     static CAP: OnceLock<usize> = OnceLock::new();
