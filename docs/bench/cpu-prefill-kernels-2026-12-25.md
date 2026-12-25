@@ -235,6 +235,24 @@ converted through the `half` crate, whose vector path on arm64 needs `FEAT_FP16`
 | | the same, 4096 keys | 8292 (8272-8304) | 2149 (2138-2205) |
 | | store 512 tokens, 32 a task, µs | 64.6 (64.2-65.3) | 32.2 (31.3-32.7) |
 
+The code as it is now (`fcvtl` / `fcvtn` on arm64), run 51771713990, commits 9891cc1 and aef785a, the
+same cells, four jobs:
+
+| CPU | what, F16 cache | one value per call | vectors |
+|---|---|---|---|
+| Xeon 6975P-C | attention, 512 keys, µs | 1559 (1555-1575) | 322 (312-331) |
+| | 4096 keys | 12593 (12525-13215) | 2468 (2445-3198) |
+| | store, µs | 117.2 (116.9-117.9) | 34.7 (34.2-35.3) |
+| EPYC 7763 (AVX2) | attention, 512 keys, µs | 2524 (2520-2526) | 393 (392-395) |
+| | 4096 keys | 20348 (20333-20400) | 3169 (3161-3182) |
+| | store, µs | 211.4 (210.2-212.8) | 51.6 (51.2-51.8) |
+| Neoverse N2 | attention, 512 keys, µs | 1074 (1072-1077) | 281 (273-284) |
+| | 4096 keys | 8505 (8478-8527) | 2184 (2135-2212) |
+| | store, µs | 75.0 (73.7-76.7) | 31.8 (30.1-32.8) |
+| Neoverse N2, another job | attention, 512 keys, µs | 1069 (1062-1092) | 250 (249-268) |
+| | 4096 keys | 8493 (8484-8523) | 1868 (1835-1893) |
+| | store, µs | 72.3 (71.7-73.8) | 27.6 (27.0-36.8) |
+
 No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
 
 For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
