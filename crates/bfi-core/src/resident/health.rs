@@ -15,32 +15,83 @@
 //! them, and wgpu's default handler panics on an uncaptured error. There the
 //! device's uncaptured-error handler records every error instead (`device.rs`),
 //! and `checked` syncs the device and reads what was recorded.
+//!
+//! A lost device may never answer again, so the loss also wakes everyone waiting for it
+//! (`wait.rs`).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Waker;
 
 use super::{Gpu, ResidentError};
+
+/// Why the device was lost, and who to wake when it is.
+#[derive(Default)]
+struct Loss {
+    why: Option<String>,
+    waiting: Vec<(u64, Waker)>,
+    last_ticket: u64,
+}
 
 /// Shared "device lost" flag (set from wgpu's device-lost callback, which must
 /// be `Send`, hence `Arc<Mutex>` rather than `Rc<Cell>`), and natively the first
 /// uncaptured device error since it was last read.
 #[derive(Clone, Default)]
 pub(crate) struct DeviceHealth {
-    lost: Arc<Mutex<Option<String>>>,
+    loss: Arc<Mutex<Loss>>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl DeviceHealth {
+    fn loss(&self) -> MutexGuard<'_, Loss> {
+        self.loss.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The first reason stays; everyone waiting is woken.
     pub(crate) fn mark_lost(&self, why: String) {
-        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        let waiting = {
+            let mut loss = self.loss();
+            loss.why.get_or_insert(why);
+            std::mem::take(&mut loss.waiting)
+        };
+        // Unlocked: a waker may poll (and lock) at once.
+        waiting.into_iter().for_each(|(_, waker)| waker.wake());
     }
 
     pub(crate) fn lost(&self) -> Option<String> {
-        self.lost.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.loss().why.clone()
     }
 
     pub(super) fn is_lost(&self) -> bool {
-        self.lost.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        self.loss().why.is_some()
+    }
+
+    /// Why the device was lost, or else `waker` kept under `ticket` for the loss to wake.
+    /// One lock for both, so a loss in between cannot be missed.
+    pub(super) fn lost_or_wake(&self, ticket: &mut Option<u64>, waker: &Waker) -> Option<String> {
+        let mut loss = self.loss();
+        if loss.why.is_some() {
+            return loss.why.clone();
+        }
+        let id = *ticket.get_or_insert_with(|| {
+            loss.last_ticket += 1;
+            loss.last_ticket
+        });
+        match loss.waiting.iter_mut().find(|(t, _)| *t == id) {
+            Some((_, kept)) => kept.clone_from(waker),
+            None => loss.waiting.push((id, waker.clone())),
+        }
+        None
+    }
+
+    /// The wait under `ticket` is over.
+    pub(super) fn forget(&self, ticket: u64) {
+        self.loss().waiting.retain(|(t, _)| *t != ticket);
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.loss().waiting.len()
     }
 
     /// Record a device error (the first one wins until it is read).
@@ -78,7 +129,7 @@ impl Gpu {
         self.health.lost()
     }
 
-    fn ensure_alive(&self) -> Result<(), ResidentError> {
+    pub(super) fn ensure_alive(&self) -> Result<(), ResidentError> {
         match self.lost() {
             Some(why) => Err(ResidentError::DeviceLost(why)),
             None => Ok(()),
@@ -98,16 +149,22 @@ impl Gpu {
         let out = f();
         let settled = self.gate.settle_checked(self);
         self.gate.keep_error(earlier);
-        let flushed = self.client.flush();
-        let synced = self.client.sync().await;
+        let client = &self.client;
+        let (flushed, synced) = self
+            .wait(async move {
+                let flushed = client.flush();
+                (flushed, client.sync().await)
+            })
+            .await?;
         self.ensure_alive()?;
         // Before the errors: a step that ran out of memory is a peak too.
         self.sample_memory();
         if let Some(e) = self.health.take_error().or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
-        flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
-        synced.map_err(|e| ResidentError::Allocation(format!("{what}: sync failed: {e:?}")))?;
+        flushed
+            .and(synced)
+            .map_err(|e| self.lost_or(ResidentError::Allocation(format!("{what}: sync failed: {e:?}"))))?;
         Ok(out)
     }
 
@@ -123,11 +180,10 @@ impl Gpu {
         let settled = self.gate.settle_checked(self);
         self.gate.keep_error(earlier);
         let flushed = self.client.flush();
-        let invalid_err = invalid.pop().await;
-        let oom_err = oom.pop().await;
+        let raised = self.scoped_error(oom, invalid).await?;
         self.ensure_alive()?;
         self.sample_memory();
-        if let Some(e) = oom_err.or(invalid_err).map(|e| e.to_string()).or(settled.err()) {
+        if let Some(e) = raised.map(|e| e.to_string()).or(settled.err()) {
             return Err(ResidentError::Allocation(format!("{what}: {e}")));
         }
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
@@ -151,12 +207,26 @@ impl Gpu {
                 })
             })
             .collect();
-        let invalid_err = invalid.pop().await;
-        let oom_err = oom.pop().await;
+        let raised = self.scoped_error(oom, invalid).await;
         for b in &buffers {
             b.destroy();
         }
-        invalid_err.is_none() && oom_err.is_none()
+        matches!(raised, Ok(None))
+    }
+
+    /// Close both scopes (the inner one, `invalid`, first) and await what they caught.
+    async fn scoped_error(
+        &self,
+        oom: wgpu::ErrorScopeGuard,
+        invalid: wgpu::ErrorScopeGuard,
+    ) -> Result<Option<wgpu::Error>, ResidentError> {
+        let invalid = invalid.pop();
+        let oom = oom.pop();
+        self.wait(async move {
+            let invalid = invalid.await;
+            oom.await.or(invalid)
+        })
+        .await
     }
 
     /// Await a one-word readback. The queue runs in order, so this resolves

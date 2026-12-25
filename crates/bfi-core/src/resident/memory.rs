@@ -107,7 +107,7 @@ impl Gpu {
 
     /// Record the calling thread's pool. A failed query leaves the last sample.
     pub(super) fn sample_memory(&self) {
-        if let Ok(u) = self.client.memory_usage() {
+        if let Ok(Ok(u)) = self.ask(|| self.client.memory_usage()) {
             self.memory.lock().record(pool(), u.bytes_in_use, u.bytes_reserved);
         }
     }

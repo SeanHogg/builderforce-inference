@@ -1,45 +1,22 @@
 //! Awaiting a CubeCL timestamp readback that a lost device would turn into a panic.
 //!
 //! cubecl-wgpu 0.10 `timings.rs` `expect`s its buffer to map, and mapping fails once the
-//! device is lost. The loss can come at any moment, so checking before the wait is not
-//! enough: every poll checks first, and natively a panic that still gets through (mapping
-//! failed before wgpu reported the loss) is caught. A browser build cannot catch it.
-
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
+//! device is lost, possibly before wgpu reports the loss. A scope measures nothing then,
+//! whatever the panic was.
 
 use cubecl::future::DynFut;
 
 use crate::resident::health::DeviceHealth;
-
-struct Guarded<T> {
-    readback: DynFut<T>,
-    health: DeviceHealth,
-}
+use crate::resident::wait::Watched;
 
 /// `readback`, or `None` once the device is lost.
 pub(super) fn guarded<T: 'static>(readback: DynFut<T>, health: DeviceHealth) -> DynFut<Option<T>> {
-    Box::pin(Guarded { readback, health })
-}
-
-impl<T> Future for Guarded<T> {
-    type Output = Option<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        if self.health.is_lost() {
-            return Poll::Ready(None);
-        }
-        let poll = std::panic::AssertUnwindSafe(|| self.readback.as_mut().poll(cx));
-        // On wasm a panic aborts, and this only passes the poll through.
-        let polled = std::panic::catch_unwind(poll).ok();
-        polled.map_or(Poll::Ready(None), |p| p.map(Some))
-    }
+    Box::pin(async move { Watched::new(readback, health).await.ok() })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::task::Waker;
+    use std::task::{Context, Poll, Waker};
 
     use super::*;
 
