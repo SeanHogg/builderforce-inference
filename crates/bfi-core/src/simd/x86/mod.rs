@@ -22,6 +22,7 @@
 use core::arch::x86_64::*;
 
 use super::act::{BlockQ8K, BlockQ8_0};
+use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
@@ -74,8 +75,8 @@ pub(super) fn prefill() -> &'static Prefill {
 // detected AVX-512 F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
 static PREFILL_AVX512: Prefill = Prefill {
     attn: Some(AttnRows {
-        dots: |k, q, out| unsafe { attn512::dots(k, q, out) },
-        add_rows: |outs, w, v, stride| unsafe { attn512::add_rows(outs, w, v, stride) },
+        dots: |k, q, out| unsafe { attn_rows::dots::<attn512::Avx512Rows>(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn512::Avx512Rows>(outs, w, v, stride) },
     }),
     softmax: Some(|row| unsafe { exp512::softmax(row) }),
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
