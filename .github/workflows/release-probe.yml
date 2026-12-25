@@ -40,7 +40,8 @@ jobs:
           - { name: cli-linux-x64, os: ubuntu-24.04, kind: cli, bin: release/bfi-x86_64-unknown-linux-gnu }
           - { name: bfi-node-linux-x64, os: ubuntu-24.04, kind: node, bin: app/packages/bfi-node }
           - { name: bfi-node-win32-x64, os: windows-2022, kind: node, bin: app/packages/bfi-node }
-          - { name: bfi-node-darwin-arm64, os: macos-26, kind: node, bin: app/packages/bfi-node }
+          - { name: bfi-node-darwin-arm64, os: macos-15, kind: node, bin: app/packages/bfi-node }
+          - { name: bfi-node-darwin-x64, os: macos-15-intel, kind: node, bin: app/packages/bfi-node }
           - { name: bfi-web, os: ubuntu-24.04, kind: web, bin: app/packages/bfi-web }
           - { name: bfi-web-threads, os: ubuntu-24.04, kind: web, bin: app/packages/bfi-web/threads }
     name: ${{ matrix.name }}
