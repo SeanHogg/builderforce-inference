@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 60
     env:
       # Vectors in the chunks' rows; a table of their own; what this branch has.
-      BUILDS: fd8b3f9c87360735f368bf783c008a5f4d35b28c 87fe2488fa15247ceb523bdba134c062c5cc0ac8
+      BUILDS: fd8b3f9c87360735f368bf783c008a5f4d35b28c 9f05da486f10cf029ca789616858ffd5be908376
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,8 +58,8 @@ jobs:
           cargo build --release -p bf-index --example clean_up_bench --manifest-path "old-$second/Cargo.toml" --target-dir target
           cp target/release/examples/clean_up_bench bin/clean-old
           {
-            echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | status ms | one file changed ms |'
-            echo '|---|---|---|---|---|---|---|---|---|---|---|'
+            echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | asked again ms | status ms | one file changed ms |'
+            echo '|---|---|---|---|---|---|---|---|---|---|---|---|'
             for n in 500 5000 30000; do
               for round in 1 2; do
                 for b in "$first" "$second" this; do
@@ -70,11 +70,14 @@ jobs:
               done
             done
             echo
-            echo '| clean-up | chunks | vectors left | seconds | longest search ms | seconds of a later round (vacuum) | file MB | file MB deleted | file MB after |'
-            echo '|---|---|---|---|---|---|---|---|---|'
+            echo '| clean-up | chunks | vectors left | file MB | seconds | longest refused write ms | longest search ms | file MB | seconds of a later round | longest refused write ms | file MB after |'
+            echo '|---|---|---|---|---|---|---|---|---|---|---|'
             for n in 500 5000 30000; do
-              echo "| ${second:0:7} $(bin/clean-old work/old $n)"
-              echo "| this $(bin/clean-this work/this $n)"
-              rm -rf work
+              for round in 1 2; do
+                echo "| ${second:0:7} $(bin/clean-old work/old $n)"
+                echo "| this $(bin/clean-this work/this $n)"
+                echo "| this, an old release's file $(bin/clean-this work/its $n old)"
+                rm -rf work
+              done
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"

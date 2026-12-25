@@ -80,6 +80,7 @@ fn main() -> Result<()> {
     }
     let index = open()?;
     let check = ms(|| index.embed_pending())?.0;
+    let again = ms(|| index.embed_pending())?.0;
     let status = median((0..5).map(|_| ms(|| Ok(index.status())).map(|(t, _)| t)).collect::<Result<_>>()?);
     // One file changes, as the watcher handles it.
     let file = root.join("d0/f0.ts");
@@ -90,7 +91,7 @@ fn main() -> Result<()> {
     })?
     .0;
     println!(
-        "| {} | {embedded} | {:.1} | {fill:.0} | {:.1} | {:.1} | {:.1} | {check:.1} | {status:.1} | {change:.1} |",
+        "| {} | {embedded} | {:.1} | {fill:.0} | {:.1} | {:.1} | {:.1} | {check:.1} | {again:.1} | {status:.1} | {change:.1} |",
         index.status().chunks,
         size as f64 / 1e6,
         median(opened),
