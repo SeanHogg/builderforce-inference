@@ -1,5 +1,6 @@
-# Throwaway (branch bench/ai15-prefill-expdev only): stored groups packed for prefill, against GGUF
-# rows in the same binary (BFI_WEIGHT_LAYOUT=gguf).
+# Throwaway (branch bench/ai15-prefill-expdev only): stored groups packed for prefill (this
+# branch) against the decode kernels without the layout (next4, d50d972) and against this
+# branch on GGUF rows.
 name: Expand A/B
 on:
   push:
@@ -9,30 +10,57 @@ env:
 jobs:
   ab:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 200
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix: { os: [ubuntu-24.04-arm, ubuntu-24.04], n: [1, 2, 3] }
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - name: Tests
         run: |
           echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | avx512_vnni $(grep -c avx512_vnni /proc/cpuinfo)"
-          cargo test --release -p bfi-core --lib 2>&1 | tail -60 | grep -E "^test result|FAILED|panicked|error|warning" || true
+          cargo test --release -p bfi-core --lib > t.txt 2>&1 || true
+          grep -E "^test result|FAILED|panicked|^error|^warning: unused" t.txt | sed 's/^/RES test /'; grep -A12 "^error" t.txt | head -60
+          grep -q "^test result: ok" t.txt
           cargo test --release -p bfi-core --lib time_prefill_gmacs_repack -- --ignored --nocapture 2>&1 | grep '^|' | sed 's/^/RES /'
-      - name: Threshold (tile = one-token kernel per token, group = expand + smmla)
+      - name: Builds
         run: |
-          cargo build --release -p bfi
+          cargo build --release -p bfi; cp target/release/bfi new
+          git worktree add -q ../next4 d50d972848b1507240311cc888ffb58a4d097a03
+          (cd ../next4 && cargo build --release -p bfi); cp ../next4/target/release/bfi next4
+      - name: Threshold, 1 to 32 tokens
+        run: |
           for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for shape in "3072 1024" "9728 2560"; do for t in 1 2 3 4 5 6 8 12 16 32; do
-            for v in "gguf-tile 1000000 gguf" "gguf-group 1 gguf" "stored-tile 1000000 auto" "stored-group 1 auto"; do set -- $v
-              [ $2 = 0 ] && unset BFI_GROUP_MIN_TOKENS || export BFI_GROUP_MIN_TOKENS=$2
-              BFI_WEIGHT_LAYOUT=$3 ./target/release/bfi bench-kernel --dtype $d --n-out ${shape% *} --n-in ${shape#* } --tokens $t --iters 20 | awk -F= -v k="$d-${shape% *}x${shape#* } $t $1" '/^backend_matmul_us=/{print "K", k, $2}'
+            [ $((r % 2)) = 1 ] && order="token:1000000 pack:1" || order="pack:1 token:1000000"
+            for v in $order; do
+              BFI_GROUP_MIN_TOKENS=${v#*:} ./new bench-kernel --dtype $d --n-out ${shape% *} --n-in ${shape#* } --tokens $t --iters 20 | awk -F= -v k="$d-${shape% *}x${shape#* } $t ${v%:*}" '/^backend_matmul_us=/{print "K", k, $2}'
             done; done; done; done; done > k.txt
-          unset BFI_GROUP_MIN_TOKENS
           python3 - <<'PY'
           import collections,statistics as s
           d=collections.defaultdict(lambda: collections.defaultdict(list))
           for l in open('k.txt'):
               _,q,t,v,us=l.split(); d[(q,int(t))][v].append(float(us))
-          for k,v in d.items(): print('RES us',*k,*(f"| {n} {s.median(x):.0f} ({min(x):.0f}-{max(x):.0f})" for n,x in v.items()))
+          for k,v in d.items(): print('RES us',*k,*(f"| {n} {s.median(x):.0f} ({min(x):.0f}-{max(x):.0f})" for n,x in sorted(v.items(),reverse=True)))
+          PY
+      - name: Models
+        run: |
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+      - name: Prompt lengths, interleaved rounds, order rotated
+        run: |
+          vs=(next4 gguf auto)
+          for r in 1 2 3 4 5 6 7 8; do for q in Q4_K_M Q8_0; do for p in 1 2 4 8 16 32 128 512 2048; do
+            [ $p = 2048 ] && [ $r -gt 5 ] && continue
+            for i in 0 1 2; do v=${vs[$(((i + r) % 3))]}
+              if [ $v = next4 ]; then ./next4 bench $q.gguf --pp $p --tg 16; else BFI_WEIGHT_LAYOUT=$v ./new bench $q.gguf --pp $p --tg 16; fi 2>&1 | grep -E '\| pp[0-9]' | sed "s/^/AB $v $q $p /"
+            done; done; done; done > ab.txt
+          python3 - <<'PY'
+          import collections,re,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('ab.txt'):
+              m=re.match(r'AB (\S+) (\S+) (\S+) .*\| *([\d.]+) *\|\s*$',l)
+              if m: d[(m.group(2),int(m.group(3)))][m.group(1)].append(float(m.group(4)))
+          for k,v in d.items(): print('RES pp',*k,*(f"| {n} {s.median(v[n]):.1f} ({min(v[n]):.1f}-{max(v[n]):.1f}) n={len(v[n])}" for n in ('next4','gguf','auto')))
           PY
