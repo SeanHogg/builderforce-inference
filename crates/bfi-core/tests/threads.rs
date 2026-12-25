@@ -33,21 +33,13 @@ fn q1_0_matmul_on_four_threads_equals_one_thread() {
 
     let one = with_sequential(|| cpu.matmul_q(&weights, &x).unwrap());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let (many, threads_used) = pool.install(|| {
-        let used = std::sync::Mutex::new(std::collections::HashSet::new());
-        let out = cpu.matmul_q(&weights, &x).unwrap();
-        // Prove the pool really runs work on several threads.
-        rayon::scope(|s| {
-            for _ in 0..64 {
-                s.spawn(|_| {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    used.lock().unwrap().insert(rayon::current_thread_index());
-                });
-            }
-        });
-        (out, used.into_inner().unwrap().len())
-    });
-    assert!(threads_used > 1, "pool used {threads_used} thread(s)");
+    let many = pool.install(|| cpu.matmul_q(&weights, &x).unwrap());
+    // Every thread of the pool runs: a broadcast reaches each one once, where spawned tasks
+    // may all go to one worker.
+    let used: std::collections::HashSet<_> =
+        pool.broadcast(|_| rayon::current_thread_index()).into_iter().flatten().collect();
+    let threads_used = used.len();
+    assert_eq!(threads_used, 4, "pool used {threads_used} thread(s)");
     let (a, b) = (one.as_f32().unwrap(), many.as_f32().unwrap());
     assert_eq!(a.len(), n_out * n_tokens);
     assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "threaded result differs");

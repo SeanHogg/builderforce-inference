@@ -3,20 +3,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { detectable, pooledRatios, tailProbability } from './parity-calibrate.mjs';
-import { ERROR_FACTORS, selfRatios } from './parity-verdict.mjs';
+import { compareRun } from './arch-parity.mjs';
+import { ERROR_FACTORS, ratiosOf, selfRatios } from './parity-verdict.mjs';
 import { PROMPTS } from './parity-prompts.mjs';
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
 
-// Four steps of two candidates, every log-prob `error(step)` off a reference at -1 and -2.
-const stepsOff = (error) => Array.from({ length: 4 }, (_, i) => ({ id: 3, top: [{ id: 3, logprob: -1 - error(i) }, { id: 4, logprob: -2 - error(i) }] }));
+// Eight steps of two candidates, every log-prob `error(step)` off a reference at -1 and -2.
+const stepsOff = (error) => Array.from({ length: 8 }, (_, i) => ({ id: 3, top: [{ id: 3, logprob: -1 - error(i) }, { id: 4, logprob: -2 - error(i) }] }));
 const result = (errors, name = 'm/prose') => {
   const [plain, ...controls] = errors.map(stepsOff);
-  const forced = Array.from({ length: 4 }, () => ({ argmax: 3, argmax_logprob: -1, logprobs: [-1, -2] }));
+  const forced = Array.from({ length: 8 }, () => ({ argmax: 3, argmax_logprob: -1, logprobs: [-1, -2] }));
   return {
     name,
-    llama: { prompt: [1], generated: [3, 3, 3, 3], steps: plain },
-    bfi: { tokenized: [1], generated: [3, 3, 3, 3], forced },
+    llama: { prompt: [1], generated: Array(8).fill(3), steps: plain },
+    bfi: { tokenized: [1], generated: Array(8).fill(3), forced },
     controls: controls.map((steps, i) => ({ name: `c${i}`, steps })),
     reference: { type: 'F32', steps: stepsOff(() => 0) },
   };
@@ -25,8 +26,8 @@ const result = (errors, name = 'm/prose') => {
 test('selfRatios judges each distinct llama.cpp run against its other runs', () => {
   const [plain, control] = selfRatios(result([() => 0.1, (i) => (i === 2 ? 0.6 : 0.2), () => 0.1])); // the last repeats the plain run
   assert.deepEqual([plain.run, control.run], ['plain', 'c0']);
-  near(plain.mean, 0.1 / 0.3);
-  near(control.mean, 3);
+  near(plain.mean, 0.1 / 0.25);
+  near(control.mean, 2.5);
   near(control.steps[2], 6);
   near(plain.steps[2], 0.1 / 0.6);
   assert.deepEqual(selfRatios(result([() => 0.1, () => 0.1])), [], 'one distinct run says nothing');
@@ -40,7 +41,17 @@ test('selfRatios does not read bfi', () => {
 test('pooledRatios counts a repeated CI run once and other models apart', () => {
   const r = result([() => 0.1, () => 0.2]);
   assert.equal(pooledRatios([r, structuredClone(r)]).mean.length, 2);
-  assert.equal(pooledRatios([r, result([() => 0.1, () => 0.2], 'n/prose')]).step.length, 16);
+  assert.equal(pooledRatios([r, result([() => 0.1, () => 0.2], 'n/prose')]).step.length, 32);
+});
+
+test('the saved ratios calibrate as the full results do, and hold bfi\'s apart', () => {
+  const r = result([() => 0.1, (i) => (i === 2 ? 0.5 : 0.2)]);
+  const full = { ...compareRun(r.name, r.llama, { ...r.bfi, forced: r.bfi.forced.map((f) => ({ ...f, argmax_logprob: -1.05, logprobs: [-1.05, -2.05] })) }, r.controls, r.reference), controls: r.controls, reference: r.reference };
+  const saved = JSON.parse(JSON.stringify(ratiosOf(full)));
+  assert.deepEqual(pooledRatios([saved]), pooledRatios([full]));
+  assert.deepEqual([saved.name, saved.n], ['m/prose', 8]);
+  near(saved.bfi.mean, 0.05 / 0.2375);
+  near(saved.bfi.steps[2], 0.05 / 0.5);
 });
 
 test('tailProbability continues a power law and counts inside the sample', () => {

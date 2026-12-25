@@ -1,7 +1,7 @@
 // Run: node --test bench/arch-parity.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, N_TOKENS } from './arch-parity.mjs';
+import { parseParityArgs, firstDivergence, compareRun, toMarkdown, topOf, failed, warningsOf, N_TOKENS } from './arch-parity.mjs';
 import { CANDIDATES, CONTROLS, ERROR_FACTORS, MAX_CONTROL_SPREAD, MAX_REFERENCE_DISTANCE, candidatesOf, logprobDiff, stepLookup } from './parity-verdict.mjs';
 
 test('parseParityArgs takes the server, the bfi example and name=path models', () => {
@@ -52,12 +52,12 @@ const sameIds = (shift) => {
 const moved = (llama, d) => llama.steps.map((s) => ({ ...s, top: s.top.map((t) => ({ ...t, logprob: t.logprob + d })) }));
 const reference = (llama, d) => ({ type: 'F32', steps: moved(llama, d) });
 const judged = (llama, bfi, d, controls = []) => compareRun('m', llama, bfi, controls, reference(llama, d));
-// Ten steps of two candidates; llama.cpp is 0.1 off the reference everywhere, bfi too but for
-// `error` at step 4.
-const tenSteps = { prompt: [1], generated: Array(10).fill(3), steps: Array.from({ length: 10 }, () => step(3, [3, -1], [4, -2])) };
+// A run of two candidates; llama.cpp is 0.1 off the reference everywhere, bfi too but for
+// `error` at step 4. 32 steps, as in CI: over fewer the mean sees a wrong step first.
+const fullRun = { prompt: [1], generated: Array(N_TOKENS).fill(3), steps: Array.from({ length: N_TOKENS }, () => step(3, [3, -1], [4, -2])) };
 const oneStepOff = (error) => {
-  const forced = Array.from({ length: 10 }, (_, i) => (i === 4 ? error : 0.1)).map((e) => ({ argmax: 3, argmax_logprob: -0.9 - e, logprobs: [-0.9 - e, -1.9 - e] }));
-  return { tokenized: [1], generated: tenSteps.generated, forced };
+  const forced = Array.from({ length: N_TOKENS }, (_, i) => (i === 4 ? error : 0.1)).map((e) => ({ argmax: 3, argmax_logprob: -0.9 - e, logprobs: [-0.9 - e, -1.9 - e] }));
+  return { tokenized: [1], generated: fullRun.generated, forced };
 };
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} vs ${b}`);
 const md = (r) => toMarkdown([r], { prompt: 'hi', n: 2 });
@@ -78,7 +78,7 @@ test('differing ids pass as within noise when bfi is as close to the reference a
   near(r.closeness.meanLimit, ERROR_FACTORS.mean * 0.05);
   near(r.closeness.steps[0].limit, ERROR_FACTORS.step * 0.05);
   near(r.closeness.bfi.max, 0.06);
-  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0300 \| 0\.0500 \| 0\.0750 \| 1 \| 0\.0367 \| 0\.2000 \|/);
+  assert.match(md(r), /\| m \| WITHIN NOISE \(ids differ\) \| 1 \| identical \| F32 \| 0\.0300 \| 0\.0500 \| 0\.0750 \| 1 \| 0\.0367 \| 0\.3500 \|/);
 });
 
 test('bfi may be far from llama.cpp when it is near the reference, and not the reverse', () => {
@@ -95,14 +95,14 @@ test('regression: identical ids with log-probs off the reference are a drift and
 });
 
 test('regression: one wrong step fails, though the mean over the run hides it', () => {
-  const wrong = judged(tenSteps, oneStepOff(0.5), 0.1);
+  const wrong = judged(fullRun, oneStepOff(0.9), 0.1);
   assert.deepEqual([wrong.verdict, failed(wrong)], ['drift', true]);
-  assert.deepEqual(wrong.reasons, ["bfi's error at step 4 0.5000 > 4 x llama.cpp's 0.1000"]);
-  assert.equal(judged(tenSteps, oneStepOff(0.3), 0.1).verdict, 'identical');
-  const fragile = { name: 'fa-off', steps: moved(tenSteps, 0) };
-  fragile.steps[4] = moved(tenSteps, -0.1)[4]; // 0.2 off the reference there
-  assert.equal(judged(tenSteps, oneStepOff(0.5), 0.1, [fragile]).verdict, 'identical', 'llama.cpp is off there too');
-  assert.match(judged(tenSteps, oneStepOff(0.9), 0.1, [fragile]).reasons.join('; '), /at step 4 0\.9000 > 4 x llama\.cpp's 0\.2000/);
+  assert.deepEqual(wrong.reasons, ["bfi's error at step 4 0.9000 > 7 x llama.cpp's 0.1000"]);
+  assert.equal(judged(fullRun, oneStepOff(0.6), 0.1).verdict, 'identical');
+  const fragile = { name: 'fa-off', steps: moved(fullRun, 0) };
+  fragile.steps[4] = moved(fullRun, -0.1)[4]; // 0.2 off the reference there
+  assert.equal(judged(fullRun, oneStepOff(0.9), 0.1, [fragile]).verdict, 'identical', 'llama.cpp is off there too');
+  assert.match(judged(fullRun, oneStepOff(1.6), 0.1, [fragile]).reasons.join('; '), /at step 4 1\.6000 > 7 x llama\.cpp's 0\.2000/);
 });
 
 test('regression: a reference that cannot be judged by is an error, not a verdict', () => {
@@ -142,9 +142,25 @@ test('regression: a control far further off than the plain run is an error, not 
   assert.equal(judged(llama, sameIds(0.1), 0.1, off(0.1 * MAX_CONTROL_SPREAD - 0.01)).verdict, 'identical');
 });
 
-test("bfi's largest single error is shown, as a warning when llama.cpp has none as large", () => {
-  assert.match(md(judged(base(0.02), sameIds(0.01), 0.05)), /\| 0\.0400 \|\n/);
-  assert.match(md(judged(base(0.02), sameIds(-0.01), 0.05)), /\| WARNING 0\.0600 > llama\.cpp's 0\.0500 \|\n/);
+test("bfi's largest single error is shown, without a warning when llama.cpp has none as large", () => {
+  const larger = md(judged(base(0.02), sameIds(-0.01), 0.05));
+  assert.match(larger, /\| 0\.0600 \|\n/);
+  assert.doesNotMatch(larger, /WARNING/);
+});
+
+test('a step warns over 4 x and fails over 7 x of llama.cpp\'s error, and not below', () => {
+  const at = (ratio) => {
+    const r = judged(fullRun, oneStepOff(ratio * 0.1), 0.1);
+    return [failed(r), warningsOf({ ...r, name: 'llama/code' })];
+  };
+  const warning = (ratio) => [`llama/code: bfi's error at step 4 is ${ratio} x llama.cpp's (warns over 4 x, fails over 7 x)`];
+  assert.deepEqual([ERROR_FACTORS.stepWarning, ERROR_FACTORS.step], [4, 7]);
+  assert.deepEqual(at(3.9), [false, []]);
+  assert.deepEqual(at(4.1), [false, warning('4.10')]);
+  assert.deepEqual(at(6.9), [false, warning('6.90')]);
+  assert.deepEqual(at(7.1), [true, warning('7.10')]);
+  assert.match(md(judged(fullRun, oneStepOff(0.5), 0.1)), /\n- WARNING m: bfi's error at step 4 is 5\.00 x/);
+  assert.deepEqual(warningsOf({ name: 'm', error: 'no server' }), []);
 });
 
 test('regression: a control bit-identical to the plain run is reported as not exercised', () => {

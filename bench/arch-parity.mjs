@@ -18,13 +18,13 @@
 // Run: node bench/arch-parity.mjs --server <llama-server> --bfi <greedy_ids> --threads 4
 //        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--n 32] [--out parity-out]
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
 import { controlRuns, llamaRuns, referenceRun, topOf } from './parity-llama.mjs';
 import { PROMPTS } from './parity-prompts.mjs';
-import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, runsFault } from './parity-verdict.mjs';
+import { CONTROLS, ERROR_FACTORS, candidatesOf, closeness, firstDivergence, fmt, judge, ratiosOf, runsFault, stepWarnings } from './parity-verdict.mjs';
 
 export { firstDivergence, topOf };
 
@@ -85,11 +85,11 @@ const VERDICT = {
 /** A run fails on an error, a verdict that does not pass, or a tokenization difference. */
 export const failed = (r) => Boolean(r.error) || !VERDICT[r.verdict].passes || !r.tokenizerEqual;
 
-/** bfi's largest error on one candidate, marked when no llama.cpp run has one as large. */
-function maxCell(c) {
-  if (!c) return '-';
-  const worst = Math.max(...c.llama.map((e) => e.max));
-  return c.bfi.max > worst ? `WARNING ${fmt(c.bfi.max)} > llama.cpp's ${fmt(worst)}` : fmt(c.bfi.max);
+/** One line per step of `r` that is over the warning factor; it does not change the verdict. */
+export function warningsOf(r) {
+  if (!r.closeness) return [];
+  const { stepWarning, step } = ERROR_FACTORS;
+  return stepWarnings(r.closeness).map(({ at, ratio }) => `${r.name}: bfi's error at step ${at} is ${ratio.toFixed(2)} x llama.cpp's (warns over ${stepWarning} x, fails over ${step} x)`);
 }
 
 export function toMarkdown(results, meta) {
@@ -97,9 +97,9 @@ export function toMarkdown(results, meta) {
   const lines = [
     '## bfi vs llama.cpp greedy equivalence',
     '',
-    `${meta.n} greedy tokens per prompt, llama.cpp ${meta.llamaTag ?? '?'}`,
+    `${meta.n} greedy tokens per prompt, llama.cpp ${meta.llamaTag ?? '?'}, on ${meta.cpu ?? 'an unknown CPU'}`,
     '',
-    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, and ${ERROR_FACTORS.step} × at any step. The step shown is bfi's nearest to its limit.`,
+    `Error = |log-prob - the reference's| over llama.cpp's own ids; the reference is the same weights as floats, run by llama.cpp. Errors are means over candidates. bfi may have at most ${ERROR_FACTORS.mean} × the error of llama.cpp's worst run over the whole run, and ${ERROR_FACTORS.step} × at any step (a warning over ${ERROR_FACTORS.stepWarning} ×). The step shown is bfi's nearest to its limit.`,
     '',
     '| model/prompt | generated ids | first diverging token | prompt tokenization | reference | bfi mean error | llama.cpp mean error | limit | bfi step | its error | limit | bfi max error (not judged) |',
     '|---|---|---|---|---|---|---|---|---|---|---|---|',
@@ -112,11 +112,12 @@ export function toMarkdown(results, meta) {
     }
     const c = r.closeness;
     const near = c?.steps.reduce((a, b) => (b.error / b.limit > a.error / a.limit ? b : a));
-    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), maxCell(c)];
+    const cells = [fmt(c?.bfi.mean), fmt(c?.worstMean), fmt(c?.meanLimit), near?.at ?? '-', fmt(near?.error), fmt(near?.limit), fmt(c?.bfi.max)];
     lines.push(`| ${r.name} | ${VERDICT[r.verdict].label} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${yes(r.tokenizerEqual)} | ${c?.referenceType ?? '-'} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
-  return [...lines, '', ...notes].join('\n') + '\n';
+  const warnings = results.flatMap(warningsOf).map((w) => `- WARNING ${w}`);
+  return [...lines, '', ...warnings, ...notes].join('\n') + '\n';
 }
 
 /** The details behind one row: every run's error, every differing choice, why it failed. */
@@ -168,6 +169,7 @@ function print(r) {
   if (r.error) return console.error(`${r.name}: ${r.error}`);
   console.log(`${r.name}: generated ${r.verdict}${r.generatedEqual ? '' : ` (differ at ${r.divergesAt})`}; tokenizer ${r.tokenizerEqual ? 'identical' : `differs at ${r.tokenizerDivergesAt}`}`);
   console.log(describe(r).join('\n'));
+  for (const w of warningsOf(r)) console.log(`::warning title=arch-parity::${w}`); // an annotation on the CI run
   if (!r.generatedEqual) console.log(`  llama.cpp ${JSON.stringify(r.llama.generated)}\n  bfi       ${JSON.stringify(r.bfi.generated)}`);
   if (!r.tokenizerEqual) console.log(`  llama.cpp prompt ${JSON.stringify(r.llama.prompt)}\n  bfi prompt       ${JSON.stringify(r.bfi.tokenized)}`);
 }
@@ -187,8 +189,10 @@ async function main() {
     results.push(...of);
   }
   rmSync(scratch, { recursive: true, force: true });
-  const meta = { prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
+  const meta = { cpu: cpus()[0]?.model, prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
+  // What a calibration reads (parity-calibrate.mjs), without the log-probs that make results.json large.
+  writeFileSync(join(o.out, 'ratios.json'), JSON.stringify({ meta, ratios: results.filter((r) => r.closeness).map(ratiosOf) }));
   writeFileSync(join(o.out, 'results.md'), toMarkdown(results, meta));
   const bad = results.filter(failed);
   if (bad.length) {

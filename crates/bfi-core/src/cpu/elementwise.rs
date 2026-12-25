@@ -76,7 +76,7 @@ const MIN_ROWS_TASK_ELEMS: usize = 1 << 14;
 /// `f(r, x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
 /// rows split over the token pool in whole rows. Each row runs the same `f` alone, so
 /// the bits never depend on the thread count (they are the former serial loop's).
-fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+pub(super) fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
     let x_f = x.as_f32()?;
     let mut out = vec![0.0f32; x_f.len()];
     let rows_per_task = (MIN_ROWS_TASK_ELEMS / d).max(1);

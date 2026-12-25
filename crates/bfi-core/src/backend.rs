@@ -21,15 +21,20 @@ pub struct RopeParams {
     pub neox: bool,
 }
 
+/// One [`Backend::gated_delta_step`]: `t` tokens, `hk` Q/K heads, `hv` V heads (`hv % hk ==
+/// 0`, V head `h` reads Q/K head `h % hk`), `d` wide each.
 #[derive(Debug)]
 pub struct GatedDeltaParams<'a> {
+    /// `[t, hk, d]`, as is `k`.
     pub q: &'a Tensor,
     pub k: &'a Tensor,
+    /// `[t, hv, d]`
     pub v: &'a Tensor,
-    /// Gate; sigmoid is applied inside the kernel.
+    /// `[t, hv]`: the log of the state's decay; `exp` is applied inside the kernel.
     pub g: &'a Tensor,
+    /// `[t, hv]`: how much of the prediction error is written to the state.
     pub beta: &'a Tensor,
-    /// `[n_kv_heads, head_dim, head_dim]` recurrent state
+    /// `[hv, d, d]` recurrent state, zeros before the first token; a row per V component.
     pub state: &'a mut Tensor,
 }
 
@@ -90,8 +95,9 @@ pub trait Backend: Send + Sync {
     /// L2 normalize along the last dim.
     fn l2_norm(&self, x: &Tensor, eps: f32) -> anyhow::Result<Tensor>;
     /// `x`: `[tokens, channels]`; `kernel`: `[channels, k_len]` or `[k_len]` broadcast.
-    /// Causal depthwise conv over time.
+    /// Causal depthwise conv over time; the kernel's first entry weighs the oldest token.
     fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor>;
+    /// The gated delta net over `p`'s tokens, advancing its state; `[t, hv, d]`.
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor>;
     /// `q`: `[t, hq, d]`, `k`: `[tk, hkv, d]`, `v`: `[tk, hkv, d]`; GQA: `hq % hkv == 0`.
     fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> anyhow::Result<Tensor>;

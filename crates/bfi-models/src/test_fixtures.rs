@@ -11,6 +11,20 @@ pub fn pattern(n: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
+/// An empty one-layer F32 state of 16 rows; `recurrent` is the layer's state shape, zeros
+/// for none.
+pub fn one_layer_state(n_head_kv: usize, head_dim: usize, recurrent: [usize; 3]) -> crate::SeqState {
+    crate::SeqState::allocate(&crate::StateLayout {
+        n_layer: 1,
+        n_ctx: 16,
+        n_head_kv,
+        head_dim,
+        n_recurrent: usize::from(recurrent[0] > 0),
+        recurrent_shape: recurrent,
+        kv_dtype: bfi_core::DType::F32,
+    })
+}
+
 /// A trained rank-2 adapter on [`bonsai_toy`]'s layer-0 `q_proj` (128 rows) reading
 /// `n_in` columns: 128 fits the toy, anything else is a shape mismatch.
 pub fn toy_q_adapter(n_in: usize) -> crate::lora::LoraAdapter {

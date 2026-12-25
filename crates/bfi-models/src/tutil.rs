@@ -31,6 +31,7 @@ pub fn zeros_f32(shape: Vec<usize>) -> Tensor {
     f32_tensor(shape, vec![0.0; n])
 }
 
+#[cfg(test)]
 pub fn ones_f32(shape: Vec<usize>) -> Tensor {
     let n: usize = shape.iter().copied().product();
     f32_tensor(shape, vec![1.0; n])
@@ -78,29 +79,6 @@ pub fn f32_from_le_bytes(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
 
 pub fn is_f32(ggml_type: u32) -> bool {
     ggml_type == TYPE_F32 || lookup_type(ggml_type).map(|t| t.id == TYPE_F32).unwrap_or(false)
-}
-
-/// Concatenate F32 tensors along the last dimension, in one pass.
-pub fn concat_last(parts: &[Tensor]) -> anyhow::Result<Tensor> {
-    let mut lead: Option<&[usize]> = None;
-    let mut srcs = Vec::with_capacity(parts.len());
-    for t in parts {
-        let Some((&dim, dims)) = shape_of(t).split_last() else { bail!("concat_last: empty shape") };
-        ensure!(*lead.get_or_insert(dims) == dims, "concat_last leading dims {lead:?} vs {dims:?}");
-        srcs.push((as_f32(t)?, dim));
-    }
-    let Some(lead) = lead else { bail!("concat_last: no tensors") };
-    let rows: usize = lead.iter().product();
-    let last: usize = srcs.iter().map(|s| s.1).sum();
-    let mut out = Vec::with_capacity(rows * last);
-    for r in 0..rows {
-        for (data, dim) in &srcs {
-            out.extend_from_slice(&data[r * dim..(r + 1) * dim]);
-        }
-    }
-    let mut shape = lead.to_vec();
-    shape.push(last);
-    Ok(f32_tensor(shape, out))
 }
 
 /// Split `t` along the last dim into chunks of `sizes` (must sum to that dim).
