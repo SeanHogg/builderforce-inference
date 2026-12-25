@@ -23,7 +23,6 @@ use core::marker::PhantomData;
 
 use super::idot::{I8Dot, Mull, Sdot};
 use super::q8::{lanes32, ld, Q1_LANE_BIT};
-use crate::simd::act::BlockQ8_0;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
 
 /// One format's NEON integer dot of one 32-weight sub-block, eight rows at once.
@@ -78,7 +77,7 @@ fn f16x4(bits: u64) -> float32x4_t {
 /// The eight rows' f16 scales at byte `off` (rows 0..4, 4..8), widened exactly.
 /// SAFETY (caller): 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
-pub(super) unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 2] {
+unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 2] {
     // SAFETY: the caller guarantees the scale bytes.
     let (lo, hi) = unsafe { dr::pack_scales(ptr, off) };
     [f16x4(lo), f16x4(hi)]
@@ -86,7 +85,7 @@ pub(super) unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [fl
 
 /// Eight rows' four-lane partial sums reduced to their totals, rows 0..4 and 4..8.
 #[inline(always)]
-pub(super) fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
+fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
     // SAFETY: baseline NEON.
     unsafe {
         [
@@ -101,12 +100,11 @@ pub(super) struct Q8Loop<R, D>(PhantomData<(R, D)>);
 
 impl<R: RowsDot, D: I8Dot> Body for Q8Loop<R, D> {
     const FORMAT: &'static Format = R::FORMAT;
-    type Act = BlockQ8_0;
     /// SAFETY (caller): the calling body has `D`'s (and `R`'s) features on; each row is
     /// `xs.len() / subs` whole blocks of `R::FORMAT`; `ysum.len() == xs.len()` when the
     /// format has sums.
     #[inline(always)]
-    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_, BlockQ8_0>) -> [f32; PASS_ROWS] {
+    unsafe fn body(PassArgs { rows, ysum, xs }: PassArgs<'_>) -> [f32; PASS_ROWS] {
         let f = R::FORMAT;
         let nb = xs.len() / f.subs;
         debug_assert!(

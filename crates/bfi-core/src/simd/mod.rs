@@ -15,8 +15,8 @@
 //!   it in integers, ggml's `vec_dot_*_q8_*` scheme. A tile unpacks each weight block
 //!   ONCE and dots it against up to `max_tokens` activation rows.
 //! - `decode_rows` ([`mod@decode_rows`]): the one-token kernel of the x86 and NEON
-//!   tables for `Q1_0`, `Q8_0` (`Q8_0` activations) and `Q4_K`, `Q5_K`, `Q6_K` (`Q8_K`
-//!   activations), eight rows per pass so each activation load and reduction is shared.
+//!   tables for `Q1_0` and `Q8_0`, eight rows per pass so each activation load and
+//!   reduction is shared. The other types decode on their 1-row tile.
 //!
 //! Numerics: the scalar table is bit-for-bit what `cpu.rs` ran before this module
 //! grew native SIMD. The `rows` kernels agree with it to float rounding (≤ 1e-5
@@ -46,6 +46,10 @@ pub(crate) mod decode_rows;
 // The table checks run where a decode-rows table exists (x86_64, aarch64).
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 mod decode_rows_tests;
+#[cfg(test)]
+// As `decode_rows_tests`.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+mod k_tile_tests;
 pub(crate) mod repack;
 #[cfg(target_arch = "aarch64")]
 mod neon;

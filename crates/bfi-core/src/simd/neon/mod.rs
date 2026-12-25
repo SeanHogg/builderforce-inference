@@ -8,10 +8,10 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`idot`]: the two byte dots; [`i8mm`]: `smmla` and its `Q8_0` decode pass;
-//!   [`i8mm_group`]: the q8 prefill group on `smmla`.
+//! - [`idot`]: the two byte dots; [`i8mm`]: `smmla`; [`i8mm_group`]: the q8 prefill group
+//!   on `smmla`.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
-//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
+//!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
 
 use bfi_gguf::f16_to_f32;
 
@@ -21,7 +21,6 @@ use super::repack::GROUP_ROWS;
 use super::{Kernels, SimdLevel};
 
 mod decode_rows;
-mod decode_rows_k;
 mod float;
 mod group;
 mod i8mm;
@@ -31,8 +30,6 @@ mod kquant;
 mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
-use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
-use i8mm::NeonI8mm;
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
@@ -82,9 +79,6 @@ pub(super) static KERNELS: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Mull>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Mull>>() },
     ],
 };
 
@@ -103,16 +97,12 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
     ],
 };
 
 /// The `dotprod` table with the q8 prefill groups (`Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0`) on
-/// `smmla`, two tokens per instruction, over the mm repack layout (`i8mm_group`), and the
-/// `Q8_0` decode pass on `smmla` (`i8mm::NeonI8mm`); both bit-identical to the `sdot`
-/// kernels.
+/// `smmla`, two tokens per instruction, over the mm repack layout (`i8mm_group`),
+/// bit-identical to the `sdot` kernels.
 pub(super) static KERNELS_I8MM: Kernels = Kernels {
     level: SimdLevel::Neon,
     dot_f32,
@@ -133,10 +123,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
     // SAFETY: `best()` installs this table only after it detected `dotprod` and `i8mm`.
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
-        unsafe { rows_entry::<NeonI8mm>() },
-        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
-        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
+        unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
     ],
 };
 
@@ -265,26 +252,17 @@ mod tests {
     }
 
     #[test]
-    fn neon_k_quant_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
-        use super::super::decode_rows_tests::k::assert_k_decode_rows_match_reference;
-        assert_k_decode_rows_match_reference(&KERNELS);
+    fn neon_k_quant_tiles_equal_the_exact_reference_bit_for_bit() {
+        use super::super::k_tile_tests::assert_k_tiles_match_reference;
+        assert_k_tiles_match_reference(&KERNELS);
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            assert_k_decode_rows_match_reference(&KERNELS_DOTPROD);
-        }
-    }
-
-    #[test]
-    fn neon_q5_k_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
-        use super::super::decode_rows_tests::k::assert_q5_k_decode_rows_match_reference;
-        assert_q5_k_decode_rows_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            assert_q5_k_decode_rows_match_reference(&KERNELS_DOTPROD);
+            assert_k_tiles_match_reference(&KERNELS_DOTPROD);
         }
     }
 
     #[test]
     fn the_i8mm_table_passes_every_shared_check_where_detected() {
-        use super::super::decode_rows_tests::{assert_decode_rows_match_reference, assert_q8_0_decode_rows_match_reference, k};
+        use super::super::decode_rows_tests::{assert_decode_rows_match_reference, assert_q8_0_decode_rows_match_reference};
         if !has_i8mm() {
             super::super::tests::skip_note("i8mm not detected; i8mm table checks skipped");
             return;
@@ -295,8 +273,7 @@ mod tests {
         super::super::saturation_tests::assert_saturated_blocks_are_exact(&KERNELS_I8MM);
         assert_decode_rows_match_reference(&KERNELS_I8MM);
         assert_q8_0_decode_rows_match_reference(&KERNELS_I8MM);
-        k::assert_k_decode_rows_match_reference(&KERNELS_I8MM);
-        k::assert_q5_k_decode_rows_match_reference(&KERNELS_I8MM);
+        super::super::k_tile_tests::assert_k_tiles_match_reference(&KERNELS_I8MM);
     }
 
     #[test]

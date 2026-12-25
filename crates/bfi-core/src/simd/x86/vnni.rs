@@ -3,8 +3,7 @@
 //! (`super::decode_rows::Q8Loop`, here compiled under the [`Vex`] / [`Evex`] feature
 //! sets), so only the 8-row integer dot of one 32-weight sub-block differs. `VPDPBUSD`
 //! (u8 × s8, four adjacent products summed into each i32 lane, no intermediate
-//! saturation) replaces the AVX2 `maddubs` + `madd` pair. The K-quant VNNI dots are in
-//! `super::vnni_k`.
+//! saturation) replaces the AVX2 `maddubs` + `madd` pair.
 //!
 //! - [`AvxVnni`]: the VEX ymm form (`avxvnni`: Intel Alder Lake / 12th gen and later,
 //!   Sapphire Rapids, AMD Zen 5). `Q8_0` only ([`Q8Vnni`]); its `Q1_0` stays the AVX2
@@ -71,14 +70,12 @@ pub(super) fn avx512_vnni() -> bool {
         && is_x86_feature_detected!("avx512vnni")
 }
 
-/// One encoding of the VNNI dots on ymm, exact per i32 lane (no saturation):
-/// `vpdpbusd` (`src + Σ₄ a(u8) · b(s8)`) and `vpdpwssd` (`src + Σ₂ a(i16) · b(i16)`).
+/// One encoding of `vpdpbusd` on ymm (`src + Σ₄ a(u8) · b(s8)`, exact per i32 lane, no
+/// saturation).
 /// Each encoding is also the feature set its passes compile under.
 pub(super) trait Dpbusd {
     /// SAFETY (caller): the encoding's features are enabled in the calling body.
     unsafe fn dpbusd(src: __m256i, a: __m256i, b: __m256i) -> __m256i;
-    /// SAFETY (caller): the encoding's features are enabled in the calling body.
-    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i;
 }
 
 /// The VEX form (`avxvnni`), and the AVX-VNNI feature set (AVX2 + FMA + F16C + it).
@@ -89,12 +86,6 @@ impl Dpbusd for Vex {
     unsafe fn dpbusd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: the caller's body has `avxvnni` on.
         unsafe { _mm256_dpbusd_avx_epi32(src, a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
-        // SAFETY: the caller's body has `avxvnni` on.
-        unsafe { _mm256_dpwssd_avx_epi32(src, a, b) }
     }
 }
 
@@ -109,12 +100,6 @@ impl Dpbusd for Evex {
     unsafe fn dpbusd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: the caller's body has `avx512vnni` + `avx512vl` on.
         unsafe { _mm256_dpbusd_epi32(src, a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn dpwssd(src: __m256i, a: __m256i, b: __m256i) -> __m256i {
-        // SAFETY: the caller's body has `avx512vnni` + `avx512vl` on.
-        unsafe { _mm256_dpwssd_epi32(src, a, b) }
     }
 }
 

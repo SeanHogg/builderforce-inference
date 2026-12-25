@@ -9,9 +9,9 @@
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
-//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
-//! - [`vnni`], [`vnni_k`]: the decode passes' VNNI integer dots; [`vnni_group`]: the
-//!   VNNI prefill group kernels.
+//!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
+//! - [`vnni`]: the decode passes' VNNI integer dots; [`vnni_group`]: the VNNI prefill group
+//!   kernels.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -19,27 +19,23 @@
 use core::arch::x86_64::*;
 
 use super::act::{BlockQ8K, BlockQ8_0};
-use super::decode_rows::{entry as rows_entry, On};
+use super::decode_rows::entry as rows_entry;
 use super::{Kernels, QuantDot, SimdLevel};
 
 mod decode_rows;
-mod decode_rows_k;
 mod float;
 mod group;
 mod kquant;
 mod q8;
 mod vnni;
 mod vnni_group;
-mod vnni_k;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
-use decode_rows_k::{Avx2K, KLoop, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
 use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
 use vnni::{Avx512Vnni, AvxVnni, Evex, Q1Mask, Q8Vnni, Vex};
 use vnni_group::{k_group_avx512_vnni, k_group_avx_vnni, q8_group_avx512_vnni, q8_group_avx_vnni};
-use vnni_k::Dp;
 
 /// AVX2, FMA and F16C all present on this CPU.
 pub(super) fn available() -> bool {
@@ -96,14 +92,11 @@ pub(super) static KERNELS: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Avx2<RowsQ1>>() },
         unsafe { rows_entry::<Avx2<RowsQ8>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ4K>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ5K>>() },
-        unsafe { rows_entry::<Avx2K<RowsQ6K>>() },
     ],
     ..BASE
 };
 
-/// AVX-VNNI decode passes: `Q8_0` and the K-quants on VEX `vpdpbusd` (`Q1_0` keeps the
+/// AVX-VNNI decode passes: `Q8_0` on VEX `vpdpbusd` (`Q1_0` keeps the
 /// AVX2 pass: its bit expansion costs the same either way); the `Q8_0` and K-quant
 /// prefill groups on VEX `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
 pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
@@ -121,17 +114,14 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     decode_rows: &[
         // SAFETY: this table is installed only after `available()` detected AVX2 + FMA + F16C.
         unsafe { rows_entry::<Avx2<RowsQ1>>() },
-        // SAFETY (the rest): installed only after `vnni::avx_vnni()` detected AVX-VNNI on
+        // SAFETY: installed only after `vnni::avx_vnni()` detected AVX-VNNI on
         // top of AVX2 + FMA + F16C.
         unsafe { rows_entry::<AvxVnni<Q8Vnni<Vex>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ4K<Dp<Vex>>>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ5K<Dp<Vex>>>>>() },
-        unsafe { rows_entry::<On<Vex, KLoop<RowsQ6K<Dp<Vex>>>>>() },
     ],
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` and the K-quants on EVEX
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX
 /// `vpdpbusd` (ymm); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
@@ -149,9 +139,6 @@ pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     decode_rows: &[
         unsafe { rows_entry::<Avx512Vnni<Q1Mask>>() },
         unsafe { rows_entry::<Avx512Vnni<Q8Vnni<Evex>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ4K<Dp<Evex>>>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ5K<Dp<Evex>>>>>() },
-        unsafe { rows_entry::<On<Evex, KLoop<RowsQ6K<Dp<Evex>>>>>() },
     ],
     ..BASE
 };
@@ -260,21 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn avx2_k_quant_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+    fn avx2_k_quant_tiles_equal_the_exact_reference_bit_for_bit() {
         if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
+            skip_note("AVX2+FMA+F16C not detected; x86 K-quant tile tests skipped");
             return;
         }
-        super::super::decode_rows_tests::k::assert_k_decode_rows_match_reference(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_q5_k_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
-            return;
-        }
-        super::super::decode_rows_tests::k::assert_q5_k_decode_rows_match_reference(&KERNELS);
+        super::super::k_tile_tests::assert_k_tiles_match_reference(&KERNELS);
     }
 
     /// The shared checks a VNNI table passes: everything but the shared `Q8_0` decode-rows
@@ -282,13 +260,12 @@ mod tests {
     /// VNNI `Q8_0` pass gives the true dot on a `−128` activation, which the quantizer
     /// never produces (`vnni_tests` covers it against the AVX2 pass and tile instead).
     fn assert_vnni_table_matches_reference(k: &Kernels) {
-        use super::super::decode_rows_tests::{assert_decode_rows_match_reference, k as dk};
+        use super::super::decode_rows_tests::assert_decode_rows_match_reference;
         assert_row_kernels_match_reference(k);
         assert_tiles_match_reference(k);
         super::super::saturation_tests::assert_saturated_blocks_are_exact(k);
         assert_decode_rows_match_reference(k);
-        dk::assert_k_decode_rows_match_reference(k);
-        dk::assert_q5_k_decode_rows_match_reference(k);
+        super::super::k_tile_tests::assert_k_tiles_match_reference(k);
     }
 
     #[test]

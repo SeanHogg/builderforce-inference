@@ -1,61 +1,48 @@
-//! The one-token (decode) kernel: several packed weight rows · ONE quantized activation
-//! row, [`PASS_ROWS`] rows per pass. The formats over `Q8_0` activations (`Q1_0`,
-//! `Q8_0`) and over `Q8_K` activations (the K-quants `Q4_K`, `Q5_K`, `Q6_K`) run the same
-//! driver.
+//! The multi-row one-token (decode) kernel: packed weight rows · ONE quantized activation
+//! row, [`PASS_ROWS`] rows per pass, for the formats over `Q8_0` activations a table
+//! registers (`Q1_0`, `Q8_0`). A format without an entry decodes on its 1-row tile.
 //!
-//! The 1-row tile at width 1 (`x86::q8` / `neon::q8`, `x86::kquant` / `neon::kquant`)
-//! spends most of its instructions per block on things that are not the weights: a
-//! horizontal sum of the integer dot(s), a scalar FMA (f32, or the K-quants' f64 fold)
-//! that every next block waits on, and the per-token index math. A pass shares all of
-//! that across [`PASS_ROWS`] rows:
-//! - each activation block is loaded once and dotted with every row of the pass;
-//! - the pass's per-row integer dots reduce together (one transposing tree, one vector
-//!   per pass), and the float accumulators of all its rows live in vectors, so the FMA
-//!   chain of each row runs beside the others instead of serially.
+//! A pass shares across its rows what a 1-row tile pays per row: each activation block is
+//! loaded once, the rows' integer dots reduce together (one transposing tree), and the
+//! rows' float accumulators sit in vectors, so their FMA chains run side by side. The cost
+//! is the read order: the rows of a GGUF weight lie one after another, so a pass reads
+//! eight streams at once. The K-quants (`Q4_K`, `Q5_K`, `Q6_K`) had passes too; their tiles
+//! read one row after another and measured faster, so they have no entry (Qwen3-0.6B
+//! Q4_K_M, pass against tile: AMD EPYC 9V74 26.6 against 60.2 tok/s, Neoverse N2 60.9
+//! against 64.4, ranges apart, CI run 51721454556).
 //!
-//! This module is the format-independent part: the shape ([`Format`], registry data),
-//! the activations a pass reads ([`DecodeActs`], picked by the pass's activation type,
-//! [`DecodeAct`]), the driver every ISA's pass runs under ([`drive`]), and the
-//! activation sums ([`act_sums`]) a format may ask for. Each format supplies only its
-//! per-ISA 8-row pass loop (a [`Body`]: `x86::decode_rows{,_k}`, `neon::decode_rows{,_k}`),
-//! which a table registers compiled under one target-feature set ([`Features`], declared
-//! once per set by [`pass_features!`]) as the [`Pass`] [`On`]`<F, B>`, in its
-//! `decode_rows` as a [`DecodeRows`]. `Q1_0` asks for the sums
+//! This module is the format-independent part: the shape ([`Format`], registry data), the
+//! activations a pass reads ([`DecodeActs`]), the driver every ISA's pass runs under
+//! ([`drive`]), and the activation sums ([`act_sums`]) a format may ask for. Each format
+//! supplies only its per-ISA 8-row pass loop (a [`Body`]: `x86::decode_rows`,
+//! `neon::decode_rows`), which a table registers compiled under one target-feature set
+//! ([`Features`], declared once per set by [`pass_features!`]) as the [`Pass`]
+//! [`On`]`<F, B>`, in its `decode_rows` as a [`DecodeRows`]. `Q1_0` asks for the sums
 //! (`Σ w·y = 2·Σ_set y − Σy`); a format that does not never has them computed or read.
 //!
-//! Numerics: a `Q8_0`-activation row runs `acc = fma(d_w · d_y, Σ w·y, acc)` per
-//! 32-weight sub-block in order, with the exact integer `Σ w·y`; a K-quant row runs the
-//! tile's f64 fold (`tile::k_fold`, `k_fold_merged` without mins) per super-block in
-//! order, with the tile's exact integers `S` and `M`. Either way the same IEEE operations,
-//! lane by lane, as the 1-row tile, so a decode row equals the prefill tile (and group)
-//! bit for bit.
+//! Numerics: a row runs `acc = fma(d_w · d_y, Σ w·y, acc)` per 32-weight sub-block in
+//! order, with the exact integer `Σ w·y`: the same IEEE operations, lane by lane, as the
+//! 1-row tile, so a decode row equals the prefill tile (and group) bit for bit.
 
 use core::marker::PhantomData;
 
-use super::act::{ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
+use super::act::{BlockQ8_0, QK8_0};
 
 /// Rows of one pass (one f32 vector lane per row on AVX2, two vectors on NEON).
 pub(crate) const PASS_ROWS: usize = 8;
 
 /// The shape of one weight format's block, as the decode driver and passes read it:
-/// an f16 scale `d` at byte [`Format::scale`] (and, for a format with mins, an f16
-/// `dmin` at [`Format::min`]), and [`Format::subs`] groups of codes, one activation
-/// block of [`Format::act_elems`] weights per group.
+/// an f16 scale `d` at byte [`Format::scale`] and [`Format::subs`] sub-blocks of 32
+/// codes, one `Q8_0` activation block each.
 pub(crate) struct Format {
     pub type_id: u32,
     /// The name panics and test cases print.
     pub name: &'static str,
     pub block_bytes: usize,
-    /// Activation blocks per weight block: 32-weight `Q8_0` sub-blocks, or the one
-    /// 256-weight `Q8_K` super-block of a K-quant.
+    /// 32-weight sub-blocks (one `Q8_0` activation block each) per block.
     pub subs: usize,
-    /// Weights per activation block (the pass's activation type's `ELEMS`).
-    pub act_elems: usize,
     /// Byte offset of the block's f16 scale `d`.
     pub scale: usize,
-    /// Byte offset of the block's f16 `dmin` (the fold's `m = −dmin`), for a format
-    /// with separate mins; `None` folds `S + M` as one integer (`tile::k_fold_merged`).
-    pub min: Option<usize>,
     /// Byte offset of sub-block 0's codes in a block.
     pub codes: usize,
     /// Code bytes per sub-block.
@@ -78,9 +65,7 @@ pub(crate) const Q1_0: Format = Format {
     name: "q1_0",
     block_bytes: bfi_gguf::BLOCK_Q1_0_BYTES,
     subs: bfi_gguf::QK1_0 / QK8_0,
-    act_elems: QK8_0,
     scale: 0,
-    min: None,
     codes: 2,
     sub_bytes: QK8_0 / 8,
     sums: true,
@@ -92,89 +77,22 @@ pub(crate) const Q8_0: Format = Format {
     name: "q8_0",
     block_bytes: bfi_gguf::BLOCK_Q8_0_BYTES,
     subs: 1,
-    act_elems: QK8_0,
     scale: 0,
-    min: None,
     codes: 2,
     sub_bytes: QK8_0,
     sums: false,
 };
 
-/// `Q4_K`: `d`, `dmin`, 12 bytes of packed 6-bit scales and mins, then 128 bytes of
-/// 4-bit codes (the block's one "sub-block": one `Q8_K` activation block). The mins'
-/// `Σy` come with the activations (`bsums`), so no [`act_sums`].
-pub(crate) const Q4_K: Format = Format {
-    type_id: bfi_gguf::TYPE_Q4_K,
-    name: "q4_k",
-    block_bytes: bfi_gguf::BLOCK_Q4_K_BYTES,
-    subs: 1,
-    act_elems: QK_K,
-    scale: 0,
-    min: Some(2),
-    codes: 16,
-    sub_bytes: QK_K / 2,
-    sums: false,
-};
-
-/// `Q5_K`: `Q4_K`'s `d`, `dmin` and 12 bytes of packed scales and mins, then the codes:
-/// 32 bytes of fifth bits (`qh`) and 128 bytes of low 4 bits (`qs`), from byte 16.
-pub(crate) const Q5_K: Format = Format {
-    type_id: bfi_gguf::TYPE_Q5_K,
-    name: "q5_k",
-    block_bytes: bfi_gguf::BLOCK_Q5_K_BYTES,
-    subs: 1,
-    act_elems: QK_K,
-    scale: 0,
-    min: Some(2),
-    codes: 16,
-    sub_bytes: QK_K / 8 + QK_K / 2,
-    sums: false,
-};
-
-/// `Q6_K`: 128 bytes of low 4 bits and 64 of high 2 bits (the codes, from byte 0), the
-/// 16 signed sub-block scales, then `d`. Its `−32` offset shares `d`, so no `dmin`.
-pub(crate) const Q6_K: Format = Format {
-    type_id: bfi_gguf::TYPE_Q6_K,
-    name: "q6_k",
-    block_bytes: bfi_gguf::BLOCK_Q6_K_BYTES,
-    subs: 1,
-    act_elems: QK_K,
-    scale: QK_K / 2 + QK_K / 4 + QK_K / 16,
-    min: None,
-    codes: 0,
-    sub_bytes: QK_K / 2 + QK_K / 4,
-    sums: false,
-};
-
-/// The one activation row of a decode, in every format a call's passes may read. A
-/// pass reads the slice of its own activation type ([`DecodeAct::of`]).
+/// The one activation row of a decode, as the passes read it.
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeActs<'a> {
     pub q8_0: &'a [BlockQ8_0],
     /// [`act_sums`] of `q8_0` when a [`Format::sums`] entry reads them, else empty.
     pub q8_0_sums: &'a [i32],
-    pub q8k: &'a [BlockQ8K],
-}
-
-/// An activation block type a pass reads, and where [`DecodeActs`] holds it.
-pub(crate) trait DecodeAct: ActBlock {
-    fn of<'a>(acts: &DecodeActs<'a>) -> &'a [Self];
-}
-
-impl DecodeAct for BlockQ8_0 {
-    fn of<'a>(acts: &DecodeActs<'a>) -> &'a [Self] {
-        acts.q8_0
-    }
-}
-
-impl DecodeAct for BlockQ8K {
-    fn of<'a>(acts: &DecodeActs<'a>) -> &'a [Self] {
-        acts.q8k
-    }
 }
 
 /// `out.len()` packed rows (`rows`, equal lengths of whole blocks, back to back) · the
-/// one quantized activation row in `acts` of the entry's activation type (at least the
+/// one quantized activation row in `acts` (at least the
 /// rows' block count · `subs` blocks). `acts.q8_0_sums` is [`act_sums`] of `acts.q8_0`
 /// when the entry's [`Format::sums`] is set, else ignored (it may be empty).
 pub(crate) type RowsFn = fn(rows: &[u8], acts: &DecodeActs<'_>, out: &mut [f32]);
@@ -188,13 +106,11 @@ pub(crate) struct DecodeRows {
 /// One ISA's pass of one format, as a table registers it ([`entry`]).
 pub(crate) trait Pass {
     const FORMAT: &'static Format;
-    /// The activation block the pass reads (`FORMAT.act_elems` weights each).
-    type Act: DecodeAct;
     /// Rows `rows[r]` (each `xs.len() / subs` whole blocks of [`Pass::FORMAT`]) · `xs`,
     /// whose per-block activation sums are `ysum` (`xs.len()` of them for a
     /// [`Format::sums`] format, else empty). Returns each row's dot.
     /// SAFETY (caller): the CPU has the features the implementing table requires.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act]) -> [f32; PASS_ROWS];
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS];
 }
 
 /// One ISA's pass loop of one format, with no target features of its own: an
@@ -202,26 +118,24 @@ pub(crate) trait Pass {
 /// so its intrinsics (and its helpers') take that wrapper's features.
 pub(crate) trait Body {
     const FORMAT: &'static Format;
-    /// The activation block the loop reads (`FORMAT.act_elems` weights each).
-    type Act: DecodeAct;
     /// [`Pass::pass`]'s computation over its operands.
     /// SAFETY (caller): the calling function has the features the loop's instructions
     /// need, plus [`Pass::pass`]'s shape.
-    unsafe fn body(args: PassArgs<'_, Self::Act>) -> [f32; PASS_ROWS];
+    unsafe fn body(args: PassArgs<'_>) -> [f32; PASS_ROWS];
 }
 
 /// One pass's operands ([`Pass::pass`]'s), as a [`Features`] set hands them to the loop.
-pub(crate) struct PassArgs<'a, A> {
+pub(crate) struct PassArgs<'a> {
     pub rows: &'a [&'a [u8]; PASS_ROWS],
     pub ysum: &'a [i32],
-    pub xs: &'a [A],
+    pub xs: &'a [BlockQ8_0],
 }
 
 /// A target-feature set a [`Body`] is compiled under (declared by [`pass_features!`]).
 pub(crate) trait Features {
     /// `B::body` inside a function with this set's features enabled.
     /// SAFETY (caller): the CPU has the features, plus [`Pass::pass`]'s shape.
-    unsafe fn run<B: Body>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS];
+    unsafe fn run<B: Body>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS];
 }
 
 /// The pass of loop `B` compiled under feature set `F`: every table's [`Pass`].
@@ -229,10 +143,9 @@ pub(crate) struct On<F, B>(PhantomData<(F, B)>);
 
 impl<F: Features, B: Body> Pass for On<F, B> {
     const FORMAT: &'static Format = B::FORMAT;
-    type Act = B::Act;
     /// SAFETY (caller): the CPU has `F`'s features (the table holding the entry is
     /// installed only after they were detected), plus [`Pass::pass`]'s shape.
-    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[B::Act]) -> [f32; PASS_ROWS] {
+    unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
         // SAFETY: forwarded from the caller.
         unsafe { F::run::<B>(rows, ysum, xs) }
     }
@@ -250,7 +163,7 @@ macro_rules! pass_features {
         /// SAFETY (caller): the CPU has the set's features, plus the pass's shape.
         $(#[target_feature(enable = $features)])?
         unsafe fn $run<B: $crate::simd::decode_rows::Body>(
-            a: $crate::simd::decode_rows::PassArgs<'_, B::Act>,
+            a: $crate::simd::decode_rows::PassArgs<'_>,
         ) -> [f32; $crate::simd::decode_rows::PASS_ROWS] {
             // SAFETY: forwarded from the caller.
             unsafe { B::body(a) }
@@ -261,7 +174,7 @@ macro_rules! pass_features {
             unsafe fn run<B: $crate::simd::decode_rows::Body>(
                 rows: &[&[u8]; $crate::simd::decode_rows::PASS_ROWS],
                 ysum: &[i32],
-                xs: &[B::Act],
+                xs: &[$crate::simd::act::BlockQ8_0],
             ) -> [f32; $crate::simd::decode_rows::PASS_ROWS] {
                 // SAFETY: forwarded from the caller.
                 unsafe { $run::<B>($crate::simd::decode_rows::PassArgs { rows, ysum, xs }) }
@@ -279,14 +192,13 @@ pub(crate) use pass_features;
 /// The entry calls [`Pass::pass`] with no further check: install it only in a table
 /// that is selected after the CPU features `P` requires were detected.
 pub(crate) const unsafe fn entry<P: Pass>() -> DecodeRows {
-    assert!(P::FORMAT.act_elems == <P::Act as ActBlock>::ELEMS, "a pass reads its format's activation blocks");
     DecodeRows { format: P::FORMAT, rows: run::<P> }
 }
 
 fn run<P: Pass>(rows: &[u8], acts: &DecodeActs<'_>, out: &mut [f32]) {
     // SAFETY: an entry sits only in a table that is installed after its features were
     // detected; `drive` hands the pass the shape [`Pass::pass`] takes.
-    drive(P::FORMAT, rows, P::Act::of(acts), acts.q8_0_sums, out, &|r, ysum, xs| unsafe { P::pass(r, ysum, xs) })
+    drive(P::FORMAT, rows, acts.q8_0, acts.q8_0_sums, out, &|r, ysum, xs| unsafe { P::pass(r, ysum, xs) })
 }
 
 /// The eight rows' little-endian f16 scale bits at byte `off`, four per `u64` (rows
@@ -322,13 +234,12 @@ pub(crate) fn sums_scratch() -> &'static crate::scratch::Slot<i32> {
 /// One ISA's pass: rows `rows[r]` (each `xs.len() / subs` whole blocks) · `xs`, whose
 /// per-block activation sums are `ysum` (`xs.len()` of them for a [`Format::sums`]
 /// format, else empty). Returns each row's dot.
-pub(crate) type PassFn<'a, B> = &'a dyn Fn(&[&[u8]; PASS_ROWS], &[i32], &[B]) -> [f32; PASS_ROWS];
+pub(crate) type PassFn<'a> = &'a dyn Fn(&[&[u8]; PASS_ROWS], &[i32], &[BlockQ8_0]) -> [f32; PASS_ROWS];
 
-/// The shared driver of every format's and ISA's [`RowsFn`], whatever its activation
-/// block `B`: check the shape against `fmt` and run `pass` over the rows [`PASS_ROWS`]
-/// at a time. A short last pass repeats its last row in the unused slots (their results
+/// The shared driver of every format's and ISA's [`RowsFn`]: check the shape against
+/// `fmt` and run `pass` over the rows [`PASS_ROWS`] at a time. A short last pass repeats its last row in the unused slots (their results
 /// are dropped), so every pass is full width and no tail kernel exists.
-pub(crate) fn drive<B>(fmt: &Format, rows: &[u8], xs: &[B], ysum: &[i32], out: &mut [f32], pass: PassFn<'_, B>) {
+pub(crate) fn drive(fmt: &Format, rows: &[u8], xs: &[BlockQ8_0], ysum: &[i32], out: &mut [f32], pass: PassFn<'_>) {
     let n = out.len();
     if n == 0 {
         return;
