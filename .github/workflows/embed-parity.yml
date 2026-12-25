@@ -1,5 +1,6 @@
 # bfi's Bonsai 4B embeddings (the default embedder of code and knowledge search) against
-# llama.cpp's, before and after a change (bench/embed-parity.mjs). It prints cosine similarities
+# llama.cpp's, before and after a change (bench/embed-parity.mjs), and what changes in search
+# (bench/embed-retrieval.mjs). It prints cosine similarities
 # and has no pass limit. Start it by hand, or push a change to it on a bench branch.
 name: Embedding parity (bfi vs llama.cpp)
 
@@ -14,6 +15,7 @@ on:
     branches: ['bench/**']
     paths:
       - 'bench/embed-parity.mjs'
+      - 'bench/embed-retrieval.mjs'
       - 'crates/bfi-runtime/examples/embed_ids.rs'
       - '.github/workflows/embed-parity.yml'
 
@@ -27,7 +29,7 @@ concurrency:
 jobs:
   embed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       LLAMA_TAG: b13628
       BEFORE: ${{ inputs.before || 'd3877d6034682056435c3da24ed78e2726a34d04' }}
@@ -65,7 +67,7 @@ jobs:
           "$(dirname "$SERVER")/llama-quantize" --allow-requantize dl/model.gguf dl/f16.gguf F16 4
       - name: Compare
         run: |
-          node bench/embed-parity.mjs --server "$SERVER" --gguf dl/model.gguf --float dl/f16.gguf --threads 4 --out embed-out \
+          node bench/embed-parity.mjs --server "$SERVER" --gguf dl/model.gguf --float dl/f16.gguf --corpus before --threads 4 --out embed-out \
             --bfi "before=$PWD/target-before/release/examples/embed_ids" --bfi "after=$PWD/target/release/examples/embed_ids"
       - name: Job summary
         if: always()
