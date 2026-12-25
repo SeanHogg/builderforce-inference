@@ -52,6 +52,7 @@ pub(super) struct Neon<R, D>(PhantomData<(R, D)>);
 
 impl<R: RowsDot> Pass for Neon<R, Mull> {
     const FORMAT: &'static Format = R::FORMAT;
+    type Act = BlockQ8_0;
     /// SAFETY (caller): [`Pass::pass`]'s shape (NEON is baseline on aarch64).
     unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
         // SAFETY: forwarded from the caller.
@@ -61,6 +62,7 @@ impl<R: RowsDot> Pass for Neon<R, Mull> {
 
 impl<R: RowsDot> Pass for Neon<R, Sdot> {
     const FORMAT: &'static Format = R::FORMAT;
+    type Act = BlockQ8_0;
     /// SAFETY (caller): `dotprod` present (the table is installed only after it was
     /// detected), plus [`Pass::pass`]'s shape.
     unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
@@ -98,7 +100,7 @@ fn f16x4(bits: u64) -> float32x4_t {
 /// The eight rows' f16 scales at byte `off` (rows 0..4, 4..8), widened exactly.
 /// SAFETY (caller): 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
-unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 2] {
+pub(super) unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 2] {
     // SAFETY: the caller guarantees the scale bytes.
     let (lo, hi) = unsafe { dr::pack_scales(ptr, off) };
     [f16x4(lo), f16x4(hi)]
@@ -106,7 +108,7 @@ unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 
 
 /// Eight rows' four-lane partial sums reduced to their totals, rows 0..4 and 4..8.
 #[inline(always)]
-fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
+pub(super) fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
     // SAFETY: baseline NEON.
     unsafe {
         [
@@ -132,7 +134,7 @@ unsafe fn pass<P: RowsDot, D: I8Dot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs
         let c = P::consts();
         let mut acc = [vdupq_n_f32(0.0); 2];
         for b in 0..nb {
-            let dw = row_scales(&ptr, b * f.block_bytes);
+            let dw = row_scales(&ptr, b * f.block_bytes + f.scale);
             for s in 0..f.subs {
                 let i = f.subs * b + s;
                 let y = xs.get_unchecked(i);

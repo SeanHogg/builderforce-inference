@@ -6,7 +6,7 @@
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
-//!   (`simd::decode_rows`).
+//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K` and `Q6_K`.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
 //! conversion).
@@ -18,12 +18,14 @@ use super::decode_rows::entry as rows_entry;
 use super::{Kernels, SimdLevel};
 
 mod decode_rows;
+mod decode_rows_k;
 mod float;
 mod group;
 mod kquant;
 mod q8;
 
 use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
+use decode_rows_k::{Avx2K, Q4K as RowsQ4K, Q6K as RowsQ6K};
 use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
@@ -57,7 +59,12 @@ pub(super) static KERNELS: Kernels = Kernels {
         min_tokens: GROUP_MIN_TOKENS
     ),
     // SAFETY: this table is installed only after `available()` detected AVX2 + FMA + F16C.
-    decode_rows: &[unsafe { rows_entry::<Avx2<RowsQ1>>() }, unsafe { rows_entry::<Avx2<RowsQ8>>() }],
+    decode_rows: &[
+        unsafe { rows_entry::<Avx2<RowsQ1>>() },
+        unsafe { rows_entry::<Avx2<RowsQ8>>() },
+        unsafe { rows_entry::<Avx2K<RowsQ4K>>() },
+        unsafe { rows_entry::<Avx2K<RowsQ6K>>() },
+    ],
 };
 
 // Safe entry points for the table. SAFETY (all): the table is only installed, and the
@@ -155,6 +162,15 @@ mod tests {
             return;
         }
         super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference(&KERNELS);
+    }
+
+    #[test]
+    fn avx2_k_quant_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+        if !available() {
+            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
+            return;
+        }
+        super::super::decode_rows_tests::k::assert_k_decode_rows_match_reference(&KERNELS);
     }
 
     #[test]

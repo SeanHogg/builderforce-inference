@@ -21,8 +21,8 @@ use anyhow::{bail, ensure};
 use super::matmul::RowKernel;
 use super::{ggml_ty, silu_f};
 use crate::simd::act::{quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
-use crate::simd::decode_rows::{self as rows_decode, DecodeRows};
-use crate::simd::{QuantTile, TileFn};
+use crate::simd::decode_rows::{self as rows_decode, DecodeActs, DecodeRows};
+use crate::simd::QuantTile;
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, scratch, simd};
 
@@ -47,12 +47,11 @@ pub(crate) struct Job<'a> {
 /// One weight's row dot, resolved once per call.
 #[derive(Clone, Copy)]
 pub(super) enum Kernel<'a> {
-    Q8K(TileFn<BlockQ8K>, &'a [u8], usize),
-    Q8_0(TileFn<BlockQ8_0>, &'a [u8], usize),
-    /// A type with a multi-row decode kernel (`simd::decode_rows`): [`Kernel::dots`]
-    /// runs it over many rows per call; a single row ([`Kernel::dot`]) keeps the type's
-    /// `Q8_0` tile. Both give the same bits.
-    Q8_0Rows(TileFn<BlockQ8_0>, &'static DecodeRows, &'a [u8], usize),
+    /// A type with an integer tile over quantized activations (`Q8_K` or `Q8_0`, the
+    /// [`QuantTile`]'s kind). With a multi-row decode kernel (`simd::decode_rows`, any
+    /// activation kind) [`Kernel::dots`] runs that over many rows per call; a single row
+    /// ([`Kernel::dot`]) keeps the type's tile. Both give the same bits.
+    Tile(QuantTile, Option<&'static DecodeRows>, &'a [u8], usize),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
 }
@@ -62,7 +61,7 @@ pub(super) struct Acts<'a> {
     pub x: &'a [f32],
     pub q8k: &'a [BlockQ8K],
     pub q8_0: &'a [BlockQ8_0],
-    /// `Σ qs` of each `q8_0` block (`decode_rows::act_sums`), for a [`Kernel::Q8_0Rows`]
+    /// `Σ qs` of each `q8_0` block (`decode_rows::act_sums`), for a decode-rows entry
     /// whose format reads them (`Format::sums`); empty when no kernel of the call does.
     pub q8_0_sums: &'a [i32],
 }
@@ -70,7 +69,17 @@ pub(super) struct Acts<'a> {
 impl<'a> Kernel<'a> {
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
-        matches!(self, Kernel::Q8_0(..) | Kernel::Q8_0Rows(..))
+        matches!(self, Kernel::Tile(QuantTile::Q8_0(..), ..))
+    }
+
+    /// Whether [`Kernel::dot`] reads the `Q8_K` activations.
+    fn reads_q8k(&self) -> bool {
+        matches!(self, Kernel::Tile(QuantTile::Q8K(..), ..))
+    }
+
+    /// Whether [`Kernel::dots`] runs a decode-rows entry that reads the `Q8_0` sums.
+    fn reads_q8_0_sums(&self) -> bool {
+        matches!(self, Kernel::Tile(_, Some(d), ..) if d.format.sums)
     }
 
     /// `(type, packed rows, row bytes)` when [`Kernel::dot`] dequantizes the whole row
@@ -87,9 +96,12 @@ impl<'a> Kernel<'a> {
     pub(super) fn dot(&self, o: usize, a: &Acts<'_>) -> f32 {
         let mut y = 0.0f32;
         match *self {
-            Kernel::Q8K(tile, w, rb) => tile(&w[o * rb..(o + 1) * rb], a.q8k, a.q8k.len(), std::slice::from_mut(&mut y)),
-            Kernel::Q8_0(tile, w, rb) | Kernel::Q8_0Rows(tile, _, w, rb) => {
-                tile(&w[o * rb..(o + 1) * rb], a.q8_0, a.q8_0.len(), std::slice::from_mut(&mut y))
+            Kernel::Tile(tile, _, w, rb) => {
+                let (row, y) = (&w[o * rb..(o + 1) * rb], std::slice::from_mut(&mut y));
+                match tile {
+                    QuantTile::Q8K(tile, _) => tile(row, a.q8k, a.q8k.len(), y),
+                    QuantTile::Q8_0(tile, _) => tile(row, a.q8_0, a.q8_0.len(), y),
+                }
             }
             Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
             Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
@@ -97,13 +109,15 @@ impl<'a> Kernel<'a> {
         y
     }
 
-    /// `out[i]` = row `r0 + i` · the activations: one multi-row call for
-    /// [`Kernel::Q8_0Rows`], else [`Kernel::dot`] per row (the same bits either way).
+    /// `out[i]` = row `r0 + i` · the activations: one multi-row call for a
+    /// [`Kernel::Tile`] with a decode-rows entry, else [`Kernel::dot`] per row (the same
+    /// bits either way).
     #[inline]
     pub(super) fn dots(&self, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
         match *self {
-            Kernel::Q8_0Rows(_, entry, w, rb) => {
-                (entry.rows)(&w[r0 * rb..(r0 + out.len()) * rb], a.q8_0, a.q8_0_sums, out)
+            Kernel::Tile(_, Some(entry), w, rb) => {
+                let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums, q8k: a.q8k };
+                (entry.rows)(&w[r0 * rb..(r0 + out.len()) * rb], &acts, out)
             }
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
@@ -131,13 +145,9 @@ impl<'a> Kernel<'a> {
             return Ok(None);
         }
         let rb = n_in / ty.block_elems * ty.block_bytes;
-        Ok(Some(match simd::quant_dot(ty.id).map(|q| q.tile) {
-            Some(QuantTile::Q8K(tile, _)) => Kernel::Q8K(tile, bytes, rb),
-            Some(QuantTile::Q8_0(tile, _)) => match simd::decode_rows(ty.id) {
-                Some(rows) => Kernel::Q8_0Rows(tile, rows, bytes, rb),
-                None => Kernel::Q8_0(tile, bytes, rb),
-            },
-            _ => Kernel::Row(RowKernel::new(ty), bytes, rb),
+        Ok(Some(match simd::quant_dot(ty.id) {
+            Some(q) => Kernel::Tile(q.tile, simd::decode_rows(ty.id), bytes, rb),
+            None => Kernel::Row(RowKernel::new(ty), bytes, rb),
         }))
     }
 }
@@ -168,10 +178,10 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
         kernels.push(ks);
     }
     let needs = |f: fn(&Kernel<'_>) -> bool| kernels.iter().flatten().flatten().any(f);
-    let n_q8k = if needs(|k| matches!(k, Kernel::Q8K(..))) { n_in / BlockQ8K::ELEMS } else { 0 };
+    let n_q8k = if needs(|k| k.reads_q8k()) { n_in / BlockQ8K::ELEMS } else { 0 };
     let n_q8_0 = if needs(|k| k.reads_q8_0()) { n_in / BlockQ8_0::ELEMS } else { 0 };
     // Only a format whose decode pass reads `Σy` (`Format::sums`) has them computed.
-    let n_sums = if needs(|k| matches!(k, Kernel::Q8_0Rows(_, d, ..) if d.format.sums)) { n_q8_0 } else { 0 };
+    let n_sums = if needs(|k| k.reads_q8_0_sums()) { n_q8_0 } else { 0 };
     scratch::with(BlockQ8K::scratch(), n_q8k, BlockQ8K::ZERO, |q8k| {
         scratch::with(BlockQ8_0::scratch(), n_q8_0, BlockQ8_0::ZERO, |q8_0| {
             scratch::with(rows_decode::sums_scratch(), n_sums, 0, |q8_0_sums| {

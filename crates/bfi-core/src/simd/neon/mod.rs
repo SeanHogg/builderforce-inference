@@ -8,7 +8,7 @@
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`idot`]: the two byte dots.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
-//!   (`simd::decode_rows`).
+//!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K` and `Q6_K`.
 
 use bfi_gguf::f16_to_f32;
 
@@ -18,6 +18,7 @@ use super::repack::GROUP_ROWS;
 use super::{Kernels, SimdLevel};
 
 mod decode_rows;
+mod decode_rows_k;
 mod float;
 mod group;
 mod idot;
@@ -25,6 +26,7 @@ mod kquant;
 mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
+use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q6K as RowsQ6K};
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
@@ -63,7 +65,12 @@ pub(super) static KERNELS: Kernels = Kernels {
         min_tokens: GROUP_MIN_TOKENS
     ),
     // SAFETY: NEON is baseline on aarch64, so this baseline (`smull`) table needs no detection.
-    decode_rows: &[unsafe { rows_entry::<Neon<RowsQ1, Mull>>() }, unsafe { rows_entry::<Neon<RowsQ8, Mull>>() }],
+    decode_rows: &[
+        unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
+        unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
+        unsafe { rows_entry::<NeonK<RowsQ4K, Mull>>() },
+        unsafe { rows_entry::<NeonK<RowsQ6K, Mull>>() },
+    ],
 };
 
 pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
@@ -78,7 +85,12 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         min_tokens: GROUP_MIN_TOKENS
     ),
     // SAFETY: `best()` installs this table only after it detected `dotprod`.
-    decode_rows: &[unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() }, unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() }],
+    decode_rows: &[
+        unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
+        unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
+        unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },
+    ],
 };
 
 // Safe entry points. SAFETY: NEON is a mandatory part of the aarch64 baseline; the
@@ -200,6 +212,15 @@ mod tests {
         assert_q8_0_decode_rows_match_reference(&KERNELS);
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             assert_q8_0_decode_rows_match_reference(&KERNELS_DOTPROD);
+        }
+    }
+
+    #[test]
+    fn neon_k_quant_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
+        use super::super::decode_rows_tests::k::assert_k_decode_rows_match_reference;
+        assert_k_decode_rows_match_reference(&KERNELS);
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert_k_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
 

@@ -56,6 +56,7 @@ pub(super) struct Avx2<R>(PhantomData<R>);
 
 impl<R: RowsDot> Pass for Avx2<R> {
     const FORMAT: &'static Format = R::FORMAT;
+    type Act = BlockQ8_0;
     /// SAFETY (caller): AVX2 + FMA + F16C present (the table is installed only after
     /// `available()`), plus [`Pass::pass`]'s shape.
     unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ8_0]) -> [f32; PASS_ROWS] {
@@ -65,10 +66,11 @@ impl<R: RowsDot> Pass for Avx2<R> {
 }
 
 /// The eight rows' f16 scales at byte `off`, widened exactly (F16C): packed in two
-/// general registers (`decode_rows::pack_scales`) and moved over in one go.
+/// general registers (`decode_rows::pack_scales`) and moved over in one go. The
+/// K-quant passes (`super::decode_rows_k`) read their `d` and `dmin` through it too.
 /// SAFETY (caller): F16C present; 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
-unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> __m256 {
+pub(super) unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> __m256 {
     // SAFETY: the caller guarantees the scale bytes and F16C.
     unsafe {
         let (lo, hi) = dr::pack_scales(ptr, off);
@@ -89,7 +91,7 @@ unsafe fn pass<P: RowsDot>(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[BlockQ
     let mut acc = _mm256_setzero_ps();
     for b in 0..nb {
         // SAFETY: block `b` (its scale at byte 0) is in every row (caller).
-        let dw = unsafe { row_scales(&ptr, b * f.block_bytes) };
+        let dw = unsafe { row_scales(&ptr, b * f.block_bytes + f.scale) };
         for s in 0..f.subs {
             let i = f.subs * b + s;
             // SAFETY: `i < xs.len()` (and `< ysum.len()` with sums); sub-block `s`'s codes
@@ -161,7 +163,17 @@ impl RowsDot for Q8 {
             // Per 128-bit lane: rows 0..4 (`h0`) and 4..8 (`h1`), each that lane's half sum.
             let h0 = _mm256_hadd_epi32(_mm256_hadd_epi32(d!(0), d!(1)), _mm256_hadd_epi32(d!(2), d!(3)));
             let h1 = _mm256_hadd_epi32(_mm256_hadd_epi32(d!(4), d!(5)), _mm256_hadd_epi32(d!(6), d!(7)));
-            _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(h0, h1), _mm256_permute2x128_si256::<0x31>(h0, h1))
+            row_lanes(h0, h1)
         }
     }
+}
+
+/// Rows 0..4's (`h0`) and 4..8's (`h1`) per-128-bit-lane half sums, in row order (an
+/// `hadd` tree of each four rows' i32 lane sums), added into one vector: lane `r` is
+/// row `r`'s total. The `Q8_0` and K-quant passes share it.
+/// SAFETY (caller): AVX2 present.
+#[inline(always)]
+pub(super) unsafe fn row_lanes(h0: __m256i, h1: __m256i) -> __m256i {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe { _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(h0, h1), _mm256_permute2x128_si256::<0x31>(h0, h1)) }
 }

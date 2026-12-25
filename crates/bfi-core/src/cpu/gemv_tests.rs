@@ -151,17 +151,91 @@ fn regression_q8_0_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
     }
 }
 
+#[test]
+fn regression_q4_k_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
+    // regression: the Q4_K decode ran the 1-row K tile once per output row (two
+    // horizontal sums and a scalar f64 fold per super-block); the 8-row decode pass
+    // (`simd::decode_rows`, Q8_K activations) must give the same bits as the multi-token
+    // path, at row counts off the pass (tails), for every epilogue, and against a
+    // prefill batch long enough to run the repacked group kernels.
+    assert_multi_row_decode_equals_the_multi_token_path_at(DType::Q4_K, &K_SHAPES);
+}
+
+#[test]
+fn regression_q6_k_multi_row_decode_equals_the_multi_token_path_bit_for_bit() {
+    // regression: as Q4_K, for Q6_K (no mins: `S + M` folded as one integer).
+    assert_multi_row_decode_equals_the_multi_token_path_at(DType::Q6_K, &K_SHAPES);
+}
+
+#[test]
+fn regression_a_call_mixing_k_quant_and_q8_0_decode_rows_equals_the_multi_token_path() {
+    // regression: Q4_K_M layers mix Q4_K and Q6_K (Q8_K activations) with Q8_0 / Q1_0
+    // (Q8_0 activations, Q1_0 with sums) in one call: every weight's decode rows read
+    // their own activation kind, and each must keep the multi-token bits.
+    let n_in = 1024;
+    let xs = synthetic_floats(n_in, 37);
+    let x = Tensor::f32(vec![1, n_in], xs.clone());
+    let ws = [
+        weight(DType::Q4_K, 41, n_in, 38),
+        weight(DType::Q6_K, 17, n_in, 39),
+        weight(DType::Q8_0, 9, n_in, 40),
+        weight(DType::Q1_0, 23, n_in, 41),
+    ];
+    let refs: Vec<&Tensor> = ws.iter().collect();
+    let got = CpuBackend.matmul_many(&refs, &x).unwrap();
+    for (g, w) in got.iter().zip(&ws) {
+        assert_eq!(bits(g), unfused(w, &xs), "mixed call, {:?}", w.dtype);
+    }
+    let swiglu = CpuBackend.matmul_swiglu(&ws[0], &weight(DType::Q6_K, 41, n_in, 42), &x).unwrap();
+    let up = unfused(&weight(DType::Q6_K, 41, n_in, 42), &xs);
+    let want: Vec<u32> = f(&unfused(&ws[0], &xs)).zip(f(&up)).map(|(g, u)| (silu_f(g) * u).to_bits()).collect();
+    assert_eq!(bits(&swiglu), want, "swiglu over Q4_K gate and Q6_K up");
+}
+
+#[test]
+fn the_k_quant_formats_select_the_decode_rows_kernel() {
+    // Q4_K and Q6_K weights resolve to their tile plus the multi-row decode entry on the
+    // SIMD tables (the scalar and wasm tables keep the existing path).
+    use super::Kernel;
+    use crate::simd::{level, SimdLevel};
+    let n_in = 512;
+    for dtype in [DType::Q4_K, DType::Q6_K] {
+        let ty = lookup_type(dtype.ggml_id()).unwrap();
+        let bytes = synthetic_blocks(ty.id, 3 * n_in / ty.block_elems, 43).unwrap();
+        let k = Kernel::packed(ty.id, &bytes, n_in).unwrap().expect("whole blocks");
+        if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
+            match k {
+                Kernel::Tile(_, Some(entry), _, rb) => {
+                    assert_eq!(entry.format.type_id, ty.id, "{dtype:?}");
+                    assert_eq!(rb, n_in / ty.block_elems * ty.block_bytes, "{dtype:?}");
+                }
+                _ => panic!("{}: {dtype:?} does not run the multi-row decode", level().name()),
+            }
+        } else {
+            assert!(!matches!(k, Kernel::Tile(_, Some(_), ..)), "{dtype:?}: no decode rows on {}", level().name());
+        }
+    }
+}
+
+/// Shapes whose rows are whole K-quant super-blocks, with row counts off the 8-row pass.
+const K_SHAPES: [(usize, usize); 6] = [(256, 1), (768, 7), (512, 9), (2048, 33), (1024, 150), (3072, 17)];
+
 /// A one-token matmul / SwiGLU / residual add of `dtype` (a type with a multi-row decode
 /// kernel) equals the multi-token path bit for bit, at row counts off the 8-row pass
 /// (tails), and against a prefill batch long enough to run the repacked group kernels.
 fn assert_multi_row_decode_equals_the_multi_token_path(dtype: DType) {
+    assert_multi_row_decode_equals_the_multi_token_path_at(dtype, &[(128, 1), (384, 7), (512, 9), (2048, 33), (1024, 150)]);
+}
+
+/// [`assert_multi_row_decode_equals_the_multi_token_path`] over the `(n_in, n_out)` shapes.
+fn assert_multi_row_decode_equals_the_multi_token_path_at(dtype: DType, shapes: &[(usize, usize)]) {
     use crate::simd::{decode_rows, level, SimdLevel};
     if matches!(level(), SimdLevel::Avx2Fma | SimdLevel::Neon) {
         // Else this would compare the tile with itself.
         assert!(decode_rows(dtype.ggml_id()).is_some(), "{} runs the multi-row {dtype:?} decode", level().name());
     }
     let t = 64;
-    for (n_in, n_out) in [(128, 1), (384, 7), (512, 9), (2048, 33), (1024, 150)] {
+    for &(n_in, n_out) in shapes {
         let xs = synthetic_floats(t * n_in, 30);
         let one = &xs[..n_in];
         let x = Tensor::f32(vec![1, n_in], one.to_vec());

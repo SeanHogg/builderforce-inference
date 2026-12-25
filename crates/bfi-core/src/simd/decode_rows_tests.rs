@@ -3,7 +3,7 @@
 //! ([`super::x86`], [`super::neon`]) run on their tables.
 
 use super::act::{ActBlock, BlockQ8_0, QK8_0};
-use super::decode_rows::{act_sums, drive, pack_scales, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
+use super::decode_rows::{act_sums, drive, pack_scales, DecodeActs, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
 use super::{Kernels, QuantTile, TileFn, Q1_0_BLOCK_BYTES};
 use bfi_gguf::{synthetic_blocks, TYPE_Q1_0, TYPE_Q8_0};
 
@@ -163,12 +163,15 @@ fn reference(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32]) {
     reference_of(&Q1_0, q1_code, rows, xs, out)
 }
 
-fn decode_entry(k: &Kernels, type_id: u32) -> RowsFn {
-    k.decode_rows
+/// `k`'s decode kernel of a `Q8_0`-activation type, called as `(rows, xs, ysum, out)`.
+fn decode_entry(k: &Kernels, type_id: u32) -> impl Fn(&[u8], &[BlockQ8_0], &[i32], &mut [f32]) {
+    let rows: RowsFn = k
+        .decode_rows
         .iter()
         .find(|d| d.format.type_id == type_id)
         .map(|d| d.rows)
-        .unwrap_or_else(|| panic!("{}: no decode kernel for type {type_id}", k.level.name()))
+        .unwrap_or_else(|| panic!("{}: no decode kernel for type {type_id}", k.level.name()));
+    move |w, xs, ysum, out| rows(w, &DecodeActs { q8_0: xs, q8_0_sums: ysum, q8k: &[] }, out)
 }
 
 fn tile_of(k: &Kernels, fmt: &Format) -> TileFn<BlockQ8_0> {
@@ -402,3 +405,7 @@ fn the_q8_0_reference_is_the_dot_of_the_codes() {
     reference_of(&Q8_0, q8_code, &w, &[block], &mut out);
     assert_eq!(out[0], want as f32);
 }
+
+/// The K-quant (`Q8_K`-activation) checks, sharing this module's generator.
+#[path = "decode_rows_k_tests.rs"]
+pub(super) mod k;
