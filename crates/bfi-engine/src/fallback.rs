@@ -14,7 +14,8 @@ pub struct Fallback {
     pub detail: String,
 }
 
-/// The machine, the browser or this build offers no GPU. Nothing is wrong.
+/// The machine, the browser or this build offers no GPU. That may be all there is to it, but
+/// wgpu also finds none when the driver is missing or cannot be loaded.
 pub const NO_GPU: &str = "no_gpu";
 
 /// There is a GPU, and it did not open: the detail is its error.
@@ -30,12 +31,15 @@ impl Fallback {
     }
 
     /// `cpu`, the error the CPU then gave for the same file, naming the GPU's reason too
-    /// unless it is the same one.
+    /// unless it is the same one, or there is no GPU.
     pub fn beside(&self, cpu: EngineError) -> EngineError {
-        if cpu.detail() == self.detail {
-            return cpu;
-        }
-        cpu.noting(format_args!("the GPU does not take this file: {}", self.detail))
+        let gpu = match self.code {
+            NO_GPU => return cpu,
+            _ if cpu.detail() == self.detail => return cpu,
+            GPU_UNAVAILABLE => "the GPU did not open",
+            _ => "the GPU does not take this file",
+        };
+        cpu.noting(format_args!("{gpu}: {}", self.detail))
     }
 }
 

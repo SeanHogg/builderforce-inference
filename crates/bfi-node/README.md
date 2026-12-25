@@ -45,7 +45,7 @@ model on a machine without a GPU. Its `code`:
 
 | Code | Why the model is on the CPU |
 |---|---|
-| `no_gpu` | the machine, the browser or this build offers no GPU. Nothing is wrong |
+| `no_gpu` | no GPU was found: the machine, the browser or this build offers none. That may be normal, but a GPU whose driver is missing or cannot be loaded looks the same (wgpu does not tell them apart) |
 | `gpu_unavailable` | there is a GPU, and it did not open (`detail` is the error) |
 | `unsupported_architecture`, `unsupported_type` | the GPU loader does not run this family, or a matrix of this type |
 | `gpu_buffer_limit`, `adapter_refused` | a matrix, or a merged adapter target, is over the device's largest buffer |
@@ -62,9 +62,12 @@ rejects with a `RuntimeError` and the engine is poisoned — create a new one.
 
 A GPU with no memory left for the weights or the smallest KV cache rejects `load` with
 `gpu_out_of_memory:`, and what the load had placed is freed: load the file on a `cpu` engine now
-and try the GPU again later. Any other refusal is about the file. When the driver ends the device
-instead, the error is `webgpu_unavailable:` and the engine must be created anew. The other
-prefixes are in `bfi-web`'s README.
+and try the GPU again later. Any other refusal is about the file. The other prefixes are in
+`bfi-web`'s README.
+
+When the driver ends the device instead, the error is `webgpu_unavailable:`. The process has one
+native device and does not open another: until the app restarts, a new `webgpu` engine is refused
+with the same error, and a new `auto` engine runs on the CPU (`gpu_unavailable`).
 
 ## License
 

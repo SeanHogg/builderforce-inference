@@ -96,7 +96,7 @@ jobs:
       # Also writes the Q4_0 toy the addon's test loads.
       - name: The backend of an auto engine, file by file
         if: always()
-        run: bash scripts/cargo-test-at-least.sh 8 -p bfi-engine --features webgpu --test auto_backend
+        run: bash scripts/cargo-test-at-least.sh 10 -p bfi-engine --features webgpu --test auto_backend
       - name: Lost device, no GPU and embeddings, Node addon
         if: always()
         run: |

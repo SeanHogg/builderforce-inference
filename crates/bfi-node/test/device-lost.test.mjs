@@ -53,7 +53,7 @@ test('regression: a device lost under a turn is webgpu_unavailable, then and aft
 
   const cpu = await BfiEngine.create({ backend: 'auto' });
   assert.equal(cpu.backend, 'cpu');
-  await load(cpu);
+  assert.equal((await load(cpu)).fallback.code, 'gpu_unavailable');
   await cpu.chat(request(4), () => {});
   cpu.dispose();
 });

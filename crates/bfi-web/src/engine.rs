@@ -34,11 +34,12 @@ export interface BfiModelInfo {
   loraAdapter?: BfiLoraAdapterInfo;
   /** Present whenever an `auto` engine loaded this file on the CPU, so also with every model of
    *  one that has no GPU. `code` is why. About the machine: `no_gpu` (the machine, the browser or
-   *  this build offers none: nothing is wrong) or `gpu_unavailable` (there is one, and it did not
-   *  open; `detail` is the error). About the file, which the GPU loader refuses by its header:
-   *  `unsupported_architecture`, `unsupported_type`, `gpu_buffer_limit` (a matrix over the
-   *  device's largest buffer), `adapter_refused` (a merged target over it), or another error
-   *  prefix. A GPU that runs out of memory during the load is not a fallback: see `load`. */
+   *  this build offers none, or a driver is missing or cannot be loaded: wgpu does not tell them
+   *  apart) or `gpu_unavailable` (there is one, and it did not open; `detail` is the error).
+   *  About the file, which the GPU loader refuses by its header: `unsupported_architecture`,
+   *  `unsupported_type`, `gpu_buffer_limit` (a matrix over the device's largest buffer),
+   *  `adapter_refused` (a merged target over it), or another error prefix. A GPU that runs out
+   *  of memory during the load is not a fallback: see `load`. */
   fallback?: { code: string; detail: string }
 }
 export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }

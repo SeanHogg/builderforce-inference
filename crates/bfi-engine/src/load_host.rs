@@ -18,6 +18,7 @@ use bfi_models::{LoraAdapter, StreamLoader};
 use bfi_runtime::Tokenizer;
 
 use crate::errors::{classify, error, gguf, EngineError, Kind};
+use crate::fallback::Fallback;
 use crate::host::HostProfile;
 use crate::loader::{tokenizer_for, LoadOptions, Loaded};
 use crate::runner::Runner;
@@ -30,6 +31,9 @@ pub(crate) struct CpuSink {
     planned: usize,
     /// Merged into the tensors it targets as they stream in.
     adapter: Option<Arc<LoraAdapter>>,
+    /// Why an `auto` engine loads the file here: goes into the model's info, or beside the
+    /// CPU's own refusal.
+    pub(crate) instead: Option<Fallback>,
     pending: Option<(StreamLoader, (Tokenizer, Option<String>))>,
 }
 
@@ -41,6 +45,7 @@ impl CpuSink {
             memory_cap: profile.cpu_memory_cap,
             planned: 0,
             adapter,
+            instead: None,
             pending: None,
         }
     }
@@ -50,8 +55,21 @@ impl CpuSink {
         let (loader, tokenizer) = self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
         let session = loader
             .finish(self.planned, self.kv_dtype)
-            .map_err(|e| classify(Kind::LoadFailed, &e))?;
-        Ok(Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache()))
+            .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
+        let mut loaded = Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache());
+        loaded.fallback = self.instead;
+        Ok(loaded)
+    }
+
+    fn place(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
+        if self.pending.is_none() {
+            self.start(header)?;
+        }
+        let (loader, _) = self.pending.as_mut().expect("started above");
+        for t in done {
+            loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
+        }
+        Ok(())
     }
 
     fn start(&mut self, header: &ModelHeader) -> Result<(), EngineError> {
@@ -79,16 +97,17 @@ impl CpuSink {
     }
 }
 
+/// The CPU's refusal `e` of a file, with why the GPU does not run it.
+fn refused(instead: &Option<Fallback>, e: EngineError) -> EngineError {
+    match instead {
+        Some(why) => why.beside(e),
+        None => e,
+    }
+}
+
 impl TensorSink for CpuSink {
     async fn accept(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
-        if self.pending.is_none() {
-            self.start(header)?;
-        }
-        let (loader, _) = self.pending.as_mut().expect("started above");
-        for t in done {
-            loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
-        }
-        Ok(())
+        self.place(header, done).map_err(|e| refused(&self.instead, e))
     }
 }
 
@@ -99,8 +118,9 @@ pub async fn load(
     on_progress: &mut dyn FnMut(f64, f64),
     opts: LoadOptions,
     adapter: Option<Arc<LoraAdapter>>,
+    instead: Option<Fallback>,
 ) -> Result<Loaded, EngineError> {
-    let mut sink = CpuSink::new(profile, &opts, adapter);
-    pump(source, total_bytes, on_progress, &mut sink).await?;
-    sink.finish(opts)
+    let mut sink = CpuSink { instead, ..CpuSink::new(profile, &opts, adapter) };
+    let read = pump(source, total_bytes, on_progress, &mut sink).await;
+    read.and_then(|()| sink.finish(opts)).map_err(EngineError::on_cpu)
 }
