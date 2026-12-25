@@ -30,6 +30,10 @@ on:
         description: 'bfi commit B (candidate), any rev git can resolve in this repo'
         required: true
         default: 'main'
+      bfi_more:
+        description: 'More bfi commits for the same job, "c=<rev> d=<rev>": engines bfi_c, bfi_d, each compared with the build before it'
+        required: false
+        default: ''
       rounds:
         description: 'Samples per cell (rounds)'
         required: true
@@ -104,7 +108,9 @@ jobs:
         with:
           toolchain: 1.100.1
 
-      - name: Resolve the two bfi commits
+      - name: Resolve the bfi commits
+        env:
+          BFI_MORE: ${{ inputs.bfi_more }}
         run: |
           set -euo pipefail
           cd repo
@@ -115,6 +121,20 @@ jobs:
           git worktree add ../src-a "$A"
           git worktree add ../src-b "$B"
           echo "A=$A B=$B"
+          # One letter per extra build; EXTRA holds the engine / pair arguments, LETTERS the builds.
+          letters='' extra='' bench_args='' before=b
+          for kv in $BFI_MORE; do
+            x=${kv%%=*}
+            sha=$(git rev-parse --verify "${kv#*=}^{commit}")
+            git worktree add "../src-$x" "$sha"
+            letters="$letters $x"
+            extra="$extra --engine bfi_$x=$GITHUB_WORKSPACE/target-$x/release/bfi"
+            bench_args="$bench_args --pair bfi_$x:bfi_$before --pair bfi_$x:llamacpp_source --pair bfi_$x:ik_llama --meta bfi_$x=$sha"
+            before=$x
+          done
+          echo "LETTERS=$letters" >> "$GITHUB_ENV"
+          echo "EXTRA_ENGINES=$extra" >> "$GITHUB_ENV"
+          echo "EXTRA_BENCH_ARGS=$bench_args" >> "$GITHUB_ENV"
 
       - name: Machine before the build
         run: |
@@ -130,6 +150,7 @@ jobs:
           set -euo pipefail
           cargo build --release -p bfi --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
           cargo build --release -p bfi --manifest-path src-b/Cargo.toml --target-dir "$PWD/target-b"
+          for x in $LETTERS; do cargo build --release -p bfi --manifest-path "src-$x/Cargo.toml" --target-dir "$PWD/target-$x"; done
           ./target-a/release/bfi --version
           ./target-b/release/bfi --version
 
@@ -254,7 +275,7 @@ jobs:
           printf '#!/bin/sh\nexec "%s" "$@" --repack 0\n' "$PWD/llama-src/build/bin/llama-bench" > llama-norepack
           chmod +x llama-norepack
           node repo/bench/engines-bench.mjs \
-            --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" \
+            --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" $EXTRA_ENGINES $EXTRA_BENCH_ARGS \
             --engine "bfi_a=$PWD/target-a/release/bfi" \
             --engine "llamacpp_prebuilt=$LLAMA_PREBUILT" \
             --engine "bfi_b=$PWD/target-b/release/bfi" \
@@ -285,7 +306,7 @@ jobs:
           set -euo pipefail
           command -v /usr/bin/time >/dev/null || sudo apt-get install -y -qq time
           node repo/bench/prefill-lengths.mjs \
-            --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" --lengths 128,512,2048 \
+            --out bench-out --threads "$THREADS" --rounds "${{ inputs.rounds }}" --lengths 128,512,2048 $EXTRA_ENGINES \
             --engine "bfi_a=$PWD/target-a/release/bfi" --engine "bfi_b=$PWD/target-b/release/bfi" \
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
@@ -340,6 +361,10 @@ jobs:
             cargo build --release -p bfi-models --example decode_profile --manifest-path src-a/Cargo.toml --target-dir "$PWD/target-a"
             builds='a b'
           fi
+          for x in $LETTERS; do
+            cargo build --release -p bfi-models --example decode_profile --manifest-path "src-$x/Cargo.toml" --target-dir "$PWD/target-$x"
+            builds="$builds $x"
+          done
           for r in 1 2 3; do
             for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0 Bonsai-1.7B-Q1_0; do
               for x in $builds; do
