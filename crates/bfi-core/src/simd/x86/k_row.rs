@@ -284,7 +284,7 @@ mod tests {
                 for size in [128usize << 10, 4 << 20, 384 << 20] {
                     let part = size.min(big.len() / threads) / gb * gb;
                     let reps = ((1usize << 30) / part).max(2);
-                    let mut t = [const { Vec::new() }; 4];
+                    let mut t = [const { Vec::new() }; 7];
                     for _ in 0..5 {
                         for (v, t) in t.iter_mut().enumerate() {
                             let t0 = std::time::Instant::now();
@@ -294,7 +294,21 @@ mod tests {
                                     s.spawn(move || {
                                         let mut sum = 0.0f32;
                                         for _ in 0..reps {
-                                            if v < 2 {
+                                            // 4 and 5: the groups in 2 and 4 streams; 6: the rows in 4.
+                                            if v >= 4 {
+                                                let (ways, unit) = [(2, gb), (4, gb), (4, rb)][v - 4];
+                                                let src = if v == 6 { w } else { g };
+                                                let one = src.len() / unit / ways * unit;
+                                                for at in (0..one).step_by(unit) {
+                                                    for way in 0..ways {
+                                                        let s = &src[way * one + at..way * one + at + unit];
+                                                        let mut y = [0.0f32; LAYOUT_ROWS];
+                                                        // SAFETY: `layouts` is empty without the features.
+                                                        if v == 6 { unsafe { zmm(s, xs, &mut y[..1]) } } else { dot(s, xs, &mut y) }
+                                                        sum += y[0];
+                                                    }
+                                                }
+                                            } else if v < 2 {
                                                 for row in w.chunks_exact(rb) {
                                                     if v == 1 {
                                                         fetch_row(row.as_ptr(), rb, w.as_ptr_range().end);
@@ -320,7 +334,7 @@ mod tests {
                         }
                     }
                     let m: Vec<String> = t.iter_mut().map(|t| { t.sort_by(f64::total_cmp); format!("{:.1} ({:.1}-{:.1})", t[2], t[0], t[4]) }).collect();
-                    println!("SIZE | {id} | {threads} threads | {} KB each | row {} | row+pf {} | groups {} | groups+pf {} GB/s", part >> 10, m[0], m[1], m[2], m[3]);
+                    println!("SIZE | {id} | {threads} threads | {} KB each | row {} | row+pf {} | groups {} | groups+pf {} | groups2 {} | groups4 {} | rows4 {} GB/s", part >> 10, m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
                 }
             }
         }

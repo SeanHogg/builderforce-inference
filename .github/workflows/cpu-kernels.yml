@@ -14,7 +14,7 @@ env:
 jobs:
   ab:
     name: ab-${{ matrix.n }}
-    runs-on: ${{ matrix.n < 3 && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -31,8 +31,15 @@ jobs:
       - name: What this CPU is for
         run: |
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1); echo "AB CPU $cpu"
-          case "$cpu" in *Neoverse-N2*) k=none;; *Neoverse*|*9V45*|*9V74*|*Xeon*|*XEON*) k=full;; *7763*) k=long;; *) k=none;; esac
+          case "$cpu" in *9V45*) k=full;; *) k=none;; esac
           echo "KIND=$k" >> $GITHUB_ENV; echo "AB KIND $k"
+          printf '#include <cpuid.h>\n#include <stdio.h>\nint main(void) { unsigned a, b, c, d, m; __cpuid(0x80000000, m, b, c, d); printf("max ext %%08x", m); if (m >= 0x8000001a) { __cpuid(0x8000001a, a, b, c, d); printf(" | 8000001a eax %%08x", a); } __cpuid(1, a, b, c, d); printf(" | leaf1 eax %%08x", a); printf("\\n"); }\n' > ../id.c
+          gcc -o ../id ../id.c && ../id | sed 's/^/AB CPUID /'; lscpu | grep -iE '^(L[123]|Model name)' | sed 's/^/AB CACHE /'
+      - name: The group and row kernels by bytes read, and the group writers (x86_64)
+        continue-on-error: true
+        run: |
+          grep -q avx512_vnni /proc/cpuinfo || exit 0
+          cargo test --release -p bfi-core --lib time_group_kernels_by_size -- --ignored --nocapture --test-threads=1 2>&1 | grep -E 'SIZE|WRITE|error|panicked' | sed 's/^/AB /'
       - name: Build
         if: env.KIND != 'none'
         run: |
@@ -74,12 +81,6 @@ jobs:
           curl -fsSL --retry 5 -o ../m/Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
           curl -fsSL --retry 5 -o ../m/Qwen3-1.7B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
           sha256sum ../m/*.gguf
-      - name: The group and row kernels by bytes read, and the group writers (x86_64)
-        if: env.KIND == 'full'
-        continue-on-error: true
-        run: |
-          [ "$(uname -m)" = x86_64 ] || exit 0
-          cargo test --release -p bfi-core --lib time_group_kernels_by_size -- --ignored --nocapture --test-threads=1 2>&1 | grep -E 'SIZE|WRITE|error|panicked' | sed 's/^/AB /'
       - name: tg128 and pp512
         if: env.KIND == 'full'
         run: |
