@@ -163,7 +163,7 @@ impl Qwen3Config {
         Ok(())
     }
 
-    /// Classic (non-multi-section) RoPE over this config's heads at `freq_base` / `freq_scale`.
+    /// RoPE over this config's heads at `freq_base` / `freq_scale`.
     pub(crate) fn rope_params(&self, freq_base: f32, freq_scale: f32, neox: bool) -> RopeParams {
         RopeParams {
             n_dims: self.head_dim,
@@ -175,7 +175,6 @@ impl Qwen3Config {
             beta_fast: 32.0,
             beta_slow: 1.0,
             n_rot: self.n_rot,
-            sections: None,
             neox,
         }
     }

@@ -1,21 +1,27 @@
 # bfi-web — the WebGPU / wasm build of the engine, published to npm as @seanhogg/bfi-web
-# from main (COM-G040). Builds the default artifact (pkg/) and the threaded CPU artifact
-# (pkg-threads/), verifies every file package.json ships, then publishes + tags
+# from main (COM-G040). The build job runs on any branch it is dispatched on: the default
+# artifact (pkg/), the threaded CPU artifact (pkg-threads/) and every file package.json ships.
+# The publish job runs on main only, on the files the build job made: it publishes and tags
 # bfi-web-v<version>. Needs the repository secret NPM_TOKEN.
+# scripts/publish-workflows.test.mjs holds the publish job to main.
 name: bfi-web
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, 'bench/bfi-web-*']
     paths:
       - 'crates/bfi-web/**'
       - 'crates/bfi-engine/**'
       - 'crates/bfi-core/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-runtime/**'
+      - 'crates/bfi-prefix/**'
       - 'crates/bfi-gguf/**'
       - 'scripts/npm-publish.mjs'
       - 'scripts/notices.mjs'
+      - 'scripts/notices.test.mjs'
+      - 'scripts/publish-workflows.test.mjs'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
       - 'Cargo.lock'
@@ -26,15 +32,12 @@ permissions:
 
 concurrency:
   group: bfi-web-${{ github.ref }}
+  # Never cancel a run: it would kill the publish job between `npm publish` and the tag.
   cancel-in-progress: false
 
 jobs:
-  publish:
-    if: github.ref == 'refs/heads/main'
+  build:
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write   # the bfi-web-v<version> tag
-      id-token: write   # npm --provenance
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
@@ -53,7 +56,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack
@@ -67,8 +69,37 @@ jobs:
       - name: Check the threaded artifact
         working-directory: crates/bfi-web
         run: npm run check:threads
+      - name: Check the files the package ships
+        run: node crates/bfi-web/check-package.mjs
       - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs
+      - name: Check the crate notices
+        uses: ./.github/actions/crate-notices
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bfi-web
+          path: |
+            crates/bfi-web/pkg/
+            crates/bfi-web/pkg-threads/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write   # the bfi-web-v<version> tag
+      id-token: write   # npm --provenance
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: bfi-web
+          path: crates/bfi-web
       # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry
       # exists and is in `npm pack --dry-run`, then publishes + tags.
       - name: Publish (skip if already on npm) and tag

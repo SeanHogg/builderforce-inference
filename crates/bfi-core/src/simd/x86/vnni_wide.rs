@@ -1,4 +1,5 @@
-//! AVX-512 VNNI 16-row group kernels ([`crate::simd::wide`]): 16 repacked weight rows ×
+//! AVX-512 VNNI 16-row group kernels ([`crate::simd::wide`]; the interleaving is
+//! after ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`): 16 repacked weight rows ×
 //! `T` tokens on zmm `vpdpbusd`, one row per lane, the activation dword broadcast from the
 //! token panel as the instruction's memory operand. The rows are interleaved as in
 //! ik_llama.cpp's `_r8` groups (see `THIRD_PARTY_NOTICES`), at twice the width. Against the 8-row kernels in

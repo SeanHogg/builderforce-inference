@@ -8,6 +8,7 @@ use std::borrow::Borrow;
 use anyhow::ensure;
 use bfi_core::{Backend, Tensor};
 
+use crate::hadamard::{folded, Fold};
 use crate::state::SeqState;
 use crate::tutil;
 use crate::weights::{check_in_out, last_dim};
@@ -145,6 +146,8 @@ pub(crate) struct Ffn<T> {
     pub(crate) gate: T,
     pub(crate) up: T,
     pub(crate) down: T,
+    /// The Hadamard folds of the gate's and up's shared input, and of down's.
+    pub(crate) folds: [Option<Fold>; 2],
 }
 
 impl<T: Borrow<Tensor>> Ffn<T> {
@@ -153,10 +156,12 @@ impl<T: Borrow<Tensor>> Ffn<T> {
     pub(crate) fn run(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
         let (gate, up) = (self.gate.borrow(), self.up.borrow());
         let h = b.rms_norm(x, self.norm.borrow(), eps)?;
+        let h = folded(&self.folds[0], b, &h)?;
         let hidden = match act {
             Act::SwiGlu => b.matmul_swiglu(gate, up, &h)?,
             Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(gate, &h)?, &b.matmul_q(up, &h)?)?,
         };
+        let hidden = folded(&self.folds[1], b, &hidden)?;
         residual(b, self.down.borrow(), &hidden, x, post, eps)
     }
 }
@@ -198,7 +203,8 @@ impl DenseWeights {
 
     /// [`Self::ffn`] with the gated activation `act` and the norm `post` ([`Ffn::run`]).
     pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
-        Ffn { norm: &self.ffn_norm, gate: &self.gate, up: &self.up, down: &self.down }.run(b, x, eps, act, post)
+        let (norm, gate, up, down) = (&self.ffn_norm, &self.gate, &self.up, &self.down);
+        Ffn { norm, gate, up, down, folds: [None, None] }.run(b, x, eps, act, post)
     }
 
     /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).

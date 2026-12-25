@@ -149,9 +149,12 @@ pub(crate) fn rows(x: &Tensor, range: std::ops::Range<usize>) -> anyhow::Result<
     Ok(f32_tensor(vec![range.len(), d], as_f32(x)?[range.start * d..range.end * d].to_vec()))
 }
 
-/// The rows of `a` (`[t, d]`, F32), then those of `b`.
-pub(crate) fn concat_rows(a: &Tensor, b: &Tensor) -> anyhow::Result<Tensor> {
-    let (sa, sb) = (shape_of(a), shape_of(b));
-    ensure!(sa.len() == 2 && sb.len() == 2 && sa[1] == sb[1], "concat_rows {sa:?} and {sb:?}");
-    Ok(f32_tensor(vec![sa[0] + sb[0], sa[1]], [as_f32(a)?, as_f32(b)?].concat()))
+/// The `[c, r]` transpose of a `[r, c]` F32 tensor.
+pub(crate) fn transposed(x: &Tensor) -> anyhow::Result<Tensor> {
+    let &[r, c] = shape_of(x) else {
+        bail!("expected a matrix, got {:?}", x.shape);
+    };
+    let data = as_f32(x)?;
+    let values = (0..c).flat_map(|j| (0..r).map(move |i| data[i * c + j])).collect();
+    Ok(f32_tensor(vec![c, r], values))
 }

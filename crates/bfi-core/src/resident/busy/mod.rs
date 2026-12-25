@@ -9,22 +9,25 @@
 //! overlaps counted once. Buffer copies (uploads, readbacks) are not in it, and a pass the
 //! driver preempted for another program includes that wait.
 
+mod guard;
 mod recorder;
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod tests;
 mod union;
 
 use std::time::Duration;
 
-use cubecl::future::DynFut;
 use cubecl::profile::{Instant, TimingMethod};
 
 use super::{Gpu, ResidentClient};
-use recorder::{Clock, Gate, Launch, SegmentTimer};
+use guard::guarded;
+use recorder::{Clock, Gate, Launch, SegmentTimer, Ticks};
 use union::Interval;
 
 /// The gate every launch of a [`Gpu`] passes through.
-pub(super) type LaunchGate = Gate<ResidentClient>;
+pub(super) type LaunchGate = Gate<Gpu>;
 
 /// Taken BEFORE the device opens: the origin GPU timestamps are measured from, and the
 /// dispatches CubeCL packs into one compute pass.
@@ -49,16 +52,28 @@ impl DeviceEpoch {
     }
 }
 
-impl SegmentTimer for ResidentClient {
-    fn time(&self, launches: Vec<Launch<Self>>, epoch: Instant) -> Result<DynFut<Interval>, String> {
+impl SegmentTimer for Gpu {
+    type Queue = ResidentClient;
+
+    fn queue(&self) -> &ResidentClient {
+        &self.client
+    }
+
+    fn is_lost(&self) -> bool {
+        self.health.is_lost()
+    }
+
+    /// Waits for CubeCL's device thread to enqueue the segment (not for the GPU).
+    fn time(&self, launches: Vec<Launch<ResidentClient>>, epoch: Instant) -> Result<Ticks, String> {
         let mut held = Some(launches);
-        let (slot, client) = (&mut held, self.clone());
-        let timed = self.profile(move || run(slot.take(), &client), "bfi busy segment");
+        let (slot, client) = (&mut held, self.client.clone());
+        let timed = self.client.profile(move || run(slot.take(), &client), "bfi busy segment");
         // CubeCL refuses to start a profile (and never calls the closure) when the stream
         // already holds an error; the launches still have to happen.
-        run(held.take(), self);
+        run(held.take(), &self.client);
         let ((), ticks) = timed.map_err(|e| format!("{e:?}"))?;
-        Ok(Box::pin(async move { Interval::from_ticks(&ticks.resolve().await, epoch) }))
+        let interval = async move { Interval::from_ticks(&ticks.resolve().await, epoch) };
+        Ok(guarded(Box::pin(interval), self.health.clone()))
     }
 }
 
@@ -82,13 +97,18 @@ impl BusyScope {
     /// timestamp queries, another scope was already open on this `Gpu`, more than 1024
     /// segments were unread at once, launches came from more than one thread, a timestamp
     /// was unusable, or the device was lost.
+    ///
+    /// Browsers round timestamps (typically to 100 µs), so there the time is only that
+    /// exact, and it is `None` too when over a tenth of the busy runs were too short to see.
+    /// A browser device lost at the very moment a timestamp is read can still abort the
+    /// module inside CubeCL, as it can in any readback.
     pub async fn finish(mut self) -> Option<Duration> {
         // Cleared first: once this waits, a newer scope may own the gate.
         if !std::mem::take(&mut self.recording) {
             return None;
         }
-        let recorder = self.gpu.gate.close(&self.gpu.client)?;
-        if self.gpu.lost().is_some() {
+        let recorder = self.gpu.gate.close(&self.gpu)?;
+        if self.gpu.is_lost() {
             return None;
         }
         recorder.total().await
@@ -97,9 +117,16 @@ impl BusyScope {
 
 impl Drop for BusyScope {
     fn drop(&mut self) {
-        if self.recording {
-            self.gpu.gate.close(&self.gpu.client);
+        if !self.recording {
+            return;
         }
+        let abandon = || self.gpu.gate.abandon(&self.gpu);
+        // Dropped by a panic: another one escaping from a held launch would abort.
+        if std::thread::panicking() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(abandon));
+            return;
+        }
+        abandon();
     }
 }
 
@@ -107,16 +134,20 @@ impl Gpu {
     /// Start timing this `Gpu` and its clones. One scope at a time; a second one opened
     /// meanwhile finishes as `None` and leaves the first alone.
     ///
-    /// Results are read as the GPU delivers them, without waiting, so decoding is not
-    /// stalled. While open, launches are enqueued in CubeCL's own batch size (the memory of
-    /// up to one batch of temporaries is freed later than usual) and each batch adds a
-    /// timestamp query and a 16-byte readback.
+    /// Keep scopes short (one request, not the life of a server) and finish them. Decoding
+    /// does not wait for the GPU to deliver timestamps, but while a scope is open:
+    /// - launches are enqueued in batches of CubeCL's own size (32), and the memory of up
+    ///   to one batch of temporaries is freed later than usual;
+    /// - each batch costs a timestamp query pair, a 16-byte readback, one more queue
+    ///   submission, and a wait for CubeCL's device thread to take the batch;
+    /// - natively, CubeCL's poll thread keeps a core busy while a timestamp is unread. They
+    ///   are read at every batch and after every readback.
     pub fn busy_scope(&self) -> BusyScope {
         BusyScope { gpu: self.clone(), recording: self.gate.open() }
     }
 
     /// Enqueue a kernel. It must own every tensor it uses: an open scope runs it later.
     pub(super) fn launch(&self, launch: impl FnOnce(&ResidentClient) + Send + 'static) {
-        self.gate.launch(&self.client, launch);
+        self.gate.launch(self, launch);
     }
 }

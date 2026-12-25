@@ -12,8 +12,12 @@ mod attention_blocks;
 mod attention_dequant;
 mod attention_prefetch;
 mod elementwise;
+mod decode_pick;
 mod gemv;
+mod gemv_kernel;
+pub use decode_pick::decode_step_report;
 pub use gemv::row_gemv;
+mod hadamard;
 mod kv;
 mod matmul;
 #[cfg(test)]
@@ -130,11 +134,7 @@ impl Backend for CpuBackend {
     }
 
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-        rope::rope_impl(x, pos, params, false)
-    }
-
-    fn rope_multi(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
-        rope::rope_impl(x, pos, params, true)
+        rope::rope_impl(x, pos, params)
     }
 
     fn softmax_inplace(&self, x: &mut Tensor) -> anyhow::Result<()> {
@@ -184,8 +184,12 @@ impl Backend for CpuBackend {
         elementwise::l2_norm(x, eps)
     }
 
-    fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor> {
-        recurrent::conv1d_causal(x, kernel)
+    fn conv1d_causal(&self, x: Tensor, kernel: &Tensor, history: &mut Option<Tensor>) -> anyhow::Result<Tensor> {
+        recurrent::conv1d_causal(x, kernel, history)
+    }
+
+    fn hadamard(&self, x: &mut Tensor, block: usize, signs: Option<&[f32]>, inverse: bool) -> anyhow::Result<()> {
+        hadamard::hadamard(x, block, signs, inverse)
     }
 
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor> {

@@ -1,5 +1,5 @@
-//! `CpuBackend::rope` / `rope_multi`: rotary position embedding over `[tokens, heads,
-//! dim]` (or `[tokens, dim]`).
+//! `CpuBackend::rope`: rotary position embedding over `[tokens, heads, dim]` (or
+//! `[tokens, dim]`).
 //!
 //! A rotation angle depends only on the token's position and the pair index, never on
 //! the head or the layer, so a step's `(sin, cos)` pairs are computed ONCE
@@ -19,7 +19,7 @@ use crate::tensor::Tensor;
 /// Fewest values one rope task rotates: a decode step's token is one inline task.
 const MIN_TASK_ELEMS: usize = 1 << 13;
 
-pub(super) fn rope_impl(x: &mut Tensor, pos: &[i32], params: &RopeParams, multi: bool) -> anyhow::Result<()> {
+pub(super) fn rope_impl(x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()> {
     let _ = (params.n_ctx, params.beta_fast, params.beta_slow, params.ext_factor);
     let (n_tokens, n_heads, head_dim) = match x.shape.as_slice() {
         &[tok, heads, dim] => (tok, heads, dim),
@@ -34,38 +34,32 @@ pub(super) fn rope_impl(x: &mut Tensor, pos: &[i32], params: &RopeParams, multi:
     if row_len == 0 {
         return Ok(());
     }
-    let step = angles(head_dim, params, multi, pos);
+    let step = angles(head_dim, params, pos);
     // The tasks borrow the table itself: the `Rc` stays on this thread.
     let step: &Angles = &step;
-    if step.spans.is_empty() {
+    if step.span.half == 0 {
         return Ok(());
     }
     let per_task = (MIN_TASK_ELEMS / row_len).max(1);
     par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), data, per_task * row_len, |c, part| {
         for (j, rows) in part.chunks_mut(row_len).enumerate() {
-            rotate_token(rows, head_dim, &step.spans, step.token(c * per_task + j));
+            rotate_token(rows, head_dim, &step.span, step.token(c * per_task + j));
         }
     });
     Ok(())
 }
 
-/// Rotate every span of every `head_dim` row of one token by its `(sin, cos)` pairs
-/// (`table`, span after span).
-fn rotate_token(rows: &mut [f32], head_dim: usize, spans: &[Span], mut table: &[(f32, f32)]) {
-    for sp in spans {
-        let (pairs, rest) = table.split_at(sp.half);
-        table = rest;
-        for row in rows.chunks_mut(head_dim) {
-            let row = &mut row[sp.offset..];
-            for (i, &(sin, cos)) in pairs.iter().enumerate() {
-                let (a, b) = match sp.pairing {
-                    Pairing::Adjacent => (2 * i, 2 * i + 1),
-                    Pairing::Neox => (i, i + sp.half),
-                };
-                let (x0, x1) = (row[a], row[b]);
-                row[a] = x0 * cos - x1 * sin;
-                row[b] = x0 * sin + x1 * cos;
-            }
+/// Rotate every `head_dim` row of one token by its `(sin, cos)` pairs.
+fn rotate_token(rows: &mut [f32], head_dim: usize, span: &Span, pairs: &[(f32, f32)]) {
+    for row in rows.chunks_mut(head_dim) {
+        for (i, &(sin, cos)) in pairs.iter().enumerate() {
+            let (a, b) = match span.pairing {
+                Pairing::Adjacent => (2 * i, 2 * i + 1),
+                Pairing::Neox => (i, i + span.half),
+            };
+            let (x0, x1) = (row[a], row[b]);
+            row[a] = x0 * cos - x1 * sin;
+            row[b] = x0 * sin + x1 * cos;
         }
     }
 }
@@ -120,11 +114,10 @@ mod tests {
                 beta_fast: 32.0,
                 beta_slow: 1.0,
                 n_rot,
-                sections: None,
                 neox,
             };
             let mut x = Tensor::f32(vec![t, h, d], xs.clone());
-            rope_impl(&mut x, &pos, &params, false).unwrap();
+            rope_impl(&mut x, &pos, &params).unwrap();
             let mut want = xs;
             for (i, row) in want.chunks_mut(d).enumerate() {
                 reference(row, pos[i / h] as f32, n_rot, 1_000_000.0, 1.0, 1.0, neox);
@@ -132,45 +125,6 @@ mod tests {
             for (a, b) in x.as_f32().unwrap().iter().zip(&want) {
                 assert_eq!(a.to_bits(), b.to_bits(), "neox={neox} n_rot={n_rot}");
             }
-        }
-    }
-
-    #[test]
-    fn regression_rope_multi_sections_share_one_table_per_section_and_keep_the_bits() {
-        // regression: each head recomputed every section's angles; one table per
-        // (token, section) must give the bits of rotating each head's sections alone.
-        let (t, h, d) = (2, 3, 64);
-        let sections = [8, 8, 8, 0]; // pairs per section (sum == n_rot / 2)
-        let xs = synthetic_floats(t * h * d, 10);
-        let pos = [3, 900];
-        let params = RopeParams {
-            n_dims: 48,
-            n_ctx: 4096,
-            freq_base: 10_000.0,
-            freq_scale: 1.0,
-            ext_factor: 0.0,
-            attn_factor: 1.0,
-            beta_fast: 32.0,
-            beta_slow: 1.0,
-            n_rot: 48,
-            sections: Some(sections),
-            neox: false,
-        };
-        let mut x = Tensor::f32(vec![t, h, d], xs.clone());
-        rope_impl(&mut x, &pos, &params, true).unwrap();
-        let mut want = xs;
-        for (i, row) in want.chunks_mut(d).enumerate() {
-            let mut offset = 0;
-            for &pairs in &sections {
-                let ne = 2 * pairs;
-                if ne > 0 {
-                    reference(&mut row[offset..offset + ne], pos[i / h] as f32, ne, 10_000.0, 1.0, 1.0, false);
-                    offset += ne;
-                }
-            }
-        }
-        for (a, b) in x.as_f32().unwrap().iter().zip(&want) {
-            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 
@@ -194,11 +148,10 @@ mod tests {
                 beta_fast: 32.0,
                 beta_slow: 1.0,
                 n_rot,
-                sections: None,
                 neox,
             };
             let mut x = Tensor::f32(vec![t, h, d], xs.clone());
-            rope_impl(&mut x, &pos, &params, false).unwrap();
+            rope_impl(&mut x, &pos, &params).unwrap();
             let mut want = xs;
             for (i, row) in want.chunks_mut(d).enumerate() {
                 reference(row, pos[i / h] as f32, n_rot, 1_000_000.0, 1.0, 1.0, neox);
@@ -227,7 +180,6 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             n_rot: d,
-            sections: None,
             neox: true,
         });
         let computed = || super::super::rope_angles::COMPUTED.with(|c| c.get());
@@ -247,7 +199,7 @@ mod tests {
                 for call in 0..2 * layers {
                     let layer = call / 2;
                     let mut x = Tensor::f32(vec![t, h, d], xs.clone());
-                    rope_impl(&mut x, &pos, &params[layer % 2], false).unwrap();
+                    rope_impl(&mut x, &pos, &params[layer % 2]).unwrap();
                     let got: Vec<u32> = x.as_f32().unwrap().iter().map(|v| v.to_bits()).collect();
                     assert_eq!(got, want[layer % 2], "t={t} layer {layer}");
                 }
@@ -261,21 +213,7 @@ mod tests {
         let mut want = xs.to_vec();
         let heads = xs.len() / d / pos.len();
         for (i, row) in want.chunks_mut(d).enumerate() {
-            let at = pos[i / heads] as f32;
-            let Some(sections) = p.sections else {
-                reference(row, at, p.n_rot, p.freq_base, p.freq_scale, p.attn_factor, p.neox);
-                continue;
-            };
-            // Whole sections only: one that does not fit the head ends the rotation.
-            let mut rest = row;
-            for ne in sections.iter().map(|pairs| 2 * pairs).filter(|&ne| ne > 0) {
-                if ne > rest.len() {
-                    break;
-                }
-                let (section, after) = std::mem::take(&mut rest).split_at_mut(ne);
-                reference(section, at, ne, p.freq_base, p.freq_scale, p.attn_factor, false);
-                rest = after;
-            }
+            reference(row, pos[i / heads] as f32, p.n_rot, p.freq_base, p.freq_scale, p.attn_factor, p.neox);
         }
         want.iter().map(|v| v.to_bits()).collect()
     }
@@ -291,7 +229,6 @@ mod tests {
             beta_fast: 32.0,
             beta_slow: 1.0,
             n_rot,
-            sections: None,
             neox: true,
         }
     }
@@ -303,22 +240,19 @@ mod tests {
         // and is called alternately while both tables are kept.
         let (t, h, pos) = (3, 2, [2, 7, 901]);
         let neox = params(32);
-        // `n_rot` 16 fits both head dims; the third 16-dim section fits only the wider.
-        let multi = RopeParams { sections: Some([8, 8, 8, 0]), neox: false, ..params(16) };
         let cases = [
             ("freq_base", (64, neox.clone()), (64, RopeParams { freq_base: 1_000_000.0, ..neox.clone() })),
             ("freq_scale", (64, neox.clone()), (64, RopeParams { freq_scale: 0.5, ..neox.clone() })),
             ("attn_factor", (64, neox.clone()), (64, RopeParams { attn_factor: 1.25, ..neox.clone() })),
             ("n_rot", (64, neox.clone()), (64, RopeParams { n_rot: 48, ..neox.clone() })),
             ("neox", (64, neox.clone()), (64, RopeParams { neox: false, ..neox.clone() })),
-            ("sections", (64, multi.clone()), (64, RopeParams { sections: Some([16, 8, 0, 0]), ..multi.clone() })),
-            ("head_dim", (64, multi.clone()), (32, multi.clone())),
+            ("n_rot cut to the head", (64, params(64)), (32, params(64))),
         ];
         for (field, a, b) in cases {
             for (d, p) in [&a, &b, &a, &b] {
                 let xs = synthetic_floats(t * h * d, 41);
                 let mut x = Tensor::f32(vec![t, h, *d], xs.clone());
-                rope_impl(&mut x, &pos, p, p.sections.is_some()).unwrap();
+                rope_impl(&mut x, &pos, p).unwrap();
                 let got: Vec<u32> = x.as_f32().unwrap().iter().map(|v| v.to_bits()).collect();
                 assert_eq!(got, reference_bits(&xs, &pos, *d, p), "{field}: d={d} {p:?}");
             }
@@ -331,7 +265,7 @@ mod tests {
         // Angles the call computed: 0 when it reused a kept table.
         let built = |freq_base: f32, d: usize, pos: &[i32]| {
             let before = COMPUTED.with(|c| c.get());
-            angles(d, &RopeParams { freq_base, ..params(d) }, false, pos);
+            angles(d, &RopeParams { freq_base, ..params(d) }, pos);
             COMPUTED.with(|c| c.get()) - before
         };
         let (d, pos) = (32, [1, 2, 3]);

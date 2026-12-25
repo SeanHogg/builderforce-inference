@@ -1,0 +1,20 @@
+# Fails unless THIRD_PARTY_NOTICES lists exactly the Rust crates Cargo.lock puts in the shipped binaries, each
+# under a licence scripts/crate-licenses.toml accepts. Linux x64 runners; needs cargo and Node on PATH.
+# The version is the one scripts/crate-notices.mjs requires (CARGO_ABOUT_VERSION); bump both together.
+name: Crate notices
+description: Check the crate licences and notices of the shipped binaries
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: '0.9.3'
+        SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+      run: |
+        set -euo pipefail
+        name="cargo-about-${VERSION}-x86_64-unknown-linux-musl"
+        curl -sSfL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+          "https://github.com/EmbarkStudios/cargo-about/releases/download/${VERSION}/$name.tar.gz"
+        echo "${SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+        CARGO_ABOUT="$RUNNER_TEMP/$name/cargo-about" node scripts/crate-notices.mjs --check

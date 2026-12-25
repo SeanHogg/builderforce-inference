@@ -33,6 +33,12 @@ test('parseBenchOutput reads bfi and llama-bench tables', () => {
   assert.deepEqual(parseBenchOutput('nothing'), { pp: null, tg: null });
 });
 
+test('parseBenchOutput keeps the decode step lines and still reads the table', () => {
+  const line = 'decode step [q8_0 1024 rows x 1088 B; 4 threads]: rows+prefetch (rows 9.1 us, rows+prefetch 7.0 us); 10 regions timed, 0.02 ms extra';
+  const got = parseBenchOutput(`| m | 1 MiB | cpu | pp512 | 17.78 |\n| m | 1 MiB | cpu | tg128 | 9.54 |\n${line}\r\nother`);
+  assert.deepEqual(got, { pp: 17.78, tg: 9.54, decode_steps: [line] });
+});
+
 test('parseArgs collects repeated options', () => {
   const o = parseArgs(['--engine', 'a=1', '--engine', 'b=2', '--threads', '4', '--rounds', '3', '--pair', 'a:b']);
   assert.deepEqual(o.engine, ['a=1', 'b=2']);

@@ -39,6 +39,10 @@ pub(crate) mod act;
 pub(crate) mod tile;
 pub(crate) use tile::tile_width;
 mod lanes;
+// Read by the decode-rows passes (and on x86_64 the attention's own key prefetch).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+pub(crate) mod ahead;
+pub(crate) mod decode_step;
 // The driver is called where a decode-rows table exists (x86_64, aarch64).
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) mod decode_rows;
@@ -168,6 +172,9 @@ pub(crate) struct Kernels {
     /// decode (`cpu::gemv`) runs a type's entry here instead of its tile at width 1;
     /// both give the same bits.
     pub decode_rows: &'static [decode_rows::DecodeRows],
+    /// The ways a decode may run each type ([`decode_step`]), its default first; a type not
+    /// listed has only its tile. All give the same bits.
+    pub decode_steps: &'static [(u32, &'static [decode_step::DecodeStep])],
 }
 
 static SCALAR: Kernels = Kernels {
@@ -177,6 +184,7 @@ static SCALAR: Kernels = Kernels {
     rows: &[(TYPE_Q1_0, scalar_dot_q1_0_row)],
     tiles: &[],
     decode_rows: &[],
+    decode_steps: &[],
 };
 
 /// The scalar reference table (what `BFI_SIMD=scalar` selects).
@@ -219,6 +227,17 @@ fn best() -> &'static Kernels {
 )))]
 fn best() -> &'static Kernels {
     &SCALAR
+}
+
+/// Every table this CPU can run.
+#[cfg(test)]
+pub(crate) fn detected_tables() -> Vec<&'static Kernels> {
+    let mut tables = vec![scalar_kernels()];
+    #[cfg(target_arch = "x86_64")]
+    tables.extend(x86::detected());
+    #[cfg(target_arch = "aarch64")]
+    tables.extend(neon::detected());
+    tables
 }
 
 /// Whether a `BFI_SIMD` value forces the scalar table.
@@ -265,7 +284,8 @@ pub(crate) fn quant_dot(type_id: u32) -> Option<&'static QuantDot> {
     kernels().tiles.iter().find(|q| q.type_id == type_id)
 }
 
-/// The active multi-row decode kernel for GGML type `type_id`, if this level has one.
+/// The active table's multi-row decode entry for GGML type `type_id`, if this level has one.
+#[cfg(test)]
 pub(crate) fn decode_rows(type_id: u32) -> Option<&'static decode_rows::DecodeRows> {
     kernels().decode_rows.iter().find(|d| d.format.type_id == type_id)
 }

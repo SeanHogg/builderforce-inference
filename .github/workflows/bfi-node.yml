@@ -103,7 +103,9 @@ jobs:
           path: crates/bfi-node
           merge-multiple: true
       - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs
+      - name: Check the crate notices
+        uses: ./.github/actions/crate-notices
       # npm-publish.mjs asserts every platform in crates/bfi-node/platforms.json is present.
       - name: Publish (skip if already on npm) and tag
         env:

@@ -4,7 +4,7 @@
 
 use super::act::{BlockQ8_0, QK8_0};
 use super::kernel_cases::{Acts, Rng, EDGE_SCALES};
-use super::decode_rows::{act_sums, DecodeActs, Format, RowsFn, PASS_ROWS, Q1_0, Q8_0};
+use super::decode_rows::{act_sums, DecodeActs, DecodeRows, Format, PASS_ROWS, Q1_0, Q8_0};
 use super::{Kernels, QuantTile, TileFn};
 use bfi_gguf::synthetic_blocks;
 
@@ -116,15 +116,10 @@ fn reference(rows: &[u8], xs: &[BlockQ8_0], out: &mut [f32]) {
     reference_of(&Q1_0, q1_code, rows, xs, out)
 }
 
-/// `k`'s decode kernel of a `Q8_0`-activation type, called as `(rows, xs, ysum, out)`.
-fn decode_entry(k: &Kernels, type_id: u32) -> impl Fn(&[u8], &[BlockQ8_0], &[i32], &mut [f32]) {
-    let rows: RowsFn = k
-        .decode_rows
-        .iter()
-        .find(|d| d.format.type_id == type_id)
-        .map(|d| d.rows)
-        .unwrap_or_else(|| panic!("{}: no decode kernel for type {type_id}", k.level.name()));
-    move |w, xs, ysum, out| rows(w, &DecodeActs { q8_0: xs, q8_0_sums: ysum }, out)
+/// `k`'s decode entry of a `Q8_0`-activation type.
+fn decode_entry(k: &Kernels, type_id: u32) -> &DecodeRows {
+    let entry = k.decode_rows.iter().find(|d| d.format.type_id == type_id);
+    entry.unwrap_or_else(|| panic!("{}: no decode kernel for type {type_id}", k.level.name()))
 }
 
 fn tile_of(k: &Kernels, fmt: &Format) -> TileFn<BlockQ8_0> {
@@ -147,7 +142,11 @@ fn check(k: &Kernels, fmt: &Format, code: fn(&[u8], usize) -> i32, w: &[u8], nb:
     let mut ysum = vec![0i32; xs.len()];
     act_sums(xs, &mut ysum);
     let mut got = vec![f32::NAN; n_rows];
-    decode_entry(k, fmt.type_id)(w, xs, &ysum, &mut got);
+    let (entry, acts) = (decode_entry(k, fmt.type_id), DecodeActs { q8_0: xs, q8_0_sums: &ysum });
+    (entry.rows)(w, &acts, &mut got);
+    let mut hinted = vec![f32::NAN; n_rows];
+    (entry.rows_ahead)(w, &acts, w.as_ptr_range().end, &mut hinted);
+    assert_eq!(bits_of(&hinted), bits_of(&got), "{case}: prefetch hints change no bit");
     if vs.0 {
         let mut want = vec![0.0f32; n_rows];
         reference_of(fmt, code, w, &xs[..nb * fmt.subs], &mut want);

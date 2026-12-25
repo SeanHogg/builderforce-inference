@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{anyhow, ensure};
 use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
@@ -12,7 +12,7 @@ use crate::dense::{DenseWeights, LayerDims};
 use crate::family::{Family, FamilyConfig, Fused};
 use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
-use crate::weights::WeightSource;
+use crate::weights::{refuse_biases, WeightSource};
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
 pub(crate) fn load(
@@ -33,7 +33,7 @@ pub(crate) fn load(
 
 /// Refuse a file holding a tensor whose effect this forward pass does not run, rather
 /// than ignore it and give wrong logits: the family's [`Family::refused_tensors`], and any
-/// bias (llama.cpp adds `attn_q.bias`, `output.bias`, … when present; no layer here does).
+/// bias (no layer here adds one).
 pub(super) fn refuse_unread(family: &Family, h: &ModelHeader) -> anyhow::Result<()> {
     for name in family.refused_tensors {
         ensure!(
@@ -42,10 +42,7 @@ pub(super) fn refuse_unread(family: &Family, h: &ModelHeader) -> anyhow::Result<
             family.name
         );
     }
-    if let Some(t) = h.tensors.iter().find(|t| t.name.ends_with(".bias")) {
-        bail!("{}: tensor {} (a bias) is not supported yet", family.name, t.name);
-    }
-    Ok(())
+    refuse_biases(h, family.name, |_| false)
 }
 
 /// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor and

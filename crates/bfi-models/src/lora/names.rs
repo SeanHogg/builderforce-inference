@@ -5,8 +5,7 @@
 //! `base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight`; its tensor is
 //! `blk.3.attn_q.weight`. llama.cpp's converter permutes Q/K rows only for LLaMA-style
 //! RoPE; qwen3 and qwen35 are written unpermuted, so the HF `[out, in]` matrix is the GGUF
-//! matrix row for row, a qwen35 query+gate `q_proj` included. One over a base without gate
-//! rows is refused before this mapping is used (`refuse_gated_query`).
+//! matrix row for row, a qwen35 query+gate `q_proj` included.
 
 use super::LoraError;
 

@@ -23,10 +23,10 @@ pub mod resident;
 mod tensor;
 
 pub use backend::{
-    device_available, open_backend, select_backend, select_backend_from, Backend, DeviceKind,
+    backend_from_env, device_available, open_backend, select_backend, select_backend_from, Backend, DeviceKind,
     GatedDeltaParams, KeyWindow, RopeParams, DEVICE_PROBE_ORDER,
 };
-pub use cpu::{row_gemv, CpuBackend};
+pub use cpu::{decode_step_report, row_gemv, CpuBackend};
 pub use dtype::DType;
 pub use error::CoreError;
 pub use gpu::GpuBackend;

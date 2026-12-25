@@ -13,6 +13,8 @@
 //! Supported weight types are [`RESIDENT_WEIGHT_TYPES`]; anything else is a
 //! [`ResidentError::UnsupportedType`] naming the tensor.
 
+#[cfg(not(target_family = "wasm"))]
+mod adapter;
 mod busy;
 mod device;
 mod health;
@@ -30,11 +32,13 @@ use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
 use parking_lot::Mutex;
 
+#[cfg(not(target_family = "wasm"))]
+pub use adapter::{AdapterIdentity, AdapterKind};
 pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
-pub use device::{native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
 pub use memory::GpuMemory;
 
 /// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
@@ -151,7 +155,7 @@ impl Gpu {
 
     /// The raw client, with every launch so far already enqueued on it.
     pub fn client(&self) -> &ResidentClient {
-        self.gate.settle(&self.client);
+        self.gate.settle(self);
         &self.client
     }
 
@@ -238,13 +242,15 @@ impl Gpu {
 
     /// Await the buffer's contents. The only host sync point in a decode step.
     pub async fn read_f32(&self, x: &DeviceTensor) -> Result<Vec<f32>, ResidentError> {
-        self.gate.settle_checked(&self.client).map_err(ResidentError::Readback)?;
+        self.gate.settle_checked(self).map_err(ResidentError::Readback)?;
         let mut out = self
             .client
             .read_async(vec![x.handle.clone()])
             .await
             .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
         if self.gate.is_open() {
+            // The queue runs in order: the timestamps of the work before this are in.
+            self.gate.fold();
             self.sample_memory();
         }
         let bytes = out.remove(0);

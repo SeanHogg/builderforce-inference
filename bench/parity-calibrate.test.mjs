@@ -45,13 +45,13 @@ test('pooledRatios counts a repeated CI run once and other models apart', () => 
 });
 
 test('the saved ratios calibrate as the full results do, and hold bfi\'s apart', () => {
-  const r = result([() => 0.1, (i) => (i === 2 ? 0.5 : 0.2)]);
+  const r = result([() => 0.1, (i) => (i === 2 ? 0.3 : 0.12)]);
   const full = { ...compareRun(r.name, r.llama, { ...r.bfi, forced: r.bfi.forced.map((f) => ({ ...f, argmax_logprob: -1.05, logprobs: [-1.05, -2.05] })) }, r.controls, r.reference), controls: r.controls, reference: r.reference };
   const saved = JSON.parse(JSON.stringify(ratiosOf(full)));
   assert.deepEqual(pooledRatios([saved]), pooledRatios([full]));
   assert.deepEqual([saved.name, saved.n], ['m/prose', 8]);
-  near(saved.bfi.mean, 0.05 / 0.2375);
-  near(saved.bfi.steps[2], 0.05 / 0.5);
+  near(saved.bfi.mean, 0.05 / 0.1425);
+  near(saved.bfi.steps[2], 0.05 / 0.2);
 });
 
 test('tailProbability continues a power law and counts inside the sample', () => {

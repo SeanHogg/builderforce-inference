@@ -24,6 +24,7 @@ use core::arch::x86_64::*;
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
+use super::decode_step::DECODE_STEPS;
 use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
 
@@ -63,6 +64,13 @@ pub(super) fn best() -> &'static Kernels {
     } else {
         &KERNELS
     }
+}
+
+/// The tables this CPU can run.
+#[cfg(test)]
+pub(super) fn detected() -> Vec<&'static Kernels> {
+    let tables = [(available(), &KERNELS), (vnni::avx_vnni(), &KERNELS_AVX_VNNI), (vnni::avx512_vnni(), &KERNELS_AVX512_VNNI)];
+    tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
 /// The multi-token kernels of this CPU: the AVX-512 ones where [`best`] is the AVX-512
@@ -121,7 +129,15 @@ const TILES: &[QuantDot] =
 
 /// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
 /// own group kernels).
-const BASE: Kernels = Kernels { level: SimdLevel::Avx2Fma, dot_f32, axpy, rows: &[], tiles: TILES, decode_rows: &[] };
+const BASE: Kernels = Kernels {
+    level: SimdLevel::Avx2Fma,
+    dot_f32,
+    axpy,
+    rows: &[],
+    tiles: TILES,
+    decode_rows: &[],
+    decode_steps: DECODE_STEPS,
+};
 
 pub(super) static KERNELS: Kernels = Kernels {
     // SAFETY: this table is installed only after `available()` detected AVX2 + FMA + F16C.
@@ -133,7 +149,8 @@ pub(super) static KERNELS: Kernels = Kernels {
 };
 
 /// AVX-VNNI decode passes: `Q8_0` on VEX `vpdpbusd` (`Q1_0` keeps the AVX2 pass: its bit
-/// expansion costs the same either way); the `Q8_0` and K-quant prefill groups on VEX `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
+/// expansion costs the same either way); the `Q8_0` and K-quant prefill groups on VEX
+/// `vpdpbusd` (`super::vnni_group`), group width 4 as on AVX2.
 pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     // The VNNI group kernels (the `SMALL` AVX2 q8 group keeps Q1_0 / PQ2_0 / PTQ1_0).
     // SAFETY (the VNNI groups): installed only after `vnni::avx_vnni()`.
@@ -157,7 +174,8 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm);
+/// the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(

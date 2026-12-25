@@ -1,4 +1,5 @@
-//! AVX-512 repacks into the 16-row layouts of [`super::vnni_wide`]: the bytes of its
+//! AVX-512 repacks into the 16-row layouts of [`super::vnni_wide`]
+//! (after ik_llama.cpp's `_r8` rows, see `THIRD_PARTY_NOTICES`): the bytes of its
 //! scalar layout functions (`repack_u8`, `repack::repack_k::<16>`), which stay the
 //! reference (step layouts after ik_llama.cpp's `_r8` ones, see `THIRD_PARTY_NOTICES`).
 //!

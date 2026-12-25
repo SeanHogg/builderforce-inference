@@ -159,8 +159,7 @@ same probe and never creates a device.
   templated prompts.
 - **RoPE layout.** llama.cpp uses NEOX RoPE for `qwen3` (dim `i` pairs with
   `i + n_rot/2`); the CPU reference rotated adjacent pairs. `RopeParams::neox`
-  is set for `qwen3`; `qwen35` keeps its current path (its multi-section RoPE
-  should be re-checked against the fork's `rope_multi` separately).
+  is set for `qwen3` and `qwen35`, whose multi-section RoPE is the same rotation for text.
 - **Chat templates.** HF templates call Python string/dict methods and
   `tojson`; `jinja_compat.rs` adds the subset Qwen uses and minijinja's `json`
   feature is on. ChatML-shaped templates that still fail fall back to ChatML,

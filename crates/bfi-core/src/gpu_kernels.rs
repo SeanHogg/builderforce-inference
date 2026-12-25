@@ -268,9 +268,9 @@ pub fn pack_pq2(bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<(Vec<
     let total = checked_blocks(bytes, n_out, n_in, 34, "pq2")?;
     let mut qs = Vec::with_capacity(total * 8);
     let mut scales = Vec::with_capacity(total);
-    for blk in bytes.chunks_exact(34) {
+    for blk in bytes.as_chunks::<34>().0 {
         scales.push(le_f16(&blk[0..2]));
-        qs.extend(blk[2..34].chunks_exact(4).map(le_u32));
+        qs.extend(blk[2..34].as_chunks::<4>().0.iter().map(|b| le_u32(b)));
     }
     Ok((qs, scales))
 }
@@ -282,8 +282,8 @@ pub fn pack_ptq1(bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<(Vec
     let mut qs = Vec::with_capacity(total * 6);
     let mut qh = Vec::with_capacity(total);
     let mut scales = Vec::with_capacity(total);
-    for blk in bytes.chunks_exact(28) {
-        qs.extend(blk[0..24].chunks_exact(4).map(le_u32));
+    for blk in bytes.as_chunks::<28>().0 {
+        qs.extend(blk[0..24].as_chunks::<4>().0.iter().map(|b| le_u32(b)));
         qh.push(u32::from_le_bytes([blk[24], blk[25], 0, 0]));
         scales.push(le_f16(&blk[26..28]));
     }
