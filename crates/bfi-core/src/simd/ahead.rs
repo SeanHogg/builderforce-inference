@@ -35,6 +35,28 @@ pub(crate) fn prefetch_line(p: *const u8) {
     let _ = p;
 }
 
+/// Bench only: the decode variant this process runs (`BFI_DV`): `(tile, hints)`.
+pub(crate) fn variant() -> (bool, bool) {
+    static V: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("BFI_DV").ok().as_deref() {
+        Some("tile") => (true, false),
+        Some("tilep") => (true, true),
+        Some("pass") => (false, false),
+        Some("passp") | None => (false, true),
+        Some(v) => panic!("BFI_DV={v}"),
+    })
+}
+
+/// Bench only: hint the `len` bytes that start [`LEAD`] past `p`, up to `end`.
+#[inline]
+pub(crate) fn fetch_run(p: *const u8, len: usize, end: *const u8) {
+    let mut l = 0;
+    while l < len {
+        prefetch_line(p.wrapping_add(LEAD + l).min(end.wrapping_sub(1)));
+        l += LINE;
+    }
+}
+
 /// The run of bytes the passes after the current one read, for [`Ahead::fetch`].
 #[derive(Clone, Copy)]
 pub(crate) struct Ahead {
@@ -43,6 +65,7 @@ pub(crate) struct Ahead {
     /// The last step start whose hints stay inside the caller's rows: a thread never
     /// pulls in the bytes past its own task (another thread's work).
     last: *const u8,
+    on: bool,
 }
 
 impl Ahead {
@@ -50,7 +73,7 @@ impl Ahead {
     /// end at `end`.
     #[inline(always)]
     pub(crate) fn new(rows: *const u8, pass: usize, step: usize, end: *const u8) -> Self {
-        Ahead { next: rows.wrapping_add(pass + LEAD), last: end.wrapping_sub(step) }
+        Ahead { next: rows.wrapping_add(pass + LEAD), last: end.wrapping_sub(step), on: variant().1 }
     }
 
     /// The first byte the step at `off` of the pass hints.
@@ -62,6 +85,9 @@ impl Ahead {
     /// Hint the `step` bytes that match step offset `off` of the current pass.
     #[inline(always)]
     pub(crate) fn fetch(&self, off: usize, step: usize) {
+        if !self.on {
+            return;
+        }
         let p = self.at(off);
         let mut l = 0;
         while l < step {

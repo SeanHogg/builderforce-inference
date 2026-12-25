@@ -121,6 +121,13 @@ impl<'a> Kernel<'a> {
                 let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums, q8k: a.q8k };
                 (entry.rows)(&w[r0 * rb..(r0 + out.len()) * rb], &acts, out)
             }
+            Kernel::Tile(_, None, w, rb) if simd::ahead::variant().1 => {
+                let end = w[..(r0 + out.len()) * rb].as_ptr_range().end;
+                for (i, v) in out.iter_mut().enumerate() {
+                    simd::ahead::fetch_run(w[(r0 + i) * rb..].as_ptr(), rb, end);
+                    *v = self.dot(r0 + i, a);
+                }
+            }
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
                     *v = self.dot(r0 + i, a);
@@ -148,7 +155,7 @@ impl<'a> Kernel<'a> {
         }
         let rb = n_in / ty.block_elems * ty.block_bytes;
         Ok(Some(match simd::quant_dot(ty.id) {
-            Some(q) => Kernel::Tile(q.tile, simd::decode_rows(ty.id), bytes, rb),
+            Some(q) => Kernel::Tile(q.tile, simd::decode_rows(ty.id).filter(|_| !simd::ahead::variant().0), bytes, rb),
             None => Kernel::Row(RowKernel::new(ty), bytes, rb),
         }))
     }
