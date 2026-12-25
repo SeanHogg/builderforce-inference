@@ -195,7 +195,24 @@ slower at every size timed. **None of them, slower or faster, is an effect of th
 kernels**: by the source, a step of at most 16 tokens reads F16 and Q8_0 rows as they are stored,
 and such a unit runs the per-pair loop in every build. The build whose minimum is 1 row took 12703
 (12665-12719) in the first cell, less than the per-pair one. What does differ between the builds
-there is not known; they are being timed again.
+there is not known.
+
+Timed again in run 51780654912 (Xeon 8573C and Xeon 6975P-C, 8 rounds, builds alternated; "per
+pair" is the same source with the several-rows kernels never taken). µs on the 6975P-C:
+
+| cell | process | per pair | from 2 rows |
+|---|---|---|---|
+| F16, 2 threads, 1 token, 4096 keys, 8 K/V heads | its own | 13223 (13173-13308) | 13225 (13148-13304) |
+| F16, 2 threads, 1 token, 512 keys, 8 K/V heads | its own | 1669 (1662-1677) | 1668 (1652-1673) |
+| Q8_0, 4 threads, 2 tokens, 512 keys, 16 K/V heads | its own | 736 (717-790) | 733 (715-782) |
+| the same | after F32 and F16 cells | 611 (602-625) | 713 (672-724) |
+| Q8_0, 4 threads, 2 tokens, 512 keys, 8 K/V heads | its own | 531 (522-556) | 524 (511-537) |
+| the same | after F32 and F16 cells | 523 (517-527) | 462 (452-529) |
+
+**A reading depends on which cells ran earlier in the same process.** In a process of its own, each
+cell takes the same time in both builds, on both Xeons. The cause of the dependence is unknown, and so
+is whether it explains the F16 cells of the first table, which were not timed again after other cells
+at 2 threads. Timings after this run use one process per cell.
 
 ## KV store tasks (`kv::STORE_TOKENS`)
 
