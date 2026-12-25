@@ -1,9 +1,100 @@
-//! Tests of [`super`]'s region protocol: the claim word, the once-per-region report,
-//! the inline one-task region, the time-based wait and the cache-line layout.
+//! Tests of [`super`]: each task once per region, nesting, parking, panics, and the
+//! region protocol: the claim word, the once-per-region report, the inline one-task
+//! region, the time-based wait and the cache-line layout.
 
-use super::tests::run_on_team;
 use super::*;
 use std::sync::atomic::AtomicU32;
+
+/// [`run`], retried while another test's region holds the team; `false` only when
+/// there is no team at all.
+pub(super) fn run_on_team(n: usize, job: &(dyn Fn(usize) + Sync)) -> bool {
+    team().is_some() && {
+        while !run(n, job) {
+            std::thread::yield_now();
+        }
+        true
+    }
+}
+
+#[test]
+fn every_task_runs_exactly_once_across_many_regions() {
+    for n in [0usize, 1, 3, 64, 1000] {
+        let hits: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        for _ in 0..50 {
+            let ran = run(n, &|i| {
+                hits[i].fetch_add(1, Relaxed);
+            });
+            if !ran {
+                hits.iter().for_each(|h| {
+                    h.fetch_add(1, Relaxed);
+                });
+            }
+        }
+        assert!(hits.iter().all(|h| h.load(Relaxed) == 50), "n={n}");
+    }
+}
+
+/// Regression: a worker late from a small region read the next (larger) region's
+/// `n_tasks` while the word still held the small region's epoch, claimed an index
+/// past the small region's end and ran a task of the large region twice (the
+/// golden greedy test panicked with "each task runs once").
+#[test]
+fn regression_a_small_region_followed_by_a_large_one_runs_each_task_once() {
+    let hits: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
+    for round in 0..4000 {
+        let n = if round % 2 == 0 { 1 } else { 64 };
+        hits.iter().for_each(|h| h.store(0, Relaxed));
+        let job = |i: usize| {
+            hits[i].fetch_add(1, Relaxed);
+        };
+        if !run_on_team(n, &job) {
+            return;
+        }
+        assert!(hits[..n].iter().all(|h| h.load(Relaxed) == 1), "round {round}: a task ran twice or not at all");
+        assert!(hits[n..].iter().all(|h| h.load(Relaxed) == 0), "round {round}: an index past n ran");
+    }
+}
+
+#[test]
+fn a_nested_region_is_refused_not_deadlocked() {
+    let nested = AtomicU32::new(0);
+    let ran = run_on_team(4, &|_| {
+        if !run(2, &|_| ()) {
+            nested.fetch_add(1, Relaxed);
+        }
+    });
+    if ran {
+        assert_eq!(nested.load(Relaxed), 4, "every nested call was refused");
+    }
+}
+
+#[test]
+fn workers_that_parked_wake_for_the_next_region() {
+    std::thread::sleep(SPIN * 3);
+    let count = AtomicU32::new(0);
+    run_on_team(32, &|_| {
+        count.fetch_add(1, Relaxed);
+    });
+    if team().is_some() {
+        assert_eq!(count.load(Relaxed), 32);
+    }
+}
+
+#[test]
+fn a_panicking_task_is_re_raised_on_the_caller() {
+    if team().is_none() {
+        return;
+    }
+    let r = catch_unwind(|| run_on_team(8, &|i| assert!(i != 5, "task 5 fails")));
+    let payload = r.expect_err("the task's panic reaches the caller");
+    let msg = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or_default();
+    assert!(msg.contains("task 5 fails"), "the original payload is re-raised, got {msg:?}");
+    let ok = AtomicU32::new(0);
+    assert!(run_on_team(8, &|_| {
+        ok.fetch_add(1, Relaxed);
+    }));
+    assert_eq!(ok.load(Relaxed), 8, "the team still works after a panic");
+}
 
 /// The text of a panic payload.
 fn message(payload: &(dyn Any + Send)) -> &str {
