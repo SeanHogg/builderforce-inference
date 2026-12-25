@@ -22,6 +22,9 @@ pub(crate) struct QkNorm<'a> {
 pub(crate) struct Attend<'a> {
     pub(crate) norm: Option<QkNorm<'a>>,
     pub(crate) window: Option<usize>,
+    /// Q is multiplied by this after its norm and RoPE, before attention's `1/√head_dim`
+    /// (gemma3 27B's `1/√(n_embd/n_head)`: [`crate::family::QueryScale`]).
+    pub(crate) q_scale: Option<f32>,
 }
 
 /// The shapes a layer's weights must have.
@@ -61,7 +64,7 @@ impl LayerDims {
         state: &mut SeqState,
         i: usize,
     ) -> anyhow::Result<Tensor> {
-        self.attend(b, [q, k, v], Attend { norm: Some(norm), window: None }, rope, state, i)
+        self.attend(b, [q, k, v], Attend { norm: Some(norm), window: None, q_scale: None }, rope, state, i)
     }
 
     /// [`Self::full_attention`] with the Q/K norm optional and an optional sliding window
@@ -87,6 +90,9 @@ impl LayerDims {
         }
         rope(&mut q)?;
         rope(&mut k)?;
+        if let Some(s) = opts.q_scale {
+            crate::host_ops::scale_in_place(&mut q, s)?;
+        }
         b.kv_store(&mut state.k[i], state.n, &k)?;
         b.kv_store(&mut state.v[i], state.n, &v)?;
         let n_kv = state.n + t;

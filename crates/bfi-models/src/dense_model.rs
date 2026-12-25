@@ -67,7 +67,7 @@ impl Decoder for DenseModel {
                 .try_into()
                 .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
             let norm = layer.qk_norm.as_ref().map(|(q, k)| QkNorm { q, k, eps });
-            let opts = Attend { norm, window: self.cfg.window_of(i) };
+            let opts = Attend { norm, window: self.cfg.window_of(i), q_scale: self.cfg.q_scale };
             let params = &self.ropes[i];
             let rope = |t: &mut Tensor| b.rope(t, pos, params);
             let attn = dims.attend(b, qkv, opts, rope, state, i)?;

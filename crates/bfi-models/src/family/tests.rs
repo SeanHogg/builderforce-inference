@@ -85,3 +85,25 @@ fn a_moe_header_is_refused() {
     let err = LLAMA.parse(&header("llama", 1, &[("expert_count", MetaValue::U32(8))])).err().unwrap().to_string();
     assert!(err.contains("expert_count=8"), "{err}");
 }
+
+#[test]
+fn regression_gemma3_27b_scales_q_by_head_dim_over_embd_per_head() {
+    // regression: attention scaled every family by 1/√head_dim; llama.cpp's gemma3 27B
+    // (62 layers) uses 1/√(n_embd/n_head). Here n_embd/n_head = 64/4 = 16, head_dim 8.
+    let key = [("attention.key_length", MetaValue::U32(8)), ("attention.value_length", MetaValue::U32(8))];
+    let c = parse(&GEMMA3, &header("gemma3", 62, &key));
+    assert_eq!(c.base.head_dim, 8);
+    assert_eq!(c.q_scale, Some(8f32.sqrt() / 16f32.sqrt()));
+}
+
+#[test]
+fn regression_other_gemma3_sizes_and_families_leave_q_untouched() {
+    // regression: the 27B scale must not reach the sizes llama.cpp runs at 1/√head_dim
+    // (270M/1B/4B/12B, whose n_embd/n_head also differs from head_dim), nor a 62-layer
+    // model whose ratio equals head_dim, nor another family.
+    let key = [("attention.key_length", MetaValue::U32(8)), ("attention.value_length", MetaValue::U32(8))];
+    assert_eq!(parse(&GEMMA3, &header("gemma3", 18, &key)).q_scale, None);
+    assert_eq!(parse(&GEMMA3, &header("gemma3", 62, &[])).q_scale, None, "head_dim = 64/4");
+    assert_eq!(parse(&LLAMA, &header("llama", 62, &key)).q_scale, None);
+    assert_eq!(parse(&PHI3, &header("phi3", 62, &key)).q_scale, None);
+}

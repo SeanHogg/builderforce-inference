@@ -20,6 +20,7 @@ static QWEN3_LIKE: Family = Family {
     swa: SwaLayers::None,
     default_rope_base: 1_000_000.0,
     swa_rope_base: 1_000_000.0,
+    query_scale: crate::family::QueryScale::HeadDim,
     refused_tensors: &[],
 };
 

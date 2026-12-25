@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
-use super::{Family, Fused, SwaLayers};
+use super::{Family, Fused, QueryScale, SwaLayers};
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::dense::Act;
 use crate::lora::LoraAdapter;
@@ -25,6 +25,7 @@ pub(crate) static LLAMA: Family = Family {
     swa: SwaLayers::None,
     default_rope_base: 10_000.0,
     swa_rope_base: 10_000.0,
+    query_scale: QueryScale::HeadDim,
     refused_tensors: &["rope_freqs.weight"],
 };
 
@@ -42,6 +43,9 @@ pub(crate) static GEMMA3: Family = Family {
     swa: SwaLayers::AllButEveryNth(6),
     default_rope_base: 1_000_000.0,
     swa_rope_base: 10_000.0,
+    // llama.cpp LLM_ARCH_GEMMA3: 62 layers = LLM_TYPE_27B, the one size whose scale is
+    // `1/√(n_embd/n_head)` (1B/4B/12B keep `1/√head_dim` though their ratio differs too).
+    query_scale: QueryScale::EmbdPerHeadAtLayers(&[62]),
     refused_tensors: &[],
 };
 
@@ -59,6 +63,7 @@ pub(crate) const PHI3_FAMILY: Family = Family {
     swa: SwaLayers::None,
     default_rope_base: 10_000.0,
     swa_rope_base: 10_000.0,
+    query_scale: QueryScale::HeadDim,
     refused_tensors: &["rope_factors_long.weight", "rope_factors_short.weight"],
 };
 

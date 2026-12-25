@@ -35,6 +35,33 @@ pub(crate) enum SwaLayers {
     AllButEveryNth(usize),
 }
 
+/// The softmax scale of `q·k`. Attention applies `1/√head_dim`; a family whose graph uses
+/// another scale has Q pre-multiplied by the ratio ([`FamilyConfig::q_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryScale {
+    /// `1/√head_dim` (llama, phi3, qwen3).
+    HeadDim,
+    /// `1/√(n_embd/n_head)` (integer division) for the models with one of these layer
+    /// counts, `1/√head_dim` otherwise: llama.cpp's gemma3 sets `f_attention_scale` this
+    /// way for its 27B type (62 layers, `5376/32 = 168` vs head_dim 128).
+    EmbdPerHeadAtLayers(&'static [usize]),
+}
+
+impl QueryScale {
+    /// The factor Q is multiplied by so attention's `1/√head_dim` gives this scale; `None`
+    /// when it is `1/√head_dim` already (Q untouched, bit for bit).
+    pub(crate) fn q_factor(&self, n_layer: usize, n_embd: usize, n_head: usize, head_dim: usize) -> Option<f32> {
+        match *self {
+            QueryScale::HeadDim => None,
+            QueryScale::EmbdPerHeadAtLayers(layers) => {
+                let per_head = n_embd / n_head.max(1);
+                (layers.contains(&n_layer) && per_head != head_dim && per_head > 0)
+                    .then(|| (head_dim as f32).sqrt() / (per_head as f32).sqrt())
+            }
+        }
+    }
+}
+
 /// One dense family. Every field is a fact llama.cpp's graph for the architecture encodes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Family {
@@ -55,6 +82,7 @@ pub(crate) struct Family {
     pub(crate) default_rope_base: f32,
     /// The local (sliding-window) layers' RoPE base (gemma3: 10 000, fixed by llama.cpp).
     pub(crate) swa_rope_base: f32,
+    pub(crate) query_scale: QueryScale,
     /// Tensors whose presence means a feature this path does not run yet (rope frequency
     /// factors): the load refuses rather than giving wrong logits.
     pub(crate) refused_tensors: &'static [&'static str],
@@ -69,6 +97,8 @@ pub(crate) struct FamilyConfig {
     pub(crate) local: Vec<bool>,
     /// RoPE frequency scale of the global layers (`1 / rope.scaling.factor`, linear).
     pub(crate) freq_scale: f32,
+    /// Q's pre-attention factor under [`Family::query_scale`] (`None` = untouched).
+    pub(crate) q_scale: Option<f32>,
 }
 
 impl Family {
@@ -96,7 +126,8 @@ impl Family {
             Some(f) if f > 0.0 => (1.0 / f) as f32,
             _ => 1.0,
         };
-        Ok(FamilyConfig { base, window, local, freq_scale })
+        let q_scale = self.query_scale.q_factor(base.n_layer, base.n_embd, base.n_head, base.head_dim);
+        Ok(FamilyConfig { base, window, local, freq_scale, q_scale })
     }
 
     /// Layer `il` is a sliding-window layer under [`Self::swa`].
