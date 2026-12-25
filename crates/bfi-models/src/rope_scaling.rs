@@ -26,6 +26,16 @@ const FINETUNED: &str = "finetuned";
 const KEYS: &[&str] =
     &[TYPE, FACTOR, ATTN_FACTOR, ORIGINAL_CONTEXT, EXT_FACTOR, YARN_ATTN_FACTOR, BETA_FAST, BETA_SLOW, FINETUNED];
 
+/// Whether an unread key's value asks for what is computed anyway: the pairs YaRN blends
+/// between are rounded outwards, and there is no NTK alpha and no multiplier of the magnitude.
+fn asks_for_nothing(key: &str, value: &MetaValue) -> bool {
+    match key {
+        "yarn_truncate" => matches!(value, MetaValue::Bool(true)),
+        "alpha" | "yarn_log_multiplier" => value.as_f64() == Some(0.0),
+        _ => false,
+    }
+}
+
 /// Tensors that hold a frequency factor per pair (Llama 3.1+; the long-context Phi-3s).
 const FACTOR_TENSORS: &[&str] = &["rope_freqs.weight", "rope_factors_long.weight", "rope_factors_short.weight"];
 
@@ -75,7 +85,10 @@ impl RopeScaling {
         };
         // The magnitude YaRN itself gives (`RopeParams::magnitude`) replaces the header's
         // `yarn_attn_factor`; `attn_factor` multiplies either.
-        let own = if ext_factor == 0.0 { keys.number(YARN_ATTN_FACTOR)?.unwrap_or(1.0) } else { 1.0 };
+        let own = keys.number(YARN_ATTN_FACTOR)?.filter(|_| ext_factor == 0.0).unwrap_or(1.0);
+        if let Some(v) = keys.get(FINETUNED) {
+            ensure!(matches!(v, MetaValue::Bool(_)), "{}{FINETUNED}: expected true or false, got {v:?}", keys.prefix);
+        }
         let original_ctx = match keys.get(ORIGINAL_CONTEXT) {
             None => n_ctx,
             Some(v) => match v.as_u64() {
@@ -93,10 +106,11 @@ impl RopeScaling {
             original_ctx,
         };
         ensure!(
-            scaling.freq_scale.is_normal() && scaling.beta_fast > 0.0 && scaling.beta_slow > 0.0 && scaling.attn_factor > 0.0,
+            scaling.freq_scale.is_normal() && scaling.attn_factor > 0.0,
             "{arch}: rope scaling out of range: {scaling:?}"
         );
         if ext_factor != 0.0 {
+            ensure!(scaling.beta_fast > 0.0 && scaling.beta_slow > 0.0, "{arch}: YaRN's betas are not over 0: {scaling:?}");
             ensure!(factor >= 1.0, "{arch}: YaRN with a factor of {factor} below 1");
             // The pairs it blends are found by dividing by the base's logarithm.
             for key in ["rope.freq_base", "rope.freq_base_swa"] {
@@ -145,9 +159,9 @@ impl Keys<'_> {
     }
 
     fn refuse_unread(&self) -> anyhow::Result<()> {
-        for name in self.h.metadata.keys() {
+        for (name, value) in &self.h.metadata {
             if let Some(key) = name.strip_prefix(&self.prefix) {
-                ensure!(KEYS.contains(&key), "{name} is not implemented");
+                ensure!(KEYS.contains(&key) || asks_for_nothing(key, value), "{name} = {value:?} is not implemented");
             }
         }
         Ok(())
@@ -163,4 +177,4 @@ fn finite(h: &ModelHeader, key: &str) -> anyhow::Result<Option<f64>> {
 
 #[cfg(test)]
 #[path = "rope_scaling_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -116,7 +116,7 @@ fn regression_a_kept_table_tells_yarn_params_apart() {
 }
 
 #[test]
-fn regression_yarn_decode_equals_prefill() {
+fn yarn_decode_equals_prefill() {
     // One token at a time gives the bits of all of them at once.
     let (t, h, d) = (40, 4, 64);
     let params = yarn(d, 1e6, 8192, 4.0);

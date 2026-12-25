@@ -7,9 +7,10 @@
 //! [`embed_ids`] — none pools on its own.
 //!
 //! The recipe has a revision. Anything that changes the vector for the same text (the
-//! pooling, the end token, the norm, how a model's positions are rotated) bumps [`EMBED_RECIPE_REVISION`], and the TypeScript
-//! fingerprint (`embedderChain.ts` in builderforce-memory) bumps its own `revision` with it,
-//! so a store of the old vectors reads as stale.
+//! pooling, the end token, the norm, how a model's positions are rotated) bumps
+//! [`EMBED_RECIPE_REVISION`], and the TypeScript fingerprint (`embedderChain.ts` in
+//! builderforce-memory) bumps its own `revision` with it, so a store of the old vectors
+//! reads as stale.
 
 use anyhow::{ensure, Result};
 
@@ -82,16 +83,11 @@ mod tests {
         // regression: r1 vectors were made with the YaRN keys ignored. A change to what a
         // model rotates by changes every vector, so it needs a new revision: when this
         // fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
-        let rope = crate::rope_scaling::RopeScaling {
-            freq_scale: 0.25,
-            ext_factor: 1.0,
-            attn_factor: 1.0,
-            beta_fast: 32.0,
-            beta_slow: 1.0,
-            original_ctx: 8192,
-        }
-        .params(5_000_000.0, 128, 128, true);
-        // Bonsai 4B, the default embedder: 5e6^(-i/64), a quarter of it from pair 30 on,
+        use crate::rope_scaling::tests::{bonsai, gguf};
+        let mut keys = bonsai();
+        keys.push(("rope.freq_base", bfi_gguf::MetaValue::F32(5_000_000.0)));
+        let rope = crate::qwen3::dense_config(gguf("qwen3", &keys, &[]).header()).unwrap().rope();
+        // The header of Bonsai 4B, the default embedder: 5e6^(-i/64), a quarter of it from pair 30 on,
         // and (2/3 + 1/3 / 4) of it at pair 20, a third of the way from 15 to 30.
         let inv = rope.pairs(128).inv_freq();
         let recipe = (EMBED_RECIPE_REVISION, [0, 15, 20, 30, 63].map(|i| inv[i]), rope.magnitude());
