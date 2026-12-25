@@ -13,6 +13,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/cpu-kernels.yml'
+      - 'scripts/cargo-test-at-least.sh'
   workflow_dispatch:
 
 permissions:
@@ -37,7 +38,9 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
+      # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
+      # Prints every test that skipped itself, for want of a CPU feature, and counts them.
+      - run: bash scripts/cargo-test-at-least.sh 450 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)
@@ -70,13 +73,14 @@ jobs:
           sudo sysctl -w kernel.yama.ptrace_scope=0
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/$SDE/sde64 -adl --" >> "$GITHUB_ENV"
       - name: The emulated CPU runs the AVX-VNNI table
+        run: >
+          bash scripts/cargo-test-at-least.sh 1 --release -p bfi-core --lib --
+          --ignored --exact simd::x86::tests::the_avx_vnni_table_is_the_one_this_cpu_runs
+      - name: Kernels, and whole models decoding what their prefill gives
         run: |
           set -o pipefail
-          test=simd::x86::tests::the_avx_vnni_table_is_the_one_this_cpu_runs
-          cargo test --release -p bfi-core --lib -- --ignored --exact "$test" | tee "$RUNNER_TEMP/table.txt"
-          grep -q "$test ... ok" "$RUNNER_TEMP/table.txt"
-      - name: Kernels, and whole models decoding what their prefill gives
-        run: cargo test --release -p bfi-core -p bfi-models
+          bash scripts/cargo-test-at-least.sh 380 --release -p bfi-core -p bfi-models | tee "$RUNNER_TEMP/tests.txt"
+          ! grep 'SKIPPED .*AVX-VNNI not detected' "$RUNNER_TEMP/tests.txt"
 
   # Most users run Windows, and macOS has a libm of its own: the same tests there (no timings).
   test-desktop:
@@ -98,7 +102,8 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string; exit; fi
           grep -m1 'model name' /proc/cpuinfo
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi))$' | tr '\n' ' '
-      - run: cargo test -p bfi-core -p bfi-gguf
+      - run: bash scripts/cargo-test-at-least.sh 300 -p bfi-core -p bfi-gguf
+        shell: bash
 
   test-aarch64:
     runs-on: ubuntu-24.04-arm
@@ -113,7 +118,8 @@ jobs:
           lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
           grep -m1 -i '^features' /proc/cpuinfo
       # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
-      - run: cargo test -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix
+      # Prints every test that skipped itself, for want of a CPU feature, and counts them.
+      - run: bash scripts/cargo-test-at-least.sh 450 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)

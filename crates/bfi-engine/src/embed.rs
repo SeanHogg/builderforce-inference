@@ -43,8 +43,15 @@ pub fn parse_inputs(request_json: &str) -> Result<Vec<String>, EngineError> {
     Ok(texts)
 }
 
+/// What made a vector: `support().embedding`, and part of every response's `bfi`.
+pub(crate) fn recipe_json() -> Value {
+    json!({ "revision": EMBED_RECIPE_REVISION, "pooling": EMBED_POOLING, "normalised": EMBED_NORMALISED })
+}
+
 /// The response JSON for `rows` (one vector per input).
 pub fn response_json(rows: &[Vec<f32>], prompt_tokens: usize) -> Value {
+    let mut bfi = recipe_json();
+    bfi["dimensions"] = json!(rows.first().map_or(0, Vec::len));
     json!({
         "object": "list",
         "data": rows.iter().enumerate().map(|(index, embedding)| json!({
@@ -54,12 +61,7 @@ pub fn response_json(rows: &[Vec<f32>], prompt_tokens: usize) -> Value {
         })).collect::<Vec<_>>(),
         "model": "bfi",
         "usage": { "prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens },
-        "bfi": {
-            "dimensions": rows.first().map_or(0, Vec::len),
-            "pooling": EMBED_POOLING,
-            "normalised": EMBED_NORMALISED,
-            "revision": EMBED_RECIPE_REVISION,
-        },
+        "bfi": bfi,
     })
 }
 
@@ -121,5 +123,16 @@ mod tests {
         assert_eq!(v["bfi"]["pooling"], "last-token");
         assert_eq!(v["bfi"]["normalised"], true);
         assert_eq!(v["bfi"]["revision"], "r1");
+    }
+
+    #[test]
+    fn regression_support_names_the_recipe_before_the_first_embed() {
+        // regression: the revision was readable only from an embed response.
+        let webgpu = crate::AdapterInfo::unsupported("no adapter");
+        let cpu = crate::CpuInfo { simd: true, threads: 1, kv_budget_bytes: 1, max_memory_bytes: 2, device_memory_bytes: None };
+        let mut embedding = crate::Support { webgpu, cpu }.to_json()["embedding"].take();
+        assert_eq!(embedding["revision"], EMBED_RECIPE_REVISION);
+        embedding["dimensions"] = json!(2);
+        assert_eq!(embedding, response_json(&[vec![0.6, 0.8]], 1)["bfi"]);
     }
 }

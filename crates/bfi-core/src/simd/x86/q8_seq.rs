@@ -115,13 +115,13 @@ mod tests {
     use super::*;
     use crate::simd::act::{quantize_rows, ActBlock};
     use crate::simd::decode_rows::act_sums;
-    use crate::simd::tests::skip_note;
+    use crate::skip_test;
     use bfi_gguf::{synthetic_blocks, synthetic_floats, TYPE_Q8_0};
 
     #[test]
     fn regression_the_sequential_q8_0_rows_equal_the_tile_bit_for_bit() {
         if !avx512_vnni() {
-            skip_note("AVX-512 VNNI/BW/VL not detected; sequential Q8_0 test skipped");
+            skip_test("AVX-512 VNNI/BW/VL not detected; sequential Q8_0 test skipped");
             return;
         }
         for nb in [1, 7, 8, 9, 32, 45, 96] {

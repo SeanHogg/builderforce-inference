@@ -237,7 +237,7 @@ mod tests {
     use super::super::vnni::avx512_vnni;
     use super::*;
     use crate::simd::act::{quantize_rows, ActBlock};
-    use crate::simd::tests::skip_note;
+    use crate::skip_test;
     use bfi_gguf::{synthetic_blocks, synthetic_floats, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K};
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn regression_the_zmm_k_rows_equal_the_avx2_tiles_bit_for_bit() {
         if !avx512_vnni() {
-            skip_note("AVX-512 VNNI/BW/VL not detected; zmm K-row test skipped");
+            skip_test("AVX-512 VNNI/BW/VL not detected; zmm K-row test skipped");
             return;
         }
         type Row = unsafe fn(&[u8], &[BlockQ8K], &mut [f32]);

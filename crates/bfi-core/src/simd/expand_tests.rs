@@ -4,8 +4,8 @@
 use super::layout::{of_type, Layout, LAYOUT_ROWS};
 use super::prefill::active;
 use super::prefill_tests::assert_refused;
-use super::tests::skip_note;
 use super::wide::{ExpandFn, WideGroup};
+use crate::skip_test;
 use bfi_gguf::synthetic_blocks;
 
 /// The active wide kernels a stored group feeds, with the layout and the `expand`.
@@ -36,7 +36,7 @@ fn act_elems(g: &WideGroup) -> usize {
 fn a_stored_group_expands_to_the_repack_of_its_rows_byte_for_byte() {
     let all = expands();
     if all.is_empty() {
-        return skip_note("no stored group feeds a wide kernel at this level");
+        return skip_test("no stored group feeds a wide kernel at this level");
     }
     for (g, l, expand) in all {
         for blocks in [1, 2, 5] {

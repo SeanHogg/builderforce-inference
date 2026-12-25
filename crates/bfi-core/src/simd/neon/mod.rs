@@ -350,7 +350,7 @@ mod tests {
     fn the_i8mm_table_passes_every_shared_check_where_detected() {
         use super::super::decode_rows_tests::{assert_decode_rows_match_reference, assert_q8_0_decode_rows_match_reference};
         if !has_i8mm() {
-            super::super::tests::skip_note("i8mm not detected; i8mm table checks skipped");
+            crate::skip_test("i8mm not detected; i8mm table checks skipped");
             return;
         }
         // The tiles check runs every group against its tile (the smmla groups included).

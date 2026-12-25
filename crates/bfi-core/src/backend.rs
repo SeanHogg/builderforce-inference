@@ -243,7 +243,12 @@ fn named_kind(name: &str) -> Option<DeviceKind> {
 
 /// [`select_backend_from`] the `BFI_BACKEND` environment variable.
 pub fn backend_from_env() -> Result<Box<dyn Backend>, CoreError> {
-    select_backend_from(std::env::var("BFI_BACKEND").ok().as_deref())
+    select_backend_from(requested(std::env::var_os("BFI_BACKEND")).as_deref())
+}
+
+/// Lossy: a name that is not Unicode is no backend, and is refused as one rather than ignored.
+fn requested(raw: Option<std::ffi::OsString>) -> Option<String> {
+    raw.map(|name| name.to_string_lossy().into_owned())
 }
 
 /// [`backend_from_env`] for a caller that cannot fail: a `BFI_BACKEND` that cannot be
@@ -308,6 +313,24 @@ mod tests {
             assert!(!device_available(DeviceKind::Cuda));
             assert!(open_backend(DeviceKind::Cuda).is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_a_backend_name_that_is_not_unicode_is_refused_not_ignored() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = requested(Some(std::ffi::OsString::from_vec(b"cp\xff".to_vec())));
+        let refused = select_backend_from(name.as_deref()).err().expect("no such backend").to_string();
+        assert!(refused.contains("BFI_BACKEND=cp"), "{refused}");
+        assert_eq!(requested(None), None);
+    }
+
+    /// `BFI_REQUIRE_GPU` promises a GPU: the backend built for it must find one.
+    #[cfg(any(feature = "vulkan", feature = "metal"))]
+    #[test]
+    fn a_required_gpu_is_available_to_its_backend() {
+        let kind = if cfg!(feature = "metal") { DeviceKind::Metal } else { DeviceKind::Vulkan };
+        crate::gpu_or_skip(device_available(kind).then_some(()), "the wgpu backend");
     }
 
     #[test]
