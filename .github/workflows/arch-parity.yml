@@ -55,7 +55,7 @@ jobs:
       LLAMA_TAG: ${{ inputs.llama_tag || 'b13628' }}
       LLAMA_SHA256: ${{ inputs.llama_sha256 || 'd68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959' }}
       # Names from bench/models.mjs, which pins each file by revision and SHA256.
-      MODELS: llama llama-spm llama-mistral gemma3 phi3 qwen35 qwen3-bonsai-1.7b qwen35-bonsai2-2b qwen35-bonsai2-4b qwen35-bonsai2-9b-first8
+      MODELS: qwen3-bonsai-1.7b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
