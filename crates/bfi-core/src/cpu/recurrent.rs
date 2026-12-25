@@ -21,7 +21,7 @@ pub(super) fn conv1d_causal(mut x: Tensor, kernel: &Tensor, history: &mut Option
     let &[n, channels] = x.shape.as_slice() else {
         return Err(shape(format!("x expected [tokens, channels], got {:?}", x.shape)));
     };
-    let &[k_len @ 1.., k_channels] = kernel.shape.as_slice() else {
+    let &[k_len @ (1..), k_channels] = kernel.shape.as_slice() else {
         return Err(shape(format!("kernel expected [k_len, channels], got {:?}", kernel.shape)));
     };
     if k_channels != channels {
