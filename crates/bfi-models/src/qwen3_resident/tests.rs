@@ -3,12 +3,12 @@
 use super::*;
 use std::sync::Arc;
 
-use bfi_core::resident::{block_on, open_native, Gpu};
+use bfi_core::resident::{block_on, open_native, Gpu, ResidentError};
 use bfi_core::{max_rel_err, CpuBackend};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use crate::kv_plan::KvShape;
-use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, toy_q_adapter, toy_streamed_adapters};
+use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, norm, streamed_whole, toy_q_adapter, toy_streamed_adapters, typed_toy};
 use crate::SeqState;
 
 #[test]
@@ -25,7 +25,7 @@ fn regression_import_kv_takes_only_export_kv_shaped_layers() {
 
 #[test]
 fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
-    // regression: Qwen3ResidentLoader::new_adapted and Qwen3StreamLoader::new_adapted each
+    // regression: Qwen3ResidentLoader::new_adapted and StreamLoader::new_adapted each
     // opened their config and adapter merge inline; both now call qwen3::streamed_base.
     // Every adapter is still accepted by both or refused by both with the same typed error
     // (a wrong-shape adapter is a ShapeMismatch from either).
@@ -36,13 +36,46 @@ fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
     for (case, adapter) in toy_streamed_adapters() {
         let adapter = Arc::new(adapter);
         let resident = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, Some(Arc::clone(&adapter))).err().map(refusal);
-        let stream = crate::Qwen3StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::clone(&adapter))).err().map(refusal);
+        let stream = crate::StreamLoader::new_adapted(Arc::new(CpuBackend), header, Some(Arc::clone(&adapter))).err().map(refusal);
         assert_eq!(resident, stream, "{case}");
         assert_eq!(resident, adapter.check_base(header).err(), "{case}");
     }
     let wrong = Some(Arc::new(toy_q_adapter(64)));
     let err = Qwen3ResidentLoader::new_adapted(gpu, header, wrong).err().map(refusal);
     assert!(matches!(err, Some(crate::lora::LoraError::ShapeMismatch { .. })));
+}
+
+#[test]
+fn regression_the_gpu_takes_exactly_the_types_it_lists() {
+    // regression: a host had to keep its own list of the types each backend takes.
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let listed = crate::streamed_weight_types(crate::StreamBackend::WebGpu);
+    assert!(listed.contains(&"Q1_0"), "{listed:?}");
+    for ty in bfi_gguf::TYPES {
+        let (stream, tensors) = streamed_whole(&typed_toy(ty));
+        let mut loader = Qwen3ResidentLoader::new(gpu.clone(), stream.header().unwrap()).unwrap();
+        let placed: Result<Vec<()>> = tensors.into_iter().map(|t| loader.accept(t)).collect();
+        assert_eq!(placed.is_ok(), listed.contains(&ty.name), "{}: {:?}", ty.name, placed.as_ref().err());
+        let Err(e) = placed else { continue };
+        assert!(matches!(e.downcast_ref(), Some(ResidentError::UnsupportedType { .. })), "{}: {e:#}", ty.name);
+    }
+}
+
+#[test]
+fn a_family_the_gpu_does_not_list_is_refused_at_the_header_by_name() {
+    let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
+    let listed = crate::streamed_architectures(crate::StreamBackend::WebGpu);
+    assert_eq!(listed, ["qwen3"]);
+    for arch in ["llama", "gemma3", "qwen35", "unknown"] {
+        let meta = [("general.architecture".to_string(), bfi_gguf::MetaValue::String(arch.into()))].into();
+        let bytes = bfi_gguf::writer::write_gguf(&meta, &[norm("output_norm.weight", 8, 1)]).unwrap();
+        let file = GgufFile::from_bytes("other.gguf", bytes).unwrap();
+        let opened = Qwen3ResidentLoader::new(gpu.clone(), file.header()).map(drop);
+        for refused in [opened, Qwen3ResidentLoader::check(file.header(), None)] {
+            let e = refused.expect_err(arch).to_string();
+            assert!(e.contains(arch) && e.contains("qwen3"), "{e}");
+        }
+    }
 }
 
 #[test]

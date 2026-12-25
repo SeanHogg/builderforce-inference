@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::js::{self, js_error, StreamSource, WebHost};
+use crate::recheck::Rechecked;
 use crate::support;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -30,7 +31,11 @@ export interface BfiModelInfo {
   /** Present when `load` was given a `draftModel`: whether speculative decoding can use it. */
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
-  loraAdapter?: BfiLoraAdapterInfo
+  loraAdapter?: BfiLoraAdapterInfo;
+  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
+   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
+   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  fallback?: { code: string; detail: string }
 }
 export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }
 /** A PEFT LoRA adapter merged into the model at load (on WebGPU merged on the CPU and uploaded
@@ -102,13 +107,15 @@ export interface BfiChatResultExtras {
    *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
   speculativeDisabled?: "no_draft_model" | "recurrent_state"
 }
+/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one `revision`. */
+export interface BfiEmbeddingRecipe { revision: string; pooling: "last-token"; normalised: boolean }
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {
   object: "list";
   data: Array<{ object: "embedding"; index: number; embedding: number[] }>;
   usage: { prompt_tokens: number; total_tokens: number };
   /** What a host builds the store's fingerprint from — read, never assumed. */
-  bfi: { dimensions: number; pooling: "last-token"; normalised: boolean; revision: string }
+  bfi: BfiEmbeddingRecipe & { dimensions: number }
 }
 export interface BfiContextShape {
   layers: number; kvHeads: number; headDim: number; trainedContext: number;
@@ -128,12 +135,18 @@ export interface BfiWebGpuSupport {
    *  before downloading it. Empty only when the backend is not supported here. It covers
    *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
    *  have files `load` refuses, with its own error. */
-  architectures: string[]
+  architectures: string[];
+  /** The GGML types `load` accepts for a file's weight matrices (every tensor of two or more
+   *  dimensions, the embedding and the output head included), by name: `Q4_K`, not the
+   *  file-level `Q4_K_M`. A norm may have any type. Empty as `architectures` is. */
+  weightTypes: string[]
 }
 export interface BfiCpuSupport {
   supported: true;
   /** As in {@link BfiWebGpuSupport}. */
   architectures: string[];
+  /** As in {@link BfiWebGpuSupport}. */
+  weightTypes: string[];
   /** Built with WebAssembly SIMD128. */
   simd: boolean;
   /** Threads the kernels run on (1: single-threaded build). */
@@ -152,7 +165,12 @@ export interface BfiSupport {
   maxBufferSizeBytes: number; maxStorageBufferBindingSizeBytes: number;
   /** @deprecated Use maxBufferSizeBytes. */
   maxBufferBytes: number; requestedPowerPreference: string; f16: boolean;
-  backends: { webgpu: BfiWebGpuSupport; cpu: BfiCpuSupport }
+  backends: { webgpu: BfiWebGpuSupport; cpu: BfiCpuSupport };
+  /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
+   *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
+   *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
+   *  WebGPU engine rejects it. Absent in engines older than the field. */
+  embedding?: BfiEmbeddingRecipe
 }
 "#;
 
@@ -172,8 +190,8 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     }
     #[cfg(feature = "webgpu")]
     {
-        let gpu = open_webgpu().await;
-        Ok(Device::Gpu { gpu, adapter })
+        let opened = open_webgpu().await;
+        choice.open(|| opened.map(|gpu| Device::Gpu { gpu, adapter })).map_err(js_error)
     }
     #[cfg(not(feature = "webgpu"))]
     unreachable!("probe_webgpu reports unsupported in a build without WebGPU")
@@ -188,7 +206,9 @@ pub struct BfiEngine {
 #[wasm_bindgen]
 impl BfiEngine {
     /// Open a backend: `webgpu` (adapter + device, `shader-f16` when offered; rejects
-    /// `webgpu_unavailable: <reason>` without an adapter), `cpu`, or `auto` (default).
+    /// `webgpu_unavailable: <reason>` without an adapter), `cpu`, or `auto` (default): the
+    /// GPU when an adapter exists, else the CPU; with a GPU, a file its loader refuses by the
+    /// header loads on the CPU. `webgpu` rejects such a file.
     pub async fn create(
         #[wasm_bindgen(unchecked_param_type = "BfiCreateOptions")] options: Option<Object>,
     ) -> Result<BfiEngine, JsValue> {
@@ -202,7 +222,9 @@ impl BfiEngine {
         })
     }
 
-    /// The backend this engine runs on.
+    /// Where the loaded model runs; before a load and after `unload`, the backend `create`
+    /// opened. On an `auto` engine it can change with every `load` (see
+    /// `BfiModelInfo.fallback`), so read it after the load, not once.
     #[wasm_bindgen(getter, unchecked_return_type = "BfiBackend")]
     pub fn backend(&self) -> String {
         self.state.borrow().backend().to_string()
@@ -286,7 +308,8 @@ impl BfiEngine {
                 Ok(s)
             }) {
                 Ok(mut source) => {
-                    let r = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts).await;
+                    let load = EngineState::load(&device, &HostProfile::WASM, &mut source, total_bytes, &mut progress, opts);
+                    let r = Rechecked::new(load).await;
                     source.release();
                     r
                 }
@@ -319,7 +342,7 @@ impl BfiEngine {
             };
             // Stop at the next step on the signal, an unload, or a lost device.
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop).await;
+            let result = Rechecked::new(EngineState::chat(&mut loaded, &request_json, &WebHost, &mut emit, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)
@@ -342,7 +365,7 @@ impl BfiEngine {
         future_to_promise(async move {
             let mut loaded = state.borrow_mut().begin_chat().map_err(js_error)?;
             let stop = || js::aborted(signal.as_ref()) || state.borrow().should_stop();
-            let result = EngineState::embed(&mut loaded, &request_json, &WebHost, &stop).await;
+            let result = Rechecked::new(EngineState::embed(&mut loaded, &request_json, &WebHost, &stop)).await;
             state
                 .borrow_mut()
                 .finish_chat(loaded, result)

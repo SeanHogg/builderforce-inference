@@ -19,14 +19,17 @@ mod busy;
 mod device;
 mod health;
 mod memory;
+#[cfg(not(target_family = "wasm"))]
+mod opening;
 mod ops;
-
 #[cfg(test)]
 mod tests;
+mod wait;
+mod waited;
 
 use std::sync::Arc;
 
-use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord, TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
+use bfi_gguf::{f32s_from_le, le_bytes_of, lookup_type, LeWord};
 use cubecl::client::ComputeClient;
 use cubecl::server::Handle;
 use cubecl::wgpu::WgpuRuntime;
@@ -39,25 +42,28 @@ pub use busy::BusyScope;
 pub use device::open_webgpu;
 #[cfg(not(target_family = "wasm"))]
 pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
+#[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+pub use device::panic_on_open;
 pub use memory::GpuMemory;
-
-/// Drive a resident future (e.g. [`Gpu::read_f32`]) to completion. Native only:
-/// on wasm32 the browser cannot block, so callers `.await` instead.
+pub use crate::resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 #[cfg(not(target_family = "wasm"))]
-pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    cubecl::future::block_on(f)
-}
+pub use wait::block_on;
+pub use wait::RECHECK;
 
 /// The runtime every resident tensor lives on.
 pub type ResidentClient = ComputeClient<WgpuRuntime>;
 
-/// Weight types the resident path multiplies and gathers in packed form.
-/// Adding one = one row here + one `gemm_*` / `rows_*` kernel pair in
-/// [`crate::kernels`] + one arm in `ops.rs`.
-pub const RESIDENT_WEIGHT_TYPES: &[u32] = &[TYPE_Q1_0, TYPE_Q8_0, TYPE_F16, TYPE_F32];
-
-pub fn resident_supports(ggml_type: u32) -> bool {
-    RESIDENT_WEIGHT_TYPES.contains(&ggml_type)
+/// Refuse a matrix of a type outside [`RESIDENT_WEIGHT_TYPES`], naming `tensor`: what
+/// [`Gpu::upload_weight`] starts with, for a caller that has only the header.
+pub fn check_weight_type(tensor: &str, ggml_type: u32) -> Result<(), ResidentError> {
+    if resident_supports(ggml_type) {
+        return Ok(());
+    }
+    Err(ResidentError::UnsupportedType {
+        tensor: tensor.to_string(),
+        id: ggml_type,
+        type_name: lookup_type(ggml_type).map_or_else(|| "unknown".into(), |t| t.name.to_string()),
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -167,15 +173,7 @@ impl Gpu {
         dims: &[u64],
         bytes: &[u8],
     ) -> Result<Weight, ResidentError> {
-        if !resident_supports(ggml_type) {
-            return Err(ResidentError::UnsupportedType {
-                tensor: tensor.to_string(),
-                id: ggml_type,
-                type_name: lookup_type(ggml_type)
-                    .map(|t| t.name.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-            });
-        }
+        check_weight_type(tensor, ggml_type)?;
         let n_in = *dims.first().ok_or_else(|| ResidentError::BadShape {
             tensor: tensor.into(),
             msg: "no dims".into(),
@@ -241,13 +239,15 @@ impl Gpu {
     }
 
     /// Await the buffer's contents. The only host sync point in a decode step.
+    /// `Err(DeviceLost)` when the device is gone, or goes while this waits.
     pub async fn read_f32(&self, x: &DeviceTensor) -> Result<Vec<f32>, ResidentError> {
-        self.gate.settle_checked(self).map_err(ResidentError::Readback)?;
+        self.ensure_alive()?;
+        self.gate.settle_checked(self).map_err(|e| self.lost_or(ResidentError::Readback(e)))?;
+        let client = &self.client;
         let mut out = self
-            .client
-            .read_async(vec![x.handle.clone()])
-            .await
-            .map_err(|e| ResidentError::Readback(format!("{e:?}")))?;
+            .wait(async move { client.read_async(vec![x.handle.clone()]).await })
+            .await?
+            .map_err(|e| self.lost_or(ResidentError::Readback(format!("{e:?}"))))?;
         if self.gate.is_open() {
             // The queue runs in order: the timestamps of the work before this are in.
             self.gate.fold();
@@ -278,5 +278,11 @@ impl Gpu {
     /// Release pooled device memory that no live handle references (after unload).
     pub fn release_unused(&self) {
         self.client.memory_cleanup();
+    }
+
+    /// Lose the device for real, as a driver reset does: every `Gpu` on it dies.
+    #[cfg(feature = "test-hooks")]
+    pub fn destroy_device(&self) {
+        self.probe_device.destroy();
     }
 }

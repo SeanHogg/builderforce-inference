@@ -41,14 +41,16 @@ await init();
 
 const s = await BfiEngine.support();        // adapter probe, no device
 // Top level = the WebGPU adapter (contract v2, unchanged). Per backend:
-// s.backends.webgpu = { supported, reason?, maxBufferBytes, maxStorageBufferBindingSizeBytes, f16, architectures }
-// s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures }
+// s.backends.webgpu = { supported, reason?, maxBufferBytes, maxStorageBufferBindingSizeBytes, f16, architectures, weightTypes }
+// s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures, weightTypes }
 // architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
-// refuse any other file before downloading it.
+// refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
+// s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
+// It names the recipe; it does not say embed() is available: only a CPU engine embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"
-engine.backend;                             // "webgpu" | "cpu"
+engine.backend;                             // "webgpu" | "cpu": the loaded model's, else the opened one
 const res = await fetch(".../Bonsai-1.7B-Q1_0.gguf");
 // Predict the served context before downloading (same math as load):
 const ctx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
@@ -59,7 +61,11 @@ const cpuCtx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
 const info = await engine.load(res.body!, Number(res.headers.get("content-length")),
   (loaded, total) => console.log(loaded / total),
   { kvBudgetBytes: 2 * 2 ** 30 });               // optional; 2 GiB WebGPU / 512 MiB CPU default
-// info = { arch: "qwen3", backend, contextTokens, vocab, params, kvF16 }
+// info = { arch: "qwen3", backend, contextTokens, vocab, params, kvF16, fallback? }
+// fallback = { code, detail }: an "auto" engine with a GPU loaded this file on the CPU, because the
+// GPU loader refuses it by its header (code "unsupported_type", "unsupported_architecture", …).
+// The CPU's memory limit applies ("cpu_memory_exceeded: …"). The GPU device stays open, holding no
+// model, and the engine's next file may use it. "webgpu" never falls back.
 
 const ac = new AbortController();
 const final = await engine.chat(JSON.stringify({
@@ -76,7 +82,7 @@ engine.unload();
 
 The CPU backend runs the native `bfi`'s own `CpuBackend` kernels (`Q1_0`
 matmuls on the packed weights, no dequantized copy) through `bfi-models`'
-`Qwen3StreamLoader` → `Session`; the chat loop is shared with WebGPU. It
+`StreamLoader` → `Session`; the chat loop is shared with WebGPU. It
 computes on the calling thread and yields a macrotask (`setTimeout(0)`) after
 every decode step and every 4 prompt tokens, so an `AbortSignal` lands
 promptly — host it in a Worker to keep a page responsive.
@@ -170,7 +176,8 @@ OpenAI `embeddings` list (`BfiEmbeddingsResult`). The vector is the model's own 
 state: the input's tokens plus the model's end token, the LAST token's state after the
 output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the GGUF).
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
-store's fingerprint from what the engine says. Inputs are cut at 1024 tokens (tail first,
+store's fingerprint from what the engine says; `support().embedding` has the same recipe
+before the first `embed`. Inputs are cut at 1024 tokens (tail first,
 end token kept). It needs the CPU backend — create the engine with `{ backend: 'cpu' }`;
 a WebGPU engine rejects `engine_error:` because its kernels read back logits only. It
 claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the

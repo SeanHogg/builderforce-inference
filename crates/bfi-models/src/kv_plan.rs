@@ -1,5 +1,5 @@
 //! How many tokens of KV cache a device can serve. Pure arithmetic, no GPU:
-//! the browser engine sizes its cache with it, and the TypeScript side calls the
+//! `BfiEngine` sizes its cache with it, and the TypeScript side calls the
 //! same function (`BfiEngine.contextFor`) to predict the served context before
 //! downloading a model.
 //!

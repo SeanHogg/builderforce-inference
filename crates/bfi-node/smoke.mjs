@@ -19,7 +19,11 @@ const gguf = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--backe
 
 const support = await BfiEngine.support();
 console.log('support', JSON.stringify(support));
-if (!support.backends.cpu.architectures.length) throw new Error('support() lists no architecture for the CPU');
+for (const [name, { supported, architectures, weightTypes }] of Object.entries(support.backends)) {
+  if (supported !== architectures.length > 0 || supported !== weightTypes.length > 0) {
+    throw new Error(`support() on ${name}: supported ${supported}, architectures [${architectures}], weightTypes [${weightTypes}]`);
+  }
+}
 const ctx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128, trainedContext: 32768, ...support });
 const cpuCtx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128, trainedContext: 32768, backend: 'cpu' });
 console.log('contextFor', { gpu: ctx, cpu: cpuCtx });

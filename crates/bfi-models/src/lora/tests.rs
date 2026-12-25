@@ -258,7 +258,7 @@ fn a_trained_adapter_changes_the_model_through_every_loader() {
     });
     // The streaming loader merges the same way as the file loader.
     let header = file.header();
-    let mut stream = crate::Qwen3StreamLoader::new_adapted(cpu(), header, Some(Arc::new(adapter.clone()))).unwrap();
+    let mut stream = crate::StreamLoader::new_adapted(cpu(), header, Some(Arc::new(adapter.clone()))).unwrap();
     for info in &header.tensors {
         let bytes = file.tensor_bytes(&info.name).unwrap().to_vec();
         stream.accept(bfi_gguf::StreamedTensor { info: info.clone(), bytes }).unwrap();
@@ -272,7 +272,7 @@ fn the_stream_loader_refuses_a_target_that_never_arrived() {
     let file = toy_file(bonsai_toy(false));
     let header = file.header();
     let adapter = q_adapter(2, 16.0, (128, 128), pattern(256, 3), pattern(256, 4));
-    let mut stream = crate::Qwen3StreamLoader::new_adapted(cpu(), header, Some(Arc::new(adapter))).unwrap();
+    let mut stream = crate::StreamLoader::new_adapted(cpu(), header, Some(Arc::new(adapter))).unwrap();
     for info in header.tensors.iter().filter(|t| t.name != "blk.0.attn_q.weight") {
         let bytes = file.tensor_bytes(&info.name).unwrap().to_vec();
         stream.accept(bfi_gguf::StreamedTensor { info: info.clone(), bytes }).unwrap();

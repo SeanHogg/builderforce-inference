@@ -5,6 +5,7 @@
 //! - [`state`]: the engine's exclusive load / chat / unload state machine.
 //! - [`device`]: the backend an engine owns (the GPU-resident engine, or the CPU).
 //! - [`stream`] → [`loader`]: a host's GGUF byte chunks → packed tensors on the backend.
+//!   Under `auto`, `load_auto` picks the backend by the file's header ([`fallback`]).
 //! - [`adapter`]: `loraAdapter`, a PEFT LoRA adapter merged into the model at load.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
@@ -23,7 +24,10 @@ mod device;
 mod draft;
 mod embed;
 mod errors;
+mod fallback;
 mod host;
+#[cfg(feature = "webgpu")]
+mod load_auto;
 #[cfg(feature = "webgpu")]
 mod load_gpu;
 mod load_host;
@@ -40,6 +44,7 @@ pub use adapter::{LoraSpec, LoraSummary};
 pub use device::{BackendChoice, Device};
 pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};
+pub use fallback::Fallback;
 pub use host::{Host, HostProfile};
 pub use loader::{KvDtype, LoadOptions, Loaded, ModelInfo, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};
 pub use plan::context_for;

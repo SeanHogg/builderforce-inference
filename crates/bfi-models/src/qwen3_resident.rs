@@ -28,7 +28,7 @@ pub use loader::Qwen3ResidentLoader;
 /// storage binding; the score buffer never caps the context.
 pub const PREFILL_CHUNK: usize = 64;
 
-/// Prefill chunks enqueued between host yields. The browser engine awaits a
+/// Prefill chunks enqueued between host yields. `BfiEngine` awaits a
 /// tiny readback after this many chunks so an `AbortSignal` (or `unload`) is
 /// seen mid-prompt instead of after the whole prompt has been enqueued.
 pub const PREFILL_YIELD_CHUNKS: usize = 4;

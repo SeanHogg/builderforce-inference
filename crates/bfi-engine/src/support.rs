@@ -5,15 +5,19 @@
 //! The record keeps its version-2 top level (the WebGPU adapter's fields) and adds
 //! `backends`: `webgpu` (the same adapter facts) and `cpu` (always supported; SIMD and
 //! thread count, the KV budget and memory ceiling the CPU backend loads under, and the
-//! device's RAM when the host can read it).
+//! device's RAM when the host can read it). `embedding` is the recipe `embed` makes its
+//! vectors by: compile-time facts, the same on every backend.
 //!
 //! Each backend also lists `architectures`: the `general.architecture` values its
 //! `BfiEngine` loader accepts, so a host can refuse another GGUF before downloading it. The
-//! list is the one that loader checks ([`STREAMED_ARCHITECTURES`]); it is empty only on a
+//! list is the one that loader checks ([`streamed_architectures`]); it is empty only on a
 //! backend that is not supported here. It covers `BfiEngine` alone (the `bfi` CLI and server
 //! accept more families), and a listed family can still have files `load` refuses.
+//!
+//! `weightTypes` is the same for the tensor types of a file's weight matrices, by GGML name
+//! ([`streamed_weight_types`]). A norm (one dimension) may have any type on both backends.
 
-use bfi_models::STREAMED_ARCHITECTURES;
+use bfi_models::{streamed_architectures, streamed_weight_types, StreamBackend};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -40,19 +44,25 @@ impl AdapterInfo {
     }
 
     fn backend_json(&self) -> Value {
-        let architectures: &[&str] = if self.supported { STREAMED_ARCHITECTURES } else { &[] };
+        let (architectures, weight_types) = if self.supported { accepts(StreamBackend::WebGpu) } else { Default::default() };
         let mut v = json!({
             "supported": self.supported,
             "maxBufferBytes": self.max_buffer_bytes,
             "maxStorageBufferBindingSizeBytes": self.max_binding_bytes,
             "f16": self.f16,
             "architectures": architectures,
+            "weightTypes": weight_types,
         });
         if let Some(r) = &self.reason {
             v["reason"] = json!(r);
         }
         v
     }
+}
+
+/// The families and the matrix types `backend` loads.
+fn accepts(backend: StreamBackend) -> (Vec<&'static str>, Vec<&'static str>) {
+    (streamed_architectures(backend), streamed_weight_types(backend))
 }
 
 /// The CPU backend: the native `bfi`'s kernels (in wasm memory, or natively).
@@ -72,13 +82,15 @@ pub struct CpuInfo {
 
 impl CpuInfo {
     fn backend_json(&self) -> Value {
+        let (architectures, weight_types) = accepts(StreamBackend::Cpu);
         let mut v = json!({
             "supported": true,
             "simd": self.simd,
             "threads": self.threads,
             "kvBudgetBytes": self.kv_budget_bytes,
             "maxMemoryBytes": self.max_memory_bytes,
-            "architectures": STREAMED_ARCHITECTURES,
+            "architectures": architectures,
+            "weightTypes": weight_types,
         });
         if let Some(m) = self.device_memory_bytes {
             v["deviceMemoryBytes"] = json!(m);
@@ -107,6 +119,7 @@ impl Support {
             "requestedPowerPreference": "high-performance",
             "f16": w.f16,
             "backends": { "webgpu": w.backend_json(), "cpu": self.cpu.backend_json() },
+            "embedding": crate::embed::recipe_json(),
         });
         if let Some(r) = &w.reason {
             v["reason"] = json!(r);

@@ -10,7 +10,12 @@ on:
       - 'crates/bfi-core/**'
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-engine/**'
+      - 'crates/bfi-node/**'
+      - 'crates/bfi-web/**'
       - 'Cargo.lock'
+      - 'scripts/cargo-test-at-least.sh'
+      - 'scripts/embed-recipe.mjs'
       - '.github/workflows/gpu-kernels.yml'
   workflow_dispatch:
 
@@ -22,16 +27,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The same loss in headless Chrome, on its software WebGPU adapter.
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: gpu-browser
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
+      - name: The toy model
+        run: cargo test -p bfi-engine --features test-hooks --test device_lost
+      - name: Build
+        working-directory: crates/bfi-web
+        run: npm run build
+      - name: Lost device, browser
+        run: node crates/bfi-web/device-lost/run.mjs target/tmp/toy.gguf
+      - name: Embeddings name their recipe, browser
+        if: always()
+        run: node crates/bfi-web/embed/run.mjs target/tmp/toy.gguf
+
   lavapipe:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       # A test that finds no GPU fails instead of skipping.
       BFI_REQUIRE_GPU: '1'
+      # Lavapipe has them: without them the busy scope tests fail too.
+      BFI_REQUIRE_TIMESTAMPS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: gpu-kernels
       - name: Install lavapipe
@@ -42,10 +75,32 @@ jobs:
       # Kernels, busy scope (its interval union and launch gate included), memory ledger,
       # adapter identity and device health.
       - name: Resident engine
-        run: 'cargo test -p bfi-core --features webgpu --lib -- --nocapture resident::'
+        run: 'bash scripts/cargo-test-at-least.sh 77 -p bfi-core --features webgpu --lib -- --nocapture resident::'
+      # A real loss (wgpu's Device::destroy). Each needs a process of its own; the engine's
+      # test also writes the toy model the addon's test loads.
+      - name: Lost device, engine
+        if: always()
+        run: |
+          bash scripts/cargo-test-at-least.sh 1 -p bfi-core --features test-hooks --test device_lost
+          bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test device_lost
+          bash scripts/cargo-test-at-least.sh 1 -p bfi-engine --features test-hooks --test lost_beside_cpu
+      # Also writes the Q4_0 toy the addon's test loads.
+      - name: The backend of an auto engine, file by file
+        if: always()
+        run: bash scripts/cargo-test-at-least.sh 6 -p bfi-engine --features webgpu --test auto_backend
+      - name: Lost device and embeddings, Node addon
+        if: always()
+        run: |
+          cargo build -p bfi-node --features test-hooks
+          cp target/debug/libbfi_node.so target/tmp/bfi_node_hooks.node
+          node --test crates/bfi-node/test/*.test.mjs
+        env:
+          BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
+          BFI_TOY_Q4_0_GGUF: ${{ github.workspace }}/target/tmp/toy-q4_0.gguf
       - name: Resident qwen3
         if: always()
-        run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+        run: bash scripts/cargo-test-at-least.sh 9 -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
       - name: Backend selection with a GPU present
         if: always()
-        run: cargo test -p bfi-core --features vulkan --lib --no-fail-fast -- backend
+        run: bash scripts/cargo-test-at-least.sh 11 -p bfi-core --features vulkan --lib --no-fail-fast -- backend

@@ -6,6 +6,8 @@
 export type BfiBackend = 'webgpu' | 'cpu';
 
 export interface BfiCreateOptions {
+  /** `auto` (default): the GPU when an adapter exists, else the CPU; with a GPU, a file its
+   *  loader refuses by the header loads on the CPU. `webgpu` rejects such a file. */
   backend?: BfiBackend | 'auto';
 }
 
@@ -20,6 +22,10 @@ export interface BfiModelInfo {
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
   loraAdapter?: BfiLoraAdapterInfo;
+  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
+   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
+   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  fallback?: { code: string; detail: string };
 }
 
 export interface BfiLoraAdapterInfo {
@@ -102,13 +108,16 @@ export interface BfiChatResultExtras {
   speculativeDisabled?: 'no_draft_model' | 'recurrent_state';
 }
 
+/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one `revision`. */
+export interface BfiEmbeddingRecipe { revision: string; pooling: 'last-token'; normalised: boolean; }
+
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {
   object: 'list';
   data: Array<{ object: 'embedding'; index: number; embedding: number[] }>;
   usage: { prompt_tokens: number; total_tokens: number };
   /** What a host builds the store's fingerprint from — read, never assumed. */
-  bfi: { dimensions: number; pooling: 'last-token'; normalised: boolean; revision: string };
+  bfi: BfiEmbeddingRecipe & { dimensions: number };
 }
 
 export interface BfiContextShape {
@@ -124,12 +133,16 @@ export interface BfiContextShape {
   maxBufferBytes?: number;
 }
 
-export interface BfiBackendArchitectures {
+export interface BfiBackendAccepts {
   /** The GGUF `general.architecture` values this backend's `load` accepts: refuse any other
    *  before downloading it. Empty only when the backend is not supported here. It covers
    *  `BfiEngine` alone (the `bfi` CLI and server accept more), and a listed family can still
    *  have files `load` refuses, with its own error. */
   architectures: string[];
+  /** The GGML types `load` accepts for a file's weight matrices (every tensor of two or more
+   *  dimensions, the embedding and the output head included), by name: `Q4_K`, not the
+   *  file-level `Q4_K_M`. A norm may have any type. Empty as `architectures` is. */
+  weightTypes: string[];
 }
 
 export interface BfiSupport {
@@ -142,15 +155,23 @@ export interface BfiSupport {
   requestedPowerPreference: 'high-performance';
   f16: boolean;
   backends: {
-    webgpu: BfiBackendArchitectures & { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
-    cpu: BfiBackendArchitectures & { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
+    webgpu: BfiBackendAccepts & { supported: boolean; reason?: string; maxBufferBytes: number; maxStorageBufferBindingSizeBytes: number; f16: boolean };
+    cpu: BfiBackendAccepts & { supported: true; simd: boolean; threads: number; kvBudgetBytes: number; maxMemoryBytes: number; deviceMemoryBytes?: number };
   };
+  /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
+   *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
+   *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
+   *  WebGPU engine rejects it. Absent in engines older than the field. */
+  embedding?: BfiEmbeddingRecipe;
 }
 
 export declare class BfiEngine {
   static create(options?: BfiCreateOptions): Promise<BfiEngine>;
   static support(): Promise<BfiSupport>;
   static contextFor(shape: BfiContextShape): number;
+  /** Where the loaded model runs; before a load and after `unload`, the backend `create` opened.
+   *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read
+   *  it after the load, not once. */
   readonly backend: BfiBackend;
   load(
     chunks: ReadableStream<Uint8Array>,

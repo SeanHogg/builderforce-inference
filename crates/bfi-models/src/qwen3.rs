@@ -13,7 +13,10 @@ use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{DenseWeights, LayerDims, QkNorm};
 use crate::state::{Logits, SeqState, StateLayout};
-use crate::lora::{LoraAdapter, StreamMerge};
+use crate::lora::LoraAdapter;
+#[cfg(any(test, feature = "webgpu"))]
+use crate::lora::StreamMerge;
+use crate::streamed::{StreamedConfig, Take};
 use crate::tutil;
 use crate::weights::{check_in_out, WeightSource};
 
@@ -84,9 +87,8 @@ impl Architecture for Qwen3Arch {
     }
 }
 
-/// The qwen3 config, refusing the MoE variant (dense qwen3 only). Every loader — the
-/// file one above, the streaming CPU one (`qwen3_stream`) and the GPU-resident one —
-/// starts here.
+/// The qwen3 config, refusing the MoE variant (dense qwen3 only). Every qwen3 load — the
+/// file one above, the streaming CPU one and the GPU-resident one — starts here.
 pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> {
     let cfg = parse_attention_config(header, ARCH_NAME)?;
     if let Some(n) = header.arch_u64("expert_count") {
@@ -98,36 +100,19 @@ pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> 
     Ok(cfg)
 }
 
-/// The `general.architecture` values the streaming loaders accept: `qwen3_stream` (the CPU)
-/// and `qwen3_resident` (WebGPU), which are `BfiEngine`'s two backends. Their check
-/// ([`streamed_dense_config`]) and `BfiEngine.support()` both read this list. The file loader
-/// ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`ArchReg`].
-///
-/// Before a family is added here, a real file of it must have run on each of those backends
-/// with the output checked. Accepting a family does not promise every file of it: a load
-/// still refuses the tensor types, RoPE scalings and adapters it cannot run.
-pub const STREAMED_ARCHITECTURES: &[&str] = &[ARCH_NAME];
-
-/// [`dense_config`] of a streamed header, refusing any architecture outside
-/// [`STREAMED_ARCHITECTURES`]: the check both streaming loaders start with. `engine` names
-/// the loader in the refusal ("CPU engine", "WebGPU engine").
+/// [`dense_config`] of a streamed header, refusing any architecture the WebGPU engine does not
+/// accept ([`crate::streamed`]). `engine` names the loader in the refusal.
+#[cfg(any(test, feature = "webgpu"))]
 pub(crate) fn streamed_dense_config(header: &ModelHeader, engine: &str) -> anyhow::Result<Qwen3Config> {
-    let arch = header
-        .architecture()
-        .ok_or_else(|| anyhow!("GGUF missing metadata key general.architecture"))?;
-    ensure!(
-        STREAMED_ARCHITECTURES.contains(&arch),
-        "architecture '{arch}' is not supported by the {engine} ({} only)",
-        STREAMED_ARCHITECTURES.join(", ")
-    );
+    crate::streamed::accepted(header, crate::StreamBackend::WebGpu, engine)?;
     dense_config(header)
 }
 
-/// Everything a streaming qwen3 loader opens before any weight byte arrives — the ONE
-/// adapter-attach path both streaming loaders (`qwen3_stream`, `qwen3_resident`) run: the
-/// [`streamed_dense_config`] for `engine`, then `adapter` checked against `header`
-/// ([`StreamMerge::for_base`]: architecture, targets, shapes; a refusal stays a
-/// downcastable [`crate::lora::LoraError`]). Each loader keeps only how it places a tensor.
+/// Everything the GPU-resident loader (`qwen3_resident`) opens before any weight byte
+/// arrives: the [`streamed_dense_config`] for `engine`, then `adapter` checked against
+/// `header` ([`StreamMerge::for_base`], as the CPU loader does: architecture, targets,
+/// shapes; a refusal stays a downcastable [`crate::lora::LoraError`]).
+#[cfg(any(test, feature = "webgpu"))]
 pub(crate) fn streamed_base(
     header: &ModelHeader,
     engine: &str,
@@ -139,6 +124,17 @@ pub(crate) fn streamed_base(
 }
 
 impl Qwen3Config {
+    /// Serve at most `n_ctx` tokens (the KV cache a [`SeqState`] allocates), never more
+    /// than the trained context. The rotation reads no context length.
+    pub(crate) fn cap_context(&mut self, n_ctx: usize) {
+        self.n_ctx = n_ctx.min(self.n_ctx).max(1);
+    }
+
+    /// Allocate the KV cache as `dtype` (F32 when a head row is not whole blocks of it).
+    pub(crate) fn set_kv_dtype(&mut self, dtype: DType) {
+        self.kv_dtype = crate::kv_cache::effective(dtype, self.head_dim);
+    }
+
     /// The KV-relevant shape, for [`crate::kv_plan`].
     pub(crate) fn kv_shape(&self) -> crate::kv_plan::KvShape {
         crate::kv_plan::KvShape {
@@ -251,16 +247,13 @@ pub(crate) fn assemble(
     })
 }
 
-impl Qwen3Model {
-    /// Serve at most `n_ctx` tokens (the KV cache a [`SeqState`] allocates), never more
-    /// than the trained context. RoPE keeps the trained context.
-    pub(crate) fn cap_context(&mut self, n_ctx: usize) {
-        self.cfg.n_ctx = n_ctx.min(self.cfg.n_ctx).max(1);
+impl StreamedConfig for Qwen3Config {
+    fn attention(&mut self) -> &mut Qwen3Config {
+        self
     }
 
-    /// Allocate the KV cache as `dtype` (F32 when a head row is not whole blocks of it).
-    pub(crate) fn set_kv_dtype(&mut self, dtype: DType) {
-        self.cfg.kv_dtype = crate::kv_cache::effective(dtype, self.cfg.head_dim);
+    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>> {
+        Ok(Box::new(assemble(*self, backend, take)?))
     }
 }
 
