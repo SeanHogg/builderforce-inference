@@ -28,7 +28,7 @@ const { loadBfiNode } = require('@seanhogg/bfi-node');
 const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_node.node')
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
-support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
+support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3', 'llama', …]
 support.backends.cpu.weightTypes;               // the GGML types its weight matrices may have: ['F32', …, 'Q4_K', …]
 support.embedding;                              // embed()'s recipe: { revision, pooling, normalised }, before any load.
                                                 // It does not say embed() is available: only a model on the CPU embeds

@@ -33,14 +33,14 @@ fn regression_support_lists_the_architectures_of_each_backend() {
         backends["cpu"],
         json!({
             "supported": true, "simd": true, "threads": 4, "kvBudgetBytes": 1, "maxMemoryBytes": 2,
-            "architectures": ["qwen3"],
+            "architectures": ["qwen3", "llama", "gemma3", "phi3"],
             "weightTypes": ["F32", "F16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0", "Q1_0"],
         })
     );
     let none = support(AdapterInfo::unsupported("no adapter"));
     assert_eq!(none["backends"]["webgpu"]["architectures"], json!([]));
     assert_eq!(none["backends"]["webgpu"]["weightTypes"], json!([]));
-    assert_eq!(none["backends"]["cpu"]["architectures"], json!(["qwen3"]));
+    assert_eq!(none["backends"]["cpu"]["architectures"], json!(["qwen3", "llama", "gemma3", "phi3"]));
 }
 
 /// A GGUF in small chunks, counting the bytes a load took.
@@ -83,7 +83,7 @@ fn regression_a_load_accepts_the_listed_architectures_and_refuses_others_at_the_
         let (error, _) = load_error(arch);
         assert!(error.contains(&format!("missing GGUF metadata {arch}.")), "{arch} passes the check: {error}");
     }
-    for arch in ["llama", "gemma3", "phi3", "qwen35"] {
+    for arch in ["qwen35", "nosuch"] {
         let (error, read) = load_error(arch);
         let only = streamed_architectures(StreamBackend::Cpu).join(", ");
         assert_eq!(error, format!("load_failed: architecture '{arch}' is not supported by the CPU engine ({only} only)"));

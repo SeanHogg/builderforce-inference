@@ -3,7 +3,7 @@
  * artifacts are proven in a real browser. `CHROME` overrides the browser path.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize } from 'node:path';
@@ -33,11 +33,13 @@ function chromePath() {
 export function inChrome({ pages, dirs = {}, headers = {}, args = [], timeoutMs = 120_000 }) {
   const browser = chromePath();
   const answer = (pathname) => {
-    if (pages[pathname] !== undefined) return [pages[pathname], pathname === '/' ? 'text/html' : TYPES['.js']];
+    const page = pages[pathname];
+    if (page !== undefined) return { type: pathname === '/' ? 'text/html' : TYPES['.js'], bytes: Buffer.byteLength(page), send: (res) => res.end(page) };
     const prefix = Object.keys(dirs).find((p) => pathname.startsWith(p));
     const file = prefix && normalize(join(dirs[prefix], pathname.slice(prefix.length)));
     if (!file || !file.startsWith(normalize(dirs[prefix])) || !existsSync(file)) return undefined;
-    return [readFileSync(file), TYPES[extname(file)] ?? 'application/octet-stream'];
+    // Streamed: a model may be larger than one Buffer.
+    return { type: TYPES[extname(file)] ?? 'application/octet-stream', bytes: statSync(file).size, send: (res) => createReadStream(file).pipe(res) };
   };
   return new Promise((resolve, reject) => {
     let chrome;
@@ -62,8 +64,8 @@ export function inChrome({ pages, dirs = {}, headers = {}, args = [], timeoutMs 
       }
       const found = answer(pathname);
       if (!found) return void res.writeHead(404, headers).end();
-      res.writeHead(200, { ...headers, 'Content-Type': found[1], 'Content-Length': Buffer.byteLength(found[0]) });
-      res.end(found[0]);
+      res.writeHead(200, { ...headers, 'Content-Type': found.type, 'Content-Length': found.bytes });
+      found.send(res);
     });
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();

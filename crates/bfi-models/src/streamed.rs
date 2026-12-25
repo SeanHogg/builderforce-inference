@@ -5,8 +5,9 @@
 //! ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`crate::ArchReg`].
 //!
 //! Before a backend is added to a family's row, a real file of that family must have run on
-//! it with the output checked. Accepting a family does not promise every file of it: a load
-//! still refuses the tensor types, RoPE scalings and adapters it cannot run.
+//! it with the output checked (for the CPU: scripts/family-check.mjs). Accepting a family
+//! does not promise every file of it: a load still refuses the tensor types, RoPE scalings
+//! and adapters it cannot run.
 
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ use bfi_core::{resident_supports, Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, TYPES};
 
 use crate::arch::Model;
+use crate::dense_model::open_streamed;
+use crate::family::registry::{GEMMA3, LLAMA, PHI3};
 use crate::qwen3::{self, Qwen3Config};
 
 /// One of `BfiEngine`'s backends, each with its own loader.
@@ -44,12 +47,17 @@ pub(crate) struct StreamedFamily {
     open: fn(&ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>>,
 }
 
-static FAMILIES: &[StreamedFamily] =
-    &[StreamedFamily { name: qwen3::ARCH_NAME, backends: &[StreamBackend::Cpu, StreamBackend::WebGpu], open: open_qwen3 }];
-
-fn open_qwen3(header: &ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>> {
-    Ok(Box::new(qwen3::dense_config(header)?))
-}
+static FAMILIES: &[StreamedFamily] = &[
+    StreamedFamily {
+        name: qwen3::ARCH_NAME,
+        backends: &[StreamBackend::Cpu, StreamBackend::WebGpu],
+        open: |header| Ok(Box::new(qwen3::dense_config(header)?)),
+    },
+    // Mistral files too.
+    StreamedFamily { name: LLAMA.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&LLAMA, header) },
+    StreamedFamily { name: GEMMA3.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&GEMMA3, header) },
+    StreamedFamily { name: PHI3.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&PHI3, header) },
+];
 
 impl StreamedFamily {
     /// Parse `header` (whose `general.architecture` is this family), refusing what the

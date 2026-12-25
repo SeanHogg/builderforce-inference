@@ -1,0 +1,72 @@
+# A real file of every family `BfiEngine` lists for its CPU backend answers there as the native
+# engine does (scripts/family-check.mjs): what a new row in
+# crates/bfi-models/src/streamed.rs needs before it lands.
+name: Families on BfiEngine's CPU backend
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['bench/families-*']
+    paths:
+      - 'crates/**'
+      - 'scripts/family-check.mjs'
+      - '.github/workflows/family-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: family-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # The qwen3 control, as the families' files: family | file | repo | revision | sha256
+      QWEN3: qwen3|Bonsai-4B-Q1_0.gguf|prism-ml/Bonsai-4B-gguf|78f2c2bacd0904ffaba24b4873ed975e5818354a|4524b3f997f0f06444e568d1f26e2efd69effa3218c7ad3047432fb171e42168
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: family-check
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
+      # The files bench/arch-parity.mjs compares with llama.cpp, from the one list of them.
+      # qwen35 has no row in streamed.rs.
+      - name: Pinned files
+        run: |
+          set -euo pipefail
+          { echo "$QWEN3"; grep -E '^ +[a-z0-9-]+\|[^|]+\.gguf\|' .github/workflows/arch-parity.yml | sed 's/^ *//' | grep -v '^qwen35|'; } > pins
+          cat pins
+          test "$(wc -l < pins)" -ge 6
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: family-check-${{ hashFiles('pins') }}
+      - name: Download (pinned by revision and SHA256)
+        run: |
+          set -euo pipefail
+          while IFS='|' read -r family file repo rev sha; do
+            mkdir -p "models/$family"
+            to="models/$family/$file"
+            [ -s "$to" ] || curl -fL --retry 5 -C - -o "$to" "https://huggingface.co/$repo/resolve/$rev/$file"
+            echo "$sha  $to" | sha256sum -c -
+          done < pins
+      - name: Build bfi, the addon and the wasm artifact
+        run: |
+          set -euo pipefail
+          cargo build --release -p bfi
+          cargo build --release -p bfi-node --no-default-features
+          cp target/release/libbfi_node.so bfi_node.node
+          (cd crates/bfi-web && npm run build)
+      - name: 32 greedy tokens, native, Node and Chrome
+        run: node scripts/family-check.mjs --bfi target/release/bfi --addon bfi_node.node models/*/*.gguf
