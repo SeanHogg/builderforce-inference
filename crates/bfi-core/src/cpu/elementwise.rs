@@ -98,17 +98,48 @@ pub(super) fn softmax_row_scalar(row: &mut [f32]) {
 /// one token's heads) stay one inline task; a prefill's are split across the pool.
 const MIN_ROWS_TASK_ELEMS: usize = 1 << 14;
 
-/// `f(r, x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
+/// Rows whose squares [`square_sums`] adds up side by side.
+const SUM_ROWS: usize = 8;
+
+/// `sums[r] = Σ_i rows[r · d + i]²`, added in order of `i`. An ordered sum waits for each
+/// addition, so [`SUM_ROWS`] rows take turns: the same additions per row, one row's wait
+/// filled by the others'.
+fn square_sums(rows: &[f32], d: usize, sums: &mut [f32]) {
+    for (rows, sums) in rows.chunks(SUM_ROWS * d).zip(sums.chunks_mut(SUM_ROWS)) {
+        if let Ok(sums) = <&mut [f32; SUM_ROWS]>::try_from(&mut *sums) {
+            let each: [&[f32]; SUM_ROWS] = core::array::from_fn(|r| &rows[r * d..(r + 1) * d]);
+            let mut acc = [0.0f32; SUM_ROWS];
+            for i in 0..d {
+                for (a, row) in acc.iter_mut().zip(&each) {
+                    *a += row[i] * row[i];
+                }
+            }
+            *sums = acc;
+        } else {
+            for (s, row) in sums.iter_mut().zip(rows.chunks_exact(d)) {
+                *s = row.iter().map(|v| v * v).sum();
+            }
+        }
+    }
+}
+
+/// `f(r, Σ x_row², x_row, out_row)` for every `d`-wide row of `x` into a new `x`-shaped tensor,
 /// rows split over the token pool in whole rows. Each row runs the same `f` alone, so
 /// the bits never depend on the thread count (they are the former serial loop's).
-fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
+fn map_rows(x: &Tensor, d: usize, f: impl Fn(usize, f32, &[f32], &mut [f32]) + Sync + Send) -> anyhow::Result<Tensor> {
     let x_f = x.as_f32()?;
     let mut out = vec![0.0f32; x_f.len()];
     let rows_per_task = (MIN_ROWS_TASK_ELEMS / d).max(1);
     par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(x)), &mut out, rows_per_task * d, |c, part| {
-        for (j, dst) in part.chunks_mut(d).enumerate() {
-            let r = c * rows_per_task + j;
-            f(r, &x_f[r * d..(r + 1) * d], dst);
+        let first = c * rows_per_task;
+        for (b, part) in part.chunks_mut(SUM_ROWS * d).enumerate() {
+            let r0 = first + b * SUM_ROWS;
+            let xs = &x_f[r0 * d..][..part.len()];
+            let mut sums = [0.0f32; SUM_ROWS];
+            square_sums(xs, d, &mut sums[..part.len() / d]);
+            for (j, (dst, xs)) in part.chunks_mut(d).zip(xs.chunks(d)).enumerate() {
+                f(r0 + j, sums[j], xs, dst);
+            }
         }
     });
     Ok(Tensor::f32(x.shape.clone(), out))
@@ -127,8 +158,8 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<
         return Err(shape_err("rms_norm", "n_elems not divisible by last dim"));
     }
     let w_per_row = w.len() == d;
-    map_rows(x, d, |r, xs, dst| {
-        let mean_sq = xs.iter().map(|v| v * v).sum::<f32>() / d as f32;
+    map_rows(x, d, |r, sum_sq, xs, dst| {
+        let mean_sq = sum_sq / d as f32;
         let scale = (mean_sq + eps).sqrt().recip();
         let ws = if w_per_row { w } else { &w[r * d..(r + 1) * d] };
         for i in 0..d {
@@ -147,8 +178,7 @@ pub(super) fn l2_norm(x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
     if x_f.len() % d != 0 {
         return Err(shape_err("l2_norm", "n_elems not divisible by last dim"));
     }
-    map_rows(x, d, |_, src, dst| {
-        let n2: f32 = src.iter().map(|v| v * v).sum();
+    map_rows(x, d, |_, n2, src, dst| {
         let inv = (n2 + eps).sqrt().recip();
         for i in 0..d {
             dst[i] = src[i] * inv;

@@ -48,3 +48,26 @@ fn regression_softmax_equals_the_scalar_loop_at_every_length() {
         }
     }
 }
+
+#[test]
+fn regression_a_batchs_norms_equal_each_rows_ordered_sum_bit_for_bit() {
+    // regression: a norm added one row's squares at a time. Several rows now take turns;
+    // each must keep its own ordered sum, in full blocks of rows and in what is left.
+    for (rows, d) in [(1, 7), (SUM_ROWS, 16), (2 * SUM_ROWS + 3, 33), (200, 128)] {
+        let x = synthetic_floats(rows * d, 9);
+        let weight = synthetic_floats(d, 10);
+        let (xt, wt) = (Tensor::f32(vec![rows, d], x.clone()), Tensor::f32(vec![d], weight.clone()));
+        let (rms, l2) = (rms_norm(&xt, &wt, 1e-6).unwrap(), l2_norm(&xt, 1e-6).unwrap());
+        for (r, row) in x.chunks(d).enumerate() {
+            let mut sum = 0.0f32;
+            for v in row {
+                sum += v * v;
+            }
+            let (s, n) = ((sum / d as f32 + 1e-6).sqrt().recip(), (sum + 1e-6).sqrt().recip());
+            for i in 0..d {
+                assert_eq!(rms.as_f32().unwrap()[r * d + i].to_bits(), (row[i] * s * weight[i]).to_bits(), "rms rows={rows} d={d} [{r}][{i}]");
+                assert_eq!(l2.as_f32().unwrap()[r * d + i].to_bits(), (row[i] * n).to_bits(), "l2 rows={rows} d={d} [{r}][{i}]");
+            }
+        }
+    }
+}
