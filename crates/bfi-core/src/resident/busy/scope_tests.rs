@@ -19,7 +19,7 @@ fn has_timestamps(g: &Gpu) -> bool {
 
 /// A device with timestamp queries, and a health record of its own to mark lost.
 fn gpu() -> Option<Gpu> {
-    any_gpu().filter(has_timestamps)
+    crate::gpu_or_skip(any_gpu().filter(has_timestamps), "the busy scope tests (it needs timestamp queries)")
 }
 
 /// Reads a `Gpu` that is only marked lost too: the device itself still answers.

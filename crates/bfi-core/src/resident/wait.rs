@@ -124,7 +124,7 @@ impl Gpu {
         self.confirm_loss().unwrap_or(error)
     }
 
-    fn lost_or_resume(&self, panic: Box<dyn Any + Send>) -> ResidentError {
+    pub(super) fn lost_or_resume(&self, panic: Box<dyn Any + Send>) -> ResidentError {
         self.confirm_loss().unwrap_or_else(|| resume_unwind(panic))
     }
 
