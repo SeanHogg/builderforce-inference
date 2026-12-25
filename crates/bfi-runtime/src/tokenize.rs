@@ -1,33 +1,29 @@
-//! GPT-2 byte-level BPE tokenizer loaded from GGUF metadata.
+//! Tokenizers loaded from GGUF metadata: BPE (`tokenizer.ggml.model = "gpt2"`, with
+//! llama.cpp's pre-tokenizers in [`pretok`]) and SentencePiece (`"llama"`, in [`spm`]).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
-use bfi_gguf::{MetaValue, ModelHeader};
-use fancy_regex::Regex;
+use bfi_gguf::ModelHeader;
 
 use crate::byte_level;
+
+mod meta;
+mod pretok;
+mod spm;
+
+use meta::{meta_bool, meta_u32, parse_byte_token, token_types};
+use pretok::PreTok;
+use spm::Spm;
 
 /// GGUF `tokenizer.ggml.token_type` values that are matched verbatim in text
 /// (llama.cpp `LLAMA_TOKEN_TYPE_CONTROL` / `USER_DEFINED`), e.g. `<|im_start|>`.
 const SPECIAL_TOKEN_TYPES: [i64; 2] = [3, 4];
 
-/// Qwen2/Qwen3 pre-tokenizer (llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN2`).
-const QWEN_PRE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Specials that llama.cpp does *not* mark RSTRIP for a Phi-3 model.
+const PHI3_KEEP_SPACE: [&str; 3] = ["<unk>", "<s>", "<|endoftext|>"];
 
-fn qwen_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(QWEN_PRE).expect("qwen pretok regex"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreTok {
-    None,
-    Qwen,
-}
-
-/// Byte-level BPE tokenizer (GPT-2 / Qwen).
+/// BPE (GPT-2 / Qwen / Llama 3) or SentencePiece tokenizer.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     tokens: Vec<String>,
@@ -46,8 +42,13 @@ pub struct Tokenizer {
     byte_id: [Option<u32>; 256],
     /// `tokenizer.ggml.model == "gpt2"`: tokens are in the byte-level alphabet.
     byte_level: bool,
-    /// Control / user-defined tokens, longest first, matched before BPE.
-    specials: Vec<(String, u32)>,
+    /// llama.cpp `ignore_merges` (Llama 3): a pre-token that is a vocab entry is one token.
+    ignore_merges: bool,
+    /// `tokenizer.ggml.model == "llama"`: SentencePiece instead of BPE.
+    spm: Option<Spm>,
+    /// Control / user-defined tokens, longest first, matched before BPE / SPM, with
+    /// whether the ASCII whitespace after them is dropped (llama.cpp `RSTRIP`).
+    specials: Vec<(String, u32, bool)>,
 }
 
 impl Tokenizer {
@@ -64,30 +65,39 @@ impl Tokenizer {
             .unwrap_or_default();
         let merges: Vec<String> = raw_merges.into_iter().map(|s| s.to_string()).collect();
 
-        let bos_id = meta_u32(h, "tokenizer.ggml.bos_token_id");
-        let eos_id = meta_u32(h, "tokenizer.ggml.eos_token_id");
-        let pad_id = meta_u32(h, "tokenizer.ggml.padding_token_id");
-        let unk_id = meta_u32(h, "tokenizer.ggml.unknown_token_id");
-        let add_bos = meta_bool(h, "tokenizer.ggml.add_bos_token").unwrap_or(false);
-        let add_eos = meta_bool(h, "tokenizer.ggml.add_eos_token").unwrap_or(false);
-        let pre_s = h.get_str("tokenizer.ggml.pre").unwrap_or("");
-        let pre = if pre_s.to_ascii_lowercase().contains("qwen") {
-            PreTok::Qwen
+        let model = h.get_str("tokenizer.ggml.model");
+        let types = token_types(h, tokens.len());
+        // llama.cpp: SPM has no pre-tokenizer and defaults bos=1, eos=2, unk=0, add_bos.
+        let spm = (model == Some("llama")).then(|| Spm::from_header(h, types.clone()));
+        let pre = if spm.is_some() {
+            PreTok::Default
         } else {
-            PreTok::None
+            PreTok::from_name(h.get_str("tokenizer.ggml.pre").unwrap_or(""))
         };
+        let spm_id = |id: u32| spm.as_ref().map(|_| id);
+        let bos_id = meta_u32(h, "tokenizer.ggml.bos_token_id").or(spm_id(1));
+        let eos_id = meta_u32(h, "tokenizer.ggml.eos_token_id").or(spm_id(2));
+        let pad_id = meta_u32(h, "tokenizer.ggml.padding_token_id");
+        let unk_id = meta_u32(h, "tokenizer.ggml.unknown_token_id").or(spm_id(0));
+        let add_bos = meta_bool(h, "tokenizer.ggml.add_bos_token")
+            .unwrap_or(spm.is_some() || pre.default_add_bos());
+        let add_eos = meta_bool(h, "tokenizer.ggml.add_eos_token").unwrap_or(false);
         let chat_template = h.get_str("tokenizer.chat_template").map(|s| s.to_string());
-        let byte_level = h.get_str("tokenizer.ggml.model") == Some("gpt2");
-        let mut specials: Vec<(String, u32)> = match h.get("tokenizer.ggml.token_type") {
-            Some(MetaValue::Array(types)) => types
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| meta_int(v).is_some_and(|t| SPECIAL_TOKEN_TYPES.contains(&t)))
-                .filter_map(|(i, _)| tokens.get(i).map(|t| (t.clone(), i as u32)))
-                .filter(|(t, _)| !t.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        };
+
+        // llama.cpp marks every special RSTRIP (bar a few) for a model named Phi-3.
+        let name = h.get_str("general.name").unwrap_or("").to_ascii_lowercase();
+        let phi3 = name.contains("phi-3") || name.contains("phi3");
+        let mut specials: Vec<(String, u32, bool)> = types
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| SPECIAL_TOKEN_TYPES.contains(*t))
+            .filter_map(|(i, _)| tokens.get(i).map(|t| (t.clone(), i as u32)))
+            .filter(|(t, _)| !t.is_empty())
+            .map(|(t, i)| {
+                let rstrip = phi3 && !PHI3_KEEP_SPACE.contains(&t.as_str());
+                (t, i, rstrip)
+            })
+            .collect();
         specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
 
         Ok(Self {
@@ -99,7 +109,9 @@ impl Tokenizer {
             add_eos,
             pre,
             chat_template,
-            byte_level,
+            byte_level: model == Some("gpt2"),
+            ignore_merges: pre.ignore_merges(),
+            spm,
             specials,
             ..Self::build(tokens, &merges)
         })
@@ -151,6 +163,8 @@ impl Tokenizer {
             chat_template: None,
             byte_id,
             byte_level: false,
+            ignore_merges: false,
+            spm: None,
             specials: Vec::new(),
         }
     }
@@ -163,13 +177,18 @@ impl Tokenizer {
             }
         }
 
-        for (segment, special) in self.split_specials(text) {
-            if let Some(id) = special {
-                ids.push(id);
-                continue;
-            }
-            for piece in self.pre_tokenize(segment)? {
-                ids.extend(self.bpe(&piece)?);
+        let fragments = self.split_specials(text);
+        if let Some(spm) = &self.spm {
+            self.spm_encode(spm, &fragments, &mut ids)?;
+        } else {
+            for (segment, special) in fragments {
+                if let Some(id) = special {
+                    ids.push(id);
+                    continue;
+                }
+                for piece in self.pre.split(segment)? {
+                    ids.extend(self.bpe(&piece)?);
+                }
             }
         }
 
@@ -198,6 +217,8 @@ impl Tokenizer {
         };
         if let Some(b) = parse_byte_token(tok) {
             out.push(b);
+        } else if let Some(spm) = &self.spm {
+            spm.decode_into(id, tok, out);
         } else if self.byte_level {
             byte_level::decode_into(tok, out);
         } else {
@@ -248,12 +269,16 @@ impl Tokenizer {
                 continue;
             }
             let rest = &text[i..];
-            if let Some((s, id)) = self.specials.iter().find(|(s, _)| rest.starts_with(s.as_str())) {
+            if let Some((s, id, rstrip)) = self.specials.iter().find(|(s, _, _)| rest.starts_with(s.as_str())) {
                 if start < i {
                     out.push((&text[start..i], None));
                 }
                 out.push((&text[i..i + s.len()], Some(*id)));
                 i += s.len();
+                if *rstrip {
+                    let ws = text.as_bytes()[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                    i += ws;
+                }
                 start = i;
             } else {
                 i += 1;
@@ -265,26 +290,19 @@ impl Tokenizer {
         out
     }
 
-    fn pre_tokenize(&self, text: &str) -> Result<Vec<String>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        match self.pre {
-            PreTok::Qwen => {
-                let mut out = Vec::new();
-                for m in qwen_regex().find_iter(text) {
-                    let m = m.map_err(|e| anyhow!("pretok: {e}"))?;
-                    out.push(m.as_str().to_string());
-                }
-                Ok(out)
-            }
-            PreTok::None => Ok(vec![text.to_string()]),
-        }
-    }
-
     fn bpe(&self, piece: &str) -> Result<Vec<u32>> {
         if piece.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.ignore_merges {
+            let whole: String = if self.byte_level {
+                byte_level::encode_bytes(piece).collect()
+            } else {
+                piece.to_string()
+            };
+            if let Some(&id) = self.token_to_id.get(&whole) {
+                return Ok(vec![id]);
+            }
         }
 
         let mut word: Vec<String> = Vec::new();
@@ -297,7 +315,7 @@ impl Tokenizer {
                     word.push(s);
                 } else {
                     for b in s.into_bytes() {
-                        word.push(self.byte_symbol(b)?);
+                        word.push(self.tokens[self.byte_token_id(b)? as usize].clone());
                     }
                 }
             }
@@ -328,16 +346,13 @@ impl Tokenizer {
             .collect()
     }
 
-    fn byte_symbol(&self, b: u8) -> Result<String> {
+    /// llama.cpp `byte_to_token`: the `<0xXX>` token, else the one-byte token, else unk.
+    fn byte_token_id(&self, b: u8) -> Result<u32> {
         if let Some(id) = self.byte_id[b as usize] {
-            return Ok(self.tokens[id as usize].clone());
-        }
-        let hex = format!("<0x{b:02X}>");
-        if self.token_to_id.contains_key(&hex) {
-            return Ok(hex);
+            return Ok(id);
         }
         if let Some(unk) = self.unk_id {
-            return Ok(self.tokens[unk as usize].clone());
+            return Ok(unk);
         }
         bail!("no vocab entry for byte 0x{b:02X}");
     }
@@ -353,31 +368,9 @@ impl Tokenizer {
     }
 }
 
-fn meta_u32(h: &ModelHeader, key: &str) -> Option<u32> {
-    h.get(key).and_then(|v| v.as_u64()).map(|x| x as u32)
-}
-
-fn meta_int(v: &MetaValue) -> Option<i64> {
-    match v {
-        MetaValue::I32(x) => Some(*x as i64),
-        MetaValue::I64(x) => Some(*x),
-        MetaValue::I8(x) => Some(*x as i64),
-        MetaValue::I16(x) => Some(*x as i64),
-        other => other.as_u64().map(|x| x as i64),
-    }
-}
-
-fn meta_bool(h: &ModelHeader, key: &str) -> Option<bool> {
-    h.get(key).and_then(|v| v.as_u64()).map(|x| x != 0)
-}
-
-fn parse_byte_token(s: &str) -> Option<u8> {
-    let rest = s.strip_prefix("<0x")?.strip_suffix('>')?;
-    if rest.len() != 2 {
-        return None;
-    }
-    u8::from_str_radix(rest, 16).ok()
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pretok_tests;
+#[cfg(test)]
+mod spm_tests;

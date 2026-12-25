@@ -163,3 +163,13 @@ fn control_tokens_match_verbatim() {
     assert_eq!(ids, vec![0, 6, 5, 6, 1]);
     assert_eq!(tok.decode(&ids).unwrap(), "<|im_start|>hi\nhi<|im_end|>");
 }
+
+#[test]
+fn regression_qwen_vocab_tokenizes_identically() {
+    // The pre-tokenizer table and SPM path leave the Qwen BPE path as it was: no
+    // default BOS, no space prefix, control tokens verbatim and decoded as text.
+    let tok = byte_level_tok();
+    let ids = tok.encode("<|im_start|>hi\nhi hi<|im_end|>\n", true).unwrap();
+    assert_eq!(ids, vec![0, 6, 5, 6, 7, 1, 5]);
+    assert_eq!(tok.decode(&ids).unwrap(), "<|im_start|>hi\nhi hi<|im_end|>\n");
+}
