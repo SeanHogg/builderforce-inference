@@ -12,6 +12,13 @@ pub(super) trait I8Dot {
     unsafe fn dot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t;
 }
 
+/// Lane `i` = the total of `d[i]`'s four lanes (two rounds of pairwise adds).
+#[inline(always)]
+pub(super) fn totals4(d: [int32x4_t; 4]) -> int32x4_t {
+    // SAFETY: baseline NEON.
+    unsafe { vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3])) }
+}
+
 /// Baseline NEON: widening multiplies, then two rounds of pairwise adds.
 pub(super) struct Mull;
 
@@ -95,7 +102,7 @@ mod tests {
                 .sum::<i32>()
         });
         assert_eq!(lanes::<Mull>(&a, &b), want);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if crate::simd::neon::dotprod_or_skip() {
             assert_eq!(lanes::<Sdot>(&a, &b), want);
         }
     }

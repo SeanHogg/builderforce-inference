@@ -198,3 +198,31 @@ fn empty_region_runs_on_either_pool_and_any_task_count() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_index_region_says_when_the_team_was_busy() {
+    // What keeps a region that lost the team out of the decode timings: `false` for one
+    // nested in a team task, `true` for one the team took. Other tests may hold the team, so
+    // each region is tried until it gets it.
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if current_threads() < 2 {
+        return;
+    }
+    let team = Pool::for_tokens(1);
+    let until_taken = |region: &dyn Fn() -> bool| (0..100_000).any(|_| region() || {
+        std::thread::yield_now();
+        false
+    });
+    assert!(until_taken(&|| for_each_index(team, 4, &|_| {})), "an idle team takes the region");
+    let nested_true = AtomicUsize::new(0);
+    let outer_ran = until_taken(&|| {
+        nested_true.store(0, Relaxed);
+        for_each_index(team, 4, &|_| {
+            nested_true.fetch_add(usize::from(for_each_index(team, 4, &|_| {})), Relaxed);
+        })
+    });
+    assert!(outer_ran, "the team takes the outer region");
+    assert_eq!(nested_true.load(Relaxed), 0, "a region nested in a team task finds the team busy");
+    assert!(for_each_index(Pool::for_tokens(DECODE_MAX_TOKENS + 1), 4, &|_| {}), "a prefill region never asks for the team");
+}

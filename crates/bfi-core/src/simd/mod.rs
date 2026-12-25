@@ -172,6 +172,9 @@ pub(crate) struct Kernels {
     /// decode (`cpu::gemv`) runs a type's entry here instead of its tile at width 1;
     /// both give the same bits.
     pub decode_rows: &'static [decode_rows::DecodeRows],
+    /// The kernels of [`decode_step::DecodeStep::Stream`] and its hinted form, keyed by type and
+    /// step.
+    pub decode_streams: &'static [(u32, decode_step::DecodeStep, decode_step::StepKernel)],
     /// The ways a decode may run each type ([`decode_step`]), its default first; a type not
     /// listed has only its tile. All give the same bits.
     pub decode_steps: &'static [(u32, &'static [decode_step::DecodeStep])],
@@ -184,6 +187,7 @@ static SCALAR: Kernels = Kernels {
     rows: &[(TYPE_Q1_0, scalar_dot_q1_0_row)],
     tiles: &[],
     decode_rows: &[],
+    decode_streams: &[],
     decode_steps: &[],
 };
 

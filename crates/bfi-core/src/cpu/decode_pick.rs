@@ -2,19 +2,22 @@
 //! regions themselves.
 //!
 //! Every candidate gives the same bits, but which is fastest depends on the CPU's memory
-//! system: software prefetch makes every type faster on a Xeon 6975P-C, and on a
-//! Neoverse-N2 `Q1_0` faster but Qwen3-0.6B's `Q4_K` and `Q8_0` slower (bench-engines run
-//! 51746051569, docs/bench/decode-steps-2026-12-25.md). So
-//! there is no CPU list: the first regions of each shape run the candidates in turn, timed,
-//! and the shape keeps the fastest.
+//! system: software prefetch makes every type faster on a Xeon 6975P-C, while on a
+//! Neoverse-N2 it makes `Q1_0` faster, `Q8_0` slower and, with these tiles, `Q4_K` slower
+//! (Qwen3-0.6B Q4_K_M: 67.07 against 72.85 tok/s forced; bench-engines run 51746051569,
+//! docs/bench/decode-steps-2026-12-25.md). So there is no CPU list: the first regions of each
+//! shape run the candidates in turn, timed, and the shape keeps the fastest.
 //!
 //! - **Key**: the region's shape ([`Shape`]): each weight's type, row bytes, row count and
 //!   job, and the thread count. Two samples of one key read the same number of bytes in
 //!   the same split, so their times compare directly. A region that mixes types
 //!   (`Q4_K` with `Q6_K`) runs candidate `i` of each.
 //! - **Settling**: [`WINDOW`] samples per candidate, interleaved; one that is
-//!   [`DROP_RATIO`] slower after [`DROP_AFTER`] samples is dropped early. The first listed
-//!   step stays unless another's median is lower by [`MARGIN`].
+//!   [`DROP_RATIO`] slower after [`DROP_AFTER`] samples is dropped early, but never the first
+//!   listed step, the default: two stalled samples must not hand its place away. The default
+//!   runs unless another's median and fastest sample are both lower by [`WIN_MARGIN`], and
+//!   runs again when that lead falls under [`STAY_MARGIN`]: a tie, or a stall that hit only
+//!   one of them, leaves the default.
 //! - **Concurrent sessions**: a shape has at most one sample out at a time; a region that
 //!   starts meanwhile runs the current choice untimed. A region that ran on rayon because
 //!   another session held the team is not a sample, nor is one that panicked.
@@ -44,8 +47,12 @@ const MIN_SAMPLES: usize = 3;
 /// Samples after which a clearly slower candidate leaves the settling phase.
 const DROP_AFTER: usize = 2;
 const DROP_RATIO: f64 = 1.25;
-/// How much lower than the current choice's a candidate's median must be to replace it.
-const MARGIN: f64 = 0.03;
+/// How much faster than the current choice a candidate must be to replace it
+/// ([`Picker::leads`]).
+const WIN_MARGIN: f64 = 0.03;
+/// How much faster than the default the choice must remain to stay: less than to win, so a
+/// step that is faster by about [`WIN_MARGIN`] does not come and go with the rechecks.
+const STAY_MARGIN: f64 = 0.01;
 /// Regions of a shape between two rechecks.
 const RECHECK: u32 = 512;
 
@@ -169,25 +176,34 @@ impl Picker {
         }
     }
 
-    /// Whether the settling phase has seen enough of `c`.
+    /// Whether the settling phase has seen enough of `c` (never of the default).
     fn dropped(&self, c: usize) -> bool {
         let floor = |c: usize| self.tracks[c].min().filter(|_| self.tracks[c].seen >= DROP_AFTER);
         let fastest = (0..self.n).filter_map(floor).min();
         self.settling
+            && c != 0
             && matches!((floor(c), fastest), (Some(own), Some(best)) if own as f64 > DROP_RATIO * best as f64)
     }
 
     fn decide(&mut self) {
-        let Some(current) = self.tracks[self.best].median() else { return };
-        let limit = (1.0 - MARGIN) * current as f64;
+        if self.best != 0 && !self.leads(self.best, 0, STAY_MARGIN) {
+            self.best = 0;
+        }
         let faster = (0..self.n)
-            .filter(|&c| self.tracks[c].seen >= MIN_SAMPLES)
-            .filter_map(|c| self.tracks[c].median().map(|m| (m, c)))
-            .min()
-            .filter(|&(m, _)| (m as f64) < limit);
-        if let Some((_, c)) = faster {
+            .filter(|&c| self.tracks[c].seen >= MIN_SAMPLES && self.leads(c, self.best, WIN_MARGIN))
+            .min_by_key(|&c| self.tracks[c].median());
+        if let Some(c) = faster {
             self.best = c;
         }
+    }
+
+    /// Whether `c` is faster than `other` by `margin` in the median AND in the fastest sample.
+    /// A stall only adds time, so one that hit most of `other`'s samples moves its median and
+    /// not its fastest: that is no lead for `c`.
+    fn leads(&self, c: usize, other: usize, margin: f64) -> bool {
+        let less = |a: Option<u64>, b: Option<u64>| matches!((a, b), (Some(a), Some(b)) if (a as f64) < (1.0 - margin) * b as f64);
+        let (c, other) = (&self.tracks[c], &self.tracks[other]);
+        less(c.median(), other.median()) && less(c.min(), other.min())
     }
 
     /// What the timed regions took beyond the chosen candidate's median.

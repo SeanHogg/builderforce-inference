@@ -23,7 +23,7 @@ use core::marker::PhantomData;
 
 use bfi_gguf::f16x4;
 
-use super::idot::{I8Dot, Mull, Sdot};
+use super::idot::{totals4, I8Dot, Mull, Sdot};
 use super::q8::{lanes32, ld, Q1_LANE_BIT};
 use crate::simd::ahead::Hint;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
@@ -71,13 +71,8 @@ unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 
 /// Eight rows' four-lane partial sums reduced to their totals, rows 0..4 and 4..8.
 #[inline(always)]
 fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
-    // SAFETY: baseline NEON.
-    unsafe {
-        [
-            vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3])),
-            vpaddq_s32(vpaddq_s32(d[4], d[5]), vpaddq_s32(d[6], d[7])),
-        ]
-    }
+    let [a, b, c, d, e, f, g, h] = d;
+    [totals4([a, b, c, d]), totals4([e, f, g, h])]
 }
 
 /// The NEON pass loop of format `R` on byte dot `D`, over `Q8_0` activations.

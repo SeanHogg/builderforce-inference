@@ -17,8 +17,6 @@
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
 
-use bfi_gguf::f16_to_f32;
-
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
@@ -61,6 +59,16 @@ pub(super) fn best() -> &'static Kernels {
     } else {
         &KERNELS
     }
+}
+
+/// Whether a test can run its `sdot` half here; without it the test counts as skipped.
+#[cfg(test)]
+fn dotprod_or_skip() -> bool {
+    let found = std::arch::is_aarch64_feature_detected!("dotprod");
+    if !found {
+        crate::skip_test("dotprod not detected; the sdot half skipped");
+    }
+    found
 }
 
 /// The tables this CPU can run.
@@ -129,6 +137,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Mull>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Mull>>() },
     ],
+    decode_streams: &[],
     decode_steps: DECODE_STEPS,
 };
 
@@ -148,6 +157,7 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
     ],
+    decode_streams: &[],
     decode_steps: DECODE_STEPS,
 };
 
@@ -176,6 +186,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
         unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
     ],
+    decode_streams: &[],
     decode_steps: DECODE_STEPS,
 };
 
@@ -260,10 +271,26 @@ width_dispatch!(group sdot_gk, BlockQ8K, s_gk);
 width_dispatch!(group sdot_gk6, BlockQ8K, s_gk6);
 width_dispatch!(group i8mm_gq8, BlockQ8_0, q8_group_mm);
 
-/// The little-endian f16 at `b[off..off + 2]`, widened exactly.
+/// The little-endian f16 at `b[off..off + 2]`, widened exactly by one base-ISA `fcvt`.
+/// (`bfi_gguf::f16_to_f32` checks for `fp16` and calls out of line on every use: too much
+/// for a tile that converts a scale per weight block.)
 #[inline(always)]
 fn f16_at(b: &[u8], off: usize) -> f32 {
-    f16_to_f32(u16::from_le_bytes([b[off], b[off + 1]]))
+    let h = &b[off..off + 2];
+    let out: f32;
+    // SAFETY: reads the 2 bytes of `h` (`ldr h` takes any alignment); half-to-single
+    // `fcvt` is baseline aarch64.
+    unsafe {
+        core::arch::asm!(
+            "ldr {t:h}, [{p}]",
+            "fcvt {t:s}, {t:h}",
+            p = in(reg) h.as_ptr(),
+            t = lateout(vreg) out,
+            // Not `preserves_flags`: a signalling NaN sets FPSR.IOC.
+            options(pure, readonly, nostack),
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -273,6 +300,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regression_f16_at_widens_every_half_to_the_bits_of_the_reference() {
+        for h in 0..=u16::MAX {
+            let [lo, hi] = h.to_le_bytes();
+            let (got, want) = (f16_at(&[0xFF, lo, hi], 1), bfi_gguf::f16_to_f32(h));
+            assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()), "{h:#06x}: {got} vs {want}");
+        }
+    }
+
+    #[test]
     fn neon_kernels_match_their_scalar_references() {
         assert_row_kernels_match_reference(&KERNELS);
     }
@@ -280,7 +316,7 @@ mod tests {
     #[test]
     fn neon_tiles_match_the_dequantized_references_at_every_width() {
         assert_tiles_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_tiles_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -289,7 +325,7 @@ mod tests {
     fn neon_q1_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
         use super::super::decode_rows_tests::assert_decode_rows_match_reference;
         assert_decode_rows_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -298,7 +334,7 @@ mod tests {
     fn neon_q8_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
         use super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference;
         assert_q8_0_decode_rows_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_q8_0_decode_rows_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -307,7 +343,7 @@ mod tests {
     fn neon_k_quant_tiles_equal_the_exact_reference_bit_for_bit() {
         use super::super::k_tile_tests::assert_k_tiles_match_reference;
         assert_k_tiles_match_reference(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_k_tiles_match_reference(&KERNELS_DOTPROD);
         }
     }
@@ -316,7 +352,7 @@ mod tests {
     fn the_i8mm_table_passes_every_shared_check_where_detected() {
         use super::super::decode_rows_tests::{assert_decode_rows_match_reference, assert_q8_0_decode_rows_match_reference};
         if !has_i8mm() {
-            super::super::tests::skip_note("i8mm not detected; i8mm table checks skipped");
+            crate::skip_test("i8mm not detected; i8mm table checks skipped");
             return;
         }
         // The tiles check runs every group against its tile (the smmla groups included).
@@ -332,7 +368,7 @@ mod tests {
     fn neon_kernels_are_exact_on_saturated_blocks() {
         use super::super::saturation_tests::assert_saturated_blocks_are_exact;
         assert_saturated_blocks_are_exact(&KERNELS);
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if dotprod_or_skip() {
             assert_saturated_blocks_are_exact(&KERNELS_DOTPROD);
         }
     }

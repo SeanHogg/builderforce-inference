@@ -23,6 +23,12 @@ pub(super) enum Kernel<'a> {
     F32(&'a [f32], usize),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The [`StepKernel::kind`] of the last step [`Kernel::dots`] ran on this thread.
+    pub(super) static RAN: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The activation row in every format a call's kernels read.
 pub(super) struct Acts<'a> {
     pub x: &'a [f32],
@@ -81,7 +87,11 @@ impl<'a> Kernel<'a> {
     /// `+ 1`: prefetch hints stop there.
     #[inline]
     pub(super) fn dots(&self, r0: usize, end: usize, a: &Acts<'_>, out: &mut [f32]) {
-        let acts = DecodeActs { q8_0: a.q8_0, q8_0_sums: a.q8_0_sums };
+        let acts = DecodeActs { q8k: a.q8k, q8_0: a.q8_0, q8_0_sums: a.q8_0_sums };
+        #[cfg(test)]
+        if let Kernel::Tile(_, step, ..) = self {
+            RAN.set(Some(step.kind()));
+        }
         match *self {
             Kernel::Tile(_, StepKernel::Rows { rows, .. }, w, rb) => rows(&w[r0 * rb..(r0 + out.len()) * rb], &acts, out),
             Kernel::Tile(_, StepKernel::RowsAhead { rows, .. }, w, rb) => {

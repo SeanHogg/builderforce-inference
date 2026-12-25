@@ -142,7 +142,7 @@ fn check(k: &Kernels, fmt: &Format, code: fn(&[u8], usize) -> i32, w: &[u8], nb:
     let mut ysum = vec![0i32; xs.len()];
     act_sums(xs, &mut ysum);
     let mut got = vec![f32::NAN; n_rows];
-    let (entry, acts) = (decode_entry(k, fmt.type_id), DecodeActs { q8_0: xs, q8_0_sums: &ysum });
+    let (entry, acts) = (decode_entry(k, fmt.type_id), DecodeActs { q8k: &[], q8_0: xs, q8_0_sums: &ysum });
     (entry.rows)(w, &acts, &mut got);
     let mut hinted = vec![f32::NAN; n_rows];
     (entry.rows_ahead)(w, &acts, w.as_ptr_range().end, &mut hinted);
