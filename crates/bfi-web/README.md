@@ -245,3 +245,11 @@ what was allocated: at the default budget with f16, Bonsai 8B / 4B ≈ 14 336
 tokens and 1.7B ≈ 18 688 (f32: 7 168 / 9 216). The formula is in
 `docs/PRD-bfi-web.md` §6. The host streams the file;
 bfi-web holds at most the header plus one tensor in wasm memory while loading.
+
+## License
+
+MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
+keep the copyright notice and permission notice in [LICENSE](../../LICENSE).
+
+Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
+[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES).

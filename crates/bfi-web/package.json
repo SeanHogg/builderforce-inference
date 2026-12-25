@@ -28,7 +28,9 @@
     "pkg-threads/bfi_web.d.ts",
     "pkg-threads/bfi_web_bg.wasm",
     "pkg-threads/snippets",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
   ],
   "sideEffects": false,
   "keywords": ["webgpu", "wasm", "llm", "gguf", "bonsai", "inference"],

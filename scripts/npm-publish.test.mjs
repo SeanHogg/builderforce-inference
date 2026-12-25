@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   isPublished, isNotFound, tagName, missingFiles, expandPlatformGlobs,
   missingFromPack, strayGitignores, publishArgs, npmView, tagTarget,
   isCommitSha, fetchCommit, resolveTagTarget,
 } from './npm-publish.mjs';
+import { BFI_NOTICES, copyNotices, REPO_ROOT } from './notices.mjs';
 
 test('isPublished: exact version match only', () => {
   assert.equal(isPublished('2026.12.23\n', '2026.12.23'), true);
@@ -134,3 +137,29 @@ test('regression: platforms.json matches the bfi-node.yml build matrix', () => {
   const matrix = [...yml.matchAll(/^\s+platform:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   assert.deepEqual([...matrix].sort(), [...listed].sort());
 });
+
+test('copyNotices: both files byte for byte, and a missing one throws', () => {
+  const to = mkdtempSync(join(tmpdir(), 'bfi-notices-'));
+  const from = mkdtempSync(join(tmpdir(), 'bfi-root-'));
+  try {
+    copyNotices(to);
+    for (const name of BFI_NOTICES) assert.deepEqual(readFileSync(join(to, name)), readFileSync(join(REPO_ROOT, name)));
+    writeFileSync(join(from, 'LICENSE'), 'x');
+    assert.throws(() => copyNotices(to, from), /THIRD_PARTY_NOTICES/);
+  } finally {
+    for (const dir of [to, from]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const crate of ['bfi-node', 'bfi-web']) {
+  test(`regression: ${crate} ships LICENSE and THIRD_PARTY_NOTICES, and never commits the copies`, () => {
+    // regression: both packages reached npm with neither file.
+    const dir = join(REPO_ROOT, 'crates', crate);
+    const { files } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    const ignored = readFileSync(join(dir, '.gitignore'), 'utf8').split(/\r?\n/);
+    for (const name of BFI_NOTICES) {
+      assert.ok(files.includes(name), `package.json files lacks ${name}`);
+      assert.ok(ignored.includes(`/${name}`), `.gitignore lacks /${name}`);
+    }
+  });
+}

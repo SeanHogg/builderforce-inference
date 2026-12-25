@@ -15,6 +15,9 @@ on:
       - 'crates/bfi-models/**'
       - 'crates/bfi-gguf/**'
       - 'scripts/npm-publish.mjs'
+      - 'scripts/notices.mjs'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES'
       - 'Cargo.lock'
       - '.github/workflows/bfi-web.yml'
 
@@ -65,7 +68,7 @@ jobs:
         working-directory: crates/bfi-web
         run: npm run check:threads
       - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs
       # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry
       # exists and is in `npm pack --dry-run`, then publishes + tags.
       - name: Publish (skip if already on npm) and tag

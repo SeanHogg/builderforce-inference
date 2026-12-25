@@ -9,10 +9,13 @@
 // NPM_PROVENANCE=false drops `--provenance` (e.g. a private fork).
 // A package dir may hold `platforms.json` ({"platforms":[…]}); a `files` glob such as
 // `bfi_node.*.node` is then expanded to one required file per platform.
+// LICENSE and THIRD_PARTY_NOTICES are copied from the repository root into the package dir first
+// (gitignored there); package.json `files` names both, so the checks below require them.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { copyNotices } from './notices.mjs';
 
 /** `npm view <name>@<version> version` printed exactly this version ⇒ it is on npm. */
 export function isPublished(viewOutput, version) {
@@ -146,6 +149,7 @@ function main() {
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   const { name, version } = pkg;
 
+  copyNotices(dir);
   const expected = expectedFiles(dir, pkg);
   for (const g of strayGitignores(expected)) rmSync(join(dir, g), { force: true });
   const missing = missingFiles(expected, (f) => existsSync(join(dir, f)));

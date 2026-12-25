@@ -40,3 +40,11 @@ limits and `shader-f16`); the CPU runs on rayon's pool, plans against half the m
 RAM, and its default KV budget is a quarter of that share (512 MiB–2 GiB) rather than
 wasm's 512 MiB. A panic inside the engine is the native twin of a wasm trap: the call
 rejects with a `RuntimeError` and the engine is poisoned — create a new one.
+
+## License
+
+MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
+keep the copyright notice and permission notice in [LICENSE](../../LICENSE).
+
+Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
+[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES).

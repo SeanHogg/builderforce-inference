@@ -14,7 +14,9 @@
     "index.js",
     "index.d.ts",
     "bfi_node.*.node",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
   ],
   "engines": {
     "node": ">=18"

@@ -1,4 +1,5 @@
 // Pure helpers for build.mjs (no IO, so they are unit-tested in lib.test.mjs).
+import { BFI_NOTICES } from '../../scripts/notices.mjs';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -84,7 +85,7 @@ export function builtinExtensionsPath(platform, arch) {
  * The Builderforce extension looks for the binary at exactly this path; do not move it.
  */
 export const BFI_DIR = 'bfi';
-export const BFI_NOTICES = ['LICENSE', 'THIRD_PARTY_NOTICES'];
+export { BFI_NOTICES };
 export function bfiBinaryName(platform) {
   return platform === 'win32' ? 'bfi.exe' : 'bfi';
 }

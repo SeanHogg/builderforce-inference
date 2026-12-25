@@ -227,4 +227,8 @@ History was extracted from `SeanHogg/Builderforce.ai` (`desktop/`).
 
 ## License
 
-MIT
+MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
+keep the copyright notice and permission notice in [LICENSE](./LICENSE).
+
+Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
+[THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES).
