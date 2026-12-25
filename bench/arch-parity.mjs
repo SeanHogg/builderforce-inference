@@ -4,31 +4,30 @@
 // Per model: start llama.cpp's prebuilt `llama-server` on it, tokenize the fixed prompt there
 // (`/tokenize`, BOS per the GGUF) and decode N tokens greedily, one `/completion` per token,
 // reading the most likely tokens' log-probabilities (`n_probs`). The next id is the most
-// likely token of those RAW logits, not the sampler's pick: the request sets ignore_eos so a
-// step never stops, which bans every end-of-generation token in the sampler, and bfi's
-// `greedy_ids` bans none. Then:
+// likely token of those RAW logits, not the sampler's pick, which is forced to a harmless
+// token (parity-llama.mjs). Then:
 //   - `greedy_ids` runs on the SAME prompt ids, greedily, and again teacher-forced on
 //     llama.cpp's ids, printing its log-probs of llama.cpp's candidates at every step;
 //   - llama.cpp runs teacher-forced on its own ids under each CONTROLS configuration: how much
-//     it differs from itself is the only source of the near-tie tolerance.
-// The verdict rule (identical / near-tie / different) is in parity-verdict.mjs. bfi's own
+//     it differs from itself is the only source of the tolerance.
+// The verdict rule (identical / drift / near-tie / different) is in parity-verdict.mjs. bfi's own
 // tokenization of the prompt is compared too and reported apart, so a tokenizer gap is not
 // read as a model gap (or hidden by one).
 //
 // Run: node bench/arch-parity.mjs --server <llama-server> --bfi <greedy_ids> --threads 4
 //        --model llama=/m/smollm2.gguf --model gemma3=/m/gemma.gguf [--n 32] [--out parity-out]
-import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
-import { CONTROLS, N_PROBS, TOLERANCE_FACTOR, candidatesOf, closeness, firstDivergence, fmt, judge } from './parity-verdict.mjs';
+import { controlRuns, controlServers, llamaRun, topOf } from './parity-llama.mjs';
+import { CONTROLS, TOLERANCE_FACTOR, candidatesOf, closeness, firstDivergence, fmt, judge } from './parity-verdict.mjs';
 
-export { firstDivergence };
+export { firstDivergence, topOf };
 
 export const PROMPT = 'The capital of France is';
 export const N_TOKENS = 32;
-const PORT = 18080;
 
 export function parseParityArgs(argv) {
   const o = { server: '', bfi: '', model: [], threads: 4, n: N_TOKENS, out: 'parity-out' };
@@ -72,10 +71,13 @@ export function compareRun(name, llama, bfi, controls = []) {
   };
 }
 
-/** A run fails on an error, a `different` verdict, or a tokenization difference. */
-export const failed = (r) => Boolean(r.error) || r.verdict === 'different' || !r.tokenizerEqual;
+/** A drift from a tolerance that is not sound: reported, but nothing to fail the job on. */
+export const warned = (r) => r.verdict === 'drift' && !r.closeness.sound;
 
-const VERDICT_LABEL = { identical: 'identical', 'near-tie': 'NEAR-TIE (ids differ)', different: 'DIFFERENT' };
+/** A run fails on an error, a `different` verdict, a `drift` it can judge, or a tokenization difference. */
+export const failed = (r) => Boolean(r.error) || r.verdict === 'different' || (r.verdict === 'drift' && !warned(r)) || !r.tokenizerEqual;
+
+const VERDICT_LABEL = { identical: 'identical', drift: 'DRIFT (identical ids, log-probs outside tolerance)', 'near-tie': 'NEAR-TIE (ids differ)', different: 'DIFFERENT' };
 
 export function toMarkdown(results, meta) {
   const yes = (b) => (b ? 'identical' : 'DIFFERENT');
@@ -84,138 +86,47 @@ export function toMarkdown(results, meta) {
     '',
     `prompt ${JSON.stringify(meta.prompt)}, ${meta.n} greedy tokens, llama.cpp ${meta.llamaTag ?? '?'}`,
     '',
-    `Δ = |log-prob difference| against llama.cpp over its own ids. Tolerance = ${TOLERANCE_FACTOR} × the largest Δ of llama.cpp against itself. A near-tie needs both margins and bfi's max Δ within it.`,
+    `Δ = |log-prob difference| against llama.cpp over its own ids. Tolerance = ${TOLERANCE_FACTOR} × the largest Δ of llama.cpp against itself, for the max and the mean Δ apart. Both margins of a differing token are held to the max Δ's tolerance. It is sound only if a control changed the weight matmuls; otherwise a drift is a warning.`,
     '',
-    '| model | generated ids | first diverging token | prompt tokenization | bfi max Δ | bfi mean Δ | llama.cpp self max Δ | tolerance | llama.cpp margin | bfi margin |',
-    '|---|---|---|---|---|---|---|---|---|---|',
+    '| model | generated ids | first diverging token | prompt tokenization | bfi max Δ | llama.cpp self max Δ | tolerance | bfi mean Δ | llama.cpp self mean Δ | mean tolerance | tolerance sound | llama.cpp margin | bfi margin |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|',
   ];
   const notes = [];
   for (const r of results) {
     if (r.error) {
-      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/')} | | | | | | | | |`);
+      lines.push(`| ${r.name} | ERROR: ${r.error.replace(/\|/g, '/')} |${' |'.repeat(11)}`);
       continue;
     }
     const c = r.closeness;
-    const cells = [c?.bfi.max, c?.bfi.mean, c?.selfMax, c?.tolerance, c?.competing?.llamaMargin, c?.competing?.bfiMargin].map(fmt);
+    const cells = [c?.bfi.max, c?.selfMax, c?.tolerance, c?.bfi.mean, c?.selfMean, c?.meanTolerance].map(fmt);
+    cells.push(c ? (c.sound ? 'yes' : 'NO') : '-', ...[c?.competing?.llamaMargin, c?.competing?.bfiMargin].map(fmt));
     lines.push(`| ${r.name} | ${VERDICT_LABEL[r.verdict]} | ${r.divergesAt === -1 ? '-' : r.divergesAt} | ${yes(r.tokenizerEqual)} | ${cells.join(' | ')} |`);
     notes.push(...describe(r));
   }
   return [...lines, '', ...notes].join('\n') + '\n';
 }
 
+/** One control's line: its difference from the base run, or why it says nothing. */
+function describeControl(k) {
+  if (k.error) return `${k.name} not run: ${k.error}`;
+  const numbers = `max Δ ${fmt(k.max)}, mean Δ ${fmt(k.mean)} (${k.compared} compared, ${k.missing} missing)`;
+  return `${k.name} vs itself: ${k.exercised ? numbers : `not exercised, ${numbers}`}`;
+}
+
+const REASON_LABEL = { drift: 'outside tolerance', different: 'not a near-tie' };
+
 /** The details behind one row: the control runs, the competing tokens, why it failed. */
 export function describe(r) {
   const c = r.closeness;
   if (!c) return [];
-  const out = c.controls.map(
-    (k) => `- ${r.name}: llama.cpp ${k.name} vs itself: max Δ ${fmt(k.max)}, mean Δ ${fmt(k.mean)} (${k.compared} compared, ${k.missing} missing)`,
-  );
+  const out = c.controls.map((k) => `- ${r.name}: llama.cpp ${describeControl(k)}`);
+  if (!c.sound) out.push(`- ${r.name}: the tolerance is NOT SOUND: no control changed this model's weight matmuls`);
   out.push(`- ${r.name}: bfi max Δ ${fmt(c.bfi.max)} at step ${c.bfi.maxStep}, token ${c.bfi.maxId} (${c.bfi.compared} compared, ${c.bfi.missing} missing)`);
-  if (c.competing) {
-    const { llama, bfi, llamaMargin, bfiMargin } = c.competing;
-    out.push(`- ${r.name}: at token ${r.divergesAt} llama.cpp picks ${llama} by ${fmt(llamaMargin)}, bfi picks ${bfi} by ${fmt(bfiMargin)}`);
+  for (const { at, llama, bfi, llamaMargin, bfiMargin } of c.disagreements) {
+    out.push(`- ${r.name}: at token ${at} llama.cpp picks ${llama} by ${fmt(llamaMargin)}, bfi picks ${bfi} by ${fmt(bfiMargin)}`);
   }
-  for (const why of r.reasons) out.push(`- ${r.name}: not a near-tie: ${why}`);
+  for (const why of r.reasons) out.push(`- ${r.name}: ${REASON_LABEL[r.verdict]}: ${why}`);
   return out;
-}
-
-/** The step in a `/completion` response: its tokens by raw log-probability, best first. */
-export function topOf(response, step) {
-  const top = response.completion_probabilities?.[0]?.top_logprobs;
-  if (!Array.isArray(top) || top.length === 0) throw new Error(`/completion gave no top_logprobs at step ${step} (n_probs)`);
-  return top.map(({ id, logprob }) => ({ id, logprob }));
-}
-
-async function waitHealthy(exited, timeoutMs = 300_000) {
-  const t0 = Date.now();
-  let last = 'no response';
-  while (Date.now() - t0 < timeoutMs) {
-    if (exited.why) throw new Error(`llama-server ${exited.why} before it was healthy`);
-    try {
-      const r = await fetch(`http://127.0.0.1:${PORT}/health`);
-      if (r.ok) return;
-      last = `HTTP ${r.status}`;
-    } catch (e) {
-      last = e.message; // not listening yet (model loading); kept for the timeout error
-    }
-    await new Promise((res) => setTimeout(res, 500));
-  }
-  throw new Error(`llama-server not healthy after ${timeoutMs} ms (last: ${last})`);
-}
-
-async function post(path, body) {
-  const r = await fetch(`http://127.0.0.1:${PORT}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status} ${await r.text()}`);
-  return r.json();
-}
-
-/** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
-async function withServer(server, gguf, threads, extra, fn) {
-  const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', '512', '-np', '1', '--no-warmup', ...extra];
-  const proc = spawn(server, args, { stdio: ['ignore', 'inherit', 'inherit'] });
-  const exited = { why: '' };
-  const gone = new Promise((resolve) => {
-    const done = (why) => {
-      exited.why = why;
-      resolve();
-    };
-    proc.on('exit', (code, signal) => done(`exited (${code ?? signal})`));
-    proc.on('error', (e) => done(`did not start: ${e.message}`));
-  });
-  try {
-    await waitHealthy(exited);
-    return await fn();
-  } finally {
-    proc.kill('SIGKILL');
-    await gone; // the next server binds the same port
-  }
-}
-
-/** Decode `n` steps after `prompt`, feeding `forced` ids, or the most likely ones without it. */
-async function decodeSteps(prompt, n, forced) {
-  const steps = [];
-  const ids = [...prompt];
-  for (let i = 0; i < n; i++) {
-    const top = topOf(
-      await post('/completion', {
-        prompt: ids,
-        n_predict: 1,
-        n_probs: N_PROBS,
-        temperature: 0,
-        top_k: 1,
-        samplers: ['top_k'],
-        ignore_eos: true,
-        cache_prompt: true, // the ids so far stay in the KV cache: each step decodes one token
-      }),
-      i,
-    );
-    const id = forced ? forced[i] : top[0].id;
-    steps.push({ id, top });
-    ids.push(id);
-  }
-  return steps;
-}
-
-/** llama.cpp's prompt ids and its raw-argmax greedy continuation, with each step's top tokens. */
-const llamaRun = (o, gguf) =>
-  withServer(o.server, gguf, o.threads, [], async () => {
-    const { tokens: prompt } = await post('/tokenize', { content: PROMPT, add_special: true });
-    const steps = await decodeSteps(prompt, o.n);
-    return { prompt, generated: steps.map((s) => s.id), steps };
-  });
-
-/** Every control configuration, teacher-forced on the base run's ids. */
-async function controlRuns(o, gguf, llama) {
-  const runs = [];
-  for (const { name, args } of CONTROLS) {
-    const steps = await withServer(o.server, gguf, o.threads, args, () => decodeSteps(llama.prompt, o.n, llama.generated));
-    runs.push({ name, steps });
-  }
-  return runs;
 }
 
 async function bfiRun(o, gguf, llama) {
@@ -230,12 +141,14 @@ async function bfiRun(o, gguf, llama) {
 async function main() {
   const o = parseParityArgs(process.argv.slice(2));
   mkdirSync(o.out, { recursive: true });
+  const variants = mkdtempSync(join(tmpdir(), 'arch-parity-'));
+  const servers = controlServers(o.server, variants);
   const results = [];
   for (const [name, gguf] of o.model) {
     try {
-      const llama = await llamaRun(o, gguf);
+      const llama = await llamaRun(o, gguf, PROMPT);
       const bfi = await bfiRun(o, gguf, llama);
-      const controls = await controlRuns(o, gguf, llama);
+      const controls = await controlRuns(o, gguf, llama, servers);
       const r = compareRun(name, llama, bfi, controls);
       results.push(r);
       console.log(`${name}: generated ${r.verdict}${r.generatedEqual ? '' : ` (differ at ${r.divergesAt})`}; tokenizer ${r.tokenizerEqual ? 'identical' : `differs at ${r.tokenizerDivergesAt}`}`);
@@ -247,9 +160,12 @@ async function main() {
       results.push({ name, error: e.message });
     }
   }
+  rmSync(variants, { recursive: true, force: true });
   const meta = { prompt: PROMPT, n: o.n, llamaTag: process.env.LLAMA_TAG, toleranceFactor: TOLERANCE_FACTOR, controls: CONTROLS };
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
   writeFileSync(join(o.out, 'results.md'), toMarkdown(results, meta));
+  const unsure = results.filter(warned);
+  if (unsure.length) console.warn(`parity warning, log-probs outside a tolerance that is not sound: ${unsure.map((r) => r.name).join(', ')}`);
   const bad = results.filter(failed);
   if (bad.length) {
     console.error(`parity failed: ${bad.map((r) => r.name).join(', ')}`);

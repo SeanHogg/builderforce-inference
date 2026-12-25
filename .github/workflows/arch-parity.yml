@@ -1,9 +1,10 @@
 # Greedy equivalence of bfi against llama.cpp, one public GGUF per architecture family bfi
 # loads besides qwen3 / qwen35 (COM-G042): the same prompt token ids into both engines, 32
-# greedy tokens. Identical ids pass; differing ids pass only as a reported near-tie, whose
-# tolerance is what llama.cpp differs from itself by under other flags on the same model
-# (the rule: bench/parity-verdict.mjs). bfi's own tokenization of the prompt is checked
-# against llama.cpp's too (bench/arch-parity.mjs reports the two verdicts apart).
+# greedy tokens and their log-probabilities. The tolerance is what llama.cpp differs from
+# itself by on the same model under other flags and another of the release's CPU libraries;
+# differing ids pass only as a reported near-tie (the rule: bench/parity-verdict.mjs). bfi's
+# own tokenization of the prompt is checked against llama.cpp's too (bench/arch-parity.mjs
+# reports the two verdicts apart).
 #
 # llama.cpp is the official prebuilt release (llama-server), as in bench-engines.yml. Models
 # are pinned by Hugging Face revision and SHA256 (the LFS oids at those revisions).
@@ -22,6 +23,10 @@ on:
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/src/tokenize.rs'
       - 'crates/bfi-runtime/src/tokenize/**'
+      - 'crates/bfi-runtime/examples/greedy_ids.rs'
+      - 'bench/arch-parity*.mjs'
+      - 'bench/parity-*.mjs'
+      - '.github/workflows/arch-parity.yml'
 
 permissions:
   contents: read
@@ -56,7 +61,7 @@ jobs:
           toolchain: 1.100.1
 
       - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs
+        run: node --test bench/arch-parity.test.mjs bench/parity-llama.test.mjs
 
       - name: Build bfi's greedy_ids (release)
         run: |
