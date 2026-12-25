@@ -1,0 +1,124 @@
+// The crate section of THIRD_PARTY_NOTICES: what is in it, and which crates may ship. No cargo needed here;
+// `crate-notices.mjs --check` holds the committed section to Cargo.lock.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  aboutConfig, ARTEFACTS, CARGO_ABOUT_VERSION, exceptionProblems, EXCEPTIONS, licenseFileFor, noticeText, recordsOf,
+  renderSection, SECTION_START, thirdParty, withSection,
+} from './crate-notices.mjs';
+import { REPO_ROOT } from './notices.mjs';
+
+const read = (file) => readFileSync(join(REPO_ROOT, file), 'utf8').replaceAll('\r\n', '\n');
+const CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index';
+const record = (over = {}) => ({
+  name: 'a', version: '1.0.0', source: CRATES_IO, manifest_path: '/reg/a-1.0.0/Cargo.toml', authors: [], repository: null,
+  artefact: 'bfi', licenseId: 'MIT', text: 'A', found: true, ...over,
+});
+const optionExt = (over = {}) => record({ name: 'option-ext', version: '0.2.0', licenseId: 'MPL-2.0', text: 'MPL', ...over });
+
+test('the option-ext exception holds for the published crate at the shipped version', () => {
+  assert.deepEqual(exceptionProblems([optionExt(), record()]), []);
+});
+
+test('the MPL-2.0 exception covers option-ext 0.2.0 only, and no other MPL crate', () => {
+  assert.deepEqual(EXCEPTIONS.map((e) => [e.crate, e.versions, e.license]), [['option-ext', ['0.2.0'], 'MPL-2.0']]);
+  assert.doesNotMatch(read('scripts/crate-licenses.toml'), /MPL/);
+  assert.match(exceptionProblems([optionExt(), record({ licenseId: 'MPL-2.0' })]).join(), /a 1\.0\.0 is MPL-2\.0 and has no exception/);
+  assert.match(exceptionProblems([optionExt(), optionExt({ version: '0.3.0' })]).join(), /option-ext 0\.3\.0: the exception covers 0\.2\.0 only/);
+  assert.match(exceptionProblems([optionExt({ licenseId: 'MIT' })]).join(), /is MIT now/);
+});
+
+test('a patched or vendored copy fails: "unmodified" no longer holds', () => {
+  for (const source of [null, 'git+https://github.com/x/option-ext#abc', 'registry+https://example.com/index']) {
+    assert.match(exceptionProblems([optionExt({ source })]).join('\n'), /may be modified/, String(source));
+  }
+  // The same terms, read from the manifest: no [patch] or [replace], and no dependency on it from elsewhere.
+  const manifest = read('Cargo.toml');
+  assert.doesNotMatch(manifest, /^\[(patch|replace)\b/m);
+  const locked = read('Cargo.lock').split('[[package]]').filter((entry) => entry.includes('name = "option-ext"'));
+  assert.equal(locked.length, 1);
+  assert.ok(locked[0].includes(`source = "${CRATES_IO}"`));
+});
+
+test('an exception for a crate no binary contains is reported', () => {
+  assert.match(exceptionProblems([record()]).join(), /option-ext 0\.2\.0 is excepted but not in any binary/);
+});
+
+test('aboutConfig: the accepted list, then one section per exception', () => {
+  assert.equal(aboutConfig('accepted = ["MIT"]\n'), 'accepted = ["MIT"]\n\n[option-ext]\naccepted = ["MPL-2.0"]\n');
+});
+
+test('recordsOf: one record per crate and licence; a template text is not a found one', () => {
+  const report = { licenses: [{ id: 'MIT', text: 't', source_path: null, used_by: [{ crate: { name: 'a' } }, { crate: { name: 'b' } }] }] };
+  assert.deepEqual(recordsOf(report, 'bfi').map((r) => [r.name, r.artefact, r.licenseId, r.found]), [['a', 'bfi', 'MIT', false], ['b', 'bfi', 'MIT', false]]);
+});
+
+test('licenseFileFor: the file named for the licence, else one that names none', () => {
+  assert.equal(licenseFileFor(['license-apache-2.0', 'license-mit'], 'MIT'), 'license-mit');
+  assert.equal(licenseFileFor(['LICENSE-APACHE', 'LICENSE-CC0', 'LICENSE-MIT0'], 'Apache-2.0'), 'LICENSE-APACHE');
+  assert.equal(licenseFileFor(['LICENSE_A2', 'LICENSE_CC0'], 'Apache-2.0'), 'LICENSE_A2');
+  assert.equal(licenseFileFor(['Cargo.toml', 'LICENSE.txt'], 'MIT'), 'LICENSE.txt');
+  assert.equal(licenseFileFor(['LICENSE-APACHE'], 'MIT'), null);
+  assert.equal(licenseFileFor(['LICENSE-MIT0'], 'MIT'), null);
+});
+
+test('regression: a template licence is replaced by the crate\'s own file, or names its authors', () => {
+  // regression: cargo-about gave "Copyright (c) <year> <copyright holders>" for Microsoft's windows crates.
+  const template = 'MIT License\n\nCopyright (c) <year> <copyright holders>\n\nPermission';
+  const files = { 'license-mit': 'Copyright (c) Microsoft Corporation.\r\n' };
+  const fs = (names) => ({ readDir: () => names, read: (file) => files[file.replaceAll('\\', '/').split('/').pop()] });
+  assert.equal(noticeText(record({ found: false, text: template }), fs(['license-mit'])), 'Copyright (c) Microsoft Corporation.');
+  const named = noticeText(record({ found: false, text: template, authors: ['Ann'] }), fs([]));
+  assert.match(named, /published without a licence file/);
+  assert.match(named, /^Copyright \(c\) Ann$/m);
+  assert.doesNotMatch(named, /<year>/);
+});
+
+test('noticeText: a NOTICE file is kept with the licence', () => {
+  const fs = { readDir: () => ['NOTICE', 'LICENSE'], read: () => 'Product by X\n' };
+  assert.equal(noticeText(record({ text: 'Apache\n' }), fs), 'Apache\n\nProduct by X');
+});
+
+test('renderSection: each crate once with its binaries, equal texts once, an excepted crate with its source', () => {
+  const section = renderSection([record({ name: 'b' }), record(), record({ artefact: 'bfi-node' }), optionExt()], { textOf: (r) => r.text });
+  assert.ok(section.startsWith(SECTION_START));
+  assert.match(section, /^ {2}a 1\.0\.0 {2}MIT {2}\(bfi, bfi-node\)$/m);
+  assert.match(section, /^MIT: a 1\.0\.0, b 1\.0\.0$/m);
+  assert.equal(section.match(/^A$/gm).length, 1);
+  assert.match(section, /^https:\/\/static\.crates\.io\/crates\/option-ext\/option-ext-0\.2\.0\.crate$/m);
+  assert.match(section, /ship it unmodified/);
+});
+
+test('withSection keeps the handwritten part and is stable', () => {
+  const once = withSection('hand\n', `${SECTION_START}x\n`);
+  assert.ok(once.startsWith('hand\n\n\n'));
+  assert.equal(withSection(once, `${SECTION_START}x\n`), once);
+});
+
+test('thirdParty: drops our workspace crates only; an unknown local path stays', () => {
+  const ours = record({ name: 'bfi', source: null, manifest_path: 'C:\\r\\crates\\bfi\\Cargo.toml' });
+  const vendored = record({ name: 'v', source: null, manifest_path: 'C:\\r\\vendor\\v\\Cargo.toml' });
+  assert.deepEqual(thirdParty([ours, vendored, record()], 'c:/r').map((r) => r.name), ['v', 'a']);
+});
+
+test('regression: the artefacts cover the targets the workflows build, and CI installs the pinned cargo-about', () => {
+  const matrix = (file) => [...read(`.github/workflows/${file}`).matchAll(/^\s+target:\s*(\S+)\s*$/gm)].map((m) => m[1]).sort();
+  const targets = (name) => [...ARTEFACTS.find((a) => a.name === name).targets].sort();
+  assert.deepEqual(targets('bfi'), matrix('release.yml'));
+  assert.deepEqual(targets('bf-context'), matrix('release.yml'));
+  assert.deepEqual(targets('bfi-node'), matrix('bfi-node.yml'));
+  assert.ok(read('.github/actions/crate-notices/action.yml').includes(`VERSION: '${CARGO_ABOUT_VERSION}'`));
+});
+
+test('regression: THIRD_PARTY_NOTICES carries the crate section, with the MPL-2.0 text and source link', () => {
+  // regression: no artefact carried a notice for any of the crates compiled into it.
+  const notices = read('THIRD_PARTY_NOTICES');
+  const section = notices.slice(notices.indexOf(SECTION_START));
+  assert.ok(notices.includes(SECTION_START));
+  for (const { name } of ARTEFACTS) assert.match(section, new RegExp(`^  \\S.*\\(.*\\b${name}\\b.*\\)$`, 'm'), name);
+  assert.match(section, /^Mozilla Public License Version 2\.0$/m);
+  assert.match(section, /option-ext-0\.2\.0\.crate/);
+  assert.doesNotMatch(section, /<copyright holders>|<year>/);
+});

@@ -44,7 +44,8 @@ rejects with a `RuntimeError` and the engine is poisoned — create a new one.
 ## License
 
 MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
-keep the copyright notice and permission notice in [LICENSE](../../LICENSE).
+keep the copyright notice and permission notice in [LICENSE](https://github.com/SeanHogg/builderforce-inference/blob/main/LICENSE).
 
 Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
-[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES).
+the notices in [THIRD_PARTY_NOTICES](https://github.com/SeanHogg/builderforce-inference/blob/main/THIRD_PARTY_NOTICES),
+which cover the Rust crates in the binary too. Both files are in the npm package.
