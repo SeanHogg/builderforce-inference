@@ -14,10 +14,8 @@ pub struct RopeParams {
     pub beta_slow: f32,
     /// rope_dimension_count, often head_dim/2 * 2
     pub n_rot: usize,
-    /// rope_multi sections; None = classic RoPE
-    pub sections: Option<[usize; 4]>,
     /// `rope` pairs dim `i` with `i + n_rot/2` (llama.cpp NEOX, qwen2/qwen3)
-    /// instead of `i + 1` (GPT-J / llama). Ignored by `rope_multi`.
+    /// instead of `i + 1` (GPT-J / llama).
     pub neox: bool,
 }
 
@@ -77,7 +75,6 @@ pub trait Backend: Send + Sync {
     fn rms_norm(&self, x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<Tensor>;
     /// `x` is `[n_tokens, n_heads, head_dim]`.
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()>;
-    fn rope_multi(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()>;
     /// Softmax over the last dim. On the CPU a non-finite entry (`±inf`, NaN) weighs 0
     /// and a row with no finite entry, or holding `+inf`, is all zeros (`cpu::elementwise`).
     fn softmax_inplace(&self, x: &mut Tensor) -> anyhow::Result<()>;
@@ -94,9 +91,14 @@ pub trait Backend: Send + Sync {
     fn softplus(&self, x: &Tensor) -> anyhow::Result<Tensor>;
     /// L2 normalize along the last dim.
     fn l2_norm(&self, x: &Tensor, eps: f32) -> anyhow::Result<Tensor>;
-    /// `x`: `[tokens, channels]`; `kernel`: `[channels, k_len]` or `[k_len]` broadcast.
-    /// Causal depthwise conv over time; the kernel's first entry weighs the oldest token.
-    fn conv1d_causal(&self, x: &Tensor, kernel: &Tensor) -> anyhow::Result<Tensor>;
+    /// Causal depthwise conv over time of `x` (`[tokens, channels]`), the rows after those
+    /// of the calls before. `kernel` is `[k_len, channels]`: its first row weighs the oldest
+    /// token. `history` holds the last `min(n, k_len - 1)` input rows (`None` before the
+    /// first token) and is advanced past `x`.
+    fn conv1d_causal(&self, x: Tensor, kernel: &Tensor, history: &mut Option<Tensor>) -> anyhow::Result<Tensor>;
+    /// The normalized Walsh-Hadamard transform of every `block` (a power of two) of values
+    /// of each row, in place: of `x ⊙ signs`, or with `inverse` the transform times `signs`.
+    fn hadamard(&self, x: &mut Tensor, block: usize, signs: Option<&[f32]>, inverse: bool) -> anyhow::Result<()>;
     /// The gated delta net over `p`'s tokens, advancing its state; `[t, hv, d]`.
     fn gated_delta_step(&self, p: GatedDeltaParams<'_>) -> anyhow::Result<Tensor>;
     /// `q`: `[t, hq, d]`, `k`: `[tk, hkv, d]`, `v`: `[tk, hkv, d]`; GQA: `hq % hkv == 0`.

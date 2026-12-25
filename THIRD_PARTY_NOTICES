@@ -31,6 +31,7 @@ Files that port from them (crates/); scripts/notices.test.mjs holds this list to
 - bfi-gguf/src/types/q5_k.rs            Q5_K block format (ggml)
 - bfi-gguf/src/types/q6_k.rs            Q6_K block format (ggml)
 - bfi-gguf/src/types/q8_0.rs            Q8_0 block format (ggml)
+- bfi-models/src/hadamard.rs            the prism.hadamard contract and its transforms (llama.cpp)
 - bfi-models/src/host_ops.rs            GeGLU through the fp16 GELU table, sliding-window mask (ggml, llama.cpp)
 - bfi-models/src/qwen35/delta.rs        gated-delta (linear attention) layer (llama.cpp)
 - bfi-models/src/qwen35/full.rs         gated full-attention layer (llama.cpp)

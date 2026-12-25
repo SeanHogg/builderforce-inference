@@ -35,10 +35,6 @@ pub enum LoraError {
     /// The adapter was trained for another architecture than the base it is loaded over.
     #[error("{}: adapter is for architecture '{adapter}', the base is '{base}'", ADAPTER_ARCHITECTURE_MISMATCH)]
     ArchitectureMismatch { adapter: String, base: String },
-    /// A qwen35 full-attention `q_proj` that also produces the output gate (query+gate,
-    /// `out = 2 × n_head × head_dim`) over a base whose `attn_q` has no gate rows.
-    #[error("{}: {tensor} is a query+gate q_proj ({adapter_out} rows over the base's {base_out}); this {base} base's attn_q has no gate rows", ADAPTER_ARCHITECTURE_MISMATCH)]
-    GatedQuery { tensor: String, base: String, base_out: usize, adapter_out: usize },
     /// A module the adapter targets that has no bfi tensor (`lm_head`, `embed_tokens`, …).
     #[error("lora: unsupported target module '{module}' (in {key})")]
     UnsupportedTarget { module: String, key: String },
@@ -97,8 +93,6 @@ mod tests {
         );
         let unsupported = LoraError::UnsupportedArchitecture { base: "llama".into(), supported: "qwen3".into() };
         assert!(unsupported.to_string().starts_with("adapter_architecture_mismatch: base architecture 'llama'"));
-        let gated = LoraError::GatedQuery { tensor: "blk.3.attn_q.weight".into(), base: "qwen35".into(), base_out: 4, adapter_out: 8 };
-        assert!(gated.to_string().starts_with("adapter_architecture_mismatch: blk.3.attn_q.weight is a query+gate q_proj"));
         assert_eq!(LoraError::ConfigInvalid("x".into()).to_string(), "adapter_config_invalid: x");
     }
 

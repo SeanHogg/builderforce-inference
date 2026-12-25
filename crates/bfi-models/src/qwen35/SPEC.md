@@ -28,6 +28,19 @@ Q and K RMS norm per head, RoPE, softmax attention, then each head's output time
 one of four positions per pair (interleaved M-RoPE). For text the first three are equal, so this
 is qwen3's RoPE. Sections that give a pair to the fourth position are refused.
 
+**Hadamard-folded weights** (`src/hadamard.rs`, keys `prism.hadamard.*`; every Bonsai 2 and 2.5
+file). A listed weight is stored as `W·D·H`: signs `D`, then the normalized Walsh-Hadamard
+transform `H` of each `block_size` inputs. Its input is signed and transformed first; projections
+of one input share the result, and `ssm_beta` / `ssm_alpha` keep the plain one. A folded
+`token_embd` row is transformed, then signed, after the lookup, and with `tied_output` the head
+reads it as a folded weight. `gdn_v_grouped` puts the V heads of each K head side by side in
+`ssm_out`'s input. A LoRA delta is folded like the weight it is merged into. An architecture that
+does not apply this refuses the file.
+
+**Refused at load**: biases other than `ssm_dt.bias`, a conv kernel that is not a matrix, a
+`rope.dimension_count` wider than a head, over 512 blocks or none to run, and delta layers that
+would keep over 2^24 values each.
+
 **Gated delta** (`delta.rs`). Its heads come from `ssm.group_count` (Q/K), `ssm.time_step_rank`
 (V) and `ssm.state_size` (width), not from `attention.*`.
 
@@ -42,7 +55,7 @@ is qwen3's RoPE. Sections that give a pair to the fourth position are refused.
 | `rms_norm(y) ⊙ silu(z)`, then the output projection | `ssm_norm`, `ssm_out` |
 
 The conv is causal over the whole sequence, not over one call: a delta layer keeps the conv's
-last `kernel - 1` input rows with its recurrent state (`SeqState::conv_history`) and puts them
-in front of the next call's rows, so decode equals prefill however the prompt is cut.
+last `kernel - 1` input rows with its recurrent state (`SeqState::conv_history`), and a call
+computes its own rows behind them, so decode equals prefill however the prompt is cut.
 
 MTP / next-n tensors (`mtp.*`, `nextn.*`, `blk.{i}` past the trunk) are **loaded and not run**.

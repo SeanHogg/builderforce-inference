@@ -4,7 +4,7 @@
 //! is one module plus an `inventory::submit!` — the engine is not edited.
 //!
 //! M2: `qwen3` (dense, all full attention, Q/K-norm per head, GQA, SwiGLU).
-//! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, multi-section RoPE.
+//! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, Hadamard-folded weights.
 //! Dense families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, all
 //! on the one config-driven decoder (`dense_model`).
 //! [`layer_kinds`]: which layers are recurrent, read once for the load and the fit.
@@ -21,6 +21,7 @@ mod dense;
 mod dense_model;
 mod embed;
 mod family;
+mod hadamard;
 mod host_ops;
 pub mod kv_cache;
 pub mod kv_plan;

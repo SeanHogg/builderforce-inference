@@ -15,6 +15,11 @@ use fixtures::*;
 #[path = "lib_qwen35_tests.rs"]
 mod qwen35_tests;
 
+#[path = "lib_hybrid_fixtures.rs"]
+mod hybrid_fixtures;
+#[path = "lib_hybrid_tests.rs"]
+mod hybrid_tests;
+
 #[path = "lib_family_tests.rs"]
 mod family_tests;
 

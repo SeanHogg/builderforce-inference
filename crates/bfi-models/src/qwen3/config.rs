@@ -7,10 +7,17 @@ use super::{Qwen3Config, Qwen3Layer};
 use crate::dense::LayerDims;
 use crate::weights::arch_usize;
 
+/// The most blocks a header may ask for (llama.cpp's `LLAMA_MAX_LAYERS`): the loaders
+/// reserve per block before any tensor is found.
+pub(crate) const MAX_BLOCKS: usize = 512;
+
 /// The attention / RoPE hyperparameters of a qwen-family header under `arch` — the one
-/// parser behind qwen3 (whose config this is) and qwen35 (which adds its layer kinds).
+/// parser behind qwen3 (whose config this is), qwen35 (which adds its layer kinds) and the
+/// dense families, so what no loader may accept is refused here.
 pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Result<Qwen3Config> {
+    crate::hadamard::check_architecture(h, arch)?;
     let n_layer = arch_usize(h, arch, "block_count")?;
+    ensure!((1..=MAX_BLOCKS).contains(&n_layer), "{arch}.block_count {n_layer} is not in 1..={MAX_BLOCKS}");
     let n_embd = arch_usize(h, arch, "embedding_length")?;
     let n_ff = arch_usize(h, arch, "feed_forward_length")?;
     let n_ctx = arch_usize(h, arch, "context_length")?;

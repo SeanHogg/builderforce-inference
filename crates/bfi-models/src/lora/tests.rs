@@ -174,20 +174,22 @@ fn q_only_header(arch: &str, (n_out, n_in): (u64, u64)) -> ModelHeader {
 }
 
 #[test]
-fn regression_a_qwen35_query_plus_gate_q_proj_is_refused_as_an_architecture_mismatch() {
-    // The base's query is 2 rows; the adapter's q_proj is 4 rows (query + gate).
-    let gated = q_adapter(1, 2.0, (4, 32), vec![1.0; 32], vec![0.5; 4]);
-    let refusal = gated.check_base(&q_only_header("qwen35", (2, 32))).unwrap_err();
-    assert!(
-        matches!(&refusal, LoraError::GatedQuery { tensor, base_out: 2, adapter_out: 4, .. } if tensor == "blk.0.attn_q.weight"),
-        "{refusal:?}"
-    );
-    assert!(refusal.to_string().starts_with(ADAPTER_ARCHITECTURE_MISMATCH), "{refusal}");
-    // The same doubled shape on qwen3 is a plain shape mismatch, and a query-only qwen35
-    // q_proj is merged as before.
-    assert!(matches!(gated.check_base(&q_only_header("qwen3", (2, 32))), Err(LoraError::ShapeMismatch { .. })));
-    let query_only = q_adapter(1, 2.0, (2, 32), vec![1.0; 32], vec![0.5; 2]);
-    query_only.check_base(&q_only_header("qwen35", (2, 32))).unwrap();
+fn a_qwen35_q_proj_has_the_rows_of_the_bases_query_and_gate() {
+    let adapter = |rows: usize| q_adapter(1, 2.0, (rows, 32), vec![1.0; 32], vec![0.5; rows]);
+    let base = q_only_header("qwen35", (4, 32));
+    adapter(4).check_base(&base).unwrap();
+    assert!(matches!(adapter(2).check_base(&base), Err(LoraError::ShapeMismatch { .. })), "the query alone");
+}
+
+#[test]
+fn with_inputs_replaces_every_a_and_keeps_b() {
+    let adapter = q_adapter(2, 2.0, (2, 32), vec![1.0; 64], vec![0.5; 4]);
+    let doubled = adapter.with_inputs(|name, mut a| {
+        assert_eq!((name, a.shape.clone()), ("blk.0.attn_q.weight", vec![2, 32]));
+        a.as_f32_mut()?.iter_mut().for_each(|v| *v *= 2.0);
+        Ok(a)
+    });
+    assert_eq!(doubled.unwrap(), q_adapter(2, 2.0, (2, 32), vec![2.0; 64], vec![0.5; 4]));
 }
 
 #[test]

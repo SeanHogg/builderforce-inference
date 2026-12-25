@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
+use anyhow::ensure;
 use bfi_core::{Backend, RopeParams, Tensor};
 use bfi_gguf::GgufFile;
 
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{Act, Ffn, LayerDims};
+use crate::hadamard::{folded, Fold, Folding};
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::state::{Logits, SeqState, StateLayout};
@@ -44,6 +46,8 @@ struct Qwen35Config {
     layer_recurrent: Vec<bool>,
     /// `Some` when any layer is a delta layer.
     delta: Option<DeltaDims>,
+    /// `Some` when the file's weights are Hadamard-folded (Bonsai 2).
+    folding: Option<Folding>,
 }
 
 impl Qwen35Config {
@@ -72,6 +76,9 @@ pub(crate) struct Qwen35Model {
     output_norm: Tensor,
     /// `None` when tied to `tok_embd` ([`decoder::lm_head`]).
     pub(crate) output: Option<Tensor>,
+    /// The folds of the token embedding and of the head ([`decoder::lm_head`]).
+    embd_fold: Option<Fold>,
+    head_fold: Option<Fold>,
     layers: Vec<Qwen35Layer>,
     mtp: Vec<(String, Tensor)>,
 }
@@ -93,9 +100,13 @@ impl Architecture for Qwen35Arch {
 
 impl Qwen35Model {
     pub(crate) fn load(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&LoraAdapter>) -> anyhow::Result<Self> {
-        let src = WeightSource::new(file, adapter);
         let header = file.header();
         let mut cfg = parse_config(header)?;
+        let folded_adapter = match (&cfg.folding, adapter) {
+            (Some(folding), Some(adapter)) => Some(folding.adapter(backend.as_ref(), adapter)?),
+            _ => None,
+        };
+        let src = WeightSource::new(file, folded_adapter.as_ref().or(adapter));
 
         let tok_embd = cfg.base.checked_embedding(src.load(backend.as_ref(), "token_embd.weight")?)?;
 
@@ -104,10 +115,17 @@ impl Qwen35Model {
             layers.push(load_layer(src, backend.as_ref(), i, &cfg)?);
         }
 
+        let n_embd = cfg.base.n_embd;
         let output_norm = src.load(backend.as_ref(), "output_norm.weight")?;
+        ensure!(output_norm.n_elems() == n_embd, "output_norm.weight shape {:?} != [{n_embd}]", output_norm.shape);
         let output = match header.tensor("output.weight") {
             Ok(_) => Some(src.load(backend.as_ref(), "output.weight")?),
             Err(_) => None,
+        };
+        cfg.base.check_output(output.as_ref())?;
+        let (embd_fold, head_fold) = match &cfg.folding {
+            Some(folding) => (folding.embedding(n_embd)?, folding.head(output.is_none(), n_embd)?),
+            None => (None, None),
         };
 
         let mtp = load_mtp(src, backend.as_ref(), cfg.base.n_layer)?;
@@ -121,6 +139,8 @@ impl Qwen35Model {
             tok_embd,
             output_norm,
             output,
+            embd_fold,
+            head_fold,
             layers,
             mtp,
         })
@@ -133,6 +153,9 @@ impl Decoder for Qwen35Model {
         let (cfg, dims) = (&self.cfg.base, self.cfg.layer_dims());
         let eps = cfg.rms_eps;
         let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, cfg.n_ctx)?;
+        if let Some(fold) = &self.embd_fold {
+            fold.undo(b, &mut x)?;
+        }
 
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
@@ -151,8 +174,10 @@ impl Decoder for Qwen35Model {
     }
 
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
+        let (b, cfg) = (self.backend.as_ref(), &self.cfg.base);
+        let x = b.rms_norm(x, &self.output_norm, cfg.rms_eps)?;
         let lm_head = decoder::lm_head(&self.output, &self.tok_embd);
-        self.cfg.base.head(self.backend.as_ref(), x, &self.output_norm, lm_head)
+        decoder::logit_head(b, &folded(&self.head_fold, b, &x)?, lm_head, cfg.n_vocab)
     }
 }
 

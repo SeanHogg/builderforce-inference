@@ -99,7 +99,7 @@ fn regression_a_tied_qwen35_head_is_the_embedding_not_a_copy() {
     assert_eq!(logits(&tied), logits(&stored));
 }
 
-fn row_bits(l: &Logits) -> Vec<u32> {
+pub(super) fn row_bits(l: &Logits) -> Vec<u32> {
     l.as_slice().iter().map(|v| v.to_bits()).collect()
 }
 
@@ -110,7 +110,7 @@ fn toy_with_kernel(kernel: u32) -> Box<dyn Model> {
 
 /// Every position's logits, as bits, of `tokens` forwarded in calls of `lens` tokens;
 /// `between` runs on the state after each call.
-fn logits_in_calls(m: &dyn Model, tokens: &[u32], lens: &[usize], between: impl Fn(&mut SeqState)) -> Vec<Vec<u32>> {
+pub(super) fn logits_in_calls(m: &dyn Model, tokens: &[u32], lens: &[usize], between: impl Fn(&mut SeqState)) -> Vec<Vec<u32>> {
     let mut state = SeqState::allocate(&m.state_layout());
     let mut out = Vec::new();
     for &len in lens {
