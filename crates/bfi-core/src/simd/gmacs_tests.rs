@@ -11,7 +11,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use super::act::{quantize_rows, quantize_rows_into, ActBlock, BlockQ8K, BlockQ8_0};
+use super::act::{quantize_rows, quantize_rows_into, BlockQ8K, BlockQ8_0};
 use super::repack::GROUP_ROWS;
 use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{prefill, quant_dot, GroupDot, QuantTile};
@@ -22,12 +22,12 @@ use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats, TYPE_Q1_0, TYPE_
 const L1_IN: usize = 256;
 
 /// Median GMAC/s of 9 samples of `calls` calls of `f`, each `macs` multiply-adds.
-pub(super) fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
+pub(crate) fn gmacs(macs: usize, calls: usize, f: impl FnMut()) -> f64 {
     macs as f64 / seconds(calls, f) / 1e9
 }
 
 /// Median seconds per call of `f` over 9 samples of `calls` calls.
-fn seconds(calls: usize, mut f: impl FnMut()) -> f64 {
+pub(crate) fn seconds(calls: usize, mut f: impl FnMut()) -> f64 {
     f();
     let mut v: Vec<f64> = (0..9)
         .map(|_| {

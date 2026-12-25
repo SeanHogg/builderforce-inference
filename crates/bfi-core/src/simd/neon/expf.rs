@@ -4,17 +4,16 @@
 
 use core::arch::aarch64::*;
 
-use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32, SHIFT};
+use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32};
 
 /// `exp` of two f64 values in `[EXP_LO, 0]` (a NaN stays NaN), before the rounding to f32.
 #[inline]
 #[target_feature(enable = "neon")]
 fn exp2(x: float64x2_t) -> float64x2_t {
-    let shift = vdupq_n_f64(SHIFT);
     let z = vmulq_n_f64(x, INV_LN2_32);
-    let kd = vaddq_f64(z, shift);
-    let k = vreinterpretq_u64_f64(kd);
-    let r = vsubq_f64(z, vsubq_f64(kd, shift));
+    let kd = vrndaq_f64(z);
+    let k = vreinterpretq_u64_s64(vcvtq_s64_f64(kd));
+    let r = vsubq_f64(z, kd);
     let at = |k: u64| EXP2_32[k as usize % EXP2_32.len()];
     let t = vcombine_u64(vcreate_u64(at(vgetq_lane_u64::<0>(k))), vcreate_u64(at(vgetq_lane_u64::<1>(k))));
     let s = vreinterpretq_f64_u64(vaddq_u64(t, vshlq_n_u64::<47>(k)));

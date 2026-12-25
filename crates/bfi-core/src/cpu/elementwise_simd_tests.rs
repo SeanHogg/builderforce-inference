@@ -1,16 +1,12 @@
 //! The active level's softmax and SwiGLU kernels (`simd::prefill`) against the scalar
-//! loops. The scalar `exp` is the platform's `expf`; the kernels compute glibc's, so on
-//! Linux the bits are equal, and elsewhere within an ulp of `exp` per element.
+//! loops, bit for bit on every platform: both compute `simd::expf`.
 
 use super::*;
 use bfi_gguf::synthetic_floats;
 
-const GLIBC: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
-
 fn assert_same(got: &[f32], want: &[f32], what: &str) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        let same = if GLIBC { g.to_bits() == w.to_bits() } else { (g - w).abs() <= 1e-6 * w.abs().max(1e-30) };
-        assert!(same || (g.is_nan() && w.is_nan()), "{what} [{i}]: {g} vs scalar {w}");
+        assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "{what} [{i}]: {g} vs scalar {w}");
     }
 }
 

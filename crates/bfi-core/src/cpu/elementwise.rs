@@ -3,6 +3,7 @@
 
 use super::{last_dim, shape_err, tokens};
 use crate::par;
+use crate::simd::expf::exp;
 use crate::simd::prefill;
 use crate::tensor::Tensor;
 
@@ -18,10 +19,10 @@ pub(super) fn unary(x: &Tensor, f: impl Fn(f32) -> f32 + Sync + Send) -> anyhow:
 
 pub(super) fn sigmoid_f(x: f32) -> f32 {
     if x >= 0.0 {
-        let z = (-x).exp();
+        let z = exp(-x);
         1.0 / (1.0 + z)
     } else {
-        let z = x.exp();
+        let z = exp(x);
         z / (1.0 + z)
     }
 }
@@ -50,9 +51,9 @@ pub(super) fn softplus_f(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        exp(x)
     } else {
-        x.exp().ln_1p()
+        exp(x).ln_1p()
     }
 }
 
@@ -81,7 +82,7 @@ pub(super) fn softmax_row_scalar(row: &mut [f32]) {
     let mut sum = 0.0f32;
     for score in row.iter_mut() {
         if score.is_finite() {
-            *score = (*score - max).exp();
+            *score = exp(*score - max);
             sum += *score;
         } else {
             *score = 0.0;

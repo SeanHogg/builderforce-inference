@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 
-use super::attention::key_runs;
+use super::attention::{key_runs, Piece};
 use super::attention_prefetch::prefetch_ahead;
 use crate::scratch;
 use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
@@ -16,7 +16,8 @@ use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 const MIN_ROWS: usize = 8;
 /// Keys whose V rows meet every output row before the next ones are read, so a long
 /// context's V rows are fetched once per unit rather than once per [`ADD_ROWS`] rows.
-const KEY_BLOCK: usize = 128;
+/// (`super::prefill_sizes_tests` times it and [`MIN_ROWS`] against other sizes.)
+pub(super) const KEY_BLOCK: usize = 128;
 
 thread_local! {
     /// One unit's query rows, back to back.
@@ -65,19 +66,23 @@ pub(super) fn score(
     });
 }
 
-/// `outs[r] += Σ_s weights(r)[s] · value s` over the keys from `first` on (no row's window
-/// starts before it), in key order, zero weights skipped; the V rows are laid out as
+/// `out[r] += Σ_s weights(r)[s] · value s` for every output row `r` of `pieces`, over the keys from `first` on (no row's window
+/// starts before it), `BLOCK` keys at a time, in key order, zero weights skipped; the V rows are laid out as
 /// [`score`]'s keys.
-pub(super) fn accumulate<'w>(a: AttnRows, mut outs: Vec<&mut [f32]>, first: usize, weights: impl Fn(usize) -> &'w [f32], (values, h, hkv, d): (&[f32], usize, usize, usize)) {
-    let n_keys = (0..outs.len()).map(|r| weights(r).len()).max().unwrap_or(0);
-    for s0 in (first..n_keys).step_by(KEY_BLOCK) {
-        for (c, block) in outs.chunks_mut(ADD_ROWS).enumerate() {
+pub(super) fn accumulate<'w, const BLOCK: usize>(a: AttnRows, pieces: &mut [Piece<'_>], first: usize, weights: impl Fn(usize) -> &'w [f32], (values, h, hkv, d): (&[f32], usize, usize, usize)) {
+    let n_rows = pieces.iter().map(|p| p.out.len() / d).sum::<usize>();
+    let n_keys = (0..n_rows).map(|r| weights(r).len()).max().unwrap_or(0);
+    for s0 in (first..n_keys).step_by(BLOCK) {
+        let mut outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
+        for r0 in (0..n_rows).step_by(ADD_ROWS) {
+            let n = (n_rows - r0).min(ADD_ROWS);
+            let mut block: [&mut [f32]; ADD_ROWS] = core::array::from_fn(|_| outs.next().unwrap_or_default());
             let mut ws: [&[f32]; ADD_ROWS] = [&[]; ADD_ROWS];
-            for (i, w) in ws[..block.len()].iter_mut().enumerate() {
-                let row = weights(c * ADD_ROWS + i);
-                *w = &row[s0.min(row.len())..(s0 + KEY_BLOCK).min(row.len())];
+            for (i, w) in ws[..n].iter_mut().enumerate() {
+                let row = weights(r0 + i);
+                *w = &row[s0.min(row.len())..(s0 + BLOCK).min(row.len())];
             }
-            (a.add_rows)(block, &ws[..block.len()], &values[(s0 * hkv + h) * d..], hkv * d);
+            (a.add_rows)(&mut block[..n], &ws[..n], &values[(s0 * hkv + h) * d..], hkv * d);
         }
     }
 }

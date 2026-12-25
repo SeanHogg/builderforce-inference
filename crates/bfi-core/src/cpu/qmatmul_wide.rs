@@ -1,10 +1,18 @@
 //! The 16-row part of a tiled prefill matmul (`super::qmatmul`), on a level that has wide
 //! group kernels (`simd::wide`): the token panels, written once per matmul, and a task's
 //! groups against them.
+//!
+//! Where every weight row goes through a wide group, the panels are the call's only copy of
+//! the quantized activations: each panel's tokens are quantized into a small per-thread
+//! buffer and laid out from there ([`with_activations`]). A call that also runs 8-row
+//! groups or 1-row tiles (an `n_out` that is not a multiple of 16) keeps the row-order
+//! blocks those read as well, as many bytes again.
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use super::qmatmul::{token_block, Columns};
+use crate::simd::act::{quantize_blocks, quantize_rows_into};
 use crate::simd::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use crate::{par, scratch};
 
@@ -18,16 +26,40 @@ thread_local! {
     static PACKED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// `f` with the panels of every [`WIDE_TOKENS`] tokens of `xs` (`stride` blocks a token)
-/// back to back, or with none when no weight of the call reads them.
-pub(super) fn with_panels<B: PanelBlock, R>(used: bool, xs: &[B], stride: usize, f: impl FnOnce(&[u32]) -> R) -> R {
-    let words = if used { xs.len() * B::WORDS } else { 0 };
+/// `f(rows, panels)`: the activations `x` (`n_tokens` of `n_in`) quantized as the blocks of
+/// each token in order when `rows`, and as the panels of every [`WIDE_TOKENS`] tokens back
+/// to back when `panels`; an empty slice for a form not asked for.
+pub(super) fn with_activations<B: PanelBlock, R>(
+    x: &[f32],
+    (n_tokens, n_in): (usize, usize),
+    (rows, panels): (bool, bool),
+    f: impl FnOnce(&[B], &[u32]) -> R,
+) -> R {
+    let stride = n_in / B::ELEMS;
+    if !rows {
+        return with_panels::<B, R>(panels, n_tokens, stride, |tokens, out| {
+            scratch::with(B::scratch(), tokens.len() * stride, B::ZERO, |xs| {
+                quantize_blocks(&x[tokens.start * n_in..tokens.end * n_in], xs);
+                panel(xs, stride, out);
+            });
+        }, |panels| f(&[], panels));
+    }
+    scratch::with(B::scratch(), n_tokens * stride, B::ZERO, |xs| {
+        quantize_rows_into(x, n_tokens, n_in, xs);
+        let xs = &*xs;
+        with_panels::<B, R>(panels, n_tokens, stride, |tokens, out| panel(&xs[tokens.start * stride..tokens.end * stride], stride, out), |panels| f(xs, panels))
+    })
+}
+
+/// `f` with the panels `fill(tokens, panel)` writes, or with none when not `used`.
+fn with_panels<B: PanelBlock, R>(used: bool, n_tokens: usize, stride: usize, fill: impl Fn(Range<usize>, &mut [u32]) + Sync + Send, f: impl FnOnce(&[u32]) -> R) -> R {
+    let per_token = stride * B::WORDS;
+    let words = if used { n_tokens * per_token } else { 0 };
     scratch::with(&PANELS, words, 0, |panels| {
         if words > 0 {
-            let n_tokens = xs.len() / stride;
-            par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), panels, WIDE_TOKENS * stride * B::WORDS, |c, out| {
-                let from = c * WIDE_TOKENS * stride;
-                panel(&xs[from..from + out.len() / B::WORDS], stride, out);
+            par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), panels, WIDE_TOKENS * per_token, |c, out| {
+                let from = c * WIDE_TOKENS;
+                fill(from..from + out.len() / per_token, out);
             });
         }
         f(panels)

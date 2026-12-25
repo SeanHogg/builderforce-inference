@@ -9,6 +9,13 @@ use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use super::{axpy, dot_f32, quant_dot, QuantTile, TileFn};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats as floats};
 
+/// `call` panics with a message that holds `why`.
+pub(super) fn assert_refused(call: impl FnOnce(), why: &str) {
+    let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).expect_err("the call must be refused");
+    let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+    assert!(msg.as_deref().is_some_and(|m| m.contains(why)), "refused with {msg:?}, not {why:?}");
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -62,7 +69,8 @@ fn add_rows_equal_the_levels_axpy_per_key_with_zero_weights_skipped() {
 }
 
 #[test]
-fn the_quantizer_equals_the_scalar_one_on_every_block() {
+fn regression_the_quantizer_equals_the_scalar_one_on_every_block() {
+    // regression: activations were quantized by the scalar loop at every level.
     let Some(f) = active().quantize else { return skip_note("no vector quantizer at this level") };
     let check = |x: &[f32], what: &str| {
         let (mut got, mut want) = (vec![9i8; x.len()], vec![7i8; x.len()]);
@@ -114,6 +122,10 @@ fn check_wide<B: PanelBlock>(g: &WideGroup, tile: TileFn<B>) {
             let n = blk.len();
             let codes = if matches!(g.type_id, bfi_gguf::TYPE_PTQ1_0 | bfi_gguf::TYPE_Q6_K) { 0..n - 2 } else { 4..n };
             blk[codes].fill(if g.type_id == bfi_gguf::TYPE_Q8_0 { 0x80 } else { 0xFF });
+            if g.type_id == bfi_gguf::TYPE_Q6_K {
+                // Its 16 signed scales at their extreme, −128, over codes of 63.
+                blk[192..208].fill(0x80);
+            }
         }
         for (w, name) in [(&random, "synthetic"), (&ones, "saturated")] {
             let rows: Vec<&[u8]> = w.chunks_exact(nb * ty.block_bytes).collect();
@@ -153,8 +165,8 @@ fn every_wide_group_equals_the_one_row_tile_bit_for_bit() {
 }
 
 #[test]
-#[should_panic(expected = "wide group shape")]
 fn a_short_panel_is_refused() {
-    let Some(g) = active().wide.first() else { panic!("wide group shape: none at this level") };
-    (g.dot)(&vec![0u8; 2 * g.group_bytes], &[0u32; 7], &mut [[0.0; WIDE_ROWS]; 2]);
+    let Some(g) = active().wide.first() else { return skip_note("no 16-row groups at this level") };
+    let call = || (g.dot)(&vec![0u8; 2 * g.group_bytes], &[0u32; 7], &mut [[0.0; WIDE_ROWS]; 2]);
+    assert_refused(call, "wide group shape");
 }

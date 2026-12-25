@@ -1,8 +1,14 @@
-//! The constants of the published table-driven `expf` of Arm's optimized-routines, which
-//! glibc's `expf` (what `f32::exp` calls on Linux) also is: `x·32/ln 2 = k + r`, a
-//! 32-entry table of `2^(k/32)` and a cubic in `r`, all in f64, rounded once to f32. Its
-//! f64 result is within 1e-10 relative, so the f32 is the same as any libm's but for
-//! near-ties. The vector kernels (`x86::exp512`, `neon::expf`) compute it lane by lane.
+//! The CPU backend's one `expf` ([`exp`]), so that its softmax, SwiGLU and sigmoid give the
+//! same bits whichever table runs and whatever libm the platform has: the scalar loops call
+//! it, and the vector kernels (`x86::exp512`, `neon::expf`) are the same f64 operations
+//! lane by lane.
+//!
+//! It is the published table-driven `expf` of Arm's optimized-routines: `x·32/ln 2 = k + r`,
+//! a 32-entry table of `2^(k/32)` and a cubic in `r`, all in f64, rounded once to f32.
+//! glibc's `expf` (what `f32::exp` calls on Linux) is that routine too, and [`exp`] fuses
+//! and rounds where glibc's build for the CPU does, so on glibc its bits are `f32::exp`'s.
+//! Windows, macOS and musl have another `expf`: there a result can differ from `f32::exp` in
+//! the last bit, where the true value is within 1e-10 of a rounding tie.
 //!
 //! The constants are from optimized-routines (MIT); see `THIRD_PARTY_NOTICES` at the
 //! repository root.
@@ -23,7 +29,79 @@ pub(super) const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 pub(super) const C0: f64 = f64::from_bits(0x3ebc_6af8_4b91_2394);
 pub(super) const C1: f64 = f64::from_bits(0x3f2e_bfce_50fa_c4f3);
 pub(super) const C2: f64 = f64::from_bits(0x3f96_2e42_ff0c_52d6);
+/// Above `ln(2^128)`, where every `exp` is infinite as an f32.
+const EXP_HI: f32 = 128.0;
 /// `1.5 · 2^52`: adding it rounds to an integer held in the low mantissa bits.
 pub(super) const SHIFT: f64 = 6_755_399_441_055_744.0;
 /// Below `ln(2^-150)`, where every `exp` rounds to 0; keeps `k` in the table's range.
 pub(super) const EXP_LO: f32 = -110.0;
+
+/// `e^x`: +∞ past the f32 range, 0 below it, NaN for a NaN.
+#[inline]
+pub(crate) fn exp(x: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        /// SAFETY (caller): the CPU has FMA.
+        #[target_feature(enable = "fma")]
+        unsafe fn fused(x: f32) -> f32 {
+            exp_with::<true>(x)
+        }
+        if is_x86_feature_detected!("fma") && is_x86_feature_detected!("avx2") {
+            // SAFETY: detected just above.
+            return unsafe { fused(x) };
+        }
+    }
+    exp_with::<{ cfg!(target_arch = "aarch64") }>(x)
+}
+
+/// [`exp`], its products and sums fused with `FUSED` (a CPU without the instruction would
+/// call a slow software `fma`; glibc has the unfused build for it too).
+#[inline(always)]
+fn exp_with<const FUSED: bool>(x: f32) -> f32 {
+    #[inline(always)]
+    fn fma<const FUSED: bool>(a: f64, b: f64, c: f64) -> f64 {
+        if FUSED { a.mul_add(b, c) } else { a * b + c }
+    }
+    // A NaN stays one through `clamp`, and through `r`.
+    let x = f64::from(x.clamp(EXP_LO, EXP_HI));
+    let (k, r) = if cfg!(target_arch = "aarch64") {
+        let z = INV_LN2_32 * x;
+        (z.round() as i64 as u64, z - z.round())
+    } else {
+        let kd = fma::<FUSED>(INV_LN2_32, x, SHIFT);
+        (kd.to_bits(), fma::<FUSED>(INV_LN2_32, x, -(kd - SHIFT)))
+    };
+    let s = f64::from_bits(EXP2_32[k as usize % EXP2_32.len()].wrapping_add(k << 47));
+    let z = fma::<FUSED>(C0, r, C1);
+    let y = fma::<FUSED>(C2, r, 1.0);
+    (fma::<FUSED>(z, r * r, y) * s) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every 7919th f32 of each sign up to past the range's ends.
+    fn sweep() -> impl Iterator<Item = f32> {
+        (0..=0x4310_0000u32).step_by(7919).map(f32::from_bits).flat_map(|v| [v, -v])
+    }
+
+    #[test]
+    fn the_shared_exp_is_the_platforms_within_an_ulp_and_its_bits_on_glibc() {
+        let glibc = cfg!(all(target_os = "linux", target_env = "gnu"));
+        for x in sweep() {
+            let (got, want) = (exp(x), x.exp());
+            let ulps = got.to_bits().abs_diff(want.to_bits());
+            assert!(ulps <= u32::from(!glibc), "exp({x}) = {got}, the platform's {want}");
+        }
+    }
+
+    #[test]
+    fn the_shared_exp_keeps_the_special_values() {
+        assert_eq!(exp(0.0), 1.0);
+        assert_eq!(exp(f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(exp(f32::MIN).to_bits(), 0);
+        assert_eq!([exp(f32::INFINITY), exp(f32::MAX), exp(88.8)], [f32::INFINITY; 3]);
+        assert!(exp(f32::NAN).is_nan());
+    }
+}
