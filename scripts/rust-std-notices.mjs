@@ -71,7 +71,8 @@ export function toText(html, texts) {
 export function lost(html, text) {
   const lines = new Set(text.split('\n').map(squeeze));
   const whole = squeeze(text);
-  const plain = decode(untag(body(html)));
+  // A line of the page ends where its block does, also when the next block follows on the same line.
+  const plain = decode(untag(body(html).replace(/<\/(p|pre|div|li|h\d|summary)>/gi, '\n')));
   return [
     ...new Set(plain.split('\n').filter((line) => /copyright/i.test(line)).map(squeeze).filter((line) => !lines.has(line))),
     ...[...new Set([...body(html).matchAll(PRE)].map(([, block]) => block))].map((block) => squeeze(decode(untag(block)))).filter((block) => !whole.includes(block)),
