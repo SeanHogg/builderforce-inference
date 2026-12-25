@@ -8,8 +8,7 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`idot`]: the two byte dots; [`i8mm`]: `smmla` and its `Q8_0` decode pass;
-//!   [`i8mm_group`]: the q8 prefill group on `smmla`.
+//! - [`idot`]: the two byte dots; [`i8mm`]: `smmla`; [`i8mm_group`]: the q8 prefill group on `smmla`.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`); [`decode_rows_k`]: the same for `Q4_K`, `Q5_K` and `Q6_K`.
 
@@ -32,7 +31,6 @@ mod q8;
 
 use decode_rows::{Neon, Q1 as RowsQ1, Q8 as RowsQ8};
 use decode_rows_k::{NeonK, Q4K as RowsQ4K, Q5K as RowsQ5K, Q6K as RowsQ6K};
-use i8mm::NeonI8mm;
 use idot::{Mull, Sdot};
 use q8::{Pq2_0, Ptq1_0, Q1_0, Q8_0};
 
@@ -110,9 +108,8 @@ pub(super) static KERNELS_DOTPROD: Kernels = Kernels {
 };
 
 /// The `dotprod` table with the q8 prefill groups (`Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0`) on
-/// `smmla`, two tokens per instruction, over the mm repack layout (`i8mm_group`), and the
-/// `Q8_0` decode pass on `smmla` (`i8mm::NeonI8mm`); both bit-identical to the `sdot`
-/// kernels.
+/// `smmla`, two tokens per instruction, over the mm repack layout (`i8mm_group`),
+/// bit-identical to the `sdot` kernels.
 pub(super) static KERNELS_I8MM: Kernels = Kernels {
     level: SimdLevel::Neon,
     dot_f32,
@@ -133,7 +130,7 @@ pub(super) static KERNELS_I8MM: Kernels = Kernels {
     // SAFETY: `best()` installs this table only after it detected `dotprod` and `i8mm`.
     decode_rows: &[
         unsafe { rows_entry::<Neon<RowsQ1, Sdot>>() },
-        unsafe { rows_entry::<NeonI8mm>() },
+        unsafe { rows_entry::<Neon<RowsQ8, Sdot>>() },
         unsafe { rows_entry::<NeonK<RowsQ4K, Sdot>>() },
         unsafe { rows_entry::<NeonK<RowsQ5K, Sdot>>() },
         unsafe { rows_entry::<NeonK<RowsQ6K, Sdot>>() },

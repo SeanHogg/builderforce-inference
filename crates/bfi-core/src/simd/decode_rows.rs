@@ -206,7 +206,7 @@ pub(crate) trait Pass {
 
     /// [`Pass::pass_ahead`] with nothing after this pass's rows.
     /// SAFETY (caller): as [`Pass::pass_ahead`].
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     unsafe fn pass(rows: &[&[u8]; PASS_ROWS], ysum: &[i32], xs: &[Self::Act]) -> [f32; PASS_ROWS] {
         let ahead = ahead_of(Self::FORMAT, rows, rows[PASS_ROWS - 1].as_ptr_range().end);
         // SAFETY: forwarded from the caller.
