@@ -21,7 +21,7 @@ enum Deletion {
     Done(bool),
     /// This process still uses the index.
     InUse,
-    /// The workspace is on the list again, with this file.
+    /// The workspace is on the list again, here or in another process, with this file.
     OpenedAgain,
 }
 
@@ -30,14 +30,15 @@ impl Registry {
     ///
     /// An error when the file is still in use after a while, by this process or, on Windows,
     /// by another one: the workspace is off the list, and the file is deleted in a regular
-    /// round of this service or by the next call. Also an error, at once, when the workspace
-    /// was added again meanwhile: it is on the list then, and keeps its index.
+    /// round of the service, also after a restart, or by the next call. Also an error, at
+    /// once, when the workspace was added again meanwhile: it is on the list then, and keeps
+    /// its index.
     pub fn remove(&self, root: &Path) -> Result<bool> {
         self.remove_within(root, CLOSE_WAIT)
     }
 
     fn remove_within(&self, root: &Path, wait: Duration) -> Result<bool> {
-        let root = paths::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = paths::canonical_root_or_gone(root);
         let (entry, saved) = {
             let mut workspaces = self.workspaces.lock().unwrap();
             let entry = workspaces.remove(&root);
@@ -45,6 +46,10 @@ impl Registry {
                 entry.index.close();
                 // Before anyone else can find the workspace gone and its index not in use.
                 self.closing.lock().unwrap().push((root.clone(), Arc::downgrade(&entry.index)));
+            }
+            // Before it is off the list: if this process ends here, the next one goes on.
+            if paths::index_db(&self.data_dir, &root).exists() {
+                self.leftovers.add(&root);
             }
             (entry, self.saved.remove(&root))
         };
@@ -67,12 +72,18 @@ impl Registry {
         }
     }
 
-    /// Delete the files that a removal had to leave, if nobody uses them any more.
+    /// Delete the files that removals had to leave, also those of earlier processes, if nobody
+    /// uses them any more. One that changed since the last call is somebody's, and waits.
     pub(super) fn delete_closed(&self) {
-        let mut left: Vec<PathBuf> = self.closing.lock().unwrap().iter().map(|(root, _)| root.clone()).collect();
+        let mut left = self.leftovers.roots();
+        left.extend(self.closing.lock().unwrap().iter().map(|(root, _)| root.clone()));
         left.sort();
         left.dedup();
         for root in left {
+            // Without the last file: it changes when the index is only read.
+            if !self.leftovers.unchanged(&root, &paths::index_files(&self.data_dir, &root)[..2]) {
+                continue;
+            }
             if let Err(e) = self.delete_index(&root) {
                 eprintln!("bf-context: the index of {}, which was removed, is still there: {e:#}", root.display());
             }
@@ -86,26 +97,30 @@ impl Registry {
         if workspaces.contains_key(root) {
             // The file is the open index's now. One in use is kept in mind for its next removal.
             closing.retain(|(of, index)| of != root || index.strong_count() > 0);
+            self.leftovers.forget(root);
             return Ok(Deletion::OpenedAgain);
         }
         if closing.iter().any(|(of, index)| of == root && index.strong_count() > 0) {
             return Ok(Deletion::InUse);
         }
-        let db = paths::index_db(&self.data_dir, root);
-        let mut deleted = false;
-        // SQLite's own two files stay only where a process ended without closing the index.
-        for ending in ["", "-wal", "-shm"] {
-            let mut file = db.clone().into_os_string();
-            file.push(ending);
-            match std::fs::remove_file(&file) {
-                Ok(()) => deleted = true,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("delete {}", Path::new(&file).display())),
-            }
-        }
+        let deleted = self.saved.unless_listed(root, || delete(&paths::index_files(&self.data_dir, root)))?;
         closing.retain(|(of, _)| of != root);
-        Ok(Deletion::Done(deleted))
+        self.leftovers.forget(root);
+        Ok(deleted.map_or(Deletion::OpenedAgain, Deletion::Done))
     }
+}
+
+/// Returns whether there was any of them.
+fn delete(files: &[PathBuf]) -> Result<bool> {
+    let mut deleted = false;
+    for file in files {
+        match std::fs::remove_file(file) {
+            Ok(()) => deleted = true,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("delete {}", file.display())),
+        }
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -163,19 +178,33 @@ mod tests {
         let (_dir, registry, root, db) = one_workspace();
         // The removal can get as far as its note that the index is in use, and no further.
         let note = registry.closing.lock().unwrap();
-        let gap = std::thread::scope(|s| {
-            let removal = s.spawn(|| registry.remove(&root));
+        assert!(!gap_until_dropped(note, &registry, &root) && !db.exists());
+    }
+
+    #[test]
+    fn regression_the_saved_list_changes_before_anyone_finds_the_workspace_gone() {
+        // regression: whoever added the workspace again at that moment had it taken off the list.
+        let (dir, registry, root, db) = one_workspace();
+        let list = std::fs::File::options().write(true).open(dir.path().join("data/workspaces.lock")).unwrap();
+        list.lock().unwrap();
+        assert!(!gap_until_dropped(list, &registry, &root) && !db.exists());
+    }
+
+    /// Remove `root` while `held` stops the removal half-way, and then let it end. Whether the
+    /// workspace was seen to be gone before that.
+    fn gap_until_dropped(held: impl Sized, registry: &Registry, root: &Path) -> bool {
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| registry.remove(root));
             let until = Instant::now() + Duration::from_millis(500);
             let mut gap = false;
             while !gap && Instant::now() < until {
-                gap = registry.workspaces.try_lock().is_ok_and(|open| !open.contains_key(&root));
+                gap = registry.workspaces.try_lock().is_ok_and(|open| !open.contains_key(root));
                 std::thread::sleep(Duration::from_millis(1));
             }
-            drop(note);
+            drop(held);
             assert!(removal.join().unwrap().unwrap());
             gap
-        });
-        assert!(!gap && !db.exists());
+        })
     }
 
     #[test]
@@ -203,6 +232,98 @@ mod tests {
             std::thread::sleep(CLOSE_POLL);
         }
         assert!(!db.exists() && registry.closing.lock().unwrap().is_empty());
+    }
+
+    /// Rounds of `registry` until none has anything left to do, or for [`CLOSE_WAIT`].
+    fn rounds(registry: &Registry) {
+        let until = Instant::now() + CLOSE_WAIT;
+        while !registry.leftovers.roots().is_empty() && Instant::now() < until {
+            registry.delete_closed();
+            std::thread::sleep(CLOSE_POLL);
+        }
+    }
+
+    /// Remove the workspace while its index is in use, which leaves the file.
+    fn left_behind(registry: &Arc<Registry>, root: &Path) {
+        let used = registry.ensure(root).unwrap();
+        registry.remove_within(root, SHORT).unwrap_err();
+        drop(used);
+    }
+
+    #[test]
+    fn regression_what_a_removal_had_to_leave_is_deleted_after_a_restart() {
+        // regression: only the process that had left it knew of it.
+        let (dir, registry, root, db) = one_workspace();
+        left_behind(&registry, &root);
+        drop(registry);
+        assert!(db.exists());
+        let other_build = db.with_file_name("0123456789abcdef.db");
+        std::fs::write(&other_build, "of a workspace that this build does not know").unwrap();
+        rounds(&Registry::new(dir.path().join("data")));
+        assert!(!db.exists() && other_build.exists());
+    }
+
+    #[test]
+    fn regression_a_round_keeps_an_index_that_another_process_has_added_again() {
+        // regression: the file was deleted, and the other process went on with none.
+        let (dir, registry, root, db) = one_workspace();
+        left_behind(&registry, &root);
+        let other = Registry::new(dir.path().join("data"));
+        other.ensure(&root).unwrap();
+        rounds(&registry);
+        assert!(registry.leftovers.roots().is_empty() && registry.closing.lock().unwrap().is_empty());
+        assert!(db.exists() && other.saved.read().unwrap() == [root]);
+    }
+
+    #[test]
+    fn regression_a_round_leaves_a_file_that_somebody_writes_to() {
+        // regression: it deleted an index that had been built again under the same name.
+        let (_dir, registry, root, db) = no_workspace();
+        let build = |name: &str| {
+            // Longer than the clock of the slowest file system stands still.
+            std::thread::sleep(Duration::from_millis(50));
+            write(&root, name);
+            bf_index::Index::open(&root, &db, None).unwrap().scan().unwrap();
+        };
+        build("alpha");
+        registry.leftovers.add(&root);
+        for name in ["beta", "gamma"] {
+            registry.delete_closed();
+            assert!(db.exists(), "before {name}");
+            build(name);
+        }
+        registry.delete_closed();
+        assert!(db.exists(), "it has just changed");
+        registry.delete_closed();
+        assert!(!db.exists() && registry.leftovers.roots().is_empty());
+    }
+
+    #[test]
+    fn regression_the_index_of_a_deleted_folder_is_found_by_another_spelling_of_the_path() {
+        // regression: the path was taken as typed, and the index stayed without a word.
+        let (dir, registry, root, db) = one_workspace();
+        drop(registry);
+        #[cfg(unix)]
+        let spelled = {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(root.parent().unwrap(), &link).unwrap();
+            link.join("code/")
+        };
+        #[cfg(not(unix))]
+        let spelled = PathBuf::from(root.parent().unwrap().to_string_lossy().to_uppercase()).join("code/");
+        std::fs::remove_dir_all(&root).unwrap();
+        let registry = Registry::new(dir.path().join("data"));
+        assert!(registry.remove(&spelled).unwrap());
+        assert!(!db.exists() && registry.saved.read().unwrap().is_empty());
+        assert!(!registry.remove(&spelled).unwrap(), "there is nothing left");
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_opened_is_not_put_on_the_list() {
+        let (_dir, registry, root, db) = no_workspace();
+        std::fs::create_dir_all(&db).unwrap();
+        assert!(registry.ensure(&root).is_err());
+        assert!(registry.saved.read().unwrap().is_empty());
     }
 
     #[test]

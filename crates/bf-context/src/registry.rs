@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+mod leftovers;
 mod removal;
 
 /// The first round after the one on opening: soon, since a clean-up gives space back only
@@ -54,6 +55,8 @@ pub struct Registry {
     data_dir: PathBuf,
     /// Changed under the lock of `workspaces`, so that the two agree.
     saved: SavedList,
+    /// The same as `closing`, for the time after this process.
+    leftovers: leftovers::Leftovers,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
     /// Removed workspaces whose index file is not deleted yet, with the index while it is in
@@ -86,6 +89,7 @@ impl Registry {
         let compressor = LazyCompressor::new(paths::model_cache(&data_dir));
         Arc::new(Self {
             saved: SavedList::new(paths::workspaces_file(&data_dir)),
+            leftovers: leftovers::Leftovers::new(paths::leftovers_file(&data_dir)),
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
@@ -98,6 +102,8 @@ impl Registry {
     /// Warm the embedder and resume every persisted workspace, off the caller's thread; then
     /// keep the stored vectors of the open workspaces in use for as long as this registry is.
     pub fn start_background(self: &Arc<Self>) {
+        // The first look at what an earlier process left: the first round can delete it then.
+        self.delete_closed();
         let registry = Arc::downgrade(self);
         let mut pause = CLEAN_UP_AGAIN;
         in_background("bf-index-clean-up", move || loop {
@@ -144,9 +150,29 @@ impl Registry {
         if let Some(e) = ws.get(&root) {
             return Ok(e.index.clone());
         }
+        // Before its file is opened: whoever deletes the files of removed workspaces keeps
+        // those of the workspaces on the list.
+        let listed = self.saved.add(&root);
+        let entry = self.open(&root).inspect_err(|_| {
+            if matches!(listed, Ok(true)) {
+                if let Err(e) = self.saved.remove(&root) {
+                    eprintln!("bf-context: {} could not be opened, and stays on the saved list: {e:#}", root.display());
+                }
+            }
+        })?;
+        if let Err(e) = listed {
+            eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
+        }
+        let index = entry.index.clone();
+        ws.insert(root, entry);
+        Ok(index)
+    }
+
+    /// Open the index of `root`, watch the folder, and scan and embed it in the background.
+    fn open(&self, root: &Path) -> Result<Entry> {
         let embedder: Option<Arc<dyn Embedder>> =
             if self.embedder.configured() { Some(self.embedder.clone() as Arc<dyn Embedder>) } else { None };
-        let index = Arc::new(Index::open(&root, &paths::index_db(&self.data_dir, &root), embedder)?);
+        let index = Arc::new(Index::open(root, &paths::index_db(&self.data_dir, root), embedder)?);
         let watch = match watcher::watch(index.clone()) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -163,11 +189,7 @@ impl Registry {
             bg.embed_or_report();
             clean_up(&bg);
         })?;
-        ws.insert(root.clone(), Entry { index: index.clone(), _watch: watch });
-        if let Err(e) = self.saved.add(&root) {
-            eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
-        }
-        Ok(index)
+        Ok(Entry { index, _watch: watch })
     }
 
     /// Force a full rescan (the watcher normally makes this unnecessary).

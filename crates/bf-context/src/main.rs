@@ -31,6 +31,9 @@ fn main() -> Result<()> {
             let root = std::path::absolute(root)?;
             let out = Client::connect("cli").call(ops::REMOVE, json!({ "root": root }))?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+            if out["removed"] == false {
+                eprintln!("bf-context: nothing was removed: there is no index of exactly {}", out["root"].as_str().unwrap_or_default());
+            }
             Ok(())
         }
         Some("search") => {

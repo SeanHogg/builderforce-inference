@@ -57,6 +57,28 @@ fn regression_indexing_a_folder_keeps_the_other_workspaces_on_the_list() {
 }
 
 #[test]
+fn regression_a_list_that_cannot_be_changed_is_reported_and_left_alone() {
+    // regression: the list was written over, and a failure to write it was not told.
+    let home = home();
+    std::fs::create_dir(home.path().join("data")).unwrap();
+    let list = home.path().join("data/workspaces.json");
+    std::fs::write(&list, "no list").unwrap();
+    let out = run(home.path(), "index", None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not resumed with the next start"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "no list");
+}
+
+#[test]
+fn regression_a_removal_that_finds_no_index_says_which_path_it_looked_for() {
+    // regression: it only printed `"removed": false`.
+    let home = home();
+    std::fs::remove_dir_all(home.path().join("code")).unwrap();
+    let out = run(home.path(), "remove", None);
+    let told = String::from_utf8_lossy(&out.stderr);
+    assert!(told.contains("nothing was removed") && told.contains(json(&out)["root"].as_str().unwrap()), "{out:?}");
+}
+
+#[test]
 fn regression_removing_a_workspace_takes_only_that_one_off_the_list() {
     // regression: a workspace whose folder was not there was forgotten too.
     let home = home();

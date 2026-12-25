@@ -100,7 +100,8 @@ pub struct Index {
     recipe: OnceLock<String>,
     /// The search for chunks without a vector, and their embedding.
     embedding: OneAtATime,
-    /// Set when the index is given up: its scan ends, and no further batch is embedded.
+    /// Set when the index is given up: its scan and its clean-up end, and no further batch
+    /// is embedded.
     closed: AtomicBool,
     /// Whether the stored vectors were compared with their chunks since this index opened.
     checked_vectors: AtomicBool,
@@ -163,7 +164,7 @@ impl Index {
         *self.phase.write().unwrap() = Phase::Scanning { done: 0, total };
         let mut seen = std::collections::HashSet::with_capacity(total);
         for (i, abs) in files.iter().enumerate() {
-            if self.closed.load(Ordering::SeqCst) {
+            if self.is_closed() {
                 // What it has not come to is not gone from the tree.
                 return Ok(());
             }
