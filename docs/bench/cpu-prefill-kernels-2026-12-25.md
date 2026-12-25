@@ -228,6 +228,9 @@ run 51753927464:
 | | F16 | 70.3 | 68.8 | 67.1 | 66.3 | 65.0 | 226.7 |
 | | Q8_0 | 45.3 | 44.5 | 43.0 | 43.2 | 41.7 | 134.9 |
 
+For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
+on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.
+
 Unexplained: two runs on EPYC 7763 timed the F32 store at 207-210 µs at every task size, while the
 one-task store took 28 µs: 51754450269 (commit c2ea758) and 51760037397 (commit b6816c8). Both
 builds held AVX2 kernels that are not on this branch; the other build in the second run, without
@@ -272,5 +275,21 @@ same cells, four jobs:
 
 No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
 
-For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
-on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.
+Whole model: Qwen3-0.6B, `bfi bench`, main da0ee0b against 2e19884, 8 rounds, builds alternated,
+median tok/s (min-max), one thread per core. Decode of 128 tokens:
+
+| CPU, run | cache | Q4_K_M main | Q4_K_M vectors | Q8_0 main | Q8_0 vectors |
+|---|---|---|---|---|---|
+| Xeon 6973P-C, 51837552899 | F16 | 40.2 (39.2-40.8) | 47.9 (43.9-47.9) | 28.9 (28.1-29.6) | 32.9 (32.2-33.9) |
+| | F32 | 51.2 (50.5-51.4) | 51.0 (46.7-51.4) | 33.9 (33.2-34.2) | 33.9 (33.3-34.6) |
+| EPYC 9V74, 51791113181 | F16 | 43.0 (41.7-44.2) | 59.6 (59.3-60.0) | 37.5 (36.9-38.6) | 49.8 (48.6-49.9) |
+| | F32 | 62.1 (59.6-62.7) | 62.0 (61.0-62.6) | 52.1 (51.7-52.4) | 52.0 (51.1-52.5) |
+| EPYC 9V74, another VM, same run | F16 | 34.4 (32.9-35.0) | 47.7 (46.2-48.2) | 32.4 (32.0-33.4) | 45.3 (44.5-45.9) |
+| | F32 | 49.7 (49.5-50.1) | 49.3 (48.3-49.9) | 47.4 (47.0-47.6) | 47.3 (46.6-47.7) |
+| Neoverse V3, 51793016390 | F16 | 66.9 (63.0-67.3) | 80.3 (76.5-81.4) | 81.0 (77.6-83.6) | 100.9 (98.5-103.3) |
+| | F32 | 79.3 (78.4-81.0) | 79.5 (77.4-80.4) | 99.9 (96.7-101.7) | 100.0 (96.9-103.6) |
+
+With an F16 cache decode is 14 to 39 % faster, ranges separate on every host. With the F32
+cache, the default, all ranges overlap. On the Xeon, whose ranges are wide, a 512-token prompt overlaps for both caches:
+F16 462 (409-466) to 479 (388-485) for Q4_K_M and 515 (434-521) to 541 (456-546) for Q8_0. The second
+9V74 VM ran prompts at half the speed of the first; its CPU flags were not recorded.
