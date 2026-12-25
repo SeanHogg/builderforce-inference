@@ -66,6 +66,9 @@ Run 51787374347, seven VMs: main is `748cf8d`, whose picker uses the new rule; t
 tokens/s, median (min–max), all engines of a row in the same job; pp512 of the two builds beside it. "Faster" is only written where
 the ranges are apart.
 
+**These speeds are from a build with three K-quant candidates in the AVX-512 VNNI table. The shipped build has four.** The fourth's
+extra picking time, and any effect on the choice, is not measured.
+
 | CPU | Model | main | New | Decode | llama.cpp | ik_llama | main pp512 | New pp512 |
 |---|---|---|---|---|---|---|---|---|
 | AMD EPYC 7763 | 0.6B-Q4_K_M | 45.84 (42.53–46.54) | 45.82 (44.68–46.27) | overlap | 53.28 (49.78–55.73) | 53.80 (50.77–54.39) | 184 (180–185) | 183 (178–185) |
@@ -97,10 +100,47 @@ the ranges are apart.
   this is read as noise.
 - llama.cpp is still ahead of the new build on the Neoverse-N2 on every model, on the EPYC 9V74 on Qwen3-4B, on the EPYC 7763 on Q4_K_M,
   and on the Xeon on `Q8_0`.
+- ik_llama.cpp is ahead of the new build, ranges apart, on the EPYC 7763 on Q4_K_M (both sizes), on the EPYC 9V74 on Qwen3-4B, and on
+  the Neoverse-N2 on `Q8_0`.
 - On the Neoverse-V3, Qwen3-0.6B Q4_K_M, the tile with prefetch forced for the whole model gives 95.31 (92.40–95.82) against the 89.73
   of the picker's own choice. The cause is not known.
 - After this run the AVX-512 VNNI table got the tile with prefetch back as a fourth K-quant candidate, for the CPUs no run covered. Forced
   on main, it was behind the new build on both AVX-512 CPUs: 58.31 against 68.97 on the EPYC, 51.38 against 57.84 on the Xeon.
+
+### What picking costs
+
+The same run: milliseconds the slower candidates added, summed over a process (its region shapes), on a quiet machine. Mean (max) of 5
+processes for main and 20 for the new build. A process decodes 256 tokens. Only part of the cost is at the start of the answer: a
+shape times its candidates in its first 9 to 15 regions and then once each every 512 regions. Of the 100 ms of Qwen3-4B on
+the Xeon, the output head's 33 ms are all at the start (12 to 15 regions timed). The gate and up weights cost 43 ms over 66
+timed regions, at least 51 of them rechecks.
+
+| CPU | Model | main | New, three candidates |
+|---|---|---|---|
+| Intel Xeon 6975P-C, machine 1 | 0.6B-Q4_K_M | 10.0 (10.6) | 27.3 (28.9) |
+| Intel Xeon 6975P-C, machine 1 | 0.6B-Q8_0 | 4.8 (5.9) | 25.6 (27.1) |
+| Intel Xeon 6975P-C, machine 1 | 4B-Q4_K_M | 21.8 (22.8) | 99.5 (171.7) |
+| Intel Xeon 6975P-C, machine 2 | 0.6B-Q4_K_M | 8.9 (10.6) | 27.7 (30.0) |
+| Intel Xeon 6975P-C, machine 2 | 0.6B-Q8_0 | 5.9 (6.7) | 26.4 (29.8) |
+| Intel Xeon 6975P-C, machine 2 | 4B-Q4_K_M | 22.1 (23.8) | 100.3 (117.9) |
+| AMD EPYC 9V74 | 0.6B-Q4_K_M | 1.4 (1.6) | 8.6 (12.1) |
+| AMD EPYC 9V74 | 0.6B-Q8_0 | 14.3 (15.2) | 29.6 (33.0) |
+| AMD EPYC 9V74 | 4B-Q4_K_M | 19.1 (21.2) | 25.8 (33.1) |
+| AMD EPYC 7763 | 0.6B-Q4_K_M | 3.2 (9.2) | 1.5 (3.8) |
+| AMD EPYC 7763 | 0.6B-Q8_0 | 8.3 (9.9) | 17.6 (23.5) |
+| AMD EPYC 7763 | 4B-Q4_K_M | 11.4 (19.9) | 9.4 (14.4) |
+| Neoverse-N2, machine 1 | 0.6B-Q4_K_M | 2.1 (3.2) | 3.4 (6.6) |
+| Neoverse-N2, machine 1 | 0.6B-Q8_0 | 6.1 (7.2) | 5.9 (6.3) |
+| Neoverse-N2, machine 1 | 4B-Q4_K_M | 18.5 (22.3) | 19.2 (26.9) |
+| Neoverse-N2, machine 2 | 0.6B-Q4_K_M | 1.8 (2.5) | 2.9 (4.8) |
+| Neoverse-N2, machine 2 | 0.6B-Q8_0 | 6.1 (6.4) | 6.0 (8.0) |
+| Neoverse-N2, machine 2 | 4B-Q4_K_M | 19.1 (23.0) | 18.8 (25.2) |
+| Neoverse-V3 | 0.6B-Q4_K_M | 3.7 (4.3) | 3.6 (4.4) |
+| Neoverse-V3 | 0.6B-Q8_0 | 3.3 (3.5) | 4.0 (5.3) |
+| Neoverse-V3 | 4B-Q4_K_M | 12.0 (19.3) | 7.9 (12.4) |
+
+With other programs busy on the machine it is higher: on Qwen3-4B 113 and 114 ms on the two Xeons (main 37 and 32), 74 on the
+EPYC 9V74 (main 33).
 
 ## The forced steps again, more rounds
 
@@ -161,8 +201,21 @@ A dash is a step the model's main weight type does not list.
 
 ## What the first run shows
 
-- Prefetch is faster on both Xeons for every type, and on the Neoverse-N2 only for `Q1_0` (forced steps in the same jobs). On
-  the Neoverse-V3 it is faster for Qwen3-0.6B and Qwen3-1.7B; on Qwen3-4B the ranges overlap.
+- Prefetch is faster on both Xeons for every model, and on the Neoverse-N2 only for Bonsai's `Q1_0`
+  (before the rope-scaling fix, to be measured again). On the Neoverse-V3 it is faster for
+  Qwen3-0.6B Q4_K_M and `Q8_0`, and Qwen3-1.7B Q4_K_M; on Qwen3-0.6B Q5_K_M and Qwen3-4B the ranges overlap.
+  Run 51746051569, the selector build with one step forced for the whole model, without → with prefetch (the tile for K-quants, the
+  8-row pass for `Q8_0` and `Q1_0`):
+
+  | Model | Neoverse-N2 | Neoverse-V3 | Xeon 6975P-C | Xeon Platinum 8573C |
+  |---|---|---|---|---|
+  | Qwen3-0.6B-Q4_K_M | 61.95 (61.91–62.25) → 62.28 (60.42–62.46) | 67.84 (67.02–69.89) → 78.44 (75.81–79.10) | 37.29 (36.96–38.23) → 48.72 (48.50–49.51) | 33.83 (33.29–34.33) → 48.78 (48.24–49.73) |
+  | Qwen3-0.6B-Q5_K_M | 54.27 (53.82–54.75) → 50.63 (50.13–51.19) | 57.21 (56.54–58.97) → 64.39 (58.37–64.65) | 35.28 (34.81–35.40) → 44.69 (42.63–45.51) | 30.75 (30.20–30.90) → 43.77 (43.17–43.98) |
+  | Qwen3-0.6B-Q8_0 | 70.68 (70.23–71.19) → 52.48 (51.28–52.70) | 82.89 (81.49–84.62) → 92.66 (90.67–95.60) | 29.22 (28.67–30.02) → 32.65 (32.09–33.56) | 31.51 (30.86–32.29) → 42.29 (41.45–42.81) |
+  | Bonsai-1.7B-Q1_0, before the rope-scaling fix | 41.76 (41.71–42.31) → 44.33 (44.22–44.61) | 44.46 (44.26–44.97) → 45.23 (45.07–45.35) | 34.71 (34.37–35.52) → 47.09 (46.08–47.56) | 33.38 (32.12–34.36) → 42.51 (41.28–42.74) |
+  | Qwen3-1.7B-Q4_K_M | 25.13 (24.99–25.19) → 23.06 (23.04–23.22) | 26.06 (25.25–27.10) → 28.53 (28.50–28.72) | 15.85 (15.43–15.91) → 18.71 (18.60–18.93) | 12.02 (11.90–12.12) → 16.72 (16.00–16.92) |
+  | Qwen3-4B-Q4_K_M | 11.33 (11.31–11.33) → 9.33 (9.32–9.33) | 12.02 (11.87–12.26) → 12.41 (12.22–12.41) | 7.16 (7.14–7.23) → 7.95 (7.94–8.00) | 5.37 (5.35–5.39) → 6.99 (6.99–7.05) |
+
 - On the Neoverse-N2 the plain tile against the tile with prefetch, Q4_K_M:
 
   | Model | Build | Tile | Tile with prefetch |
@@ -180,7 +233,8 @@ A dash is a step the model's main weight type does not list.
   the AVX-512 VNNI table. So the table lists both, and the selector times them.
 - The selector against the best single step forced for the whole model (same build, 24 cases): within spread in 18, faster in
   5 (it mixes steps by shape), slower in 1 (6975P-C, Qwen3-0.6B Q4_K_M, −1.5%).
-- Its cost is the time its slower candidates added: at most 12 ms on Qwen3-0.6B and Bonsai-1.7B, 23 ms on Qwen3-1.7B, 40 ms on
+- Its cost is the time its slower candidates added, in this first run (newer figures: "What picking
+  costs" above): at most 12 ms on Qwen3-0.6B and Bonsai-1.7B, 23 ms on Qwen3-1.7B, 40 ms on
   Qwen3-4B, at most 0.6 token each.
 - Regression: Neoverse-N2, Qwen3-4B Q4_K_M, 11.36 to 11.23 with the selector alone (about 1%, ranges apart). The same build with
   the plain tile forced and nothing timed gives 11.33 (11.31–11.33). The cause is not isolated: three rounds are too few.

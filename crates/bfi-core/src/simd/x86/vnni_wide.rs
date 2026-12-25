@@ -32,12 +32,13 @@ use bfi_gguf::{
     TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
-/// Fewest tokens for which packing a stored group beats its one-token kernel per token, with
-/// separate ranges in at least one cell and slower in none (Xeon 8573C and 6975P-C, run
-/// 51780109656, 3072x1024 and 9728x2560; no AMD CPU with AVX-512 VNNI was timed).
+/// Fewest tokens for which packing a stored group beats its one-token kernel per token, on
+/// 3072x1024 and 9728x2560: Xeon 8573C and 6975P-C (run 51780109656), EPYC 9V45 (run 51836324118).
+/// `Q4_K` is packed later than the Xeons need (6): on the EPYC packing is slower at 5 tokens and
+/// overlaps at 6 and 8. `Q6_K` gains from 2 on the Xeons, but not on the EPYC.
 const Q8_EXPAND_MIN_TOKENS: usize = 4;
-const Q4_K_EXPAND_MIN_TOKENS: usize = 6;
-const Q6_K_EXPAND_MIN_TOKENS: usize = 2;
+const Q4_K_EXPAND_MIN_TOKENS: usize = 8;
+const Q6_K_EXPAND_MIN_TOKENS: usize = 3;
 
 /// How [`k_wide`] forms `S` (see the module doc).
 const BY_16_MADD: u8 = 0;

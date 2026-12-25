@@ -109,8 +109,7 @@ fn regression_an_interleaved_weight_gives_the_gguf_rows_bits_at_every_batch_and_
         let rows = |bytes: &[u8]| -> Vec<Vec<u32>> { xs.chunks_exact(N_IN).map(|x| by_gguf_rows(dtype, bytes, n, x)).collect() };
         let (want, want_up) = (rows(&a), rows(&b));
         for threads in [1, 2, 3, 4] {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| {
+            par::on_threads(threads, || {
                 for t in [1, 2, 5, 8, 12, 17, t] {
                     let case = format!("{dtype:?} {t} tokens {threads} threads");
                     let x = Tensor::f32(vec![t, N_IN], xs[..t * N_IN].to_vec());

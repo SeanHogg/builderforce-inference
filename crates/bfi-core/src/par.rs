@@ -304,6 +304,19 @@ pub fn init_global_pool() -> usize {
     current_threads()
 }
 
+/// `f` on a `threads`-thread pool (natively), so a split really happens even when the test
+/// runner has one thread.
+#[cfg(test)]
+pub(crate) fn on_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    return rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        f()
+    }
+}
+
 #[cfg(test)]
 #[path = "par_tests.rs"]
 mod tests;
