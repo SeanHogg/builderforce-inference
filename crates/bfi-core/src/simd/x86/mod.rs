@@ -20,14 +20,17 @@ use core::arch::x86_64::*;
 
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::decode_rows::entry as rows_entry;
-use super::decode_step::DECODE_STEPS;
+use super::decode_step::{DECODE_STEPS, DECODE_STEPS_STREAM};
 use super::{Kernels, QuantDot, SimdLevel};
+use bfi_gguf::TYPE_Q8_0;
 
 mod decode_rows;
 mod float;
 mod group;
+mod k_row;
 mod kquant;
 mod q8;
+mod q8_seq;
 mod vnni;
 mod vnni_group;
 
@@ -78,8 +81,11 @@ const GROUP_MIN_TOKENS: [usize; 7] = [16, 32, 24, 32, 64, 32, 24];
 /// with the table's own group kernels (in table order).
 macro_rules! x86_tiles {
     ($($group:ident),* $(,)?) => {
+        x86_tiles!(k: [tile_q4_k, tile_q5_k, tile_q6_k], $($group),*)
+    };
+    (k: [$($k:ident),*], $($group:ident),* $(,)?) => {
         quant_table!(
-            tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, tile_q4_k, tile_q5_k, tile_q6_k],
+            tiles: [tile_q8_0, tile_q1_0, tile_pq2_0, tile_ptq1_0, $($k),*],
             groups: [$($group),*],
             widths: (TILE_TOKENS, TILE_TOKENS, GROUP_TOKENS),
             min_tokens: GROUP_MIN_TOKENS
@@ -100,6 +106,7 @@ const BASE: Kernels = Kernels {
     rows: &[],
     tiles: TILES,
     decode_rows: &[],
+    decode_streams: &[],
     decode_steps: DECODE_STEPS,
 };
 
@@ -137,11 +144,13 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm);
-/// the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm),
+/// with the one-row stream ([`q8_seq`]) as another decode step; the `Q8_0` prefill group on
+/// zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(
+        k: [tile_q4_k_avx512_vnni, tile_q5_k_avx512_vnni, tile_q6_k_avx512_vnni],
         group_q8_avx512_vnni,
         group_q8_small,
         group_q8_small,
@@ -156,6 +165,9 @@ pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
         unsafe { rows_entry::<Avx512Vnni<Q1Mask>>() },
         unsafe { rows_entry::<Avx512Vnni<Q8Vnni<Evex>>>() },
     ],
+    // SAFETY: as above.
+    decode_streams: &[(TYPE_Q8_0, unsafe { q8_seq::entry() })],
+    decode_steps: DECODE_STEPS_STREAM,
     ..BASE
 };
 
@@ -186,6 +198,25 @@ width_dispatch!(group group_k_pair_avx_vnni, BlockQ8K, k_group_avx_vnni, true, f
 width_dispatch!(group group_k_pair_avx512_vnni, BlockQ8K, k_group_avx512_vnni, true, false);
 width_dispatch!(group group_k_avx_vnni, BlockQ8K, k_group_avx_vnni, false, true);
 width_dispatch!(group group_k_avx512_vnni, BlockQ8K, k_group_avx512_vnni, false, true);
+
+/// The K-quant tiles of the AVX-512 VNNI table: one token on the zmm row kernel, more on
+/// the AVX2 tile (the same bits).
+macro_rules! k_tile_avx512_vnni {
+    ($name:ident, $row:path, $tile:ident) => {
+        fn $name(row: &[u8], xs: &[BlockQ8K], stride: usize, out: &mut [f32]) {
+            if out.len() == 1 {
+                // SAFETY: only `KERNELS_AVX512_VNNI` holds this tile, and it is installed
+                // only after `vnni::avx512_vnni()`.
+                unsafe { $row(row, xs, out) }
+            } else {
+                $tile(row, xs, stride, out)
+            }
+        }
+    };
+}
+k_tile_avx512_vnni!(tile_q4_k_avx512_vnni, k_row::q4_k_row, tile_q4_k);
+k_tile_avx512_vnni!(tile_q5_k_avx512_vnni, k_row::q5_k_row, tile_q5_k);
+k_tile_avx512_vnni!(tile_q6_k_avx512_vnni, k_row::q6_k_row, tile_q6_k);
 
 /// 32 bytes at `p`. SAFETY (caller): `p..p+32` is in bounds.
 #[inline]

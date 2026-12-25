@@ -18,11 +18,14 @@ pub(crate) enum DecodeStep {
     Rows,
     /// [`DecodeStep::Rows`], hinting the passes ahead.
     RowsAhead,
+    /// The type's kernel that reduces several blocks of ONE row together
+    /// ([`super::Kernels::decode_streams`]): one sequential read, hinted ahead.
+    StreamAhead,
 }
 
 impl DecodeStep {
-    pub(crate) const ALL: [DecodeStep; 4] =
-        [DecodeStep::Tile, DecodeStep::TileAhead, DecodeStep::Rows, DecodeStep::RowsAhead];
+    pub(crate) const ALL: [DecodeStep; 5] =
+        [DecodeStep::Tile, DecodeStep::TileAhead, DecodeStep::Rows, DecodeStep::RowsAhead, DecodeStep::StreamAhead];
 
     /// The name `BFI_DECODE_STEP` takes and the bench prints.
     pub(crate) fn name(self) -> &'static str {
@@ -31,6 +34,7 @@ impl DecodeStep {
             DecodeStep::TileAhead => "tile+prefetch",
             DecodeStep::Rows => "rows",
             DecodeStep::RowsAhead => "rows+prefetch",
+            DecodeStep::StreamAhead => "stream+prefetch",
         }
     }
 }
@@ -44,17 +48,24 @@ pub(crate) enum StepKernel {
     RowsAhead { rows: AheadFn, sums: bool },
 }
 
+/// Every type's candidates, given `Q8_0`'s.
+macro_rules! decode_steps {
+    ($q8_0:expr) => {
+        &[(TYPE_Q1_0, PASSES), (TYPE_Q8_0, $q8_0), (TYPE_Q4_K, TILES), (TYPE_Q5_K, TILES), (TYPE_Q6_K, TILES)]
+    };
+}
+
 /// The ways a decode may run each type in every native table, the default first: what
 /// `cpu::decode_pick` times. (The lists are equal on x86_64 and aarch64; the kernels
 /// behind them are each table's.)
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
-pub(crate) const DECODE_STEPS: &[(u32, &[DecodeStep])] = &[
-    (TYPE_Q1_0, PASSES),
-    (TYPE_Q8_0, PASSES),
-    (TYPE_Q4_K, TILES),
-    (TYPE_Q5_K, TILES),
-    (TYPE_Q6_K, TILES),
-];
+pub(crate) const DECODE_STEPS: &[(u32, &[DecodeStep])] = decode_steps!(PASSES);
+/// [`DECODE_STEPS`] of a table with a `Q8_0` stream: it beats the pass on one server CPU
+/// and loses to it on another that runs the same table (run 51746051569, see the doc
+/// `docs/bench/decode-steps-2026-12-25.md`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const DECODE_STEPS_STREAM: &[(u32, &[DecodeStep])] =
+    decode_steps!(&[DecodeStep::Rows, DecodeStep::RowsAhead, DecodeStep::StreamAhead]);
 const TILES: &[DecodeStep] = &[DecodeStep::Tile, DecodeStep::TileAhead];
 const PASSES: &[DecodeStep] = &[DecodeStep::Rows, DecodeStep::RowsAhead];
 
@@ -65,12 +76,17 @@ impl Kernels {
         self.decode_steps.iter().find(|(id, _)| *id == type_id).map_or(&[DecodeStep::Tile], |&(_, s)| s)
     }
 
-    /// `step` of `type_id` with its kernel; the tile when the table has no pass for it.
+    /// `step` of `type_id` with its kernel; the tile when the table has none for it.
     pub(crate) fn step_kernel(&self, type_id: u32, step: DecodeStep) -> StepKernel {
         let entry = self.decode_rows.iter().find(|d| d.format.type_id == type_id);
         match (step, entry) {
             (DecodeStep::Rows, Some(d)) => StepKernel::Rows { rows: d.rows, sums: d.format.sums },
             (DecodeStep::RowsAhead, Some(d)) => StepKernel::RowsAhead { rows: d.rows_ahead, sums: d.format.sums },
+            (DecodeStep::StreamAhead, _) => self
+                .decode_streams
+                .iter()
+                .find(|(id, _)| *id == type_id)
+                .map_or(StepKernel::Tile { ahead: true }, |&(_, k)| k),
             (DecodeStep::TileAhead, _) => StepKernel::Tile { ahead: true },
             _ => StepKernel::Tile { ahead: false },
         }
@@ -98,10 +114,13 @@ mod tests {
                 assert!(!steps.is_empty(), "type {id}");
                 for (i, s) in steps.iter().enumerate() {
                     assert!(!steps[..i].contains(s), "type {id}: {s:?} twice");
-                    let pass = matches!(s, DecodeStep::Rows | DecodeStep::RowsAhead);
+                    let pass = !matches!(s, DecodeStep::Tile | DecodeStep::TileAhead);
                     let kernel = !matches!(k.step_kernel(id, *s), StepKernel::Tile { .. });
                     assert_eq!(pass, kernel, "type {id}: {s:?}");
                 }
+            }
+            for (id, _) in k.decode_streams {
+                assert!(k.steps(*id).contains(&DecodeStep::StreamAhead), "type {id}: a stream kernel no step runs");
             }
             for d in k.decode_rows {
                 let id = d.format.type_id;

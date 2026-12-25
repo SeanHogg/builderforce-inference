@@ -244,6 +244,7 @@ fn the_avx512_vnni_q1_0_entry_passes_the_shared_decode_rows_checks() {
         rows: KERNELS.rows,
         tiles: KERNELS.tiles,
         decode_rows: &ROWS,
+        decode_streams: &[],
         decode_steps: KERNELS.decode_steps,
     };
     // Vs the scalar reference on every input (`−128` activations included), vs the AVX2
