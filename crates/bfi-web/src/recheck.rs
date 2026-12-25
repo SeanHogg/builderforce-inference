@@ -1,4 +1,4 @@
-//! Polling a load or a turn again although nothing woke it.
+//! Polling a load, a turn or the opening of the GPU again although nothing woke it.
 //!
 //! A lost GPU wakes whoever waits for it, but a browser may never report the loss.
 //! bfi-core ends such a wait after a time limit, which only a poll can notice, and here
@@ -51,6 +51,17 @@ impl<F: Future> Future for Rechecked<F> {
         *self.waker.borrow_mut() = Some(cx.waker().clone());
         self.task.as_mut().poll(cx)
     }
+}
+
+/// `open`, which waits for the browser to answer about the GPU, or why not once that took
+/// too long: a browser may never answer.
+pub async fn opened<T>(open: impl Future<Output = T>) -> Result<T, String> {
+    #[cfg(feature = "webgpu")]
+    {
+        Rechecked::new(bfi_core::resident::WithinOpenLimit::new(open)).await
+    }
+    #[cfg(not(feature = "webgpu"))]
+    Ok(open.await)
 }
 
 /// `setInterval`, cleared on drop.

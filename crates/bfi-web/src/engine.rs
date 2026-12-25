@@ -16,7 +16,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::js::{self, js_error, StreamSource, WebHost};
-use crate::recheck::Rechecked;
+use crate::recheck::{opened, Rechecked};
 use crate::support;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -181,6 +181,13 @@ async fn open(choice: BackendChoice) -> Result<Device, JsValue> {
     if choice == BackendChoice::Cpu {
         return Ok(Device::Cpu);
     }
+    match opened(open_gpu(choice)).await {
+        Ok(device) => device,
+        Err(why) => choice.open(|| Err(why)).map_err(js_error),
+    }
+}
+
+async fn open_gpu(choice: BackendChoice) -> Result<Device, JsValue> {
     let adapter = support::probe_webgpu().await;
     if !choice
         .wants_gpu(adapter.supported, adapter.reason.as_deref())

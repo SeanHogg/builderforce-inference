@@ -348,10 +348,9 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 A lost device ends every wait with `webgpu_unavailable:`, and a wait that is never answered ends after 10 minutes. These cases are not covered:
 
-- **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered natively: it runs on a thread of its own, with a limit.
+- **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered: natively it runs on a thread of its own with a limit, and in a browser it ends after about 25 s (`auto` then takes the CPU).
   - A fix needs a watchdog beside the engine thread that answers the request and refuses later ones. The blocked thread, the model and its memory stay until the process exits.
   - **Decided:** not built. Such a call looks the same as a long shader compile, whose length on users' drivers is **unmeasured**, and a false alarm that turns off a working GPU is worse than a rare hang.
-- **Opening in a browser has no limit in the engine.** The host's 30 s for `BfiEngine.create` covers it.
 - **The host's 30 s count sleep.** The engine's own limits on opening leave out the time a laptop sleeps, but the host app has a plain 30 s timer around `BfiEngine.create`. A sleep longer than that while the GPU opens can still turn the GPU off there.
 - **Browser devices add up.** Every new engine that replaces a lost one gets a wgpu device of its own, and CubeCL never removes one. A page reload does.
 - **A loss reported late.** After a panic the engine waits about 3 s for wgpu to report the loss (other errors wait 200 ms). If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker. A real bug is reported 3 s late.
