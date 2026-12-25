@@ -55,8 +55,10 @@ The choice is made from the file's header. A GPU that runs out of memory after t
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
 
-A file on the CPU may answer differently in a browser and on a desktop where two tokens are nearly
-equally likely: the desktop's kernels round activations to 8 bits, the browser's do not.
+A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
+two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights
+round activations to 8 bits, the browser's do not. What was checked per model family, and what its
+chat template leaves out, is in `bfi-web`'s README ("The model families on the CPU").
 
 Other differences from `bfi-web`, all in the device record: the GPU is native wgpu (its real
 limits and `shader-f16`); the CPU runs on rayon's pool, plans against half the machine's

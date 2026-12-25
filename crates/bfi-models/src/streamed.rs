@@ -10,7 +10,8 @@
 //! and adapters it cannot run.
 //!
 //! The same file may answer differently in a browser and on a desktop where two tokens are
-//! nearly equal: the AVX2 and NEON kernels round activations to 8 bits, the wasm ones do not.
+//! nearly equal: the AVX2 and NEON kernels for quantized weights round activations to 8 bits,
+//! the wasm ones do not.
 
 use std::sync::Arc;
 

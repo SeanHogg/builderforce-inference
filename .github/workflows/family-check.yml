@@ -6,9 +6,12 @@ name: Families on BfiEngine's CPU backend
 on:
   workflow_dispatch:
   push:
-    branches: ['bench/families-*']
+    branches: [main, 'bench/families-*']
     paths:
-      - 'crates/**'
+      - 'crates/bfi-models/**'
+      - 'crates/bfi-runtime/**'
+      - 'crates/bfi-engine/**'
+      - 'crates/bfi-web/**'
       - 'scripts/family-check.mjs'
       - 'bench/models.mjs'
       - 'bench/probe-*.mjs'
@@ -24,7 +27,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
@@ -50,7 +53,7 @@ jobs:
           node crates/bfi-node/build.mjs
           (cd crates/bfi-web && npm run build)
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
-      - name: 32 greedy tokens, native, Node and Chrome
+      - name: A long and a short answer, native, Node and Chrome
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
           --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3

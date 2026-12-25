@@ -245,10 +245,26 @@ The choice is made from the file's header. A GPU that runs out of memory after t
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
 
+### The model families on the CPU
+
+`s.backends.cpu.architectures` lists the families a load accepts. For each, real files were run
+here and in the native engine with the same answers (`scripts/family-check.mjs`), and the native
+engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about them:
+
+- `llama` also covers Mistral files. That check ran a small base model whose file has no chat
+  template (TinyMistral 248M), so no Mistral chat model has been checked.
+- A `llama` or Mistral chat template that writes `eos_token` is rendered without it for now: the
+  `</s>` after each earlier answer is missing from the prompt.
+- The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
+  text in the first user message.
+- An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,
+  `<end_of_turn>`, …), not only at the EOS token.
+
 ### The same model on a desktop
 
-A file on the CPU may answer differently in a browser and on a desktop where two tokens are nearly
-equally likely: the desktop's kernels round activations to 8 bits, the browser's do not.
+A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
+two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights
+round activations to 8 bits, the browser's do not.
 
 ### Errors
 
