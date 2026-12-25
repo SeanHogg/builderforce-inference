@@ -8,7 +8,7 @@ on:
   push:
     branches: ['bench/**']
     paths:
-      - 'crates/bf-index/examples/index_bench.rs'
+      - 'crates/bf-index/examples/*.rs'
       - '.github/workflows/index-bench.yml'
 
 permissions:
@@ -33,13 +33,16 @@ jobs:
         with:
           toolchain: 1.100.1
       - name: The index's tests
-        run: cargo test -p bf-index
+        run: |
+          cargo test -p bf-index
+          cargo test -p bf-context
       - name: Build each
         run: |
           set -euo pipefail
           mkdir -p bin
-          cargo build --release -p bf-index --example index_bench
+          cargo build --release -p bf-index --examples
           cp target/release/examples/index_bench bin/this
+          cp target/release/examples/clean_up_bench bin/clean-this
           for sha in $BUILDS; do
             git worktree add -q "old-$sha" "$sha"
             mkdir -p "old-$sha/crates/bf-index/examples"
@@ -51,6 +54,9 @@ jobs:
         run: |
           set -euo pipefail
           read -r first second <<< "$BUILDS"
+          cp crates/bf-index/examples/clean_up_bench.rs "old-$second/crates/bf-index/examples/"
+          cargo build --release -p bf-index --example clean_up_bench --manifest-path "old-$second/Cargo.toml" --target-dir target
+          cp target/release/examples/clean_up_bench bin/clean-old
           {
             echo '| build | chunks | embedded | file MB | embed all ms | open ms | first search ms | search ms | nothing to embed ms | status ms | one file changed ms |'
             echo '|---|---|---|---|---|---|---|---|---|---|---|'
@@ -62,5 +68,13 @@ jobs:
                 echo "| this, on the file of ${first:0:7} $(bin/this "work/$first" $n)"
                 rm -rf work
               done
+            done
+            echo
+            echo '| clean-up | chunks | vectors left | seconds | longest search ms | file MB | file MB after |'
+            echo '|---|---|---|---|---|---|---|'
+            for n in 500 5000 30000; do
+              echo "| ${second:0:7} $(bin/clean-old work/old $n)"
+              echo "| this $(bin/clean-this work/this $n)"
+              rm -rf work
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
