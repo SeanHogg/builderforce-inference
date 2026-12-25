@@ -150,7 +150,7 @@ fn a_header_without_scaling_keys_gives_the_unchanged_parameters() {
 fn the_other_keys_and_their_defaults() {
     let linear = RopeScaling { freq_scale: 0.125, ..UNSCALED };
     let eight = ("rope.scaling.factor", MetaValue::F32(8.0));
-    assert_eq!(scaling(&[eight.clone()]).unwrap(), linear, "no type is linear");
+    assert_eq!(scaling(std::slice::from_ref(&eight)).unwrap(), linear, "no type is linear");
     assert_eq!(scaling(&[("rope.scaling.type", name("linear")), eight.clone()]).unwrap(), linear);
     assert_eq!(scaling(&[("rope.scale_linear", MetaValue::F32(8.0))]).unwrap(), linear, "the older key");
     assert_eq!(scaling(&[("rope.scaling.type", name("none")), eight]).unwrap(), UNSCALED);

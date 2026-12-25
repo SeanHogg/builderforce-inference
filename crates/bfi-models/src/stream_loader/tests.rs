@@ -129,7 +129,7 @@ fn regression_a_streamed_yarn_model_runs_scaled_like_the_file_load() {
     let mut whole = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
     assert_eq!(whole.forward(&prompt).unwrap().as_slice(), want);
     let mut steps = streamed(&scaled, 4096).finish(32, DType::F32).unwrap();
-    let last = prompt.map(|t| steps.forward(&[t]).unwrap().as_slice().to_vec());
+    let last = prompt.map(|t| steps.forward(&[t]).unwrap().to_vec());
     assert_eq!(last[4], want);
     assert_ne!(of_file(bonsai_toy(true)), want);
 }
