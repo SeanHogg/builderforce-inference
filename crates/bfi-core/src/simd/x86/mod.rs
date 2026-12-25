@@ -34,6 +34,7 @@ mod float;
 mod group;
 mod kquant;
 mod q8;
+mod repack512;
 mod vnni;
 mod vnni_group;
 mod vnni_k;

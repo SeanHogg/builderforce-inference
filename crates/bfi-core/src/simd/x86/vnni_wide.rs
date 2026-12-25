@@ -22,16 +22,14 @@
 use core::arch::x86_64::*;
 
 use super::super::act::{BlockQ8K, BlockQ8_0};
-use crate::simd::repack::{k_a, k_b, k_bytes, k_q, put_steps, repack_codes_as, repack_k, GROUP_ELEMS};
+use super::repack512::{self, Q8_BYTES};
+use crate::simd::repack::{k_a, k_b, k_bytes, k_q, put_steps, repack_codes_as, GROUP_ELEMS};
 use crate::simd::wide::{wide_blocks, PanelBlock, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
 use bfi_gguf::{
-    pq2_0_codes, ptq1_0_codes, q1_0_codes, q8_0_codes, unpack_q4_k, unpack_q5_k, unpack_q6_k, BLOCK_PQ2_0_BYTES,
-    BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, BLOCK_Q8_0_BYTES, QK1_0,
-    QK8_0, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
+    pq2_0_codes, ptq1_0_codes, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0,
+    TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
-/// Bytes of a wide q8 group block: 16 f32 scales, then 8 steps of 64 code bytes.
-const Q8_BYTES: usize = WIDE_ROWS * 4 + WIDE_ROWS * GROUP_ELEMS;
 /// Bytes of a wide k group block.
 const K_BYTES: usize = k_bytes(WIDE_ROWS);
 
@@ -40,20 +38,20 @@ const BY_16_MADD: u8 = 0;
 const BY_32: u8 = 1;
 const BY_16: u8 = 2;
 
-/// The wide kernels, by type. SAFETY of the table: `super::prefill` returns it only after
+/// The wide kernels, by type. SAFETY of the table and its closures: `super::prefill` returns it only after
 /// `vnni::avx512_vnni()` held.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| repack_u8(r, BLOCK_Q8_0_BYTES, QK8_0, q8_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| repack_u8(r, BLOCK_Q1_0_BYTES, QK1_0, q1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| unsafe { repack512::q8_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| unsafe { repack512::q1_0(r, o) }, dot: wide_q8, group_bytes: Q8_BYTES },
     WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| repack_u8(r, BLOCK_PQ2_0_BYTES, QK_PQ2_0, pq2_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
     WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| repack_u8(r, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0, ptq1_0_codes, o), dot: wide_q8, group_bytes: Q8_BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, o), dot: wide_q4_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, o), dot: wide_q5_k, group_bytes: K_BYTES },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| repack_k::<WIDE_ROWS>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, o), dot: wide_q6_k, group_bytes: K_BYTES },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| unsafe { repack512::q4_k(r, o) }, dot: wide_q4_k, group_bytes: K_BYTES },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| unsafe { repack512::q5_k(r, o) }, dot: wide_q5_k, group_bytes: K_BYTES },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| unsafe { repack512::q6_k(r, o) }, dot: wide_q6_k, group_bytes: K_BYTES },
 ];
 
 /// The q8 step layout with each code `w` stored as the unsigned `w + 128`.
-fn repack_u8(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: bfi_gguf::CodesFn, out: &mut [u8]) {
+pub(super) fn repack_u8(rows: &[&[u8]], block_bytes: usize, block_elems: usize, codes: bfi_gguf::CodesFn, out: &mut [u8]) {
     fn put(dst: &mut [u8], r: usize, v: &[u8]) {
         let v: [u8; GROUP_ELEMS] = core::array::from_fn(|i| v[i] ^ 0x80);
         put_steps::<WIDE_ROWS>(dst, r, &v);
