@@ -48,7 +48,7 @@ const s = await BfiEngine.support();        // adapter probe, no device
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"
-engine.backend;                             // "webgpu" | "cpu"
+engine.backend;                             // "webgpu" | "cpu": the loaded model's, else the opened one
 const res = await fetch(".../Bonsai-1.7B-Q1_0.gguf");
 // Predict the served context before downloading (same math as load):
 const ctx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
@@ -59,7 +59,11 @@ const cpuCtx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
 const info = await engine.load(res.body!, Number(res.headers.get("content-length")),
   (loaded, total) => console.log(loaded / total),
   { kvBudgetBytes: 2 * 2 ** 30 });               // optional; 2 GiB WebGPU / 512 MiB CPU default
-// info = { arch: "qwen3", backend, contextTokens, vocab, params, kvF16 }
+// info = { arch: "qwen3", backend, contextTokens, vocab, params, kvF16, fallback? }
+// fallback = { code, detail }: an "auto" engine with a GPU loaded this file on the CPU, because the
+// GPU loader refuses it by its header (code "unsupported_type", "unsupported_architecture", …).
+// The CPU's memory limit applies ("cpu_memory_exceeded: …"). The GPU device stays open, holding no
+// model, and the engine's next file may use it. "webgpu" never falls back.
 
 const ac = new AbortController();
 const final = await engine.chat(JSON.stringify({
