@@ -1,0 +1,85 @@
+# Branch-only checks beside gpu-kernels.yml.
+name: gpu-branch
+on:
+  push:
+    branches: ['bench/gpu-*']
+permissions:
+  contents: read
+concurrency:
+  group: gpu-branch-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: 'cargo test -p bfi-core --features webgpu --lib --no-fail-fast -- --nocapture resident::'
+      - if: always()
+        run: cargo test -p bfi-core --features test-hooks --test device_lost
+      - if: always()
+        run: cargo test -p bfi-engine --features test-hooks --test device_lost
+      - if: always()
+        run: |
+          cargo build -p bfi-node --features test-hooks
+          cp target/debug/libbfi_node.dylib target/tmp/bfi_node_hooks.node
+          node --test crates/bfi-node/test/*.test.mjs
+        env:
+          BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
+      - if: always()
+        run: cargo check -p bfi-web --target wasm32-unknown-unknown --no-default-features
+      - if: always()
+        name: The engine without and with the GPU, no GPU present
+        run: |
+          cargo test -p bfi-engine
+          cargo test -p bfi-engine --features webgpu
+          cargo test -p bfi-core --features webgpu --lib -- resident::
+          cargo check -p bfi-node --no-default-features
+      - if: always()
+        name: Clippy
+        run: |
+          cargo clippy -p bfi-core -p bfi-engine -p bfi-node --features bfi-node/test-hooks --no-deps --all-targets 2>&1 | tee /tmp/clippy.txt
+          echo "== in changed files"
+          grep -A1 -E '^(warning|error)' /tmp/clippy.txt | grep -E 'resident/|bfi-engine/|bfi-node/' || echo none
+          cargo clippy -p bfi-web --target wasm32-unknown-unknown --no-deps
+  cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: bash bench/cost.sh
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p bfi-node
+      - name: The addon with no GPU on the machine
+        shell: bash
+        run: |
+          cp target/debug/bfi_node.dll crates/bfi-node/bfi_node.win32-x64.node
+          node crates/bfi-node/smoke.mjs --backend cpu
+      - if: always()
+        run: cargo test -p bfi-core --features webgpu --lib -- resident::wait resident::opening resident::device

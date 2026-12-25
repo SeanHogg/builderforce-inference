@@ -44,6 +44,12 @@ pub fn max_rel_err(got: &[f32], reference: &[f32]) -> f32 {
     got.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max) / scale
 }
 
+/// The message a caught panic carried.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let text = panic.downcast_ref::<&str>().map(|s| s.to_string());
+    text.or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into())
+}
+
 /// Whether a run demands a real GPU (`BFI_REQUIRE_GPU` set). GPU tests skip silently when
 /// no device enumerates, so a CI or bench run on a GPU machine sets this to turn "no device"
 /// into a failure instead of a pass that never touched the GPU.
