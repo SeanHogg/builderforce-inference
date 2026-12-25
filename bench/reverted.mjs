@@ -16,21 +16,30 @@ const FIXES = [
   ['6 meanwhile', `${I}one_at_a_time.rs`, '+= work()?;', '+= work()?;\n            self.asked.store(false, Ordering::SeqCst);', 'regression_work_asked_for_while_it_runs_is_done_once_more_and_not_beside_it'],
   ['6 complaint', `${I}vectors.rs`, 'Ok(None) => return,', 'Ok(None) => None,', 'regression_a_call_beside_a_running_one_leaves_its_phase_and_complaint_alone'],
   ['7 log', 'crates/bf-index/src/store/clean_up.rs', 'conn.busy_timeout(LOG_WAIT)?;', 'let _ = LOG_WAIT;', 'regression_writing_the_log_back_does_not_wait_for_another_process'],
+  ['8 wait', `${I}vectors.rs`, 'self.embedding.wait_and_run(|| self.embed_all())', 'self.embedding.run(|| self.embed_all()).map(|n| n.unwrap_or(0))', 'regression_a_call_that_waits_returns_when_everything_is_embedded', 'bf-context'],
+  ['8 exit code', 'crates/bf-context/src/main.rs', 'embedded.context("indexed without embeddings")?;', 'let _ = embedded.context("indexed without embeddings");', 'regression_a_model_that_cannot_be_read_ends_it_with_an_error', 'bf-context'],
+  ['9 in use', 'crates/bf-context/src/registry/removal.rs', 'ensure!(closing.iter()', 'ensure!(true || closing.iter()', 'regression_an_index_in_use_is_reported_and_deleted_later', 'bf-context'],
+  ...(process.platform === 'win32' ? [
+    ['9 as before', 'crates/bf-context/src/registry/removal.rs', 'match self.delete_index(&root) {', 'let _ = Self::delete_index; match Ok::<bool, anyhow::Error>(std::fs::remove_file(paths::index_db(&self.data_dir, &root)).is_ok()) {', 'regression_a_removed_workspace_leaves_no_index_file', 'bf-context'],
+    ['9 not told', 'crates/bf-context/src/registry/removal.rs', 'Err(e) => return Err(e).with_context(', 'Err(e) if e.kind() != ErrorKind::NotFound => return Ok(deleted),\n                Err(e) => return Err(e).with_context(', 'regression_a_file_that_another_process_has_open_is_reported', 'bf-context'],
+  ] : []),
 ];
 
 let missed = 0;
 for (const [name, file, fixed, reverted, test, crate = 'bf-index'] of FIXES) {
-  const source = readFileSync(file, 'utf8');
+  // On Windows only what differs there.
+  if (process.platform === 'win32' && !name.startsWith('9')) continue;
+  const source = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   if (source.split(fixed).length !== 2) throw new Error(`${name}: ${fixed} is not there once`);
   writeFileSync(file, source.replace(fixed, () => reverted));
-  const r = spawnSync('cargo', ['test', '-p', crate, '--lib'], { encoding: 'utf8' });
+  const r = spawnSync('cargo', ['test', '-p', crate, ...(crate === 'bf-index' ? ['--lib'] : [])], { encoding: 'utf8' });
   writeFileSync(file, source);
   const out = r.stdout + r.stderr;
   const failed = [...out.matchAll(/^test (\S+) \.\.\. FAILED/gm)].map((m) => m[1].split('::').at(-1));
   const seen = failed.includes(test);
   if (!seen) missed++;
   console.log(`\n=== ${name}: ${seen ? 'FAILS WITHOUT THE FIX' : 'NOT SEEN TO FAIL'}; failed: ${failed.join(', ') || 'none'}`);
-  console.log(out.match(/^test result:.*/m)?.[0] ?? out.slice(-1500));
+  console.log(out.match(/^test result: FAILED.*/m)?.[0] ?? out.slice(-1500));
   const at = out.indexOf(`${test}' (`);
   if (at > 0) console.log(out.slice(at, at + 420).split('\nnote:')[0]);
 }
