@@ -24,6 +24,9 @@ use crate::panic_message;
 pub(super) const ADAPTER_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const DEVICE_LIMIT: Duration = Duration::from_secs(18);
 
+/// What a user can do about a GPU this process has lost for good, or never got to open.
+pub(super) const RESTART: &str = "restart the app to use the GPU again";
+
 /// How often a caller that waits looks again, so that a laptop sleeping through an open
 /// costs two of these ([`Waited`]) and not the GPU.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -63,7 +66,7 @@ impl<T: Clone + Send + 'static> Opening<T> {
         };
         if over {
             *stage = Stage::Done(Err(format!(
-                "{} did not finish within its limit of {} s; restarting the app tries again",
+                "{} did not finish within its limit of {} s; {RESTART}",
                 self.what,
                 self.limit.as_secs()
             )));
@@ -164,7 +167,7 @@ mod tests {
             let _ = finished.send(());
             result
         });
-        assert_eq!(failed, Err("opening the GPU did not finish within its limit of 0 s; restarting the app tries again".into()));
+        assert_eq!(failed, Err("opening the GPU did not finish within its limit of 0 s; restart the app to use the GPU again".into()));
         release.send(()).unwrap();
         done.recv().unwrap();
         // The run may still be storing its result; give it the time to do so wrongly.
@@ -186,14 +189,6 @@ mod tests {
         assert_eq!(opener.join().unwrap(), Ok(7));
     }
 
-    /// Nobody waits for the run (its caller's thread died, say): the limit still counts.
-    #[test]
-    fn a_run_past_its_limit_is_seen_as_failed_with_nobody_waiting() {
-        let o = opening(Duration::ZERO);
-        *o.stage.lock().unwrap() = Stage::Running(Waited::new(LOOK_EVERY, Instant::now()));
-        assert!(matches!(o.seen(), Stage::Done(Err(_))));
-    }
-
     /// Time on [`moved_clock`] passes only here.
     static HOURS: AtomicU64 = AtomicU64::new(0);
 
@@ -208,6 +203,18 @@ mod tests {
 
     fn on_moved_clock(limit: Duration) -> &'static Opening<u32> {
         Box::leak(Box::new(Opening { clock: moved_clock, ..Opening::new("opening the GPU", limit) }))
+    }
+
+    /// Nobody waits for the run (its caller's thread died, say). Time is then added only when
+    /// a probe looks, two seconds a look at most, so it takes several looks to fail.
+    #[test]
+    fn a_run_past_its_limit_is_seen_as_failed_with_nobody_waiting() {
+        let o = on_moved_clock(Duration::from_secs(3));
+        *o.lock() = Stage::Running(Waited::new(LOOK_EVERY, moved_clock()));
+        sleep_an_hour();
+        assert!(matches!(o.seen(), Stage::Running(_)), "one look counts two seconds of the hour");
+        sleep_an_hour();
+        assert!(matches!(o.seen(), Stage::Done(Err(_))));
     }
 
     #[test]

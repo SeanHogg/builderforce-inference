@@ -56,6 +56,13 @@ fn regression_a_wait_with_no_loss_signalled_ends_at_its_limit_and_loses_the_devi
     assert_eq!(health.lost().as_deref(), Some("no answer for 0 s"), "later calls are refused too");
 }
 
+/// A laptop that slept through a readback has not waited for it that long.
+#[test]
+fn a_gap_between_polls_counts_as_two_rechecks_at_most() {
+    let mut wait = Watched::new(pending::<()>(), DeviceHealth::default());
+    assert_eq!(wait.waited.look(Instant::now() + 60 * LONG), 2 * RECHECK);
+}
+
 #[test]
 fn an_answer_or_a_panic_ends_the_wait_and_forgets_its_waker() {
     let health = DeviceHealth::default();

@@ -58,7 +58,7 @@ fn regression_a_probe_never_waits_for_a_hanging_open_and_a_late_finish_stays_uns
     // which is not released before both were asked.
     let while_opening = (probe(device, probed), probe(device, unprobed));
     let failed = opener.join().unwrap().unwrap_err();
-    assert_eq!(failed, "opening the GPU device did not finish within its limit of 0 s; restarting the app tries again");
+    assert_eq!(failed, "opening the GPU device did not finish within its limit of 0 s; restart the app to use the GPU again");
     // On a stalled machine the limit may already have passed when they were asked.
     if while_opening.0.is_ok() {
         assert_eq!(while_opening.0, Ok(2));
@@ -81,6 +81,6 @@ fn regression_two_probes_of_a_hanging_adapter_both_end_at_its_limit() {
     };
     let probes = [(); 2].map(|()| std::thread::spawn(move || probed_from(device, |()| Ok(1), adapter, hang)));
     for p in probes {
-        assert_eq!(p.join().unwrap(), Err("the GPU adapter request did not finish within its limit of 0 s; restarting the app tries again".into()));
+        assert_eq!(p.join().unwrap(), Err("the GPU adapter request did not finish within its limit of 0 s; restart the app to use the GPU again".into()));
     }
 }

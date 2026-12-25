@@ -33,7 +33,7 @@ use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 use super::adapter::AdapterIdentity;
 use super::busy::DeviceEpoch;
 #[cfg(not(target_family = "wasm"))]
-use super::opening::{Opening, Stage, ADAPTER_LIMIT, DEVICE_LIMIT};
+use super::opening::{Opening, Stage, ADAPTER_LIMIT, DEVICE_LIMIT, RESTART};
 use super::Gpu;
 
 /// `Err` with the reason when no device opens.
@@ -220,7 +220,7 @@ type Facts = (NativeLimits, AdapterIdentity);
 #[cfg(not(target_family = "wasm"))]
 fn probed() -> Result<Facts, String> {
     let live = |native: Arc<NativeDevice>| match native.health.lost() {
-        Some(why) => Err(format!("the GPU device was lost ({why}); restart the editor to use it again")),
+        Some(why) => Err(format!("the GPU device was lost ({why}); {RESTART}")),
         None => Ok((native.limits, native.adapter.clone())),
     };
     probed_from(&NATIVE, live, &ADAPTER, probe_adapter)

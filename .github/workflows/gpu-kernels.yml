@@ -71,7 +71,7 @@ jobs:
       # Kernels, busy scope (its interval union and launch gate included), memory ledger,
       # adapter identity and device health.
       - name: Resident engine
-        run: 'bash scripts/cargo-test-at-least.sh 76 -p bfi-core --features webgpu --lib -- --nocapture resident::'
+        run: 'bash scripts/cargo-test-at-least.sh 77 -p bfi-core --features webgpu --lib -- --nocapture resident::'
       # A real loss (wgpu's Device::destroy). Each needs a process of its own; the engine's
       # test also writes the toy model the addon's test loads.
       - name: Lost device, engine

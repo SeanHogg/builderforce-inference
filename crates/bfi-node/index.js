@@ -33,7 +33,8 @@ function failure(kind, payload) {
 
 function engineClass(native) {
   /** The probe every `support()` call made meanwhile shares: it can wait seconds for a
-   *  driver, on one of the few threads Node has for files, DNS and the like. */
+   *  driver, on one of the few threads Node has for files, DNS and the like. So a call may
+   *  get an answer from just before it was made, such as "supported" for a GPU lost since. */
   let probing;
   class BfiEngine {
     #engine;
