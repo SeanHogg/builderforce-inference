@@ -97,6 +97,32 @@ fn steps_to_clean(n: i64) -> i64 {
 }
 
 #[test]
+fn a_writer_that_meets_a_running_vacuum_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("i.db");
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("CREATE TABLE ballast(b); INSERT INTO ballast VALUES(zeroblob(64000000));").unwrap();
+    drop(Store::open(&db).unwrap());
+    let writes = |wait: u64| {
+        writer.busy_timeout(Duration::from_secs(wait)).unwrap();
+        writer.execute("INSERT OR REPLACE INTO meta VALUES('written', '1')", [])
+    };
+    std::thread::scope(|s| {
+        let vacuum = s.spawn(|| Store::vacuum(&db));
+        while writes(0).is_ok() {
+            assert!(!vacuum.is_finished(), "the vacuum was over before a write met it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // As long as an old release waits.
+        writes(5).unwrap();
+        vacuum.join().unwrap().unwrap();
+    });
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.meta("written").unwrap().as_deref(), Some("1"));
+    assert!(store.space().unwrap().in_steps);
+}
+
+#[test]
 fn free_pages_go_as_many_at_a_time_as_asked_for() {
     let store = Store::in_memory().unwrap();
     store.conn.execute_batch("CREATE TABLE t(b); INSERT INTO t VALUES(zeroblob(400000)); DELETE FROM t;").unwrap();

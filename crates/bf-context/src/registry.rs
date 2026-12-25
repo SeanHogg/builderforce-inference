@@ -8,7 +8,7 @@ use crate::embedder::{EmbedModel, EmbedderState, LazyEmbedder};
 use crate::paths;
 use anyhow::{anyhow, Result};
 use bf_index::watcher::{self, Watch};
-use bf_index::{Embedder, Index, IndexStatus};
+use bf_index::{Embedder, Index, IndexStatus, Phase};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,15 @@ fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
         eprintln!("bf-context: could not start {name}: {e}");
     }
+}
+
+/// What an open index gets now and then, changes or not: another try at the vectors that are
+/// missing (the model may be there by now), and a clean-up.
+fn round(index: &Index) {
+    if !matches!(index.status().phase, Phase::Scanning { .. }) {
+        index.embed_or_report();
+    }
+    clean_up(index);
 }
 
 fn clean_up(index: &Index) {
@@ -85,7 +94,7 @@ impl Registry {
             std::thread::sleep(std::mem::replace(&mut pause, CLEAN_UP_EVERY));
             let Some(registry) = registry.upgrade() else { return };
             let open: Vec<Arc<Index>> = registry.workspaces.lock().unwrap().values().map(|e| e.index.clone()).collect();
-            open.iter().for_each(|index| clean_up(index));
+            open.iter().for_each(|index| round(index));
         });
         if self.embedder.configured() {
             let e = self.embedder.clone();
@@ -189,5 +198,45 @@ impl Registry {
         if let Ok(json) = serde_json::to_string_pretty(&roots) {
             let _ = std::fs::write(file, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A model whose file is not there until it is.
+    struct Late(Arc<AtomicBool>);
+
+    impl Embedder for Late {
+        fn fingerprint(&self) -> String {
+            "late".into()
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            if !self.0.load(Ordering::SeqCst) {
+                return Err(anyhow!("no model file"));
+            }
+            Ok(vec![vec![1.0; 4]; texts.len()])
+        }
+    }
+
+    #[test]
+    fn regression_a_round_tries_again_to_embed() {
+        // regression: after a failure the next try waited for the next change of a file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.ts"), "export function alpha() {}\n").unwrap();
+        let there = Arc::new(AtomicBool::new(false));
+        let db = dir.path().join("index.db");
+        let index = Index::open(dir.path(), &db, Some(Arc::new(Late(there.clone())))).unwrap();
+        round(&index);
+        assert!(matches!(index.status().phase, Phase::Scanning { .. }), "the scan is left alone");
+
+        index.scan().unwrap();
+        round(&index);
+        assert_eq!((index.status().embedded, index.status().phase), (0, Phase::Ready));
+        there.store(true, Ordering::SeqCst);
+        round(&index);
+        assert_eq!(index.status().embedded, 1);
     }
 }

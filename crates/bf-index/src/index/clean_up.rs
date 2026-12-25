@@ -3,8 +3,8 @@
 
 use super::{now, Index, Phase};
 use crate::store::Store;
-use anyhow::{ensure, Context, Result};
-use std::path::Path;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Vectors deleted in one transaction (2 MB of Bonsai 4B's), and the pause after it, in
@@ -34,10 +34,15 @@ impl Index {
     /// used for a while. A service that stays open calls this now and then. An index
     /// without a recipe deletes nothing: it cannot say which vectors are its own.
     pub fn clean_up(&self) -> Result<CleanUp> {
-        self.clean_up_at(now())
+        self.clean_up_with(now(), free_disk_space)
     }
 
+    #[cfg(test)]
     pub(crate) fn clean_up_at(&self, now: i64) -> Result<CleanUp> {
+        self.clean_up_with(now, free_disk_space)
+    }
+
+    fn clean_up_with(&self, now: i64, free_disk_space: impl Fn(&Path) -> Result<u64>) -> Result<CleanUp> {
         let mut done = CleanUp::default();
         let Some(recipe) = self.find_recipe()? else { return Ok(done) };
         let round = {
@@ -50,10 +55,22 @@ impl Index {
             done.deleted = self.delete_orphans()? + self.delete_unused(round.observed)?;
             self.delete_legacy(round.observed)?;
         }
-        let version = self.store.lock().unwrap().data_version()?;
-        let alone = self.cleaned_version.lock().unwrap().replace(version) == Some(version);
-        done.vacuumed = self.give_space_back(alone)?;
+        let alone = self.alone()?;
+        done.vacuumed = self.give_space_back(alone, free_disk_space)?;
         Ok(done)
+    }
+
+    /// Whether no other process has indexed or embedded since this was asked last. Another
+    /// one's clean-ups write too, so a write alone does not say so: then the contents do.
+    fn alone(&self) -> Result<bool> {
+        let (version, contents) = {
+            let store = self.store.lock().unwrap();
+            (store.data_version()?, store.contents()?)
+        };
+        let mut cleaned = self.cleaned.lock().unwrap();
+        let alone = cleaned.as_ref().is_some_and(|(v, c)| *v == version || *c == contents);
+        *cleaned = Some((version, contents));
+        Ok(alone)
     }
 
     fn delete_orphans(&self) -> Result<usize> {
@@ -97,13 +114,13 @@ impl Index {
     }
 
     /// Give the free pages back when they are over a quarter of the file and the index is
-    /// idle. Tried once a round. `alone`: no other process wrote since the round before.
+    /// idle. Tried once a round.
     ///
     /// A file that this release made shrinks in steps, whatever its size. One that an old
     /// release made has to be written anew once: only while `alone` (a process that has the
     /// file open and is silent cannot be seen), and only up to [`WHOLE_VACUUM_BYTES`]. A
     /// larger one keeps its free pages, and the next vectors go into them.
-    fn give_space_back(&self, alone: bool) -> Result<bool> {
+    fn give_space_back(&self, alone: bool, free_disk_space: impl Fn(&Path) -> Result<u64>) -> Result<bool> {
         if *self.phase.read().unwrap() != Phase::Ready || self.db.as_os_str().is_empty() {
             return Ok(false);
         }
@@ -120,10 +137,14 @@ impl Index {
         let Ok(_w) = self.write_lock.try_lock() else { return Ok(false) };
         // SQLite writes the new file to the temporary directory, then to its log.
         let need = 2 * (space.total_bytes - space.free_bytes);
-        for dir in [self.db.as_path(), std::env::temp_dir().as_path()] {
-            let free = free_disk_space(dir)?;
-            ensure!(free > need, "{} has {free} bytes free, and shrinking the index needs {need}", dir.display());
+        for place in [&self.db, &sqlite_temp_dir()] {
+            if free_disk_space(place)? <= need {
+                let root = self.root.display();
+                self.no_room.say(Some(format!("the disk of {} has no room to shrink the index of {root}", place.display())));
+                return Ok(false);
+            }
         }
+        self.no_room.say(None);
         Store::vacuum(&self.db).context("shrinking the index file")?;
         Ok(true)
     }
@@ -137,6 +158,14 @@ impl Index {
     }
 }
 
+/// Where SQLite puts its temporary files.
+fn sqlite_temp_dir() -> PathBuf {
+    let named = ["SQLITE_TMPDIR", "TMPDIR"].into_iter().filter_map(std::env::var_os).map(PathBuf::from);
+    let usual = ["/var/tmp", "/usr/tmp", "/tmp"].map(PathBuf::from);
+    let found = if cfg!(unix) { named.chain(usual).find(|dir| dir.is_dir()) } else { None };
+    found.unwrap_or_else(std::env::temp_dir)
+}
+
 /// The free space of the disk that holds `path`.
 fn free_disk_space(path: &Path) -> Result<u64> {
     let path = std::path::absolute(path)?;
@@ -145,3 +174,7 @@ fn free_disk_space(path: &Path) -> Result<u64> {
     let disk = holding.max_by_key(|d| d.mount_point().as_os_str().len());
     Ok(disk.with_context(|| format!("no disk found for {}", path.display()))?.available_space())
 }
+
+#[cfg(test)]
+#[path = "clean_up_tests.rs"]
+mod tests;

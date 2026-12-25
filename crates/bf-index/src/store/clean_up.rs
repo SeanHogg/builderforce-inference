@@ -102,20 +102,31 @@ impl Store {
         )
     }
 
-    /// Whether the old releases' column has stayed as it is for [`KEEP_UNUSED_SECS`]. Each
-    /// change of it starts the time again. An old release that is open and embeds nothing
-    /// in all that time cannot be told from none: it finds the column empty, ranks by
-    /// keywords, and fills it again after the next change of a file.
+    /// How many vectors the old releases' column holds, and the highest chunk with one.
+    fn legacy_vectors(&self) -> Result<(i64, i64)> {
+        let sql = "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks WHERE embedding IS NOT NULL";
+        Ok(self.conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
+    /// Whether no old release has written to its column for [`KEEP_UNUSED_SECS`]. More
+    /// vectors in it, or a later chunk with one, start the time again; fewer do not, since
+    /// this release takes them away with the chunks that it replaces.
+    ///
+    /// Two cases cannot be told from an old release that is gone: one that is open and
+    /// embeds nothing in all that time, and one whose only changes are to the file with the
+    /// highest chunks (SQLite gives their ids out again). It then finds the column empty,
+    /// ranks by keywords, and fills it again after the next change of a file.
     pub fn legacy_vectors_expired(&self, observed: i64) -> Result<bool> {
-        let (count, highest): (i64, Option<i64>) = self.conn.query_row(
-            "SELECT COUNT(*), MAX(id) FROM chunks WHERE embedding IS NOT NULL",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let mark = format!("{count}:{}", highest.unwrap_or(0));
-        if self.meta(LEGACY_MARK)?.as_deref() != Some(mark.as_str()) {
+        let (count, highest) = self.legacy_vectors()?;
+        let mark = format!("{count}:{highest}");
+        let before = self.meta(LEGACY_MARK)?;
+        if before.as_deref() != Some(mark.as_str()) {
+            let numbers = before.as_deref().and_then(|m| m.split_once(':'));
+            let numbers = numbers.and_then(|(c, h)| Some((c.parse::<i64>().ok()?, h.parse::<i64>().ok()?)));
+            if numbers.is_none_or(|(c, h)| count > c || highest > h) {
+                self.set_meta(LEGACY_SINCE, &observed.to_string())?;
+            }
             self.set_meta(LEGACY_MARK, &mark)?;
-            self.set_meta(LEGACY_SINCE, &observed.to_string())?;
         }
         Ok(count > 0 && self.number(LEGACY_SINCE)?.is_some_and(|since| since < observed - KEEP_UNUSED_SECS))
     }
@@ -134,6 +145,14 @@ impl Store {
             )?;
         }
         Ok(last)
+    }
+
+    /// What an index holds: the same as long as nobody indexes or embeds. A clean-up that
+    /// has nothing to delete leaves it as it is.
+    pub fn contents(&self) -> Result<String> {
+        let one = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+        let (chunks, vectors) = (one("SELECT COUNT(*) FROM chunks")?, one("SELECT COUNT(*) FROM vectors")?);
+        Ok(format!("{:?} {chunks} {vectors} {:?}", self.meta("last_indexed_at")?, self.legacy_vectors()?))
     }
 
     pub fn space(&self) -> Result<Space> {

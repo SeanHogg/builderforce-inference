@@ -3,12 +3,15 @@
 use super::{dense_bucket, Index, CANDIDATES};
 use crate::embed;
 use crate::store::{TextHash, Vector};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 const EMBED_BATCH: usize = 64;
+/// Passes in a row that store nothing, because every text changed meanwhile, before the
+/// rest is left to the next change or round.
+const PASSES_IN_VAIN: usize = 5;
 /// Vectors compared with their chunks in one go (some 10 ms), and the pause that lets a
 /// search in. In smaller batches the pauses took longer than the work.
 const CHECK_BATCH: usize = 5000;
@@ -40,21 +43,21 @@ impl Index {
             self.delete_stale_vectors(recipe)?;
             self.checked_vectors.store(true, Ordering::SeqCst);
         }
-        let mut total = 0;
-        // Again from the start until nothing is found: a chunk can change while it is embedded.
-        loop {
-            let embedded = self.embed_once(embedder.as_ref(), recipe)?;
-            if embedded == 0 {
-                break;
-            }
-            total += embedded;
+        let (mut total, mut in_vain) = (0, 0);
+        // Again from the start until nothing is pending: a chunk can change while it is embedded.
+        while let Some(stored) = self.embed_once(embedder.as_ref(), recipe)? {
+            total += stored;
+            in_vain = if stored == 0 { in_vain + 1 } else { 0 };
+            ensure!(in_vain < PASSES_IN_VAIN, "no vector could be stored: the texts changed while they were embedded");
         }
         *self.phase.write().unwrap() = self.settled_phase();
         Ok(total)
     }
 
-    fn embed_once(&self, embedder: &dyn embed::Embedder, recipe: &str) -> Result<usize> {
-        let (mut after, mut total) = (i64::MIN, 0);
+    /// One pass over the chunks without a vector. Returns how many vectors were stored;
+    /// `None` when no chunk was without one.
+    fn embed_once(&self, embedder: &dyn embed::Embedder, recipe: &str) -> Result<Option<usize>> {
+        let (mut after, mut total) = (i64::MIN, None);
         loop {
             let batch = self.store.lock().unwrap().unembedded(recipe, after, EMBED_BATCH)?;
             let Some(last) = batch.last() else { return Ok(total) };
@@ -67,7 +70,7 @@ impl Index {
             let rows: Vec<_> = batch.into_iter().zip(vectors).collect();
             {
                 let _w = self.write_lock.lock().unwrap();
-                total += self.store.lock().unwrap().set_embeddings(recipe, &rows)?;
+                *total.get_or_insert(0) += self.store.lock().unwrap().set_embeddings(recipe, &rows)?;
             }
             self.forget_vectors();
         }
@@ -91,15 +94,11 @@ impl Index {
     /// [`Index::embed_pending`] for a caller with nobody to give its error to: the error is
     /// printed, once while it stays the same, and the index is Ready without the vectors.
     pub fn embed_or_report(&self) {
-        let error = self.embed_pending().err().map(|e| format!("{e:#}"));
+        let error = self.embed_pending().err();
         if error.is_some() {
             self.embedding_unavailable();
         }
-        let mut reported = self.embed_error.lock().unwrap();
-        if let Some(e) = error.as_ref().filter(|e| reported.as_ref() != Some(e)) {
-            eprintln!("bf-index: {} is searched without embeddings: {e}", self.root.display());
-        }
-        *reported = error;
+        self.embed_error.say(error.map(|e| format!("{} is searched without embeddings: {e:#}", self.root.display())));
     }
 
     /// The chunks nearest to `query`, each with the hash of the text its vector was made
@@ -147,4 +146,4 @@ impl Index {
 
 #[cfg(test)]
 #[path = "vectors_tests.rs"]
-mod tests;
+pub(super) mod tests;
