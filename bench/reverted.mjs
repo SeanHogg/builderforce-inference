@@ -23,6 +23,11 @@ const FIXES = [
   ['9 again', 'crates/bf-context/src/registry/removal.rs', 'Ok(Deletion::OpenedAgain) => bail!("{} was added again meanwhile, and keeps its index", root.display()),', 'Ok(Deletion::OpenedAgain) => anyhow!("opened again"),', 'regression_a_workspace_added_again_during_its_removal_stays_and_the_removal_ends', 'bf-context'],
   ['9 batch', `${I}vectors.rs`, 'if self.closed.load(Ordering::SeqCst) {', 'if false {', 'a_removal_during_an_embedding_ends_it_after_the_batch', 'bf-context'],
   ['9 scan', 'crates/bf-index/src/index.rs', 'if self.closed.load(Ordering::SeqCst) {', 'if false {', 'a_closed_index_ends_its_scan_and_forgets_no_file'],
+  ['10 gap', 'crates/bf-context/src/registry/removal.rs', 'let entry = workspaces.remove(&root);', 'let entry = workspaces.remove(&root); drop(workspaces);', 'regression_a_removal_shows_no_moment_without_the_workspace_and_without_its_index_in_use', 'bf-context'],
+  ['10 lock', 'crates/bf-context/src/saved_list.rs', 'lock.lock().context("lock the list of workspaces")?;', '', 'regression_processes_that_add_at_once_lose_nothing', 'bf-context'],
+  ['10 unreadable', 'crates/bf-context/src/saved_list.rs', 'serde_json::from_str(&text).with_context(|| self.unreadable())', 'Ok(serde_json::from_str(&text).unwrap_or_default())', 'regression_a_list_that_cannot_be_read_is_left_as_it_is', 'bf-context'],
+  ['10 index', 'crates/bf-context/src/saved_list.rs', 'if new {', 'if new { roots.clear();', 'regression_indexing_a_folder_keeps_the_other_workspaces_on_the_list', 'bf-context'],
+  ['10 remove', 'crates/bf-context/src/saved_list.rs', 'roots.retain(|r| r != root);', 'roots.retain(|r| r != root && r.is_dir());', 'regression_removing_a_workspace_takes_only_that_one_off_the_list', 'bf-context'],
   ...(process.platform === 'win32' ? [
     ['9 as before', 'crates/bf-context/src/registry/removal.rs', 'match self.delete_index(&root) {', 'match Ok::<Deletion, anyhow::Error>(Deletion::Done(std::fs::remove_file(paths::index_db(&self.data_dir, &root)).is_ok())) {', 'regression_a_removed_workspace_leaves_no_index_file', 'bf-context'],
     ['9 not told', 'crates/bf-context/src/registry/removal.rs', 'Err(e) => return Err(e).with_context(', 'Err(e) if e.kind() != ErrorKind::NotFound => return Ok(Deletion::Done(deleted)),\n                Err(e) => return Err(e).with_context(', 'regression_a_file_that_another_process_has_open_is_reported', 'bf-context'],
@@ -32,11 +37,11 @@ const FIXES = [
 let missed = 0;
 for (const [name, file, fixed, reverted, test, crate = 'bf-index'] of FIXES) {
   // On Windows only what differs there.
-  if (process.platform === 'win32' && !name.startsWith('9')) continue;
+  if (process.platform === 'win32' && !/^(9|10) /.test(name)) continue;
   const source = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   if (source.split(fixed).length !== 2) throw new Error(`${name}: ${fixed} is not there once`);
   writeFileSync(file, source.replace(fixed, () => reverted));
-  const r = spawnSync('cargo', ['test', '-p', crate, ...(crate === 'bf-index' ? ['--lib'] : [])], { encoding: 'utf8' });
+  const r = spawnSync('cargo', ['test', '-p', crate, ...(crate === 'bf-index' ? ['--lib'] : ['--no-fail-fast'])], { encoding: 'utf8' });
   writeFileSync(file, source);
   const out = r.stdout + r.stderr;
   const failed = [...out.matchAll(/^test (\S+) \.\.\. FAILED/gm)].map((m) => m[1].split('::').at(-1));
