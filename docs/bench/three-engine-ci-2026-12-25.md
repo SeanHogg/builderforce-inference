@@ -4,8 +4,8 @@ Run: `bench-engines.yml` run 51712101893. Within each architecture, every engine
 same VM and with the same models (SHA256 pinned). Five rounds, tokens/s, median (min–max).
 
 - bfi_a = `f30fc38`: before this work.
-- bfi_b = `b2f6327`: spin-wait worker team, multi-row decode, i8mm Q8_0 and Q4_K prefill (arm64), VNNI prefill and
-  decode (x64), Q5_K.
+- bfi_b = `b2f6327`: spin-wait worker team, multi-row decode for K-quants, i8mm Q8_0 prefill and decode (arm64), VNNI prefill and
+  decode (x64), faster element-wise and attention work in prefill.
 - llama.cpp `b13628` prebuilt; ik_llama.cpp `4b410dc` built from source.
 
 Verdict bar: "faster" only if min(X) > max(Y), "slower" only if max(X) < min(Y), otherwise "within spread".
