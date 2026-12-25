@@ -8,23 +8,23 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   ab:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 200
     strategy:
       fail-fast: false
-      matrix: { n: [1, 2] }
+      matrix: { os: [ubuntu-24.04-arm, ubuntu-24.04], n: [1, 2, 3] }
     steps:
       - uses: actions/checkout@v4
       - name: Tests
         run: |
-          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc)"
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | avx512_vnni $(grep -c avx512_vnni /proc/cpuinfo)"
           cargo test --release -p bfi-core --lib 2>&1 | tail -60 | grep -E "^test result|FAILED|panicked|error|warning" || true
           cargo test --release -p bfi-core --lib time_prefill_gmacs_repack -- --ignored --nocapture 2>&1 | grep '^|' | sed 's/^/RES /'
       - name: Threshold (tile = one-token kernel per token, group = expand + smmla)
         run: |
           cargo build --release -p bfi
-          for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for shape in "3072 1024" "9728 2560"; do for t in 1 2 3 4 5 6 7 8 12; do
-            for v in "token 1000000 auto" "expand 1 auto"; do set -- $v
+          for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for shape in "3072 1024" "9728 2560"; do for t in 1 2 3 4 5 6 8 12 16 32; do
+            for v in "gguf-tile 1000000 gguf" "gguf-group 1 gguf" "stored-tile 1000000 auto" "stored-group 1 auto"; do set -- $v
               [ $2 = 0 ] && unset BFI_GROUP_MIN_TOKENS || export BFI_GROUP_MIN_TOKENS=$2
               BFI_WEIGHT_LAYOUT=$3 ./target/release/bfi bench-kernel --dtype $d --n-out ${shape% *} --n-in ${shape#* } --tokens $t --iters 20 | awk -F= -v k="$d-${shape% *}x${shape#* } $t $1" '/^backend_matmul_us=/{print "K", k, $2}'
             done; done; done; done; done > k.txt
