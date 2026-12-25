@@ -115,12 +115,9 @@ pub fn cpu_budget_bytes() -> u64 {
     (sys.total_memory() as f64 * 0.75) as u64
 }
 
-pub fn device_label() -> String {
-    std::env::var("BFI_BACKEND")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "cpu".into())
-}
+/// What an estimate is for: host memory ([`cpu_budget_bytes`]), whatever device a load or
+/// a running server uses.
+pub const ESTIMATE_DEVICE: &str = "cpu";
 
 /// Read only the GGUF header of a local file, whatever its size (not the weights).
 pub fn header_from_local(path: &Path) -> Result<ModelHeader> {

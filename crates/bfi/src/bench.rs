@@ -13,7 +13,6 @@ use bfi_runtime::{render_prompt, ChatMessage, Engine, EngineOptions, SampleParam
 use serde_json::json;
 
 use crate::cli::EngineFlags;
-use crate::fit::device_label;
 use crate::store::{format_bytes, resolve_local_model};
 
 pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
@@ -43,7 +42,11 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
         return Ok(());
     }
 
-    let row = Row { model: path.display().to_string(), size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)) };
+    let row = Row {
+        model: path.display().to_string(),
+        size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)),
+        backend: engine.device().to_string(),
+    };
     println!("| model | size | backend | test | t/s |");
     row.print(&format!("pp{pp}"), r.pp_ts);
     row.print(&format!("tg{tg}"), r.tg_ts);
@@ -83,11 +86,13 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
 struct Row {
     model: String,
     size: String,
+    /// The backend the engine runs on.
+    backend: String,
 }
 
 impl Row {
     fn line(&self, test: &str, ts: f64) -> String {
-        format!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, device_label())
+        format!("| {} | {} | {} | {test} | {ts:.2} |", self.model, self.size, self.backend)
     }
 
     fn print(&self, test: &str, ts: f64) {
@@ -322,7 +327,7 @@ mod tests {
     #[test]
     fn the_llama_bench_method_row_is_its_own_table_row_named_for_the_method() {
         assert_eq!(lb_test_name(128), "tg128 (llama-bench method)");
-        let row = Row { model: "m.gguf".into(), size: "1 MiB".into() };
+        let row = Row { model: "m.gguf".into(), size: "1 MiB".into(), backend: "cpu".into() };
         let line = row.line(&lb_test_name(128), 71.456);
         assert!(line.starts_with("| m.gguf | 1 MiB | "), "{line}");
         assert!(line.ends_with("| tg128 (llama-bench method) | 71.46 |"), "{line}");

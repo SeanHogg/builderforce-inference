@@ -11,6 +11,7 @@ pub mod commands;
 pub mod fit;
 pub mod hf;
 pub mod ollama;
+pub mod ps;
 pub mod store;
 pub mod verify;
 

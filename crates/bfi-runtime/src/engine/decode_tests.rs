@@ -118,7 +118,7 @@ pub(super) fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
         model: Box::new(Toy { recurrent, noise: 0 }),
         tokenizer: toy_tokenizer(),
         pieces: OnceLock::new(),
-        _backend: backend,
+        backend,
         prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_BYTES),
         last_batch_decode_steps: 0,
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },
@@ -292,4 +292,9 @@ fn completion_is_cached_and_resumes_the_next_prompt() {
     let again = run(&mut e, &PROMPT, &params);
     assert_eq!(again, first);
     assert_eq!(e.forwarded_tokens() - before, 1);
+}
+
+#[test]
+fn an_engine_names_the_backend_it_holds() {
+    assert_eq!(engine(false, None).device(), "cpu");
 }

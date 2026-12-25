@@ -12,6 +12,8 @@ pub(crate) trait ServeEngine: Send {
     fn resident_bytes(&self) -> u64 { 0 }
     fn chat_template(&self) -> Option<&str>;
     fn n_ctx(&self) -> usize;
+    /// [`Engine::device`]: the backend this engine runs on.
+    fn device(&self) -> &str;
     /// [`Engine::generate_events`].
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String>;
     /// [`Engine::generate_text_events_marked`]: `on_token` at every token, `on` with the text.
@@ -57,6 +59,10 @@ impl ServeEngine for Engine {
         Engine::n_ctx(self)
     }
 
+    fn device(&self) -> &str {
+        Engine::device(self)
+    }
+
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {
         Engine::generate_events(self, prompt, params, on)
     }
@@ -99,6 +105,10 @@ pub(crate) mod scripted {
     use bfi_runtime::PromptError;
 
     use super::*;
+
+    /// The device a [`Scripted`] engine reports: no backend's name, so a test sees where
+    /// a reported device came from.
+    pub(crate) const DEVICE: &str = "scripted-device";
 
     #[derive(Default)]
     pub(crate) struct Scripted {
@@ -192,6 +202,10 @@ pub(crate) mod scripted {
 
         fn n_ctx(&self) -> usize {
             self.n_ctx
+        }
+
+        fn device(&self) -> &str {
+            DEVICE
         }
 
         fn generate_events(&mut self, _: &str, _: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {

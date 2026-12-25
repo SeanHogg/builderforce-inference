@@ -12,7 +12,7 @@ use super::engine::installed;
 use super::requests::ModelNameRequest;
 use super::{Answer, ApiError};
 use crate::streaming::{ndjson, stream_headers, OllamaApi, Wire};
-use crate::AppState;
+use crate::{AppState, Published};
 
 pub async fn v1_models() -> Json<Value> {
     v1_models_of(installed).await
@@ -75,17 +75,18 @@ fn api_tag_entry(m: &InstalledModel) -> Value {
 pub async fn api_ps(State(state): State<AppState>) -> Json<Value> {
     // The engine mutex is held for a whole generation; the loaded model is published
     // beside it, so this never waits on one.
-    let models: Vec<Value> =
-        state.inner.published.read().iter().map(|(name, n_ctx)| ps_model_entry(name, *n_ctx)).collect();
+    let models: Vec<Value> = state.inner.published.read().iter().map(ps_model_entry).collect();
     Json(json!({ "models": models }))
 }
 
-/// One `/api/ps` row. `context_length` is the loaded engine's window.
-fn ps_model_entry(name: &str, context_length: usize) -> serde_json::Value {
+/// One `/api/ps` row: `context_length` is the loaded engine's window, `device` the backend
+/// it runs on.
+fn ps_model_entry(m: &Published) -> Value {
     json!({
-        "name": name,
-        "model": name,
-        "context_length": context_length,
+        "name": m.name,
+        "model": m.name,
+        "context_length": m.n_ctx,
+        "device": m.device,
     })
 }
 

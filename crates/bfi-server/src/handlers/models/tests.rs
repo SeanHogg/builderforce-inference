@@ -63,9 +63,14 @@ fn api_tag_entry_details_is_provenance_for_tenant_only() {
     assert_eq!(api_tag_entry(&tenant_adapter())["details"]["artifactId"], "art_lora1");
 }
 
+/// The row of the scripted engine loaded as `name` with the window `n_ctx`.
+fn ps_row(name: &str, n_ctx: usize) -> Value {
+    ps_model_entry(&Published { name: name.into(), n_ctx, device: crate::engine_port::scripted::DEVICE.into() })
+}
+
 #[test]
 fn ps_model_entry_reports_context_length() {
-    let v = ps_model_entry("m", 32768);
+    let v = ps_row("m", 32768);
     assert_eq!(v["name"], "m");
     assert_eq!(v["model"], "m");
     assert_eq!(v["context_length"], 32768);
@@ -144,6 +149,13 @@ async fn regression_api_ps_answers_while_a_generation_holds_the_engine() {
     assert_eq!(v["models"][0]["context_length"], 4096, "{v}");
 }
 
+#[tokio::test]
+async fn regression_api_ps_reports_the_device_the_loaded_engine_runs_on() {
+    // regression: the reply had no device, so `bfi ps` printed its own BFI_BACKEND.
+    let v = ps(&crate::test_support::serving(&["x"])).await;
+    assert_eq!(v["models"][0]["device"], crate::engine_port::scripted::DEVICE, "{v}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn regression_the_model_lists_scan_on_the_blocking_pool() {
     // regression: this read the real store and proved only that the lists answered.
@@ -217,5 +229,5 @@ async fn regression_api_ps_reports_the_model_a_switch_loaded() {
     assert_eq!(ps(&state).await["models"], json!([]), "nothing loaded yet");
     install(&state, "a", Scripted { n_ctx: 2048, ..Scripted::default() });
     install(&state, "b", Scripted { n_ctx: 8192, ..Scripted::default() });
-    assert_eq!(ps(&state).await["models"], json!([ps_model_entry("b", 8192)]));
+    assert_eq!(ps(&state).await["models"], json!([ps_row("b", 8192)]));
 }

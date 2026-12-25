@@ -11,10 +11,10 @@ use bfi_runtime::{
 use bfi_server::ServerConfig;
 
 use crate::cli::{Commands, EngineFlags};
-use crate::fit::{self, cpu_budget_bytes, device_label};
+use crate::fit::{self, cpu_budget_bytes, ESTIMATE_DEVICE};
 use crate::hf::{self, dest_path, download_resumable, parse_spec};
 use crate::ollama::{self, ollama_models_dir};
-use crate::store::{format_bytes, ls_line, ls_refusal_line, remove_from_store, resolve_local_model};
+use crate::store::{ls_line, ls_refusal_line, remove_from_store, resolve_local_model};
 
 pub fn dispatch(cmd: Commands) -> Result<()> {
     match cmd {
@@ -26,7 +26,7 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
             models_dir,
             engine,
         } => cmd_serve(port, auth, models_dir, &engine),
-        Commands::Ps { port } => cmd_ps(port),
+        Commands::Ps { port } => crate::ps::run(port),
         Commands::Fit { model, ctx, json, draft_model } => cmd_fit(&model, ctx, json, draft_model.as_deref()),
         Commands::Rm { model } => cmd_rm(&model),
         Commands::Ls => cmd_ls(),
@@ -222,84 +222,11 @@ fn api_key_for_auth() -> String {
     k
 }
 
-fn cmd_ps(port: u16) -> Result<()> {
-    let url = format!("http://127.0.0.1:{port}/api/ps");
-    let body: serde_json::Value = match ureq::get(&url).call() {
-        Ok(resp) => resp.into_json().context("/api/ps JSON")?,
-        Err(ureq::Error::Status(status, resp)) => {
-            bail!("server HTTP {status}: {}", resp.into_string().unwrap_or_default());
-        }
-        Err(e) => {
-            eprintln!("bfi ps: server not running at {url} ({e})");
-            print_ps_table(&[]);
-            return Ok(());
-        }
-    };
-    let models = body
-        .get("models")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let ram = sys.used_memory();
-    let device = device_label();
-
-    println!(
-        "{:<24} {:<8} {:>10} {:>10} {:>8}",
-        "NAME", "DEVICE", "RAM", "VRAM", "TOK/S"
-    );
-    if models.is_empty() {
-        println!("(no models loaded)");
-        return Ok(());
-    }
-    for m in models {
-        let name = m
-            .get("name")
-            .or_else(|| m.get("model"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let tok = m
-            .get("tokPerSec")
-            .or_else(|| m.get("tok_s"))
-            .and_then(|v| v.as_f64())
-            .map(|t| format!("{t:.1}"))
-            .unwrap_or_else(|| "-".into());
-        let vram = m
-            .get("vramBytes")
-            .and_then(|v| v.as_u64())
-            .map(format_bytes)
-            .unwrap_or_else(|| "-".into());
-        println!(
-            "{:<24} {:<8} {:>10} {:>10} {:>8}",
-            name,
-            m.get("device")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&device),
-            format_bytes(ram),
-            vram,
-            tok
-        );
-    }
-    Ok(())
-}
-
-fn print_ps_table(rows: &[String]) {
-    println!(
-        "{:<24} {:<8} {:>10} {:>10} {:>8}",
-        "NAME", "DEVICE", "RAM", "VRAM", "TOK/S"
-    );
-    if rows.is_empty() {
-        println!("(no models loaded)");
-    }
-}
-
 fn cmd_fit(model: &str, ctx: usize, json: bool, draft: Option<&str>) -> Result<()> {
     let header = fit::resolve_header(model)?;
     let report = match draft {
-        Some(d) => fit::fit_with_draft(&header, &fit::resolve_header(d)?, ctx, cpu_budget_bytes(), &device_label())?,
-        None => fit::fit_from_header(&header, ctx, cpu_budget_bytes(), &device_label())?,
+        Some(d) => fit::fit_with_draft(&header, &fit::resolve_header(d)?, ctx, cpu_budget_bytes(), ESTIMATE_DEVICE)?,
+        None => fit::fit_from_header(&header, ctx, cpu_budget_bytes(), ESTIMATE_DEVICE)?,
     };
     fit::print_fit(&report, json)
 }

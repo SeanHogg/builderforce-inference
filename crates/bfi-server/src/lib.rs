@@ -47,11 +47,19 @@ pub(crate) struct Loaded {
     pub source: Option<handlers::Source>,
 }
 
+/// What the loaded model reports without its engine.
+pub(crate) struct Published {
+    pub name: String,
+    pub n_ctx: usize,
+    /// The backend its engine runs on.
+    pub device: String,
+}
+
 pub(crate) struct Inner {
     /// Held for a whole generation.
     pub engine: Mutex<Option<Loaded>>,
-    /// The loaded model's name and context, readable while a generation holds `engine`.
-    pub published: RwLock<Option<(String, usize)>>,
+    /// The loaded model, readable while a generation holds `engine`.
+    pub published: RwLock<Option<Published>>,
     pub api_key: Option<String>,
     pub model_path: Option<PathBuf>,
     /// Passed to every `Engine::load_with`.
@@ -61,7 +69,11 @@ pub(crate) struct Inner {
 impl Inner {
     /// Put `loaded` in the engine slot (whose lock the caller holds) and publish it.
     pub(crate) fn install(&self, slot: &mut Option<Loaded>, loaded: Loaded) {
-        *self.published.write() = Some((loaded.name.clone(), loaded.engine.n_ctx()));
+        *self.published.write() = Some(Published {
+            name: loaded.name.clone(),
+            n_ctx: loaded.engine.n_ctx(),
+            device: loaded.engine.device().to_string(),
+        });
         *slot = Some(loaded);
     }
 }

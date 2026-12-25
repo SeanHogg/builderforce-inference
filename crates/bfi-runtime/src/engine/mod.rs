@@ -47,7 +47,7 @@ pub struct Engine {
     tokenizer: Tokenizer,
     /// [`token_pieces`], built by the first request whose constraint reads text.
     pieces: OnceLock<Vec<String>>,
-    _backend: Arc<dyn Backend>,
+    backend: Arc<dyn Backend>,
     prefix_cache: PrefixCache,
     /// Shared decode steps used by the last [`Engine::generate_batch`].
     last_batch_decode_steps: u64,
@@ -99,7 +99,7 @@ impl Engine {
             model,
             tokenizer,
             pieces: OnceLock::new(),
-            _backend: backend,
+            backend,
             prefix_cache: PrefixCache::new(options.prefix_cache_bytes),
             last_batch_decode_steps: 0,
             options,
@@ -116,6 +116,11 @@ impl Engine {
     /// merged LoRA targets add by being f32 (the KV cache and prefix cache are extra).
     pub fn weight_bytes(&self) -> u64 {
         self.weight_bytes
+    }
+
+    /// The name of the backend the model was loaded on and runs on (`"cpu"`, `"vulkan"`, …).
+    pub fn device(&self) -> &str {
+        self.backend.name()
     }
 
     pub fn options(&self) -> &EngineOptions {
