@@ -21,7 +21,7 @@ pub use vectors::{TextHash, Vector};
 //    shares the rest of the file.
 const SCHEMA_VERSION: &str = "2";
 
-/// How long a write waits for another process, which may be giving free pages back.
+/// How long a write waits for another process.
 const BUSY_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Store {
@@ -103,8 +103,11 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
+        // A new file can give its free pages back a few at a time. This has to come first, and
+        // an existing file keeps the mode it was made in until `Store::vacuum`.
         self.conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA auto_vacuum=INCREMENTAL;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;

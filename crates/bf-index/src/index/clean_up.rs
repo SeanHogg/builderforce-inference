@@ -15,10 +15,17 @@ const PAUSE: Duration = Duration::from_millis(20);
 const LOOK: usize = 500;
 const LOOK_PAUSE: Duration = Duration::from_millis(1);
 
+/// Pages given back in one transaction (2 MB); [`PAUSE`] follows.
+const FREE_PAGES: usize = 500;
+/// The largest file that is vacuumed as a whole. Nobody can write to it meanwhile, and an old
+/// release gives its scan up after waiting 5 seconds; 126 MB took 0.8 s on a CI runner.
+pub(super) const WHOLE_VACUUM_BYTES: u64 = 128 << 20;
+
 /// What one clean-up did.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct CleanUp {
     pub deleted: usize,
+    /// Whether the file gave space back.
     pub vacuumed: bool,
 }
 
@@ -44,9 +51,8 @@ impl Index {
             self.delete_legacy(round.observed)?;
         }
         let version = self.store.lock().unwrap().data_version()?;
-        if self.cleaned_version.lock().unwrap().replace(version) == Some(version) {
-            done.vacuumed = self.vacuum()?;
-        }
+        let alone = self.cleaned_version.lock().unwrap().replace(version) == Some(version);
+        done.vacuumed = self.give_space_back(alone)?;
         Ok(done)
     }
 
@@ -90,19 +96,28 @@ impl Index {
         }
     }
 
-    /// Give the free pages back when they are over a quarter of the file. Only an idle
-    /// index does it, and only when no other process wrote since the round before: nobody
-    /// can write meanwhile, and an old release gives its scan up after waiting 5 seconds.
-    /// (One that has the file open and is silent cannot be seen.) Tried once a round.
-    fn vacuum(&self) -> Result<bool> {
-        let Ok(_w) = self.write_lock.try_lock() else { return Ok(false) };
-        if *self.phase.read().unwrap() != Phase::Ready {
+    /// Give the free pages back when they are over a quarter of the file and the index is
+    /// idle. Tried once a round. `alone`: no other process wrote since the round before.
+    ///
+    /// A file that this release made shrinks in steps, whatever its size. One that an old
+    /// release made has to be written anew once: only while `alone` (a process that has the
+    /// file open and is silent cannot be seen), and only up to [`WHOLE_VACUUM_BYTES`]. A
+    /// larger one keeps its free pages, and the next vectors go into them.
+    fn give_space_back(&self, alone: bool) -> Result<bool> {
+        if *self.phase.read().unwrap() != Phase::Ready || self.db.as_os_str().is_empty() {
             return Ok(false);
         }
         let space = self.store.lock().unwrap().space()?;
-        if space.free_bytes * 4 <= space.total_bytes || self.db.as_os_str().is_empty() {
+        if space.free_bytes * 4 <= space.total_bytes {
             return Ok(false);
         }
+        if space.in_steps {
+            return self.free_in_steps();
+        }
+        if !alone || space.total_bytes > WHOLE_VACUUM_BYTES {
+            return Ok(false);
+        }
+        let Ok(_w) = self.write_lock.try_lock() else { return Ok(false) };
         // SQLite writes the new file to the temporary directory, then to its log.
         let need = 2 * (space.total_bytes - space.free_bytes);
         for dir in [self.db.as_path(), std::env::temp_dir().as_path()] {
@@ -110,6 +125,14 @@ impl Index {
             ensure!(free > need, "{} has {free} bytes free, and shrinking the index needs {need}", dir.display());
         }
         Store::vacuum(&self.db).context("shrinking the index file")?;
+        Ok(true)
+    }
+
+    fn free_in_steps(&self) -> Result<bool> {
+        while self.store.lock().unwrap().free_pages(FREE_PAGES)? == FREE_PAGES {
+            std::thread::sleep(PAUSE);
+        }
+        self.store.lock().unwrap().write_log_back()?;
         Ok(true)
     }
 }
