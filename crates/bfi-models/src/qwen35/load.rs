@@ -4,53 +4,46 @@ use anyhow::ensure;
 use bfi_core::{Backend, Tensor};
 use bfi_gguf::{MetaValue, ModelHeader};
 
-use super::{AttnKind, Qwen35Config, Qwen35Layer, ARCH_NAME};
-use crate::dense::{DenseWeights, LayerDims};
-use crate::weights::{check_in_out, WeightSource};
+use super::delta::{DeltaAttn, DeltaDims};
+use super::full::FullAttn;
+use super::projections::LayerSource;
+use super::{Attn, Qwen35Config, Qwen35Layer, ARCH_NAME};
+use crate::dense::{Ffn, LayerDims};
+use crate::weights::WeightSource;
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
     !(il + 1).is_multiple_of(4)
 }
 
-pub(super) fn rope_sections(h: &ModelHeader, n_rot: usize) -> [usize; 4] {
-    let key = format!("{ARCH_NAME}.rope.dimension_sections");
-    if let Some(MetaValue::Array(items)) = h.get(&key) {
-        let mut s = [0usize; 4];
-        for (i, it) in items.iter().take(4).enumerate() {
-            s[i] = it.as_u64().unwrap_or(0) as usize;
-        }
-        if s.iter().copied().sum::<usize>() > 0 {
-            return s;
-        }
-    }
-    [n_rot, 0, 0, 0]
+/// Refuse rope sections bfi cannot run. llama.cpp rotates qwen35's pairs by one of four
+/// positions, interleaved (`GGML_ROPE_TYPE_IMROPE`): pair `i`, taken modulo the sections'
+/// sum, uses position `i % 3` (time, height, width) while that section has room, else the
+/// fourth. A text token's first three positions are its index, so its rotation is the
+/// plain one of qwen3, whatever the sections are. Its fourth is 0: such a pair would stand
+/// still, and no known model has one.
+pub(super) fn check_rope_sections(h: &ModelHeader, n_rot: usize) -> anyhow::Result<()> {
+    let Some(MetaValue::Array(items)) = h.get(&format!("{ARCH_NAME}.rope.dimension_sections")) else {
+        return Ok(());
+    };
+    let sections = [0, 1, 2, 3].map(|i| items.get(i).and_then(MetaValue::as_u64).unwrap_or(0) as usize);
+    let total: usize = sections.iter().sum();
+    let still = (0..n_rot / 2).find(|pair| {
+        let sector = pair.checked_rem(total).unwrap_or(0);
+        total > 0 && sector / 3 >= sections[sector % 3]
+    });
+    ensure!(still.is_none(), "rope.dimension_sections {sections:?}: pair {still:?} of {n_rot} dims follows the 4th position");
+    Ok(())
 }
 
 pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
-    let base = crate::qwen3::parse_attention_config(h, ARCH_NAME)?;
-    let n_layer = base.n_layer;
-    let layer_recurrent = crate::layer_kinds::recurrent_layers(h, ARCH_NAME, n_layer);
-    ensure!(
-        layer_recurrent.len() == n_layer,
-        "layer_types len {} != block_count {n_layer}",
-        layer_recurrent.len()
-    );
-    Ok(Qwen35Config {
-        n_layer,
-        n_embd: base.n_embd,
-        n_ff: base.n_ff,
-        n_vocab: base.n_vocab,
-        n_ctx: base.n_ctx,
-        n_head: base.n_head,
-        n_head_kv: base.n_head_kv,
-        head_dim: base.head_dim,
-        rms_eps: base.rms_eps,
-        rope_freq_base: base.rope_freq_base,
-        n_rot: base.n_rot,
-        layer_recurrent,
-        kv_dtype: base.kv_dtype,
-    })
+    let mut base = crate::qwen3::parse_attention_config(h, ARCH_NAME)?;
+    // `block_count` includes the MTP blocks, which are not run.
+    base.n_layer = crate::layer_kinds::trunk_layers(h, ARCH_NAME).min(base.n_layer);
+    check_rope_sections(h, base.n_rot)?;
+    let layer_recurrent = crate::layer_kinds::recurrent_layers(h, ARCH_NAME, base.n_layer);
+    let delta = layer_recurrent.contains(&true).then(|| DeltaDims::parse(h)).transpose()?;
+    Ok(Qwen35Config { base, layer_recurrent, delta })
 }
 
 pub(super) fn load_layer(
@@ -59,96 +52,23 @@ pub(super) fn load_layer(
     i: usize,
     cfg: &Qwen35Config,
 ) -> anyhow::Result<Qwen35Layer> {
-    let p = format!("blk.{i}");
-    let attn = if cfg.layer_recurrent[i] {
-        AttnKind::Delta {
-            conv: load_optional(
-                src,
-                backend,
-                &[
-                    &format!("{p}.ssm_conv1d.weight"),
-                    &format!("{p}.conv1d.weight"),
-                ],
-            )?,
-            a_gate: load_optional(
-                src,
-                backend,
-                &[
-                    &format!("{p}.attn_gate.weight"),
-                    &format!("{p}.ssm_in.weight"),
-                ],
-            )?,
-            beta: load_optional(
-                src,
-                backend,
-                &[
-                    &format!("{p}.ssm_dt.weight"),
-                    &format!("{p}.attn_beta.weight"),
-                ],
-            )?,
-        }
-    } else {
-        AttnKind::Full {
-            q_norm: src.load(backend, &format!("{p}.attn_q_norm.weight"))?,
-            k_norm: src.load(backend, &format!("{p}.attn_k_norm.weight"))?,
-        }
+    let at = LayerSource { src, backend, layer: i };
+    let dims = cfg.layer_dims();
+    let LayerDims { n_embd, n_ff, .. } = dims;
+    let attn = match cfg.delta.filter(|_| cfg.layer_recurrent[i]) {
+        Some(delta) => Attn::Delta(DeltaAttn::load(at, delta, n_embd)?),
+        None => Attn::Full(FullAttn::load(at, &dims)?),
     };
-    Qwen35Layer {
+    Ok(Qwen35Layer {
+        attn_norm: at.vector("attn_norm.weight", n_embd)?,
         attn,
-        dense: DenseWeights::load(i, |name| src.load(backend, name))?,
-    }
-    .checked(cfg, i)
-}
-
-impl Qwen35Layer {
-    fn checked(self, cfg: &Qwen35Config, i: usize) -> anyhow::Result<Self> {
-        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        self.dense.check(&dims, i)?;
-        let (q_out, kv_out) = (dims.q_out(), dims.kv_out());
-        match &self.attn {
-            AttnKind::Full { q_norm, k_norm } => {
-                dims.check_qk_norm(q_norm, k_norm, i)?;
-            }
-            AttnKind::Delta {
-                a_gate,
-                beta,
-                conv,
-            } => {
-                if let Some(w) = a_gate {
-                    check_in_out(w, cfg.n_embd, cfg.n_head_kv, i, "attn_gate")?;
-                }
-                if let Some(w) = beta {
-                    check_in_out(w, cfg.n_embd, cfg.n_head_kv, i, "ssm_dt")?;
-                }
-                if let Some(ker) = conv {
-                    let channels = q_out + 2 * kv_out;
-                    match ker.shape.as_slice() {
-                        [_] => {}
-                        &[ch, _] if ch == channels => {}
-                        other => {
-                            anyhow::bail!(
-                                "blk.{i}.ssm_conv1d shape {other:?} vs mixed channels {channels}"
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        Ok(self)
-    }
-}
-
-fn load_optional(
-    src: WeightSource<'_>,
-    backend: &dyn Backend,
-    names: &[&str],
-) -> anyhow::Result<Option<Tensor>> {
-    for n in names {
-        if src.header().tensor(n).is_ok() {
-            return Ok(Some(src.load(backend, n)?));
-        }
-    }
-    Ok(None)
+        ffn: Ffn {
+            norm: at.vector("post_attention_norm.weight", n_embd)?,
+            gate: at.matrix("ffn_gate.weight", n_embd, n_ff)?,
+            up: at.matrix("ffn_up.weight", n_embd, n_ff)?,
+            down: at.matrix("ffn_down.weight", n_ff, n_embd)?,
+        },
+    })
 }
 
 fn is_mtp_name(name: &str, n_layer: usize) -> bool {
@@ -206,6 +126,24 @@ mod layer_kind_tests {
         assert!(default_is_recurrent(0));
         assert!(!default_is_recurrent(3));
         assert!(!default_is_recurrent(47));
+    }
+
+    #[test]
+    fn regression_a_text_token_rotates_every_pair_of_the_known_sections() {
+        // regression: the sections were read as consecutive runs of dims, each restarting
+        // the frequencies. They only pick a position, and for text all three are equal.
+        let check = |sections: &[u32], n_rot| {
+            let mut meta = std::collections::BTreeMap::new();
+            let items = sections.iter().map(|&s| MetaValue::U32(s)).collect();
+            meta.insert("qwen35.rope.dimension_sections".to_string(), MetaValue::Array(items));
+            let bytes = bfi_gguf::writer::write_gguf(&meta, &[]).unwrap();
+            check_rope_sections(&ModelHeader::from_bytes(&bytes).unwrap(), n_rot)
+        };
+        check(&[11, 11, 10, 0], 64).unwrap();
+        check(&[2, 2, 0, 0], 4).unwrap();
+        check(&[0, 0, 0, 0], 64).unwrap();
+        assert!(check(&[8, 8, 8, 8], 64).is_err(), "pairs 24..32 follow the fourth position");
+        assert!(check(&[11, 11, 0, 10], 64).is_err(), "pair 2 has no width section");
     }
 
     #[test]

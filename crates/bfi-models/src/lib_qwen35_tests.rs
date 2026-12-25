@@ -99,39 +99,6 @@ fn regression_a_tied_qwen35_head_is_the_embedding_not_a_copy() {
     assert_eq!(logits(&tied), logits(&stored));
 }
 
-#[test]
-fn regression_a_delta_layer_without_a_conv_does_not_copy_its_qkv() {
-    // regression: Q, K and V were joined (Q copied twice) and split again even when no
-    // conv runs over them: 3 passes over every value. They now pass by move; the conv path
-    // joins them in one pass and gives the bits of convolving the joined rows.
-    use crate::qwen35::conv_qkv;
-    use crate::tutil::{as_f32, f32_tensor, split_last};
-    for t in [1, 16, 256] {
-        let (dq, dkv) = (8, 4);
-        let part = |d: usize, seed| f32_tensor(vec![t, d], crate::test_fixtures::pattern(t * d, seed));
-        let qkv = || [part(dq, 1), part(dkv, 2), part(dkv, 3)];
-        let bits = |x: &bfi_core::Tensor| as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-
-        let given = qkv();
-        let at = given.each_ref().map(|x| as_f32(x).unwrap().as_ptr());
-        let same = conv_qkv(&CpuBackend, None, given, &mut None).unwrap();
-        assert_eq!(same.each_ref().map(|x| as_f32(x).unwrap().as_ptr()), at, "t={t}: the same buffers");
-
-        let [q, k, v] = qkv();
-        let rows = (0..t).flat_map(|r| {
-            [(&q, dq), (&k, dkv), (&v, dkv)].into_iter().flat_map(move |(x, d)| as_f32(x).unwrap()[r * d..(r + 1) * d].to_vec())
-        });
-        let joined = f32_tensor(vec![t, dq + 2 * dkv], rows.collect());
-        let kernel = f32_tensor(vec![2], vec![0.75, 0.25]);
-        let want = split_last(&CpuBackend.conv1d_causal(&joined, &kernel).unwrap(), &[dq, dkv, dkv]).unwrap();
-        let got = conv_qkv(&CpuBackend, Some(&kernel), qkv(), &mut None).unwrap();
-        for (g, w) in got.iter().zip(&want) {
-            assert_eq!(g.shape, w.shape);
-            assert_eq!(bits(g), bits(w), "t={t}");
-        }
-    }
-}
-
 fn row_bits(l: &Logits) -> Vec<u32> {
     l.as_slice().iter().map(|v| v.to_bits()).collect()
 }
@@ -203,40 +170,42 @@ fn regression_restoring_the_recurrent_list_restores_the_conv_history() {
     }
 }
 
+/// The toy's logits after three tokens.
+fn toy_logits(toy: Qwen35Toy) -> Vec<f32> {
+    let (_dir, file) = open_bytes(&toy.write());
+    let model = load_model(&file, Arc::new(CpuBackend)).unwrap();
+    assert_eq!((model.n_layer(), model.mtp_loaded()), (2, 1));
+    let mut state = SeqState::allocate(&model.state_layout());
+    model.forward(&[1, 2, 3], &[0, 1, 2], &mut state).unwrap().values
+}
+
 #[test]
-fn regression_conv_qkv_keeps_kernel_minus_one_rows_however_it_is_called() {
-    // The conv step alone, at lengths below and above the kernel, for a shared and a
-    // per-channel kernel; the history never grows past kernel - 1 rows.
-    use crate::qwen35::conv_qkv;
-    use crate::test_fixtures::pattern;
-    use crate::tutil::{as_f32, f32_tensor, rows};
-    let k = 4;
-    let kernels = [f32_tensor(vec![k], pattern(k, 7)), f32_tensor(vec![16, k], pattern(16 * k, 8))];
-    for kernel in &kernels {
-        for n in [2usize, 3, 4, 7, 40] {
-            let qkv = [(8, 1), (4, 2), (4, 3)].map(|(d, seed)| f32_tensor(vec![n, d], pattern(n * d, seed)));
-            // Q, K and V bits of the whole sequence, in calls of `lens` tokens in turn.
-            let run = |lens: &[usize]| {
-                let (mut out, mut history, mut at) = ([(); 3].map(|_| Vec::new()), None, 0);
-                for &len in lens.iter().cycle() {
-                    let to = (at + len).min(n);
-                    let part = qkv.each_ref().map(|x| rows(x, at..to).unwrap());
-                    let mixed = conv_qkv(&CpuBackend, Some(kernel), part, &mut history).unwrap();
-                    for (o, x) in out.iter_mut().zip(&mixed) {
-                        o.extend(as_f32(x).unwrap().iter().map(|v| v.to_bits()));
-                    }
-                    at = to;
-                    assert_eq!(history.as_ref().map(|h| h.shape.clone()), Some(vec![at.min(k - 1), 16]));
-                    if at == n {
-                        return out;
-                    }
-                }
-                unreachable!("every call takes a token")
-            };
-            let whole = run(&[n]);
-            for lens in [&[1][..], &[2], &[1, 3, 5], &[6, 1]] {
-                assert_eq!(run(lens), whole, "n={n} kernel {:?} calls of {lens:?}", kernel.shape);
-            }
+fn regression_a_converted_qwen35_loads_with_fused_or_separate_projections() {
+    // regression: a delta layer asked for `attn_q` / `attn_output` and every layer for
+    // `ffn_norm`, which a converted GGUF does not have, so none loaded. Its projections
+    // may also be fused, and `block_count` includes the MTP block, which is not run.
+    for v_heads in [1, 2] {
+        let toy = |fused| Qwen35Toy { output: Some(0.01), kernel: 4, v_heads, fused };
+        let (separate, fused) = (toy_logits(toy(false)), toy_logits(toy(true)));
+        assert!(separate.iter().all(|v| v.is_finite()));
+        for (a, b) in separate.iter().zip(&fused) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + a.abs()), "{v_heads} V heads: {a} != {b}");
         }
     }
+}
+
+#[test]
+fn regression_embed_ids_empties_the_recurrent_state_too() {
+    // regression: `embed_ids` set the fill mark to 0 but kept the delta layers' state and
+    // conv history, so what followed depended on the tokens forwarded before it.
+    let model = toy_with_kernel(4);
+    let (ids, pos) = ([2, 0, 1], [0, 1, 2]);
+    let mut fresh = SeqState::allocate(&model.state_layout());
+    let want = model.forward(&ids, &pos, &mut fresh).unwrap();
+    let mut used = SeqState::allocate(&model.state_layout());
+    model.forward(&[1, 2, 3, 3], &[0, 1, 2, 3], &mut used).unwrap();
+    // qwen35 has no embedding pass, so this stops right after emptying the state.
+    assert!(crate::embed_ids(model.as_ref(), &ids, &mut used).is_err());
+    assert_eq!(used.n, 0);
+    assert_eq!(row_bits(&model.forward(&ids, &pos, &mut used).unwrap()), row_bits(&want));
 }

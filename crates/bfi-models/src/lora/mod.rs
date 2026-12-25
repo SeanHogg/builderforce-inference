@@ -193,10 +193,10 @@ fn pair_of(r: usize, (a_key, a): (&str, StTensor), (b_key, b): (&str, StTensor))
 /// Qwen3-Next / Qwen3.5: `q_proj` out = `2 × n_head × head_dim`, query and gate per head).
 const GATED_QUERY_ARCHITECTURE: &str = "qwen35";
 
-/// A qwen35 `attn_q` adapter with twice the base's rows is a query+gate `q_proj`. bfi's
-/// qwen35 `attn_q` is the query alone (`n_head × head_dim` rows, no gate), and no source
-/// in this repository confirms how a converter lays a gated query's rows out in GGUF, so
-/// it is refused by name — never merged into rows it may not line up with.
+/// A qwen35 `attn_q` adapter with twice the base's rows is a query+gate `q_proj` over a base
+/// whose `attn_q` is the query alone. A converted qwen35 holds both (`[query | gate]` head
+/// after head, the HF rows unpermuted), so its adapter has the base's rows and is merged
+/// like any other; this pair does not belong together and is refused by name.
 fn refuse_gated_query(base: &str, tensor: &str, pair: &LoraPair, dims: &[u64]) -> Result<(), LoraError> {
     let (base_in, base_out) = base_in_out(dims);
     let gated = base == GATED_QUERY_ARCHITECTURE
