@@ -22,6 +22,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The AVX2 / VNNI kernels on a hosted x86_64 runner (each table's tests run where its CPU
+  # features are detected; the step below prints which those are).
+  test-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-x86_64
+      - name: CPU features (avx2, avx_vnni, avx512_vnni)
+        run: grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|avx_vnni|avx512_vnni|avx512bw|avx512vl)$'
+      - run: cargo test -p bfi-core -p bfi-gguf
+
   test-aarch64:
     runs-on: ubuntu-24.04-arm
     steps:
