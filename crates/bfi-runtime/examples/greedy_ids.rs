@@ -14,7 +14,12 @@
 //! fed: `argmax`, `argmax_logprob`, and `logprobs`, the log-softmax over the whole
 //! vocabulary of that step's `--candidates` (steps separated by `;`, ids by `,`).
 //!
-//! `greedy_ids <gguf> --tensor-types` prints `{ tensor name: type name }` from the header instead.
+//! With `--messages <JSON list of { role, content }>` the object also has `rendered`: those
+//! messages as the GGUF's chat template renders them for a reply.
+//!
+//! `greedy_ids <gguf> --tensor-types` prints `{ tensor name: type name }` from the header instead,
+//! `greedy_ids <gguf> --tensor-values a,b` `{ tensor name: values }`, SAMPLED of each as f32, and
+//! `greedy_ids <gguf> --weights` how many elements its tensors have in all.
 
 use std::sync::Arc;
 
@@ -22,7 +27,10 @@ use anyhow::{anyhow, bail, Context};
 use bfi_core::CpuBackend;
 use bfi_gguf::{lookup_type, GgufFile, ModelHeader};
 use bfi_models::{load_model, Logits, Model, SeqState};
-use bfi_runtime::Tokenizer;
+use bfi_runtime::{render_prompt, ChatMessage, Tokenizer};
+
+/// Elements `--tensor-values` prints of a tensor, spread evenly from its first to its last.
+const SAMPLED: usize = 256;
 
 struct Args {
     gguf: String,
@@ -32,6 +40,18 @@ struct Args {
     force: Vec<u32>,
     /// Per forced id, the ids whose log-probabilities to print.
     candidates: Vec<Vec<u32>>,
+    messages: Vec<ChatMessage>,
+}
+
+/// `[{ "role": .., "content": .. }, ..]`, both strings.
+fn parse_messages(json: &str) -> anyhow::Result<Vec<ChatMessage>> {
+    let list: Vec<std::collections::HashMap<String, String>> = serde_json::from_str(json)?;
+    list.into_iter()
+        .map(|mut m| {
+            let mut field = |key: &str| m.remove(key).ok_or_else(|| anyhow!("a message has no {key:?}"));
+            Ok(ChatMessage { role: field("role")?, content: field("content")? })
+        })
+        .collect()
 }
 
 fn parse_ids(list: &str) -> anyhow::Result<Vec<u32>> {
@@ -45,6 +65,7 @@ fn parse_args() -> anyhow::Result<Args> {
     let (mut prompt, mut ids, mut n) = (None, None, 32);
     let mut force: Vec<u32> = Vec::new();
     let mut candidates: Vec<Vec<u32>> = Vec::new();
+    let mut messages = Vec::new();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| anyhow!("{flag} needs a value"));
         match flag.as_str() {
@@ -55,6 +76,7 @@ fn parse_args() -> anyhow::Result<Args> {
                 let steps: anyhow::Result<Vec<Vec<u32>>> = value()?.split(';').map(parse_ids).collect();
                 candidates = steps.context("--candidates")?;
             }
+            "--messages" => messages = parse_messages(&value()?).context("--messages")?,
             "-n" => n = value()?.parse().context("-n")?,
             other => bail!("unknown flag {other}"),
         }
@@ -63,7 +85,7 @@ fn parse_args() -> anyhow::Result<Args> {
     if force.len() != candidates.len() {
         bail!("--force has {} ids but --candidates has {} steps", force.len(), candidates.len());
     }
-    Ok(Args { gguf, prompt, ids, n, force, candidates })
+    Ok(Args { gguf, prompt, ids, n, force, candidates, messages })
 }
 
 /// The index of the largest logit, the lowest index on a tie.
@@ -122,12 +144,49 @@ fn tensor_types(header: &ModelHeader) -> serde_json::Value {
     header.tensors.iter().map(|t| (t.name.clone(), serde_json::Value::from(name(t.ggml_type)))).collect()
 }
 
-fn main() -> anyhow::Result<()> {
-    if let [gguf, flag] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        if flag == "--tensor-types" {
-            println!("{}", tensor_types(&ModelHeader::open(gguf).with_context(|| format!("open {gguf}"))?));
-            return Ok(());
+/// SAMPLED elements of the tensor `name`, or all of a smaller one, as f32. Only their blocks are read.
+fn sampled_values(file: &GgufFile, name: &str) -> anyhow::Result<Vec<f32>> {
+    let (ty, bytes) = (file.tensor_type(name)?, file.tensor_bytes(name)?);
+    let elems = file.tensor_info(name)?.n_elems() as usize;
+    let count = SAMPLED.min(elems);
+    let mut block = vec![0f32; ty.block_elems];
+    (0..count)
+        .map(|i| {
+            let at = i * (elems - 1) / (count - 1).max(1);
+            let start = at / ty.block_elems * ty.block_bytes;
+            let packed = bytes.get(start..start + ty.block_bytes).ok_or_else(|| anyhow!("{name} ends before element {at}"))?;
+            (ty.dequant_row)(packed, &mut block);
+            Ok(block[at % ty.block_elems])
+        })
+        .collect()
+}
+
+/// The elements of every tensor together.
+fn weights(header: &ModelHeader) -> u64 {
+    header.tensors.iter().map(|t| t.n_elems()).sum()
+}
+
+/// What `--tensor-types`, `--weights` and `--tensor-values` print; None without any of them.
+fn tensor_report(args: &[&str]) -> anyhow::Result<Option<serde_json::Value>> {
+    let header = |gguf: &str| ModelHeader::open(gguf).with_context(|| format!("open {gguf}"));
+    Ok(match args {
+        [gguf, "--tensor-types"] => Some(tensor_types(&header(gguf)?)),
+        [gguf, "--weights"] => Some(weights(&header(gguf)?).into()),
+        [gguf, "--tensor-values", names] => {
+            let file = GgufFile::open(gguf).with_context(|| format!("open {gguf}"))?;
+            let values: anyhow::Result<serde_json::Map<_, _>> =
+                names.split(',').map(|name| Ok((name.to_string(), sampled_values(&file, name)?.into()))).collect();
+            Some(values?.into())
         }
+        _ => None,
+    })
+}
+
+fn main() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(report) = tensor_report(&argv.iter().map(String::as_str).collect::<Vec<_>>())? {
+        println!("{report}");
+        return Ok(());
     }
     let args = parse_args()?;
     let file = GgufFile::open(std::path::Path::new(&args.gguf)).with_context(|| format!("open {}", args.gguf))?;
@@ -154,7 +213,9 @@ fn main() -> anyhow::Result<()> {
         }));
         Ok(args.force[step])
     })?;
+    let rendered = (!args.messages.is_empty()).then(|| render_prompt(tokenizer.chat_template(), &args.messages));
     let out = serde_json::json!({
+        "rendered": rendered,
         "architecture": model.architecture(),
         "tokenized": tokenized,
         "input": input,
@@ -202,8 +263,36 @@ mod tests {
         let tensors = [write("a.weight", TYPE_Q8_0, BLOCK_Q8_0_BYTES), write("b.weight", TYPE_F32, 128)];
         let mut header = ModelHeader::from_bytes(&write_gguf(&BTreeMap::new(), &tensors).unwrap()).unwrap();
         assert_eq!(tensor_types(&header), serde_json::json!({ "a.weight": "Q8_0", "b.weight": "F32" }));
+        assert_eq!(weights(&header), 64);
         header.tensors[0].ggml_type = 9999;
         assert_eq!(tensor_types(&header)["a.weight"], "type 9999");
+    }
+
+    #[test]
+    fn sampled_values_are_the_dequantized_elements_from_first_to_last() {
+        let values: Vec<u8> = (0..1024).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let tensors = [
+            TensorWrite { name: "f".into(), dims: vec![1024], ty: lookup_type(TYPE_F32).unwrap(), data: values },
+            // one block: scale 0.5, then the codes 0..32
+            TensorWrite {
+                name: "q".into(),
+                dims: vec![32],
+                ty: lookup_type(TYPE_Q8_0).unwrap(),
+                data: [vec![0x00, 0x38], (0..32).collect::<Vec<u8>>()].concat(),
+            },
+        ];
+        let file = GgufFile::from_bytes("t.gguf", write_gguf(&BTreeMap::new(), &tensors).unwrap()).unwrap();
+        let f = sampled_values(&file, "f").unwrap();
+        assert_eq!((f.len(), f[0], f[SAMPLED - 1]), (SAMPLED, 0.0, 1023.0));
+        assert_eq!(sampled_values(&file, "q").unwrap(), (0..32).map(|i| i as f32 * 0.5).collect::<Vec<_>>());
+        assert!(sampled_values(&file, "missing").is_err());
+    }
+
+    #[test]
+    fn messages_parse_or_name_the_missing_field() {
+        let one = ChatMessage { role: "user".into(), content: "hi".into() };
+        assert_eq!(parse_messages(r#"[{"role":"user","content":"hi"}]"#).unwrap(), [one]);
+        assert!(format!("{:#}", parse_messages(r#"[{"role":"user"}]"#).unwrap_err()).contains("content"));
     }
 
     #[test]
