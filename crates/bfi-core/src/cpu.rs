@@ -5,9 +5,10 @@ use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::{compose, par};
-use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, unary};
+use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_into, unary};
 
 mod attention;
+mod attention_blocks;
 mod attention_dequant;
 mod attention_prefetch;
 mod elementwise;
@@ -20,12 +21,16 @@ mod hadamard;
 mod kv;
 mod matmul;
 mod qmatmul;
+mod qmatmul_wide;
 mod recurrent;
 mod rope;
 mod rope_angles;
 
 use crate::tensor::matmul_dims;
 use matmul::{matmul_f32, matmul_fused, matmul_quant};
+
+/// Fewest elements a `swiglu` task covers: a decode step's row stays one inline task.
+const SWIGLU_TASK_ELEMS: usize = 1 << 13;
 
 pub struct CpuBackend;
 
@@ -157,7 +162,11 @@ impl Backend for CpuBackend {
                 format!("gate {} vs up {}", g.len(), u.len()),
             ));
         }
-        let out: Vec<f32> = par::zip_map(par::Pool::for_tokens(tokens(gate)), g, u, |&gv, &uv| silu_f(gv) * uv);
+        let mut out = g.to_vec();
+        let chunk = par::task_len(out.len(), SWIGLU_TASK_ELEMS);
+        par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(gate)), &mut out, chunk, |c, part| {
+            swiglu_into(part, &u[c * chunk..c * chunk + part.len()]);
+        });
         Ok(Tensor::f32(gate.shape.clone(), out))
     }
 

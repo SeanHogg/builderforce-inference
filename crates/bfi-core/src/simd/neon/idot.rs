@@ -67,7 +67,7 @@ pub(super) use acc_insn;
 
 acc_insn!(
     /// `acc[i] + Σ_{j<4} a[4i+j]·b[4i+j]` (`sdot`).
-    sdot, "dotprod", "sdot"
+    pub(super) sdot, "dotprod", "sdot"
 );
 
 #[cfg(test)]

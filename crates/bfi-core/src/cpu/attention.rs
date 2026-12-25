@@ -25,6 +25,7 @@ use bfi_gguf::{dequant_tensor, GgmlType};
 
 #[cfg(test)]
 use super::attention_prefetch::PREFETCH_KEYS;
+use super::attention_blocks;
 use super::attention_prefetch::{prefetch_ahead, PREFETCH_MIN_KEYS};
 use super::elementwise::softmax_row;
 use super::gemv::{Acts, Kernel};
@@ -218,6 +219,8 @@ fn attend_unit(
     let scale = 1.0 / (d as f32).sqrt();
     let n_qb = if keys.reads_q8_0() { d / BlockQ8_0::ELEMS } else { 0 };
     let dequant_k = keys.whole_row_dequant();
+    // Several query rows per pass, where the level has it and the unit has the rows.
+    let blocks = attention_blocks::kernels(n_rows);
     scratch::with(&ROWS, n_rows, (0, 0, 0), |rows| {
         let mut i = 0;
         for p in pieces.iter() {
@@ -257,8 +260,11 @@ fn attend_unit(
                         scores[r * n_keys + s] = simd::dot_f32(krow, qrow(r)) * scale;
                     }
                 };
-                match (keys, dequant_k) {
-                    (Kernel::F32(w, n_in), _) => {
+                match (keys, dequant_k, blocks) {
+                    (Kernel::F32(w, _), _, Some(a)) => {
+                        attention_blocks::score(a, q, rows, (w, h, hkv, d), prefetch, |r, s, dot| scores[r * n_keys + s] = dot * scale);
+                    }
+                    (Kernel::F32(w, n_in), _, None) => {
                         for (keys_seen, r0) in key_runs(rows) {
                             let end = keys_seen.end;
                             for s in keys_seen {
@@ -270,7 +276,7 @@ fn attend_unit(
                             }
                         }
                     }
-                    (_, Some((ty, w, rb))) => scratch::with(&KROW, d, 0.0, |krow| {
+                    (_, Some((ty, w, rb)), _) => scratch::with(&KROW, d, 0.0, |krow| {
                         for (keys_seen, r0) in key_runs(rows) {
                             let end = keys_seen.end;
                             for s in keys_seen {
@@ -283,7 +289,7 @@ fn attend_unit(
                             }
                         }
                     }),
-                    (_, None) => {
+                    (_, None, _) => {
                         // No K prefetch here (keys read through `keys.dot`, not whole-row dequantized):
                         // this path was never timed with the hint, so it is left out rather than added
                         // unmeasured.
@@ -304,6 +310,11 @@ fn attend_unit(
                     if seen > from {
                         softmax_row(&mut row[from..]);
                     }
+                }
+                if let (Values::F32(v), Some(a)) = (values, blocks) {
+                    let outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d)).collect();
+                    attention_blocks::accumulate(a, outs, rows.first().map_or(0, |r| r.2), |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, h, hkv, d));
+                    return;
                 }
                 // The unit's output rows: one piece's slice as it is (every unit of a decode),
                 // else walked across its pieces.
@@ -358,7 +369,7 @@ fn add_value<'o>(outs: impl Iterator<Item = &'o mut [f32]>, r0: usize, w: impl F
 /// order, so the keys a row sees never shrink along them, and the rows that see key
 /// `s` are a suffix `r0..` that is the same for a whole run of keys. They start at the
 /// first row's window: no later row's starts before it.
-fn key_runs(rows: &[(usize, usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+pub(super) fn key_runs(rows: &[(usize, usize, usize)]) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
     let first = rows.first().map_or(0, |r| r.2);
     rows.iter().enumerate().scan(first, |from, (r0, &(_, seen, _))| {
         let keys = *from..seen.max(*from);
