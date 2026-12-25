@@ -95,7 +95,7 @@ SOFTWARE.
 
 ------------------------------------------------------------------------------
 Arm optimized-routines — https://github.com/ARM-software/optimized-routines
-(the expf algorithm and constants in crates/bfi-core/src/simd/x86/exp512.rs)
+(the expf algorithm and constants in crates/bfi-core/src/simd/expf.rs)
 ------------------------------------------------------------------------------
 
 MIT License
