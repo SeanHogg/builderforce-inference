@@ -103,7 +103,8 @@ pub fn rms_norm_rows(x: &Array<f32>, w: &Array<f32>, y: &mut Array<f32>, d: u32,
 }
 
 /// NEOX RoPE in place on `x[t, h, :]`: dim `i` pairs with `i + half`,
-/// `theta = pos[t] · inv_freq[i]` for `i < half = n_rot / 2`.
+/// `theta = pos[t] · inv_freq[i]` for `i < half = n_rot / 2`; the pair is also scaled by
+/// `magnitude`.
 #[cube(launch_unchecked)]
 pub fn rope_neox(
     x: &mut Array<f32>,
@@ -113,6 +114,7 @@ pub fn rope_neox(
     head_dim: u32,
     half: u32,
     total: u32,
+    magnitude: f32,
 ) {
     let gid = CUBE_POS_X * 64u32 + UNIT_POS;
     if gid < total {
@@ -121,8 +123,8 @@ pub fn rope_neox(
         let t = th / n_heads;
         let base = th * head_dim;
         let theta = f32::cast_from(pos[usize::cast_from(t)]) * inv_freq[usize::cast_from(i)];
-        let c = f32::cos(theta);
-        let s = f32::sin(theta);
+        let c = f32::cos(theta) * magnitude;
+        let s = f32::sin(theta) * magnitude;
         let a = usize::cast_from(base + i);
         let b = usize::cast_from(base + i + half);
         let x0 = x[a];

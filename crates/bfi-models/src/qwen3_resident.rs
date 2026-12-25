@@ -14,7 +14,7 @@
 mod loader;
 
 use anyhow::{anyhow, ensure, Result};
-use bfi_core::resident::{DeviceTensor, Gpu, KvBuffer, Weight};
+use bfi_core::resident::{DeviceTensor, Gpu, KvBuffer, RopeTable, Weight};
 use bfi_core::Tensor;
 
 use crate::qwen3::{Qwen3Config, ARCH_NAME};
@@ -28,7 +28,7 @@ pub use loader::Qwen3ResidentLoader;
 /// storage binding; the score buffer never caps the context.
 pub const PREFILL_CHUNK: usize = 64;
 
-/// Prefill chunks enqueued between host yields. The browser engine awaits a
+/// Prefill chunks enqueued between host yields. `BfiEngine` awaits a
 /// tiny readback after this many chunks so an `AbortSignal` (or `unload`) is
 /// seen mid-prompt instead of after the whole prompt has been enqueued.
 pub const PREFILL_YIELD_CHUNKS: usize = 4;
@@ -57,7 +57,7 @@ pub struct Qwen3Resident {
     max_binding_bytes: u64,
     prefill_chunk: usize,
     params: u64,
-    inv_freq: DeviceTensor,
+    rope: RopeTable,
     tok_embd: Weight,
     output: Weight,
     output_norm: DeviceTensor,
@@ -267,8 +267,8 @@ impl Qwen3Resident {
             let v = g.matmul(&l.wv, &h, t);
             let q = g.rms_norm(&q, &l.q_norm, t * hq, d, eps);
             let k = g.rms_norm(&k, &l.k_norm, t * hkv, d, eps);
-            g.rope_neox(&q, &pos, &self.inv_freq, t, hq, d);
-            g.rope_neox(&k, &pos, &self.inv_freq, t, hkv, d);
+            g.rope_neox(&q, &pos, &self.rope, t, hq, d);
+            g.rope_neox(&k, &pos, &self.rope, t, hkv, d);
             g.write_kv(&k, &self.k[i], n_past * kv_row, t * kv_row);
             g.write_kv(&v, &self.v[i], n_past * kv_row, t * kv_row);
             let a = g.attention(&q, &self.k[i], &self.v[i], t, n_past, hq, hkv, d);

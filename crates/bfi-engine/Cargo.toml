@@ -19,6 +19,15 @@ test-hooks = ["webgpu", "bfi-core/test-hooks"]
 name = "device_lost"
 required-features = ["test-hooks"]
 
+# Its own process too: a model on the CPU outlives the device.
+[[test]]
+name = "lost_beside_cpu"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "auto_backend"
+required-features = ["webgpu"]
+
 [dependencies]
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }
