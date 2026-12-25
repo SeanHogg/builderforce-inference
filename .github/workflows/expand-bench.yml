@@ -23,11 +23,11 @@ jobs:
       - name: Threshold (tile = one-token kernel per token, group = expand + smmla)
         run: |
           cargo build --release -p bfi
-          for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for t in 8 12 16 24 32 48 64 96 128; do
-            for v in "gguf 0 gguf" "token 1000000 auto" "expand 1 auto"; do set -- $v
+          for r in 1 2 3 4 5 6 7; do for d in q8_0 q4_k q6_k; do for shape in "3072 1024" "9728 2560"; do for t in 1 2 3 4 5 6 7 8 12; do
+            for v in "token 1000000 auto" "expand 1 auto"; do set -- $v
               [ $2 = 0 ] && unset BFI_GROUP_MIN_TOKENS || export BFI_GROUP_MIN_TOKENS=$2
-              BFI_WEIGHT_LAYOUT=$3 ./target/release/bfi bench-kernel --dtype $d --n-out 3072 --n-in 1024 --tokens $t --iters 20 | awk -F= -v k="$d $t $1" '/^backend_matmul_us=/{print "K", k, $2}'
-            done; done; done; done > k.txt
+              BFI_WEIGHT_LAYOUT=$3 ./target/release/bfi bench-kernel --dtype $d --n-out ${shape% *} --n-in ${shape#* } --tokens $t --iters 20 | awk -F= -v k="$d-${shape% *}x${shape#* } $t $1" '/^backend_matmul_us=/{print "K", k, $2}'
+            done; done; done; done; done > k.txt
           unset BFI_GROUP_MIN_TOKENS
           python3 - <<'PY'
           import collections,statistics as s
@@ -35,25 +35,4 @@ jobs:
           for l in open('k.txt'):
               _,q,t,v,us=l.split(); d[(q,int(t))][v].append(float(us))
           for k,v in d.items(): print('RES us',*k,*(f"| {n} {s.median(x):.0f} ({min(x):.0f}-{max(x):.0f})" for n,x in v.items()))
-          PY
-      - name: Models
-        run: |
-          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
-          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
-          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
-      - name: Prompt lengths, interleaved rounds
-        run: |
-          for r in 1 2 3 4 5 6 7; do for q in Q4_K_M Q8_0; do for p in 1 4 8 16 32 64 128 512 2048; do
-            [ $p = 2048 ] && [ $r -gt 5 ] && continue
-            [ $((r % 2)) = 1 ] && order="gguf auto" || order="auto gguf"
-            for v in $order; do BFI_WEIGHT_LAYOUT=$v ./target/release/bfi bench $q.gguf --pp $p --tg 16 2>&1 | grep -E '\| pp[0-9]' | sed "s/^/AB $v $q $p /"; done
-          done; done; done > ab.txt
-          head -2 ab.txt
-          python3 - <<'PY'
-          import collections,re,statistics as s
-          d=collections.defaultdict(lambda: collections.defaultdict(list))
-          for l in open('ab.txt'):
-              m=re.match(r'AB (\S+) (\S+) (\S+) .*\| *([\d.]+) *\|\s*$',l)
-              if m: d[(m.group(2),int(m.group(3)))][m.group(1)].append(float(m.group(4)))
-          for k,v in d.items(): print('RES pp',*k,*(f"| {n} {s.median(x):.1f} ({min(x):.1f}-{max(x):.1f}) n={len(x)}" for n,x in sorted(v.items(),reverse=True)))
           PY
