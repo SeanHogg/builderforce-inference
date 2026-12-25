@@ -91,16 +91,62 @@ fn load_err(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> Stri
 }
 
 #[test]
-fn regression_qwen3_is_unchanged_and_equals_the_family_path_bit_for_bit() {
-    // regression: the attention block (dense::LayerDims::attend) and FFN (ffn_with) were
-    // generalised for the families; qwen3 calls them with its Q/K norm and no window. Its
-    // logits must equal the config-driven decoder's with qwen3's settings, bit for bit.
+fn qwen3_equals_the_family_path_bit_for_bit() {
+    // The attention block (dense::LayerDims::attend) and FFN (ffn_with) are shared: qwen3
+    // calls them with its Q/K norm and no window. Its logits equal the config-driven
+    // decoder's with qwen3's settings, bit for bit.
     let bytes = synthetic_qwen3_two_layer();
     let (_d, file) = open_bytes(&bytes);
     let qwen3 = load_model(&file, Arc::new(CpuBackend)).unwrap();
     assert_eq!(qwen3.architecture(), "qwen3");
     let family = load_as(&QWEN3_LIKE, &file);
     assert_eq!(run(qwen3.as_ref()), run(&family));
+}
+
+/// The backend calls f30fc38's qwen3 forward made (before the family generalisation),
+/// read from its `Qwen3Model::hidden`, `LayerDims::full_attention`, `DenseWeights::ffn`
+/// and `decoder::norm_head`, for one forward of an `n_layer` model.
+fn pre_family_qwen3_ops(n_layer: usize) -> Vec<&'static str> {
+    let layer = [
+        "rms_norm",         // attn_norm
+        "matmul_many",      // Q, K, V
+        "rms_norm",         // attn_q_norm
+        "rms_norm",         // attn_k_norm
+        "rope",             // Q
+        "rope",             // K
+        "kv_store",         // K
+        "kv_store",         // V
+        "attention_cached", // over the cache
+        "matmul_add",       // x + wo·attn
+        "rms_norm",         // ffn_norm
+        "matmul_swiglu",    // gate, up
+        "matmul_add",       // x + down·hidden
+    ];
+    let mut ops = vec!["get_rows"];
+    (0..n_layer).for_each(|_| ops.extend(layer));
+    ops.extend(["rms_norm", "matmul_q"]); // output_norm, lm_head
+    ops
+}
+
+#[test]
+fn regression_qwen3_layer_ops_call_the_backend_in_the_pre_family_order() {
+    // regression: the shared attention/FFN gained a window, a Q scale, sandwich norms and
+    // GeGLU. With qwen3's settings none of them may add, drop or reorder a backend call:
+    // qwen3 and the family path must each make exactly f30fc38's calls, prompt and decode.
+    let bytes = synthetic_qwen3_two_layer();
+    let (_d, file) = open_bytes(&bytes);
+    let rec = Arc::new(crate::test_recording::Recording::new());
+    let qwen3 = load_model(&file, rec.clone()).unwrap();
+    let family = crate::dense_model::load(&QWEN3_LIKE, &file, rec.clone(), None).unwrap();
+    let want = pre_family_qwen3_ops(2);
+    for model in [qwen3.as_ref(), &family as &dyn Model] {
+        let mut state = SeqState::allocate(&model.state_layout());
+        rec.take();
+        model.forward(&[1, 2, 0], &[0, 1, 2], &mut state).unwrap();
+        assert_eq!(rec.take(), want, "{} prompt", model.architecture());
+        model.forward(&[3], &[3], &mut state).unwrap();
+        assert_eq!(rec.take(), want, "{} decode", model.architecture());
+    }
 }
 
 #[test]

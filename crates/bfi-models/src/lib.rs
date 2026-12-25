@@ -35,6 +35,8 @@ mod session;
 mod state;
 #[cfg(test)]
 mod test_fixtures;
+#[cfg(test)]
+mod test_recording;
 mod tutil;
 mod weights;
 
