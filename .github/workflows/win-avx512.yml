@@ -15,7 +15,7 @@ jobs:
         with: { fetch-depth: 0 }
       - shell: bash
         run: |
-          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: *//'); v=$(grep -m1 '^flags' /proc/cpuinfo | grep -o avx512_vnni | head -1)
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | sed 's/.*: *//'); v=$(grep -m1 '^flags' /proc/cpuinfo | grep -o avx512_vnni | head -1 || true)
           echo "HOST $cpu | ${v:-no avx512_vnni}"
           [ ${{ matrix.rev }} = step1 ] && git checkout -q 9c64bbe784e5f53192d0e9c9a1afc5ce92f34365
           [ -z "$v" ] && exit 0
