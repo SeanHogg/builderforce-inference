@@ -148,3 +148,48 @@ fn regression_every_chunk_carries_the_steps_token_count() {
     let window = KeyWindow { keys: 20, n_tokens: 50 };
     assert_eq!(rec.take_windows(), [(20, window), (20, window), (10, window)]);
 }
+
+#[test]
+fn regression_windowed_attention_copies_no_cache_rows() {
+    // regression: a decode step copied its window's K and V rows, 2w of them for every
+    // windowed layer, before attending. The backend now reads the caches in place; only
+    // the row-by-row fallback copies. The bits are the fallback's.
+    let copied = || ROWS_COPIED.with(|c| c.get());
+    let (hkv, d) = (1, 4);
+    for w in [8, 64, 512] {
+        let cap = 2 * w;
+        let cache = |seed| tutil::f32_tensor(vec![cap, hkv, d], pattern(cap * hkv * d, seed));
+        let (k, v) = (cache(21), cache(22));
+        let q = tutil::f32_tensor(vec![1, 2, d], pattern(2 * d, 23));
+        let before = copied();
+        let got = windowed_attention(&CpuBackend, &q, &k, &v, cap - 1, w).unwrap();
+        assert_eq!(copied() - before, 0, "w={w}");
+        let want = per_query_attention(&CpuBackend, &q, &k, &v, cap - 1, w).unwrap();
+        assert_eq!(copied() - before, 2 * w, "w={w}: the fallback copies its window");
+        let bits = |x: &Tensor| tutil::as_f32(x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "w={w}");
+    }
+}
+
+#[test]
+fn regression_geglu_reads_the_gelu_table_and_keeps_every_bit() {
+    // regression: every GeGLU element evaluated a tanh, though its input is one of the
+    // 65,536 f16 values. The table is computed once; an element is then a lookup.
+    let direct = |g: f32| f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(f32_to_f16(g)))));
+    for bits in 0..=u16::MAX {
+        let g = f16_to_f32(bits);
+        if g > -10.0 && g < 10.0 {
+            assert_eq!(geglu_one(g, 1.5).to_bits(), (direct(g) * 1.5).to_bits(), "g={g}");
+        }
+    }
+    let gelus = || GELUS.with(|c| c.get());
+    for n in [256, 4096, 65_536] {
+        let (g, u) = (tutil::f32_tensor(vec![1, n], pattern(n, 24)), tutil::f32_tensor(vec![1, n], pattern(n, 25)));
+        let before = gelus();
+        let out = geglu(&g, &u).unwrap();
+        assert_eq!(gelus() - before, 0, "n={n}");
+        for ((o, &g), &u) in tutil::as_f32(&out).unwrap().iter().zip(tutil::as_f32(&g).unwrap()).zip(tutil::as_f32(&u).unwrap()) {
+            assert_eq!(o.to_bits(), (direct(g) * u).to_bits());
+        }
+    }
+}

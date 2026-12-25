@@ -3,6 +3,8 @@
 //! weight by rows, and sliding-window attention over a KV cache. Every backend keeps its
 //! tensors in host storage ([`Storage`]), so these run on any of them.
 
+use std::sync::OnceLock;
+
 use anyhow::{anyhow, ensure};
 use bfi_core::{Backend, KeyWindow, Pin, Storage, Tensor};
 use bfi_gguf::{f16_to_f32, f32_to_f16};
@@ -12,9 +14,26 @@ use crate::tutil;
 const SQRT_2_OVER_PI: f32 = 0.797_884_6;
 const GELU_COEF_A: f32 = 0.044_715;
 
+#[cfg(test)]
+thread_local! {
+    /// [`gelu_tanh`] evaluations on this thread.
+    static GELUS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cache rows [`cache_rows`] copied on this thread.
+    static ROWS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ggml's tanh GELU (`ggml_gelu_f32`).
 fn gelu_tanh(x: f32) -> f32 {
+    #[cfg(test)]
+    GELUS.with(|c| c.set(c.get() + 1));
     0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
+}
+
+/// llama.cpp's `ggml_table_gelu_f16`, its values widened: [`gelu_tanh`] of every f16,
+/// rounded to f16, indexed by the f16's bits. Computed once a process.
+fn gelu_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(|g| f16_to_f32(f32_to_f16(gelu_tanh(f16_to_f32(g))))).collect())
 }
 
 /// One GeGLU element as llama.cpp's CPU `ggml_vec_geglu_f32` computes it: `gelu(g) · u`,
@@ -26,8 +45,7 @@ pub(crate) fn geglu_one(g: f32, u: f32) -> f32 {
     } else if g >= 10.0 {
         g * u
     } else {
-        let g16 = f16_to_f32(f32_to_f16(g));
-        f16_to_f32(f32_to_f16(gelu_tanh(g16))) * u
+        gelu_table()[usize::from(f32_to_f16(g))] * u
     }
 }
 
@@ -75,6 +93,8 @@ pub(crate) fn split_rows(b: &dyn Backend, w: &Tensor, rows: &[usize]) -> anyhow:
 pub(crate) fn cache_rows(cache: &Tensor, start: usize, len: usize) -> anyhow::Result<Tensor> {
     let s = cache.shape.as_slice();
     ensure!(s.len() == 3 && start + len <= s[0], "cache_rows {start}+{len} of {s:?}");
+    #[cfg(test)]
+    ROWS_COPIED.with(|c| c.set(c.get() + len));
     let storage = match &cache.storage {
         Storage::F32(v) => {
             let row = s[1] * s[2];
@@ -97,10 +117,10 @@ pub(crate) fn window_start(p: usize, w: usize) -> usize {
 /// Causal attention of `q` (`[t, hq, d]`, rows at positions `n_past..n_past + t`) over the
 /// caches, each query row seeing only the last `w` keys up to its own position.
 ///
-/// Queries go in chunks of at most `w`: a chunk at positions `p0..=p1` shares ONE K/V
-/// slice, keys `window_start(p0)..=p1`, and one [`Backend::attention_cached_window`] call
-/// masks each row to its own window. A backend without it attends row by row
-/// ([`per_query_attention`]); both give every row the same bits.
+/// Queries go in chunks of at most `w`: one [`Backend::attention_cached_window`] call a
+/// chunk reads the caches in place and masks each row to its own window. A backend without
+/// it attends row by row over copied windows ([`per_query_attention`]); both give every row
+/// the same bits.
 pub(crate) fn windowed_attention(
     b: &dyn Backend,
     q: &Tensor,
@@ -127,31 +147,27 @@ pub(crate) fn chunked_attention(
 ) -> anyhow::Result<Option<Tensor>> {
     // The whole step's token count goes with every chunk: it picks the thread pool.
     let window = KeyWindow { keys: w, n_tokens: q.shape.first().copied().unwrap_or(0) };
-    by_chunks(q, k, v, (n_past, w, w), |q, k, v, len| b.attention_cached_window(q, k, v, len, window))
+    by_chunks(q, n_past, w, |q, n_kv| b.attention_cached_window(q, k, v, n_kv, window))
 }
 
 /// `q`'s rows (positions `n_past..`) in chunks of at most `chunk`, each given to
-/// `attend(queries, keys, values, n_kv)` with the K/V rows its first query's window of `w`
-/// starts at, up to its last query's; the outputs joined to `[t, hq, d]`. `None` as soon
-/// as `attend` gives none.
+/// `attend(queries, n_kv)` with the cache rows up to its last query's; the outputs joined
+/// to `[t, hq, d]`. `None` as soon as `attend` gives none.
 fn by_chunks(
     q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    (n_past, w, chunk): (usize, usize, usize),
-    attend: impl Fn(&Tensor, &Tensor, &Tensor, usize) -> anyhow::Result<Option<Tensor>>,
+    n_past: usize,
+    chunk: usize,
+    attend: impl Fn(&Tensor, usize) -> anyhow::Result<Option<Tensor>>,
 ) -> anyhow::Result<Option<Tensor>> {
     let s = q.shape.as_slice();
-    ensure!(s.len() == 3 && w > 0, "windowed_attention: q {s:?}, window {w}");
+    ensure!(s.len() == 3 && chunk > 0, "windowed_attention: q {s:?} by {chunk}");
     let (t, row) = (s[0], s[1] * s[2]);
     let qs = tutil::as_f32(q)?;
     let mut out = Vec::with_capacity(t * row);
     for j0 in (0..t).step_by(chunk) {
         let c = chunk.min(t - j0);
-        let start = window_start(n_past + j0, w);
-        let len = n_past + j0 + c - start;
         let qc = tutil::f32_tensor(vec![c, s[1], s[2]], qs[j0 * row..(j0 + c) * row].to_vec());
-        let Some(o) = attend(&qc, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len)? else {
+        let Some(o) = attend(&qc, n_past + j0 + c)? else {
             return Ok(None);
         };
         out.extend_from_slice(tutil::as_f32(&o)?);
@@ -168,8 +184,13 @@ pub(crate) fn per_query_attention(
     n_past: usize,
     w: usize,
 ) -> anyhow::Result<Tensor> {
-    by_chunks(q, k, v, (n_past, w, 1), |q, k, v, len| b.attention_cached(q, k, v, len).map(Some))?
-        .ok_or_else(|| anyhow!("windowed_attention: no output"))
+    ensure!(w > 0, "windowed_attention: window {w}");
+    by_chunks(q, n_past, 1, |q, n_kv| {
+        let start = window_start(n_kv - 1, w);
+        let len = n_kv - start;
+        b.attention_cached(q, &cache_rows(k, start, len)?, &cache_rows(v, start, len)?, len).map(Some)
+    })?
+    .ok_or_else(|| anyhow!("windowed_attention: no output"))
 }
 
 #[cfg(test)]
