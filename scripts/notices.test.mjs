@@ -20,7 +20,7 @@ const MENTIONS_ONLY = {
   'bfi-core/src/gpu_kernels.rs': 'takes the GGUF type id as `ggml_type`',
   'bfi-engine/src/loader.rs': 'names the Q8_0 block bfi-gguf implements',
   'bfi-gguf/src/lib.rs': 'points at types/ (listed)',
-  'bfi-models/src/qwen3/config.rs': "the same block limit as llama.cpp's loader",
+  'bfi-models/src/header_shape.rs': "the same block limit as llama.cpp's loader",
   'bfi-models/src/weights.rs': 'why an unread bias tensor is refused',
   'bfi-runtime/src/engine/generate.rs': 'its output is compared with llama.cpp',
   'bfi-server/src/handlers/requests.rs': "accepts llama.cpp's `grammar` request field",

@@ -11,8 +11,9 @@ use super::attention_prefetch::prefetch_ahead;
 use crate::scratch;
 use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 
-/// Fewest query rows a unit needs to come here, a decode step's (its query heads per K/V
-/// head) as a prefill's. One-token attention, 32 query heads of 128 on an F32 cache, µs per
+/// The level's kernels for a unit of `n_rows` query rows, if it has them and the unit has
+/// their `min_rows`, a decode step's rows (its query heads per K/V head) as a prefill's. That
+/// is 2 on both levels timed. One-token attention, 32 query heads of 128 on an F32 cache, µs per
 /// pair → here (Attention A/B, run 51759116307, 4 threads, medians of 7 interleaved rounds):
 ///
 /// | rows | keys | Xeon 6975P-C | Neoverse N2 |
@@ -25,12 +26,15 @@ use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 /// One row gains at 512 keys (468 → 398, 416 → 335) but at 4096 its ranges overlap on both
 /// CPUs at 2 threads, so it stays on the per-pair loop. The V rows are not prefetched here:
 /// run 51757400655 timed that too, and it changed nothing.
-const MIN_ROWS: usize = 2;
+pub(super) fn kernels(n_rows: usize) -> Option<AttnRows> {
+    prefill::active().attn.filter(|a| n_rows >= a.min_rows)
+}
+
 /// Keys whose V rows meet every output row before the next ones are read, so a long
 /// context's V rows are fetched once per unit rather than once per [`ADD_ROWS`] rows.
 /// From 32 to 512 the size changes little: 8 rows over 2048 keys take 4.9 / 4.6 / 4.5 / 4.4 /
 /// 4.5 ns at 32 / 64 / 128 / 256 / 512 on EPYC 9V45, 23.1 / 23.2 / 23.4 / 23.5 / 24.0 on
-/// Neoverse N2 (the same run; `super::prefill_sizes_tests` prints the table).
+/// Neoverse N2 (run 51751211509; `super::prefill_sizes_tests` prints the table).
 pub(super) const KEY_BLOCK: usize = 128;
 
 thread_local! {
@@ -38,12 +42,6 @@ thread_local! {
     static QUERIES: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
     /// One key's dots with them.
     static DOTS: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
-}
-
-/// The level's kernels for a unit of `n_rows` query rows, if it has them and the unit is
-/// large enough.
-pub(super) fn kernels(n_rows: usize) -> Option<AttnRows> {
-    prefill::active().attn.filter(|_| n_rows >= MIN_ROWS)
 }
 
 /// `put(r, s, dot_f32(key s, query r))` for every key `s` that row `r` sees. `rows` are
@@ -111,7 +109,8 @@ mod tests {
     fn regression_a_prefills_blocked_attention_equals_one_token_at_a_time_bit_for_bit() {
         // regression: a prefill unit over F32 K/V ran one dot and one axpy per (query,
         // key); it now runs several query rows per pass. Every token must keep the bits of
-        // its own one-token (decode) attention: whole and odd head widths, more keys than
+        // the per-pair loop, which a unit of one query row runs at any thread count (one token,
+        // one query head over its K/V head alone): whole and odd head widths, more keys than
         // one key block, units of every fill, and scores spread far enough that some
         // softmax weights underflow to 0 and are skipped.
         for (tq, hq, hkv, d, spread) in [
@@ -125,25 +124,32 @@ mod tests {
             let k: Vec<f32> = synthetic_floats(tq * hkv * d, 42).iter().map(|x| x * spread).collect();
             let v = synthetic_floats(tq * hkv * d, 43);
             let all = attention_rows(&q, &k, &v, (tq, hq, d), (tq, hkv), true);
-            for t in 0..tq {
-                let seen = (t + 1) * hkv * d;
-                let one = attention_rows(&q[t * hq * d..(t + 1) * hq * d], &k[..seen], &v[..seen], (1, hq, d), (t + 1, hkv), true);
-                let same = all[t * hq * d..(t + 1) * hq * d].iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits());
-                assert!(same, "tq={tq} d={d}: token {t}");
+            assert!(kernels(1).is_none(), "the reference is the per-pair loop");
+            let of_head = |x: &[f32], h: usize| x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect::<Vec<f32>>();
+            let heads: Vec<_> = (0..hkv).map(|h| (of_head(&k, h), of_head(&v, h))).collect();
+            for (i, (row, query)) in all.chunks_exact(d).zip(q.chunks_exact(d)).enumerate() {
+                let (t, h) = (i / hq, i % hq);
+                let (k, v) = &heads[h / (hq / hkv)];
+                let one = attention_rows(query, &k[..(t + 1) * d], &v[..(t + 1) * d], (1, 1, d), (t + 1, 1), true);
+                let same = row.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "tq={tq} d={d}: token {t}, head {h}");
             }
         }
     }
 
     #[test]
-    fn a_decode_unit_comes_here_from_min_rows() {
+    fn regression_a_decode_unit_comes_here_from_the_levels_min_rows() {
+        // regression: a one-token step ran one dot and one axpy per pair whatever its rows.
+        let min_rows = prefill::active().attn.map_or(usize::MAX, |a| a.min_rows);
+        assert!(min_rows == 2 || min_rows == usize::MAX, "timed: 2 rows; not timed: the per-pair loop");
         // Query heads per K/V head, K/V heads: Qwen3-0.6B's step and larger groups.
         for (reps, hkv, rows) in [(2, 8, 2), (4, 8, 4), (32, 1, 4)] {
             for tk in [512, 4096] {
                 let plan = Plan::new((1, reps, tk, hkv), 8, IN_PLACE_UNITS_PER_THREAD);
                 assert_eq!(plan, Plan { tokens: 1, rows }, "{reps} heads over each of {hkv}");
-                assert_eq!(kernels(plan.rows).is_some(), prefill::active().attn.is_some(), "{reps} heads over each of {hkv}, {tk} keys");
+                assert_eq!(kernels(plan.rows).is_some(), min_rows == 2, "{reps} heads over each of {hkv}, {tk} keys");
             }
         }
-        assert!(kernels(MIN_ROWS - 1).is_none());
+        assert!(kernels(1).is_none());
     }
 }

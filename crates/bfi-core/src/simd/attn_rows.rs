@@ -2,8 +2,8 @@
 //! ([`crate::simd::prefill::AttnRows`]), written once over a level's register kernels
 //! ([`RowKernels`]).
 //!
-//! A prefill's attention is one `dot_f32` and one `axpy` of a head row per (query, key)
-//! pair. Per pair that is also a call, a reduction and a reload and store of the output
+//! Attention, a prefill's or a decode step's, is one `dot_f32` and one `axpy` of a head row
+//! per (query, key) pair. Per pair that is also a call, a reduction and a reload and store of the output
 //! row, by an instruction count (an estimate, not a measurement) more work than the
 //! multiply-adds of a 128-float head; `cpu::prefill_sizes_tests` times both ways. Here a key row meets [`RowKernels::DOT_ROWS`] queries at once
 //! and their reductions share one tree, and an output strip stays in registers over all
