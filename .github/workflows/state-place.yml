@@ -1,0 +1,37 @@
+# Branch-only.
+name: state-place
+on:
+  push:
+    branches: ['bench/state-cost*']
+permissions:
+  contents: read
+jobs:
+  cost:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        try: [1]
+        os: [ubuntu-24.04]
+    env:
+      BASE: 1e91f16e9a982ccf86502ab0f0604144fac32d48
+      HEAD_SHA: 7cfeb272b41d7da0035b4299ec58c79152245c47
+      QWEN3_REV: 50968a4468ef4233ed78cd7c3de230dd1d61a56b
+    steps:
+      - id: cpu
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          echo "ok=1" >> $GITHUB_OUTPUT
+      - if: steps.cpu.outputs.ok
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - if: steps.cpu.outputs.ok
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.cpu.outputs.ok
+        run: |
+          mkdir -p models
+          curl -fL --retry 5 -o models/Qwen3-0.6B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q4_K_M.gguf"
+          echo "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a models/Qwen3-0.6B-Q4_K_M.gguf" | sha256sum -c -
+          bash bench/state/compare.sh
