@@ -91,6 +91,11 @@ pub(crate) const Q8_0: Format = Format {
     sums: false,
 };
 
+/// [`Q8_0`] for a kernel that takes its sign offset from the activation sums
+/// (`x86::q8_seq`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const Q8_0_SEQ: Format = Format { sums: true, ..Q8_0 };
+
 /// The one activation row of a decode, as the passes read it.
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeActs<'a> {

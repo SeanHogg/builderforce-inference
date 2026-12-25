@@ -30,6 +30,7 @@ mod float;
 mod group;
 mod kquant;
 mod q8;
+mod q8_seq;
 mod vnni;
 mod vnni_group;
 
@@ -37,7 +38,7 @@ use decode_rows::{Avx2, Q1 as RowsQ1, Q8 as RowsQ8};
 use group::{k_group, q8_group};
 use kquant::{q4_k_tile, q5_k_tile, q6_k_tile};
 use q8::{codes_tile, Pq2_0, Ptq1_0, Q1_0, Q8_0};
-use vnni::{Avx512Vnni, AvxVnni, Evex, Q1Mask, Q8Vnni, Vex};
+use vnni::{Avx512Vnni, AvxVnni, Q1Mask, Q8Vnni, Vex};
 use vnni_group::{k_group_avx512_vnni, k_group_avx_vnni, q8_group_avx512_vnni, q8_group_avx_vnni};
 
 /// AVX2, FMA and F16C all present on this CPU.
@@ -149,8 +150,8 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm);
-/// the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` one row after another on EVEX
+/// `vpdpbusd` ([`q8_seq`]); the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(
@@ -166,7 +167,7 @@ pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
     decode_rows: &[
         unsafe { rows_entry::<Avx512Vnni<Q1Mask>>() },
-        unsafe { rows_entry::<Avx512Vnni<Q8Vnni<Evex>>>() },
+        unsafe { q8_seq::entry() },
     ],
     ..BASE
 };
