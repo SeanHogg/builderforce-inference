@@ -1,0 +1,26 @@
+# Measurement only: how close phi3's choices are, per instruction set.
+name: step-margins
+on:
+  push:
+    branches: ['bench/step-margins']
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -euo pipefail
+          curl -fL --retry 5 -o m.gguf https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf/resolve/a64113399c2f6b8ad3e11c394733a2ddadaa7f33/Phi-3-mini-4k-instruct-q4.gguf
+          echo '8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef  m.gguf' | sha256sum -c
+          cargo build --release -p bfi-runtime --example step_margins
+          lscpu | grep 'Model name'
+          P='<|user|>\nName three animals that live in the sea and say one thing about each.<|end|>\n<|assistant|>\n'
+          for s in best scalar; do echo "== $s"; BFI_SIMD=$s ./target/release/examples/step_margins m.gguf "$P"; done
