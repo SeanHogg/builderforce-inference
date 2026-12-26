@@ -84,11 +84,11 @@ jobs:
           set -euo pipefail
           W="$PWD/.."
           E="--engine bfi_main=$W/main.sh --engine bfi_gguf=$W/gguf.sh --engine bfi_layout=$W/auto.sh --engine llamacpp_source=$W/llama.sh --engine ik_llama=$W/ik.sh"
-          case "$(lscpu)" in *9V45*) E="$E --engine bfi_groups=$W/groups.sh";; esac
+          case "$(lscpu)" in *9V45*|*8370C*) E="$E --engine bfi_groups=$W/groups.sh";; esac
           node bench/engines-bench.mjs --out "$W/out" --threads "$THREADS" --rounds 7 $E \
             --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" \
             --pair bfi_layout:bfi_main --pair bfi_layout:llamacpp_source --pair bfi_layout:ik_llama > /dev/null
-          node bench/engines-bench.mjs --out "$W/out4" --threads "$THREADS" --rounds 5 $E --model "Qwen3-1.7B-Q4_K_M=$W/m/Qwen3-1.7B-Q4_K_M.gguf" --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" \
+          node bench/engines-bench.mjs --out "$W/out4" --threads "$THREADS" --rounds 7 $E --model "Qwen3-1.7B-Q4_K_M=$W/m/Qwen3-1.7B-Q4_K_M.gguf" --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" \
             --pair bfi_layout:bfi_main --pair bfi_layout:llamacpp_source --pair bfi_layout:ik_llama > /dev/null
           grep -hE '^#|^\|' "$W/out/results.md" "$W/out4/results.md" | sed 's/^/AB /'
       - name: Prompt lengths, load time, memory
@@ -100,7 +100,7 @@ jobs:
           L=8,128,512
           node bench/prefill-lengths.mjs --out "$W/len" --threads "$THREADS" --rounds 7 --lengths $L $E --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" > /dev/null
           cat "$W/len/lengths.md" | sed 's/^/AB /'
-          node bench/prefill-lengths.mjs --out "$W/len4" --threads "$THREADS" --rounds 5 --lengths 8,128,512 $E --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" > /dev/null
+          node bench/prefill-lengths.mjs --out "$W/len4" --threads "$THREADS" --rounds 7 --lengths 8,128,512 $E --model "Qwen3-1.7B-Q4_K_M=$W/m/Qwen3-1.7B-Q4_K_M.gguf" --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" > /dev/null
           cat "$W/len4/lengths.md" | sed 's/^/AB /'
       - name: Which step fresh processes pick
         if: env.KIND == 'full'
