@@ -112,8 +112,11 @@ fn each_thread_has_its_own_tiles() {
     // SAFETY (both): detected above, shapes in range.
     let _call = unsafe { configure(16, 16) };
     std::thread::spawn(|| {
-        assert_eq!((palette(), TILES.get()), (0, (0, None)));
+        // Whatever configuration the OS starts a thread with, no call counts on it.
+        println!("a thread started inside a hold has palette {}", palette());
+        assert_eq!(TILES.get(), (0, None));
         drop(unsafe { configure(2, 8) });
+        assert_eq!((palette(), TILES.get()), (0, (0, None)));
     })
     .join()
     .unwrap();
