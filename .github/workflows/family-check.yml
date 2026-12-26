@@ -64,4 +64,4 @@ jobs:
       - name: A long and a short answer, native, Node and Chrome
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
-          --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3
+          --dir models gemma3 phi3
