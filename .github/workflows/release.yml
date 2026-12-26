@@ -174,7 +174,7 @@ jobs:
           else
             # --latest=false: releases/latest links on builderforce.ai must keep resolving to the Synapse release.
             gh release create "$tag" --draft --target "$GITHUB_SHA" --latest=false --title "$title" \
-              --notes "The standalone bfi inference CLI (CPU build, unsigned), the bf-context local code-context service, and Teach-once helpers for Windows and macOS. Verify a download against SHA256SUMS. The desktop app is Synapse: see the latest v<version> release."
+              --notes-file docs/cli-release.md
           fi
 
   cli:
