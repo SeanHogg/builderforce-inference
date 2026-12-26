@@ -138,7 +138,7 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
     ws.iter()
         .map(|w| {
             let (tile, group) = pick(&w.q.tile)?;
-            let wide = prefill::wide(w.q.type_id);
+            let wide = prefill::wide_for(w.q.type_id, n_tokens);
             // Until then a stored weight runs its one-token kernel token by token.
             let stored = wide.and_then(|g| g.expand.as_ref()).filter(|_| matches!(w.rows, WeightRows::Interleaved(_)));
             let min_tokens = stored.map_or(group.min_tokens, |e| e.min_tokens);

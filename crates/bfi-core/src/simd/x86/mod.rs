@@ -114,10 +114,17 @@ static PREFILL_AVX512: Prefill = Prefill {
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
     quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
     wide: &vnni_wide::WIDE,
+    wide_short: None,
 };
 
+/// Fewest tokens of a call for the AMX groups: a tile is 16 tokens, and their packing costs
+/// more. On a Xeon 6973P-C (run 51896254393) they were slower than the AVX-512 ones at 4
+/// (`Q8_0`) and 8 tokens (`Q4_K_M`), level with them at 32 and faster at 128 (`Q4_K_M`).
+/// Nothing between 32 and 128 is measured.
+const AMX_MIN_TOKENS: usize = 128;
+
 // SAFETY: as `PREFILL_AVX512`, and `amx::amx_int8()` held.
-static PREFILL_AMX: Prefill = Prefill { wide: &amx_wide::WIDE, ..PREFILL_AVX512 };
+static PREFILL_AMX: Prefill = Prefill { wide: &amx_wide::WIDE, wide_short: Some((AMX_MIN_TOKENS, &vnni_wide::WIDE)), ..PREFILL_AVX512 };
 
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
