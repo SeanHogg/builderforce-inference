@@ -1,0 +1,49 @@
+# Throwaway: the unit tests of the embedding change, then each fix taken out in turn, where its
+# regression test must fail. Never lands.
+name: Embedding tests (throwaway)
+on:
+  push:
+    branches: ['try/embed-tests']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: embed-tests
+      - run: cargo test --locked --no-fail-fast -p bfi-runtime -p bfi-models -p bfi-engine -p bf-index -p bf-context -p bfi-server -p bfi
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p bf-index -p bf-context --no-default-features
+      - if: always()
+        run: cargo check --locked -p bfi-web --target wasm32-unknown-unknown && cargo check --locked -p bfi-node
+      - name: Each regression test fails without its fix
+        if: always()
+        run: bash bench/embed-reverts.sh
+  refusal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: embed-contract
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
+      - run: node bench/models.mjs models qwen3-embedding | sed 's/^qwen3-embedding=/GGUF=/' >> "$GITHUB_ENV"
+      - run: cargo build --release -p bfi-node && cp target/release/libbfi_node.so target/release/bfi_node.node
+      - run: cd crates/bfi-web && npm run build
+      - run: node bench/embed-refusal.mjs "$GGUF"
