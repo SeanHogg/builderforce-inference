@@ -171,7 +171,7 @@ fn read_header(model: &EmbedModel) -> Result<Header, String> {
         .filter(|n| *n > 0)
         .ok_or_else(|| "the GGUF names no embedding_length".to_string())?;
     let recipe = bfi_models::EmbedRecipe::of(file.header());
-    let fusion = Fusion { k: recipe.rank_damping, vector_weight: recipe.vector_weight };
+    let fusion = Fusion { k: recipe.rank_damping, vector_weight: recipe.vector_weight, min_share: recipe.min_vector_share };
     Ok(Header { dimension, revision: recipe.revision, fusion })
 }
 
@@ -293,7 +293,7 @@ mod tests {
         let qwen = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
         let qwen = header_only(dir.path(), &qwen, 1024, "qwen3-embedding-0.6b-q8_0");
         assert_eq!(qwen.fingerprint(), "emb1|bfi|qwen3-embedding-0.6b-q8_0|r3|1024|last-token|l2");
-        assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0 });
+        assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0, min_share: 0.75 });
 
         let bonsai = header_only(dir.path(), &[("general.basename", "Bonsai")], 2560, "bonsai-4b-q1_0");
         assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
