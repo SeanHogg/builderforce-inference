@@ -1,6 +1,7 @@
 //! Chat-template rendering (`tokenizer.chat_template`, minijinja) with fallbacks.
 //!
-//! Order: the GGUF's own template (with [`crate::jinja_compat`] shims) →
+//! A template that refuses the conversation (`raise_exception`) is a refusal of the prompt.
+//! Otherwise the order is: the GGUF's own template (with [`crate::jinja_compat`] shims) →
 //! ChatML when the template is ChatML-shaped but uses Jinja we cannot run →
 //! `role: content` lines.
 
@@ -67,9 +68,10 @@ impl ChatTemplate<'_> {
         rendered
     }
 
-    /// The prompt for `messages`. Where there is no template, or it fails to render,
-    /// `builtin` makes it then, and the prompt says why it did. A render over [`LIMITS`] is an
-    /// error: another try would cost as much.
+    /// The prompt for `messages`. Where there is no template, or this engine cannot run it,
+    /// `builtin` makes it then, and the prompt says why it did. A template that refuses the
+    /// conversation is an error, since any other prompt is one the model was not made for, and
+    /// so is a render over [`LIMITS`]: another try would cost as much.
     pub(crate) fn prompt(
         self,
         messages: impl FnOnce() -> Value,
@@ -82,7 +84,7 @@ impl ChatTemplate<'_> {
         let failure = match render_template(self, messages(), tools, true) {
             Ok(text) => return Ok(ChatPrompt { text, warning: None }),
             Err(e) => match e.downcast::<PromptError>() {
-                Ok(limit) => return Err(limit),
+                Ok(refused) => return Err(refused),
                 Err(failure) => failure,
             },
         };
