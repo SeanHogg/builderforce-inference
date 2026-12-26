@@ -237,6 +237,26 @@ fn regression_a_streamed_adapter_is_folded_like_the_weights_it_changes() {
 }
 
 #[test]
+fn regression_a_bad_header_is_its_own_error_with_an_adapter_too() {
+    // regression: the file load said that the base has no tensor for the adapter's K, which
+    // this file has in `attn_qkv`.
+    let mut toy = Hybrid::plain(false);
+    toy.tensor("blk.1.attn_k.weight").name = "blk.1.attn_qkv.weight".into();
+    toy.meta.insert("qwen35.ssm.inner_size".into(), MetaValue::U32(1));
+    let rows = WIDTH / 2;
+    let halves = [
+        ("model.layers.1.self_attn.k_proj.lora_A.weight", vec![1, WIDTH], pattern(WIDTH, 5)),
+        ("model.layers.1.self_attn.k_proj.lora_B.weight", vec![rows, 1], pattern(rows, 6)),
+    ];
+    let config = LoraConfig { r: 1, alpha: 1.0, rslora: false, target_modules: None, base_model: None };
+    let adapter = LoraAdapter::from_parts(config, &write_f32_tensors(&halves)).unwrap();
+    for error in [toy.load(Some(&adapter)).err(), toy.stream(Some(&adapter)).err()] {
+        let error = format!("{:#}", error.expect("refused"));
+        assert!(error.contains("ssm.inner_size"), "{error}");
+    }
+}
+
+#[test]
 fn regression_a_loaders_sequence_shape_is_what_its_sequence_keeps() {
     // regression: the plan counted a K/V cache for the delta layer and nothing for its memory.
     let toy = Hybrid::quantized(TYPE_Q8_0);

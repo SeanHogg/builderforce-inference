@@ -197,14 +197,20 @@ pub fn load_model(
 
 /// [`load_model`] with a LoRA adapter merged at load. The adapter is checked against the
 /// header (architecture, every target present with its shape) before any weight is read;
-/// a refusal is a [`crate::LoraError`] in the error chain.
+/// a refusal is a [`crate::LoraError`] in the error chain. A header that cannot be read is its
+/// own error, as without an adapter.
 pub fn load_model_with(
     file: &GgufFile,
     backend: Arc<dyn Backend>,
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<Box<dyn Model>> {
-    let adapter = adapter.map(|a| a.stored_in(file.header())).transpose()?;
-    let arch = registered(file.header())?;
-    arch.load_gguf_adapted(file, backend, adapter.as_deref())
-        .with_context(|| format!("loading architecture '{}' from {}", arch.name(), file.path.display()))
+    let header = file.header();
+    let arch = registered(header);
+    let loading = |arch: &dyn Architecture| format!("loading architecture '{}' from {}", arch.name(), file.path.display());
+    if let (Some(_), Ok(arch)) = (adapter, &arch) {
+        arch.kv_shape(header).with_context(|| loading(*arch))?;
+    }
+    let adapter = adapter.map(|a| a.stored_in(header)).transpose()?;
+    let arch = arch?;
+    arch.load_gguf_adapted(file, backend, adapter.as_deref()).with_context(|| loading(arch))
 }

@@ -110,8 +110,8 @@ struct Part<'h> {
 }
 
 /// The weights `h` has only as rows of a tensor its loader cuts, by name
-/// ([`crate::Architecture::fused_tensors`]). A header the loader refuses has none: the load
-/// itself says why.
+/// ([`crate::Architecture::fused_tensors`]). A header the loader refuses has none: every load
+/// reads the header before it looks at the adapter, and has given that error.
 fn parts(h: &ModelHeader) -> BTreeMap<String, Part<'_>> {
     let arch = h.architecture().and_then(architecture_for);
     let mut found = BTreeMap::new();
