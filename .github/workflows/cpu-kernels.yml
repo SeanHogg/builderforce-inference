@@ -44,15 +44,16 @@ jobs:
           lscpu | grep 'Model name'
           bash scripts/cpuid-bits.sh
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
+          grep -qw avx512_vnni /proc/cpuinfo || echo "::warning::This CPU has no AVX-512 VNNI: none of the AVX-512 kernels ran (rows, groups of 16 rows, prefill), only the AVX2 ones"
       # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
-      - run: bash scripts/cargo-test-at-least.sh 590 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
-      # Most hosted x64 CPUs keep weights in GGUF rows by themselves, and the tests above then read
-      # no group. A CPU with no kernel for groups skips those that need one, and says so.
+      - run: bash scripts/cargo-test-at-least.sh 640 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      # Some hosted x64 CPUs keep weights in GGUF rows by themselves, and the tests above then read
+      # no group. Each has kernels for groups, so few tests may skip themselves.
       - name: The same with every weight that can be stored in groups
         env:
           BFI_WEIGHT_LAYOUT: groups
-        run: bash scripts/cargo-test-at-least.sh 530 -p bfi-core -p bfi-models -p bfi-prefix -p bfi-engine
+        run: bash scripts/cargo-test-at-least.sh 560 -p bfi-core -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)

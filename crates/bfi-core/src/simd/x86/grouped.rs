@@ -1,6 +1,7 @@
 //! Which types this CPU stores as interleaved groups (`simd::layout`), by what CPUID says of
-//! its vector units. Every AVX-512 VNNI CPU has the group kernels ([`super::layout512`]); not
-//! every one decodes faster with them.
+//! its vector units. Every AVX-512 VNNI CPU has the group kernels ([`super::layout512`]), and
+//! every other AVX2 one those of the K-quants ([`super::layout_avx2`]); not every CPU decodes
+//! faster with them.
 //!
 //! A group kernel does a third of a row kernel's work per byte, so it gains where one core's
 //! row kernel is slower than the memory that feeds it. No bit says that directly. [`STORED`]
@@ -22,7 +23,9 @@ enum Units {
     Amx,
     /// Intel with neither: AVX-512 VNNI is all that is known of it.
     IntelVnni,
-    /// None of these, 512-bit paths, or no AVX-512 VNNI.
+    /// AMD without AVX-512 (Zen to Zen 3): AVX2 kernels.
+    AmdAvx2,
+    /// None of these, or 512-bit paths.
     Other,
 }
 
@@ -37,28 +40,51 @@ enum Units {
 /// - `IntelVnni`: whole models on one Xeon Platinum 8573C that hides AMX (run 51887485641).
 ///   `Q8_0` gained nothing from groups on a Xeon Platinum 8370C and keeps its rows. Assumed, not
 ///   measured: that every other Intel CPU with AVX-512 VNNI and no AMX is like it.
+/// - `AmdAvx2`: whole models on the EPYC 7763 (run 51881817457, groups forced). There is no
+///   `Q8_0` kernel. An Intel CPU without AVX-512 keeps its rows: none was measured.
 /// - `Other`: nothing changed. One such CPU was measured: an EPYC 9V45, whose hypervisor
 ///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198).
 ///   No measured CPU reports 512-bit paths.
-const STORED: [(Units, &[u32]); 4] = [
+const STORED: [(Units, &[u32]); 5] = [
     (Units::Half, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::Amx, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::IntelVnni, &[TYPE_Q4_K, TYPE_Q6_K]),
+    (Units::AmdAvx2, &[TYPE_Q4_K, TYPE_Q6_K]),
     (Units::Other, &[]),
 ];
+
+/// Who made the CPU: a hypervisor can hide a width, and an AMD CPU must not then pass for a Xeon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Vendor {
+    Intel,
+    Amd,
+    #[default]
+    Other,
+}
+
+impl Vendor {
+    /// Of CPUID 0's EBX, EDX, ECX.
+    fn of(words: [u32; 3]) -> Self {
+        match words.map(u32::to_le_bytes).as_flattened() {
+            b"GenuineIntel" => Vendor::Intel,
+            b"AuthenticAMD" => Vendor::Amd,
+            _ => Vendor::Other,
+        }
+    }
+}
 
 /// The bits the choice rests on, and nothing else.
 #[derive(Clone, Copy, Debug, Default)]
 struct Reported {
     /// Every feature the group kernels enable.
     avx512_vnni: bool,
+    /// Any AVX-512 at all.
+    avx512: bool,
     /// CPUID [`WIDTHS_LEAF`] EAX, `None` where the CPU has no such leaf.
     widths: Option<u32>,
     /// CPUID 7.0 EDX.
     leaf7_edx: u32,
-    /// The vendor string is [`INTEL`]: an AMD CPU whose width a hypervisor hides must not pass
-    /// for a Xeon.
-    intel: bool,
+    vendor: Vendor,
 }
 
 /// CPUID 8000_001A EAX, "Performance Optimization Identifiers": the width of the FP/SIMD
@@ -67,19 +93,18 @@ struct Reported {
 const WIDTHS_LEAF: u32 = 0x8000_001A;
 const FP256: u32 = 1 << 2;
 const FP512: u32 = 1 << 3;
-/// CPUID 0 EBX, EDX, ECX: `GenuineIntel`.
-const INTEL: [u32; 3] = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
 /// In CPUID 7.0 EDX.
 const AMX_INT8: u32 = 1 << 25;
 
 fn units(cpu: Reported) -> Units {
     match cpu.widths {
+        _ if !cpu.avx512_vnni && !cpu.avx512 && cpu.vendor == Vendor::Amd => Units::AmdAvx2,
         _ if !cpu.avx512_vnni => Units::Other,
         Some(w) if w & FP512 != 0 => Units::Other,
         Some(w) if w & FP256 != 0 => Units::Half,
         // Also a hypervisor that answers the leaf with zeros.
-        _ if cpu.intel && cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
-        _ if cpu.intel => Units::IntelVnni,
+        _ if cpu.vendor == Vendor::Intel && cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
+        _ if cpu.vendor == Vendor::Intel => Units::IntelVnni,
         _ => Units::Other,
     }
 }
@@ -100,7 +125,8 @@ pub(crate) fn types() -> &'static [u32] {
         let leaf7_edx = if first.eax >= 7 { __cpuid_count(7, 0).edx } else { 0 };
         (widths, leaf7_edx, [first.ebx, first.edx, first.ecx])
     };
-    stored(Reported { avx512_vnni: super::vnni::avx512_vnni(), widths, leaf7_edx, intel: vendor == INTEL })
+    let avx512 = std::arch::is_x86_feature_detected!("avx512f");
+    stored(Reported { avx512_vnni: super::vnni::avx512_vnni(), avx512, widths, leaf7_edx, vendor: Vendor::of(vendor) })
 }
 
 #[cfg(test)]
@@ -109,7 +135,7 @@ mod tests {
 
     const ALL: [u32; 3] = [TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0];
     /// An AVX-512 VNNI CPU of another vendor than Intel that reports no width and no AMX.
-    const PLAIN: Reported = Reported { avx512_vnni: true, widths: None, leaf7_edx: 0, intel: false };
+    const PLAIN: Reported = Reported { avx512_vnni: true, avx512: true, widths: None, leaf7_edx: 0, vendor: Vendor::Amd };
 
     #[test]
     fn half_width_units_store_groups() {
@@ -120,7 +146,7 @@ mod tests {
     #[test]
     fn full_width_units_keep_their_gguf_rows() {
         for leaf7_edx in [0, AMX_INT8] {
-            let full = Reported { widths: Some(FP256 | FP512), leaf7_edx, intel: true, ..PLAIN };
+            let full = Reported { widths: Some(FP256 | FP512), leaf7_edx, vendor: Vendor::Intel, ..PLAIN };
             assert_eq!((units(full), stored(full)), (Units::Other, &[][..]), "the width goes before AMX");
         }
     }
@@ -129,7 +155,7 @@ mod tests {
     fn a_server_xeon_is_known_by_amx_and_stores_groups() {
         // The Xeon 6975P-C has no such leaf; the hypervisor of an 8573C answers it with zeros.
         for widths in [None, Some(0)] {
-            let xeon = Reported { widths, leaf7_edx: AMX_INT8, intel: true, ..PLAIN };
+            let xeon = Reported { widths, leaf7_edx: AMX_INT8, vendor: Vendor::Intel, ..PLAIN };
             assert_eq!((units(xeon), stored(xeon)), (Units::Amx, &ALL[..]), "{widths:?}");
         }
     }
@@ -156,7 +182,7 @@ mod tests {
         // and decoded Qwen3-4B Q4_K_M 23% slower than from groups. Its hypervisor answers the
         // width leaf with zeros.
         for widths in [None, Some(0)] {
-            let xeon = Reported { widths, intel: true, ..PLAIN };
+            let xeon = Reported { widths, vendor: Vendor::Intel, ..PLAIN };
             assert_eq!((units(xeon), stored(xeon)), (Units::IntelVnni, &[TYPE_Q4_K, TYPE_Q6_K][..]), "{widths:?}");
         }
     }
@@ -170,16 +196,31 @@ mod tests {
     }
 
     #[test]
-    fn the_vendor_words_spell_genuine_intel() {
-        assert_eq!(INTEL.map(u32::to_le_bytes).concat(), b"GenuineIntel");
+    fn the_vendor_words_of_an_intel_and_an_amd_cpu() {
+        assert_eq!(Vendor::of([0x756e_6547, 0x4965_6e69, 0x6c65_746e]), Vendor::Intel);
+        assert_eq!(Vendor::of([0x6874_7541, 0x6974_6e65, 0x444d_4163]), Vendor::Amd);
+        assert_eq!(Vendor::of([0; 3]), Vendor::Other);
     }
 
     #[test]
-    fn a_cpu_without_avx512_vnni_keeps_its_gguf_rows_whatever_else_it_reports() {
+    fn a_cpu_without_avx512_vnni_keeps_its_gguf_rows_whatever_else_it_reports_unless_it_is_amds() {
         for widths in [None, Some(FP256), Some(FP512)] {
             for leaf7_edx in [0, AMX_INT8] {
-                assert!(stored(Reported { avx512_vnni: false, widths, leaf7_edx, intel: true }).is_empty());
+                for vendor in [Vendor::Intel, Vendor::Other] {
+                    let cpu = Reported { avx512_vnni: false, avx512: false, widths, leaf7_edx, vendor };
+                    assert!(stored(cpu).is_empty(), "{cpu:?}");
+                }
+                // Some AVX-512, but not what the kernels need.
+                assert!(stored(Reported { avx512_vnni: false, widths, leaf7_edx, ..PLAIN }).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn regression_an_epyc_7763_stores_its_k_quants_in_groups() {
+        // regression: no AVX2 CPU had kernels for groups, and this one decoded Q4_K_M models
+        // more slowly than llama.cpp. It reports EAX 2, as the 9V45 does, but no AVX-512.
+        let epyc_7763 = Reported { avx512_vnni: false, avx512: false, widths: Some(0x2), ..PLAIN };
+        assert_eq!((units(epyc_7763), stored(epyc_7763)), (Units::AmdAvx2, &[TYPE_Q4_K, TYPE_Q6_K][..]));
     }
 }
