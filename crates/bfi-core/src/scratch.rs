@@ -22,8 +22,8 @@ pub(crate) const LINE: usize = 64;
 
 /// Where the first whole line of `buf` starts. A buffer [`LINE`] bytes longer than its data
 /// holds the data from there, and no line-sized load of it crosses two lines.
-pub(crate) fn line_start(buf: &[u8]) -> usize {
-    buf.as_ptr().align_offset(LINE).min(LINE)
+pub(crate) fn line_start<T>(buf: &[T]) -> usize {
+    buf.as_ptr().align_offset(LINE).min(LINE / std::mem::size_of::<T>())
 }
 
 /// Run `f` on `slot`'s buffer resized to `len` elements. Entry contents are UNSPECIFIED

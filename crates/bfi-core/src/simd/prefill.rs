@@ -60,6 +60,15 @@ pub(crate) fn active() -> &'static Prefill {
     ACTIVE.get_or_init(|| if super::level() == super::SimdLevel::Scalar { &NONE } else { best() })
 }
 
+/// Every 16-row group table this CPU can run, the active one included.
+#[cfg(test)]
+pub(crate) fn wide_tables() -> Vec<&'static [WideGroup]> {
+    #[cfg(target_arch = "x86_64")]
+    return super::x86::wide_tables();
+    #[cfg(not(target_arch = "x86_64"))]
+    vec![active().wide]
+}
+
 /// The active 16-row group kernel for GGML type `type_id`, if this level has one.
 pub(crate) fn wide(type_id: u32) -> Option<&'static WideGroup> {
     active().wide.iter().find(|w| w.type_id == type_id)

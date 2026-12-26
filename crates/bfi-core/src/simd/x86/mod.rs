@@ -15,7 +15,7 @@
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
 //!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
-//!   16-row groups. [`layout512`]: one-token kernels over interleaved weights; [`grouped`]:
+//!   16-row groups, [`amx_wide`] the same on AMX int8 tiles ([`amx`]). [`layout512`]: one-token kernels over interleaved weights; [`grouped`]:
 //!   which types a CPU stores that way.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact: the scalar conversion's value).
@@ -30,6 +30,8 @@ use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
 use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
+mod amx;
+mod amx_wide;
 mod attn512;
 mod decode_rows;
 mod exp512;
@@ -82,9 +84,22 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
 }
 
 /// The `simd::prefill` table of this CPU: the AVX-512 ones where [`best`] is the AVX-512
-/// VNNI table, else none.
+/// VNNI table, with the groups on AMX tiles where it has them, else none.
 pub(super) fn prefill() -> &'static Prefill {
-    if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &NONE }
+    if amx::amx_int8() {
+        &PREFILL_AMX
+    } else if vnni::avx512_vnni() {
+        &PREFILL_AVX512
+    } else {
+        &NONE
+    }
+}
+
+/// Every 16-row group table this CPU can run.
+#[cfg(test)]
+pub(super) fn wide_tables() -> Vec<&'static [super::wide::WideGroup]> {
+    let tables: [(bool, &'static [super::wide::WideGroup]); 2] = [(vnni::avx512_vnni(), &vnni_wide::WIDE), (amx::amx_int8(), &amx_wide::WIDE)];
+    tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
 // SAFETY (every closure): `prefill()` returns this table only after `vnni::avx512_vnni()`
@@ -100,6 +115,9 @@ static PREFILL_AVX512: Prefill = Prefill {
     quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
     wide: &vnni_wide::WIDE,
 };
+
+// SAFETY: as `PREFILL_AVX512`, and `amx::amx_int8()` held.
+static PREFILL_AMX: Prefill = Prefill { wide: &amx_wide::WIDE, ..PREFILL_AVX512 };
 
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).
