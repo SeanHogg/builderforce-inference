@@ -14,7 +14,7 @@ use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::streamed::{Assemble, AssembleBoxed, StreamedConfig, Take};
-use crate::weights::{refuse_biases, WeightSource};
+use crate::weights::WeightSource;
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
 pub(crate) fn load(
@@ -23,16 +23,9 @@ pub(crate) fn load(
     backend: Arc<dyn Backend>,
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<DenseModel> {
-    let cfg = open(family, file.header())?;
+    let cfg = family.parse(file.header())?;
     let src = WeightSource::new(file, adapter);
     assemble(family, cfg, backend, |b, name| src.optional(b, name))
-}
-
-/// `h` parsed as `family`, refusing what its forward pass would ignore: how the file load
-/// and the streamed one both start.
-fn open(family: &Family, h: &ModelHeader) -> anyhow::Result<FamilyConfig> {
-    refuse_unread(family, h)?;
-    family.parse(h)
 }
 
 /// A family's streamed header (a row of `crate::streamed`).
@@ -43,7 +36,7 @@ struct Streamed {
 
 /// [`load`]'s config and assembly, for a file whose tensors arrive one by one.
 pub(crate) fn open_streamed(family: &'static Family, h: &ModelHeader) -> anyhow::Result<Box<dyn AssembleBoxed>> {
-    Ok(Box::new(Streamed { family, cfg: open(family, h)? }))
+    Ok(Box::new(Streamed { family, cfg: family.parse(h)? }))
 }
 
 impl StreamedConfig for Streamed {
@@ -58,13 +51,6 @@ impl Assemble for Streamed {
     fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<DenseModel> {
         assemble(self.family, self.cfg, backend, take)
     }
-}
-
-/// Refuse a file holding a tensor whose effect this forward pass does not run, rather
-/// than ignore it and give wrong logits: any bias (no layer here adds one). RoPE frequency
-/// factors are refused with the config (`crate::rope_scaling`).
-pub(super) fn refuse_unread(family: &Family, h: &ModelHeader) -> anyhow::Result<()> {
-    refuse_biases(h, family.name, |_| false)
 }
 
 /// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor and

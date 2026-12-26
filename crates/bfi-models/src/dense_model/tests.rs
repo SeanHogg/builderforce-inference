@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use bfi_gguf::writer::{write_gguf, TensorWrite};
 use bfi_gguf::{lookup_type, MetaValue, ModelHeader, TYPE_F32};
 
-use super::load::refuse_unread;
 use super::soft_cap;
 use crate::family::registry::LLAMA;
 
@@ -23,9 +22,12 @@ fn header_with(tensor: &str) -> ModelHeader {
 #[test]
 fn regression_a_bias_tensor_is_refused_not_ignored() {
     // regression: a llama GGUF with attention biases loaded and ran without them.
-    let err = refuse_unread(&LLAMA, &header_with("blk.0.attn_q.bias")).unwrap_err().to_string();
+    let refusal = |tensor: &str| LLAMA.parse(&header_with(tensor)).err().unwrap().to_string();
+    let err = refusal("blk.0.attn_q.bias");
     assert!(err.contains("blk.0.attn_q.bias"), "{err}");
-    refuse_unread(&LLAMA, &header_with("blk.0.attn_norm.weight")).unwrap();
+    // These headers have no sizes: a weight gets as far as those, not refused as a bias.
+    let other = refusal("blk.0.attn_norm.weight");
+    assert!(!other.contains("bias"), "{other}");
 }
 
 #[test]
