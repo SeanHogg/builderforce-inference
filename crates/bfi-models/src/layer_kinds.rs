@@ -1,6 +1,6 @@
 //! Which layers of a model are recurrent (gated-delta / linear attention) and which are
-//! full attention: the one reading of the header, used by the `qwen35` load and by the
-//! memory fit (`bfi_runtime::fit`). In order:
+//! full attention: the one reading of the header, used by the `qwen35` load. A memory plan asks
+//! that load what it keeps ([`crate::sequence_shape`]). In order:
 //!
 //! 1. `{arch}.attention.recurrent_layers`, a bool per layer, true for recurrent (what a
 //!    converter writes, if anything);

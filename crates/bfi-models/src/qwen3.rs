@@ -12,7 +12,7 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{DenseWeights, LayerDims, QkNorm};
-use crate::kv_plan::KvShape;
+use crate::kv_plan::{KvShape, SequenceShape};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::lora::LoraAdapter;
 #[cfg(any(test, feature = "webgpu"))]
@@ -76,6 +76,10 @@ impl Architecture for Qwen3Arch {
 
     fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape> {
         Ok(dense_config(header)?.kv_shape())
+    }
+
+    fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape> {
+        Ok(dense_config(header)?.sequence_shape())
     }
 
     fn load_gguf_adapted(

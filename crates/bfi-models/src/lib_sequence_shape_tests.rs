@@ -1,0 +1,53 @@
+//! What a header alone says a sequence keeps ([`crate::sequence_shape`]), against what the
+//! sequence of a loaded model keeps, for every family `BfiEngine` streams.
+
+use super::family_tests::{family_toys, toy_meta};
+use super::hybrid_fixtures::Hybrid;
+use super::*;
+
+/// A small file of every streamed family.
+fn toys() -> Vec<(&'static str, Vec<u8>)> {
+    let hybrid = Hybrid::quantized(TYPE_Q8_0);
+    let mut toys = vec![
+        ("qwen3", synthetic_qwen3_two_layer()),
+        ("qwen35", write_gguf(&hybrid.meta, &hybrid.tensors).unwrap()),
+    ];
+    toys.extend(family_toys().map(|(arch, tensors)| (arch, write_gguf(&toy_meta(arch, 2), &tensors).unwrap())));
+    toys
+}
+
+#[test]
+fn regression_a_header_says_what_a_loaded_sequence_keeps_in_every_family() {
+    // regression: the memory plan had its own formula for a recurrent layer, so the load and
+    // the plan could differ.
+    const TOKENS: usize = 5;
+    let toys = toys();
+    let mut names: Vec<_> = toys.iter().map(|(arch, _)| *arch).collect();
+    let mut streamed = streamed_architectures(StreamBackend::Cpu);
+    names.sort_unstable();
+    streamed.sort_unstable();
+    assert_eq!(names, streamed, "a family without a toy here");
+
+    for (arch, gguf) in toys {
+        let (stream, _) = crate::test_fixtures::streamed_whole(&gguf);
+        let header = stream.header().unwrap();
+        let shape = sequence_shape(header).unwrap();
+        let loader = StreamLoader::new(Arc::new(CpuBackend), header).unwrap();
+        assert_eq!(loader.sequence_shape(), shape, "{arch}: the streamed load");
+        assert_eq!(shape.recurrent_bytes > 0, arch == "qwen35", "{arch}");
+
+        let kept = kv_plan::kv_bytes_per_token(&shape.kv, false) * TOKENS as u64 + shape.recurrent_bytes;
+        let mut session = crate::test_fixtures::stream_session(&gguf, None, 8).unwrap();
+        // More tokens than a causal conv's history holds, so that it is full.
+        for token in 0..TOKENS as u32 {
+            session.forward(&[token % 4]).unwrap();
+        }
+        assert_eq!(session.state().snapshot_bytes(TOKENS) as u64, kept, "{arch}: the streamed model's sequence");
+
+        let (_dir, file) = open_bytes(&gguf);
+        let model = load_model(&file, Arc::new(CpuBackend)).unwrap();
+        let mut state = model.new_state(8).unwrap();
+        model.forward(&[0, 1, 2, 3, 0], &[0, 1, 2, 3, 4], &mut state).unwrap();
+        assert_eq!(state.snapshot_bytes(TOKENS) as u64, kept, "{arch}: the file load's sequence");
+    }
+}

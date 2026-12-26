@@ -26,6 +26,9 @@ mod family_tests;
 #[path = "lib_padded_dims_tests.rs"]
 mod padded_dims_tests;
 
+#[path = "lib_sequence_shape_tests.rs"]
+mod sequence_shape_tests;
+
 #[path = "lib_state_tests.rs"]
 mod state_tests;
 

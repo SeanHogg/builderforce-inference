@@ -10,8 +10,9 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use super::{Family, Fused, QueryScale, SwaLayers};
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::dense::Act;
-use crate::kv_plan::KvShape;
+use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
+use crate::streamed::StreamedConfig;
 
 /// `llama`: Llama 1/2, TinyLlama, SmolLM, and Mistral 7B-style GGUFs (written as `llama`).
 /// RoPE NORM; Llama 3.1+ frequency factors are refused for now (`crate::rope_scaling`).
@@ -77,6 +78,10 @@ impl Architecture for Family {
 
     fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape> {
         Ok(self.parse(header)?.base.kv_shape())
+    }
+
+    fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape> {
+        Ok(self.parse(header)?.base.sequence_shape())
     }
 
     fn splits(&self, name: &str) -> bool {

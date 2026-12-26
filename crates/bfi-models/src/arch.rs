@@ -5,17 +5,20 @@ use bfi_core::Backend;
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::decoder::{self, Decoder};
-use crate::kv_plan::KvShape;
+use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
-    /// The shape of the KV cache a load of `header` (whose `general.architecture` is this
-    /// one) gives a sequence, over the blocks it runs. Refuses what the load refuses of a
-    /// header: it is the load's own parse.
+    /// The attention shape of a load of `header` (whose `general.architecture` is this one);
+    /// `n_layer` counts every block it runs, also one that keeps no K/V. Refuses what the load
+    /// refuses of a header: it is the load's own parse.
     fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape>;
+    /// What a load of `header` keeps for a sequence, each layer by its kind: the load's own
+    /// config (`crate::streamed::StreamedConfig`) says it. Refuses what [`Self::kv_shape`] does.
+    fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape>;
     /// Whether the load cuts tensor `name` into several weights: it is then read by row, and
     /// never multiplied by itself.
     fn splits(&self, name: &str) -> bool {
@@ -111,7 +114,7 @@ pub trait Model: Send + Sync {
         let layout = StateLayout { n_ctx, ..self.state_layout() };
         SeqState::allocate_by_kind(&layout, self.recurrent_layers())
     }
-    /// Per layer, whether it is a gated-delta one ([`crate::layer_kinds`]), so a state holds
+    /// Per layer, whether it is a gated-delta one (`crate::layer_kinds`), so a state holds
     /// only what each layer uses. `None` = not declared: every layer gets all the layout names.
     fn recurrent_layers(&self) -> Option<&[bool]> {
         None
@@ -152,6 +155,13 @@ fn registered(header: &ModelHeader) -> anyhow::Result<&'static dyn Architecture>
 /// refuses is refused here, before any weight is read. The weights are not checked.
 pub fn check_header(header: &ModelHeader) -> anyhow::Result<KvShape> {
     registered(header)?.kv_shape(header)
+}
+
+/// [`Architecture::sequence_shape`] of the model `header` describes: the one source of what a
+/// sequence keeps for a plan made before the load, of any registered architecture. Refuses
+/// what [`check_header`] refuses.
+pub fn sequence_shape(header: &ModelHeader) -> anyhow::Result<SequenceShape> {
+    registered(header)?.sequence_shape(header)
 }
 
 /// Dispatch on `general.architecture`.

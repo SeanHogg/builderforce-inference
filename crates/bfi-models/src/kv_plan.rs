@@ -42,7 +42,7 @@ pub struct KvShape {
     pub trained_ctx: usize,
 }
 
-/// What a sequence of a model keeps, each layer by its kind ([`crate::layer_kinds`]).
+/// What a sequence of a model keeps, each layer by its kind (`crate::layer_kinds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequenceShape {
     /// The KV cache: `n_layer` counts the full-attention layers, the only ones with K/V.

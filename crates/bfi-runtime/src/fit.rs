@@ -5,24 +5,23 @@
 //! ```text
 //! rss ≈ Σ GGUF tensor bytes (header)
 //!     + KV(n_ctx, n_layer_full, n_kv_heads, head_dim)
-//!     + recurrent_state(n_layer_delta, v_heads, state_size, conv)
+//!     + recurrent_state(n_layer_delta)
 //!     + activations(n_embd, n_ctx)
 //!     + RUNTIME_OVERHEAD_BYTES
 //!
 //! KV          = full_attn_layers × 2 × n_ctx × row_bytes(kv_dtype, n_kv_heads, head_dim)
 //!               (f32: n_kv_heads × head_dim × 4; q8_0: 34 bytes per 32 values)
-//! recurrent   = delta_net_layers × 4 × (v_heads × state_size²       // the delta state
-//!             + (conv_kernel - 1) × (2 × k_heads + v_heads) × state_size)  // conv history
+//! recurrent   = delta_net_layers × 4 × delta_layer_values   // as the load says, conv history included
 //! activations = (4 × n_embd × 4)           // reused decode buffers
 //!             + (n_embd × n_ctx × 4)       // prefill residual of n_ctx tokens
 //! ```
 //!
-//! The delta layers' shape is the header's `{arch}.ssm.*`: `time_step_rank` (V heads),
-//! `group_count` (Q/K heads), `state_size` and `conv_kernel`. A [`FitShape`] made without
-//! them has `n_kv_heads × head_dim²` values a layer.
+//! What a sequence keeps, the layers with a KV cache and the bytes of the others, is
+//! `bfi_models::sequence_shape`: the load's own config of any architecture, so the estimate has
+//! no formula for a kind of layer. The layers are the blocks a forward runs: the MTP blocks
+//! `block_count` includes keep no state. A [`FitShape`] made by hand without
+//! `delta_layer_values` has `n_kv_heads × head_dim²` values a layer.
 //!
-//! Layer kinds are `bfi_models::layer_kinds`' reading of the header, as the load uses it,
-//! over the blocks a forward runs: the MTP blocks `block_count` includes keep no state.
 //! Header-only: no weight mapping, no network. A header the load refuses
 //! (`bfi_models::check_header`) is refused here too.
 //!
@@ -37,7 +36,7 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
-use bfi_models::{check_header, kv_cache, layer_kinds, KvShape};
+use bfi_models::{check_header, kv_cache, sequence_shape, SequenceShape};
 
 /// Bytes per value of the recurrent (gated-delta) state, always f32 in `SeqState`.
 const RECURRENT_STATE_BYTES: u64 = 4;
@@ -116,22 +115,22 @@ impl FitShape {
     /// [`FitShape::from_header`] with the KV cache in `kv_dtype`.
     fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
         let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
-        let arch = header.architecture().ok_or_else(|| anyhow!("missing architecture"))?;
         // The load's own parse: a header it refuses gets no estimate.
-        let KvShape { n_layer, n_head_kv, head_dim, .. } = check_header(header)?;
+        let n_layer = check_header(header)?.n_layer;
+        let SequenceShape { kv, recurrent_bytes } = sequence_shape(header)?;
+        let delta_net_layers = n_layer - kv.n_layer;
         let n_embd = header.arch_u64("embedding_length").unwrap_or(0);
-        let delta_net_layers =
-            layer_kinds::recurrent_layers(header, arch, n_layer).into_iter().filter(|&delta| delta).count();
         Ok(Self {
             weights,
-            full_attn_layers: n_layer - delta_net_layers,
+            full_attn_layers: kv.n_layer,
             delta_net_layers,
-            n_kv_heads: n_head_kv,
-            head_dim,
+            n_kv_heads: kv.n_head_kv,
+            head_dim: kv.head_dim,
             n_embd: usize::try_from(n_embd).unwrap_or(usize::MAX),
             n_ctx,
             kv_dtype,
-            delta_layer_values: delta_layer_values(header),
+            // Every delta layer of a model keeps the same.
+            delta_layer_values: recurrent_bytes.checked_div(delta_net_layers as u64 * RECURRENT_STATE_BYTES),
         })
     }
 
@@ -235,18 +234,6 @@ pub fn fit(path: &Path, ctx: usize, budget_bytes: u64) -> Result<FitReport> {
     FitReport::from_header(&header, ctx, budget_bytes, "cpu")
 }
 
-/// [`FitShape::delta_layer_values`] from `{arch}.ssm.*`: a `state_size`² state for each V
-/// head, and the `conv_kernel - 1` input rows (Q, K and V side by side) the causal conv
-/// keeps. `None` when a key is absent.
-fn delta_layer_values(header: &ModelHeader) -> Option<u64> {
-    let get = |field: &str| header.arch_u64(&format!("ssm.{field}"));
-    let (v_heads, k_heads) = (get("time_step_rank")?, get("group_count")?);
-    let (head_dim, kernel) = (get("state_size")?, get("conv_kernel")?);
-    let state = v_heads.saturating_mul(head_dim).saturating_mul(head_dim);
-    let row = k_heads.saturating_mul(2).saturating_add(v_heads).saturating_mul(head_dim);
-    Some(state.saturating_add(kernel.saturating_sub(1).saturating_mul(row)))
-}
-
 /// The largest context at which `shape` needs at most `budget` bytes, 0 when none does.
 fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
     let fits = |n_ctx: usize| FitShape { n_ctx, ..shape }.rss_bytes() <= budget;
@@ -278,3 +265,6 @@ mod refused_tests;
 #[cfg(test)]
 #[path = "fit/qwen35_tests.rs"]
 mod qwen35_tests;
+#[cfg(test)]
+#[path = "fit/load_shape_tests.rs"]
+mod load_shape_tests;

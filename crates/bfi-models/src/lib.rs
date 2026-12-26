@@ -7,7 +7,8 @@
 //! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, Hadamard-folded weights.
 //! Dense families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, all
 //! on the one config-driven decoder (`dense_model`).
-//! [`layer_kinds`]: which layers are recurrent, read once for the load and the fit.
+//! `layer_kinds`: which layers are recurrent, read once, by the load. [`sequence_shape`]: what
+//! the load keeps for a sequence, from the header alone, for a plan made before it.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
 //! Always: `StreamLoader` → [`Session`], a model streamed onto a host-tensor
@@ -27,7 +28,7 @@ mod header_shape;
 mod host_ops;
 pub mod kv_cache;
 pub mod kv_plan;
-pub mod layer_kinds;
+mod layer_kinds;
 pub mod lora;
 mod qwen3;
 #[cfg(feature = "webgpu")]
@@ -45,7 +46,9 @@ mod test_recording;
 mod tutil;
 mod weights;
 
-pub use arch::{architecture_for, check_header, load_model, load_model_with, ArchReg, Architecture, Model};
+pub use arch::{
+    architecture_for, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, Model,
+};
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use decoder::Decoder;
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};

@@ -13,7 +13,7 @@ use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{Act, Ffn, LayerDims};
 use crate::hadamard::{folded, Fold, Folding};
-use crate::kv_plan::KvShape;
+use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::state::{Logits, SeqState, StateLayout};
@@ -95,6 +95,10 @@ impl Architecture for Qwen35Arch {
 
     fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape> {
         Ok(parse_config(header)?.base.kv_shape())
+    }
+
+    fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape> {
+        Ok(parse_config(header)?.sequence_shape())
     }
 
     fn load_gguf_adapted(
