@@ -172,7 +172,7 @@ fn regression_a_request_name_never_resolves_against_the_working_directory() {
     let file = store.path().join("org--m").join("Q4.gguf");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, b"GGUF").unwrap();
-    let (path, _, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).ok().expect("in the store");
+    let (path, _, _) = resolve_in_at(&scan, store.path(), "org--m/Q4.gguf", &EngineOptions::default()).expect("in the store");
     // The canonical path that was checked (a temp dir may sit under a symlink, as on macOS).
     assert_eq!(path, bf_home::canonicalize(&file).unwrap());
 }
@@ -233,7 +233,6 @@ fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
             clock.mark_token();
             engine.generate_events("x", SampleParams::default(), &mut |_| ControlFlow::Continue(()))
         })
-        .ok()
         .expect("a generation");
     assert_eq!(usage.timings.map(|t| t.load_ms), Some(12.5), "the next answer reports it");
     assert_eq!(loaded.unreported_load_ms, 0.0);
