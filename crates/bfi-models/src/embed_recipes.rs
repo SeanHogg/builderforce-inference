@@ -2,7 +2,8 @@
 //!
 //! The same for all of them, and so code in [`crate::embed`]: the end token of the file's own
 //! tokenizer after the text, the LAST token's state, L2. An entry is found by the GGUF header,
-//! never by a file name or by what a host calls the model.
+//! never by a file name or by what a host calls the model. What a host calls it is only checked
+//! against that ([`EmbedRecipe::claimed_by`]).
 //!
 //! Revisions belong to the entry: a change to one model's recipe raises that entry's and no
 //! other, so the vectors stored for the other models stay valid.
@@ -10,7 +11,7 @@
 //! An entry whose browser vectors are not the native ones names a revision for each build
 //! ([`of_build`]), so the two are never mixed in one index.
 
-use bfi_gguf::{ModelHeader, TYPE_Q8_0};
+use bfi_gguf::{lookup_type, ModelHeader, TYPE_Q8_0};
 
 use crate::embed::EMBED_RECIPE_REVISION;
 
@@ -32,8 +33,11 @@ pub struct EmbedRecipe {
     /// The model, without the quantisation: hosts find `support().embeddingModels` by it.
     /// Empty for [`Self::GENERAL`].
     pub model: &'static str,
-    /// The GGUF's `general.basename` and `general.size_label`.
+    /// The GGUF's `general.basename`, in any ASCII case, and `general.size_label`.
     header: (&'static str, &'static str),
+    /// The width of the model's vectors, where a file that names another is not embedded with
+    /// (`bfi_runtime::EmbedRefusal`). `None`: whichever the file names.
+    pub width: Option<usize>,
     /// Labels the vectors in every store. Raise it with anything that changes them.
     pub revision: &'static str,
     /// Text is brought to Unicode NFC before it is split into tokens, as this model's own
@@ -63,6 +67,7 @@ impl EmbedRecipe {
     pub const GENERAL: Self = Self {
         model: "",
         header: ("", ""),
+        width: None,
         revision: EMBED_RECIPE_REVISION,
         nfc: false,
         end_token: None,
@@ -75,8 +80,40 @@ impl EmbedRecipe {
 
     /// The recipe of the model whose GGUF header this is.
     pub fn of(header: &ModelHeader) -> &'static Self {
-        let of_file = (header.get_str("general.basename"), header.get_str("general.size_label"));
-        EMBED_RECIPES.iter().find(|r| (Some(r.header.0), Some(r.header.1)) == of_file).unwrap_or(&Self::GENERAL)
+        let basename = header.get_str("general.basename");
+        let size = header.get_str("general.size_label");
+        EMBED_RECIPES
+            .iter()
+            .find(|r| basename.is_some_and(|b| b.eq_ignore_ascii_case(r.header.0)) && size == Some(r.header.1))
+            .unwrap_or(&Self::GENERAL)
+    }
+
+    /// The recipe that a host's id for a model claims: an entry's [`Self::model`], in any ASCII
+    /// case, alone or followed by one of [`SUFFIX_SEPARATORS`] and more (a quantisation, a file
+    /// extension), after any `owner/`. [`Self::GENERAL`] for every other id.
+    pub fn claimed_by(model_id: &str) -> &'static Self {
+        let name = model_id.rsplit('/').next().unwrap_or(model_id).as_bytes();
+        EMBED_RECIPES
+            .iter()
+            .find(|r| {
+                let model = r.model.as_bytes();
+                name.get(..model.len()).is_some_and(|head| head.eq_ignore_ascii_case(model))
+                    && name.get(model.len()).is_none_or(|&next| SUFFIX_SEPARATORS.contains(&char::from(next)))
+            })
+            .unwrap_or(&Self::GENERAL)
+    }
+
+    /// The quantisation that `model_id`, an id that [claims](Self::claimed_by) this recipe,
+    /// names after the model's name, where it is not the one of [`Self::matrix_type`]. A part
+    /// that names no quantisation (`GGUF`) says nothing, and `q8` is short for `Q8_0`.
+    pub fn other_quantisation<'a>(&self, model_id: &'a str) -> Option<&'a str> {
+        let needs = lookup_type(self.matrix_type?)?.name.to_ascii_lowercase();
+        let name = model_id.rsplit('/').next().unwrap_or(model_id);
+        let suffix = name.get(self.model.len()..)?;
+        suffix.split(SUFFIX_SEPARATORS).find(|part| {
+            let part_lower = part.to_ascii_lowercase();
+            is_quantisation(&part_lower) && needs != part_lower && !needs.starts_with(&format!("{part_lower}_"))
+        })
     }
 
     /// How many tokens of one input are read, end token included, by a host that can take
@@ -84,6 +121,17 @@ impl EmbedRecipe {
     pub fn input_limit(&self, bound: usize) -> usize {
         self.max_tokens.map_or(bound, |max| max.min(bound))
     }
+}
+
+/// What parts an id's model name from what follows it, and the parts of that from each other.
+const SUFFIX_SEPARATORS: [char; 3] = ['-', ':', '.'];
+
+/// Whether a lower-case part of a model's id names a type of weights: `q4_k_m`, `iq2_xs`,
+/// `f16`, `bf16`, `fp16`, `int8` and the like.
+fn is_quantisation(part: &str) -> bool {
+    ["q", "iq", "tq", "f", "bf", "fp", "i", "int"]
+        .iter()
+        .any(|kind| part.strip_prefix(kind).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// The models with a recipe of their own.
@@ -100,6 +148,7 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
     EmbedRecipe {
         model: "qwen3-embedding-0.6b",
         header: ("qwen3-embedding", "0.6B"),
+        width: Some(1024),
         // `r3-web`: bfi-web's vectors miss the native ones by more than the parity limit
         // (bench/embed-hosts.mjs).
         revision: of_build(WASM, "r3", "r3-web"),
@@ -150,6 +199,52 @@ mod tests {
         let of_file = header(&[("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")]);
         let recipe = EmbedRecipe::of(&of_file);
         assert_eq!((recipe.model, recipe.revision, recipe.nfc), ("qwen3-embedding-0.6b", "r3", true));
+    }
+
+    #[test]
+    fn regression_a_basename_in_another_case_has_the_models_recipe() {
+        // regression: "Qwen3-Embedding" got the general recipe.
+        for basename in ["Qwen3-Embedding", "QWEN3-EMBEDDING"] {
+            let of_file = header(&[("general.basename", basename), ("general.size_label", "0.6B")]);
+            assert_eq!(EmbedRecipe::of(&of_file), &EMBED_RECIPES[0], "{basename}");
+        }
+    }
+
+    #[test]
+    fn an_id_claims_a_recipe_by_the_models_name_alone() {
+        let qwen = &EMBED_RECIPES[0];
+        for id in ["qwen3-embedding-0.6b", "Qwen3-Embedding-0.6B-Q8_0", "Qwen/Qwen3-Embedding-0.6B-GGUF"] {
+            assert_eq!(EmbedRecipe::claimed_by(id), qwen, "{id}");
+        }
+        for id in ["", "bonsai-4b-q1_0", "qwen3-embedding-4b", "qwen3-embedding-0.6bx", "my-qwen3-embedding-0.6b"] {
+            assert_eq!(EmbedRecipe::claimed_by(id), &EmbedRecipe::GENERAL, "{id}");
+        }
+    }
+
+    #[test]
+    fn regression_an_id_with_a_colon_or_a_dot_after_the_models_name_claims_its_recipe() {
+        // regression: only `-` ended the name, so "…0.6b:q8_0" claimed no recipe.
+        let qwen = &EMBED_RECIPES[0];
+        for id in ["qwen3-embedding-0.6b:q8_0", "qwen3-embedding-0.6b.gguf", "Qwen/Qwen3-Embedding-0.6B:Q8_0"] {
+            assert_eq!(EmbedRecipe::claimed_by(id), qwen, "{id}");
+            assert_eq!(qwen.other_quantisation(id), None, "{id}");
+        }
+        assert_eq!(EmbedRecipe::claimed_by("qwen3-embedding-0.6bigger"), &EmbedRecipe::GENERAL);
+    }
+
+    #[test]
+    fn regression_an_id_that_names_other_weights_than_the_recipes_is_told_apart() {
+        // regression: "…-Q4_K_M" claimed the recipe of the Q8_0 file.
+        let qwen = &EMBED_RECIPES[0];
+        for (suffix, named) in [("-Q4_K_M", "Q4_K_M"), ("-f16", "f16"), ("-GGUF:F16", "F16"), ("-IQ2_XS.gguf", "IQ2_XS"), ("-bf16", "bf16")] {
+            let id = format!("Qwen/Qwen3-Embedding-0.6B{suffix}");
+            assert_eq!(qwen.other_quantisation(&id), Some(named), "{id}");
+        }
+        for suffix in ["", "-Q8_0", "-q8_0", "-q8", "-GGUF", "-Q8_0.gguf", "-v2"] {
+            let id = format!("Qwen/Qwen3-Embedding-0.6B{suffix}");
+            assert_eq!(qwen.other_quantisation(&id), None, "{id}");
+        }
+        assert_eq!(EmbedRecipe::GENERAL.other_quantisation("bonsai-4b-q1_0"), None);
     }
 
     #[test]

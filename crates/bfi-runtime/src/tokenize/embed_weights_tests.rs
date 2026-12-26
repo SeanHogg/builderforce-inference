@@ -1,5 +1,5 @@
-//! Which matrices a model's file must hold to be embedded with
-//! ([`EmbedRefusal::OtherMatrixType`]).
+//! Which matrices and which width a model's file must have to be embedded with
+//! ([`EmbedRefusal::OtherMatrixType`], [`EmbedRefusal::OtherWidth`]).
 
 use std::collections::BTreeMap;
 
@@ -80,6 +80,32 @@ fn the_tensors_decide_and_not_what_the_metadata_says() {
     let claims_q8 = says(7, "Qwen3-Embedding-0.6B-Q8_0");
     assert_eq!(refusal_with(&claims_q8, &[matrix("a", TYPE_F16)]), other(Some(("a", TYPE_F16))));
     assert_eq!(refusal_with(&says(1, "Qwen3-Embedding-0.6B-f16"), &[matrix("a", TYPE_Q8_0)]), None);
+}
+
+fn width(n: u32) -> [(&'static str, MetaValue); 1] {
+    [("qwen3.embedding_length", MetaValue::U32(n))]
+}
+
+#[test]
+fn regression_a_width_other_than_the_recipes_is_refused_by_every_host() {
+    // regression: only bf-context refused it, and the other hosts embedded with the file.
+    let refused = refusal_with(&width(2560), &[matrix("a", TYPE_Q8_0)]);
+    assert_eq!(refused, Some(EmbedRefusal::OtherWidth { model: "qwen3-embedding-0.6b", needs: 1024, found: 2560 }));
+    let says = refused.unwrap().to_string();
+    assert!(says.starts_with("embedding_refused: ") && says.contains("2560") && says.contains("1024"), "{says}");
+}
+
+#[test]
+fn only_a_width_the_header_names_wrongly_is_refused() {
+    let weights = [matrix("a", TYPE_Q8_0)];
+    assert_eq!(refusal_with(&width(1024), &weights), None);
+    assert_eq!(refusal_with(&[], &weights), None, "no embedding_length");
+}
+
+#[test]
+fn wrong_weights_are_named_before_a_wrong_width() {
+    let refused = refusal_with(&width(2560), &[matrix("a", TYPE_F16)]);
+    assert_eq!(refused, other(Some(("a", TYPE_F16))));
 }
 
 #[test]
