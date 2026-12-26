@@ -14,7 +14,8 @@ const POOLING_LAST: u64 = 3;
 
 /// Why bfi does not embed with a file: by its header, its vectors would be read at a place the
 /// model was not trained to be read at, or computed from matrices of another type than its
-/// model is embedded with, and nothing would show it. Chat is not affected.
+/// model is embedded with, or of another width than its model's, and nothing would show it.
+/// Chat is not affected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EmbedRefusal {
     #[error("embedding_refused: this file declares pooling type {}, and bfi makes a vector from the last token only (type {})", .0, POOLING_LAST)]
@@ -31,6 +32,9 @@ pub enum EmbedRefusal {
     /// the first matrix of another type, `None` for a file without any matrix.
     #[error("embedding_refused: {}, and {model} is embedded with {} matrices only", describe_matrix(.found), type_name(.needs.to_owned()))]
     OtherMatrixType { model: &'static str, needs: u32, found: Option<(String, u32)> },
+    /// Of a model with a recipe of its own, which names the width of its vectors.
+    #[error("embedding_refused: this file's embedding_length is {found}, and {model} has vectors {needs} wide")]
+    OtherWidth { model: &'static str, needs: usize, found: u64 },
 }
 
 fn type_name(id: u32) -> String {
@@ -49,8 +53,9 @@ impl EmbedRefusal {
     /// embedding: unless its model has a recipe of its own, it is embedded as it always was.
     pub fn of(h: &ModelHeader) -> Option<Self> {
         let recipe = EmbedRecipe::of(h);
-        // In this order: a file wrong in both ways is refused for its pooling or end token.
-        Self::of_reading(h, recipe).or_else(|| Self::of_weights(h, recipe))
+        // In this order: a file wrong in several ways is refused for its pooling or end token,
+        // then for its matrices, then for its width.
+        Self::of_reading(h, recipe).or_else(|| Self::of_weights(h, recipe)).or_else(|| Self::of_width(h, recipe))
     }
 
     /// Where the vector would be read: the pooling and the end token.
@@ -83,6 +88,14 @@ impl EmbedRefusal {
             }
         };
         Some(Self::OtherMatrixType { model: recipe.model, needs, found })
+    }
+
+    /// How wide the vector would be, where the header says: a header without
+    /// `embedding_length` names no other width.
+    fn of_width(h: &ModelHeader, recipe: &EmbedRecipe) -> Option<Self> {
+        let needs = recipe.width?;
+        let found = h.arch_u64("embedding_length")?;
+        (found != needs as u64).then_some(Self::OtherWidth { model: recipe.model, needs, found })
     }
 
     /// The refusal in an error's chain.
