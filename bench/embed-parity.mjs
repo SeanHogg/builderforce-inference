@@ -31,6 +31,8 @@ export const LIMITS = {
   meanCosine: 0.9995,
   /** bfi's mean distance (1 - cosine) from the float weights, over llama.cpp's own. */
   floatRatio: 1.5,
+  /** The same without the text named `empty`, whose distances can hide those of the others. */
+  floatRatioWithoutEmpty: 1.5,
 };
 
 const CONTEXT = 8192;
@@ -40,6 +42,15 @@ export const dot = (a, b) => a.reduce((sum, x, i) => sum + x * b[i], 0);
 const length = (v) => Math.sqrt(dot(v, v));
 export const cosine = (a, b) => dot(a, b) / (length(a) * length(b));
 export const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+/** `a / b`, or null where that is no finite number (`b` is zero, or there was nothing to take it of). */
+export const ratio = (a, b) => (Number.isFinite(a / b) ? a / b : null);
+/** A distance as a ratio takes it: rounding can put a cosine just over 1, and so its distance just
+ *  under zero. What is no finite number is NaN, so that it cannot pass as zero. */
+const distance = (d) => (Number.isFinite(d) ? Math.max(d, 0) : NaN);
+/** bfi's mean distance from the float weights over llama.cpp's, of `rows`. */
+export const floatRatioOf = (rows) => ratio(mean(rows.map((r) => distance(r.bfiFloat))), mean(rows.map((r) => distance(r.llamaFloat))));
+const times = (x) => (x === null ? 'n/a' : x.toFixed(2));
 
 /** The most tokens bfi reads of one input of this model, the end token included. */
 export const INPUT_LIMIT = 1024;
@@ -96,26 +107,35 @@ export function verdict(names, { bfi, llama, float, official }) {
     if (!(Math.abs(length(b.vector) - 1) <= LIMITS.length)) fail(`the vector's length is ${length(b.vector)}`);
     const row = { name, tokens: b.ids.length, cosine: cosine(b.vector, l.vector), bfiFloat: 1 - cosine(b.vector, f.vector), llamaFloat: 1 - cosine(l.vector, f.vector), bfiMs: b.ms, llamaMs: l.ms };
     if (!(row.cosine >= LIMITS.cosine)) fail(`cosine ${row.cosine.toFixed(6)} with llama.cpp, at least ${LIMITS.cosine} needed`);
+    row.floatRatio = floatRatioOf([row]);
     return row;
   });
   const meanCosine = mean(rows.map((r) => r.cosine));
   if (!(meanCosine >= LIMITS.meanCosine)) failures.push(`mean cosine ${meanCosine.toFixed(6)}, at least ${LIMITS.meanCosine} needed`);
-  const floatRatio = mean(rows.map((r) => r.bfiFloat)) / mean(rows.map((r) => r.llamaFloat));
-  if (!(floatRatio <= LIMITS.floatRatio)) failures.push(`bfi is ${floatRatio.toFixed(2)} times as far from the float weights as llama.cpp, at most ${LIMITS.floatRatio} allowed`);
-  return { rows, meanCosine, floatRatio, failures };
+  const floatRatio = floatRatioOf(rows);
+  const floatRatioWithoutEmpty = floatRatioOf(rows.filter((r) => r.name !== 'empty'));
+  const hold = (value, limit, of) => {
+    // null compares as 0, so it is refused by name.
+    if (value !== null && value <= limit) return;
+    const found = value === null ? 'bfi\'s distance from the float weights over llama.cpp\'s cannot be measured' : `bfi is ${times(value)} times as far from the float weights as llama.cpp`;
+    failures.push(`${found}${of}, at most ${limit} allowed`);
+  };
+  hold(floatRatio, LIMITS.floatRatio, '');
+  hold(floatRatioWithoutEmpty, LIMITS.floatRatioWithoutEmpty, ', without the text named empty');
+  return { rows, meanCosine, floatRatio, floatRatioWithoutEmpty, failures };
 }
 
-export function markdown({ rows, meanCosine, floatRatio, failures }, threads, changed = []) {
-  const cells = (r) => [r.name, r.tokens, r.cosine.toFixed(6), r.bfiFloat.toExponential(2), r.llamaFloat.toExponential(2), r.bfiMs.toFixed(0), r.llamaMs.toFixed(0)];
+export function markdown({ rows, meanCosine, floatRatio, floatRatioWithoutEmpty, failures }, threads, changed = []) {
+  const cells = (r) => [r.name, r.tokens, r.cosine.toFixed(6), r.bfiFloat.toExponential(2), r.llamaFloat.toExponential(2), times(r.floatRatio), r.bfiMs.toFixed(0), r.llamaMs.toFixed(0)];
   return [
-    `**${failures.length ? 'FAIL' : 'PASS'}**: ${rows.length} texts, ${threads} threads. Cosine of bfi with llama.cpp: least ${Math.min(...rows.map((r) => r.cosine)).toFixed(6)}, mean ${meanCosine.toFixed(6)}. bfi's distance from the float weights is ${floatRatio.toFixed(2)} times llama.cpp's.`,
+    `**${failures.length ? 'FAIL' : 'PASS'}**: ${rows.length} texts, ${threads} threads. Cosine of bfi with llama.cpp: least ${Math.min(...rows.map((r) => r.cosine)).toFixed(6)}, mean ${meanCosine.toFixed(6)}. bfi's distance from the float weights is ${times(floatRatio)} times llama.cpp's, and ${times(floatRatioWithoutEmpty)} times without the text named empty.`,
     '',
     `llama.cpp was given the NFC form, another text than bfi's, of: ${changed.join('; ') || 'none'}.`,
     '',
     ...failures.map((f) => `- ${f}`),
     '',
-    '| text | tokens | cosine | bfi from float | llama.cpp from float | bfi ms | llama.cpp ms |',
-    '|---|---|---|---|---|---|---|',
+    '| text | tokens | cosine | bfi from float | llama.cpp from float | float ratio | bfi ms | llama.cpp ms |',
+    '|---|---|---|---|---|---|---|---|',
     ...rows.map((r) => `| ${cells(r).join(' | ')} |`),
     '',
   ].join('\n');
