@@ -2,15 +2,15 @@
 //! against the repack of the GGUF rows it holds.
 
 use super::layout::{kernel_of, Layout, LAYOUT_ROWS};
-use super::prefill::active;
+use super::prefill::wide_tables;
 use super::prefill_tests::assert_refused;
 use super::wide::{ExpandFn, WideGroup};
 use crate::skip_test;
 use bfi_gguf::synthetic_blocks;
 
-/// The active wide kernels a stored group feeds, with the layout and the `expand`.
+/// The wide kernels of this CPU a stored group feeds, of every table it can run, with the layout and the `expand`.
 fn expands() -> Vec<(&'static WideGroup, &'static Layout, ExpandFn)> {
-    active().wide.iter().filter_map(|g| Some((g, kernel_of(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
+    wide_tables().into_iter().flatten().filter_map(|g| Some((g, kernel_of(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
 }
 
 /// [`expands`]; without one the test counts as skipped.

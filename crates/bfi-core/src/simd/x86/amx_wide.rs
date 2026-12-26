@@ -208,3 +208,7 @@ unsafe fn k<const MERGE: bool>(packed: &[u8], panel: &[u32], out: &mut [[f32; WI
     }
     store_k(out, &acc);
 }
+
+#[cfg(test)]
+#[path = "amx_wide_tests.rs"]
+mod tests;
