@@ -8,6 +8,8 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
+//! - [`layout`]: the one-token kernels over interleaved 16-row groups; [`grouped`]: which types
+//!   a CPU stores that way.
 //! - [`attn`], [`expf`]: attention over several query rows; softmax and SwiGLU (a prefill's
 //!   and a decode step's).
 //! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
@@ -30,10 +32,13 @@ mod decode_rows;
 mod expf;
 mod float;
 mod group;
+pub(super) mod grouped;
 mod i8mm;
 mod i8mm_group;
 mod idot;
 mod kquant;
+mod layout;
+mod mm_expand;
 mod mm_wide;
 #[cfg(test)]
 pub(super) mod port_tests;
@@ -97,6 +102,11 @@ pub(super) fn prefill() -> &'static Prefill {
     };
     static I8MM: Prefill = Prefill { attn: Some(ATTN), wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
+}
+
+/// The interleaved layouts this CPU has kernels for (`simd::layout`).
+pub(super) fn layouts() -> &'static [super::layout::LayoutKernel] {
+    if has_i8mm() { &layout::LAYOUTS } else { &[] }
 }
 
 /// Widest token tile of the K-quant tiles, the other tiles, and the group kernels.

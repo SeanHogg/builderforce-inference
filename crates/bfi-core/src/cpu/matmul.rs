@@ -18,12 +18,14 @@
 //! tiles (any width) and group kernels run the same per-(row, token) float operations,
 //! so prefill (`n_tokens > 1`) and decode produce the same bits for the same token.
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use bfi_gguf::{dequant_tensor, GgmlType};
 
 use super::gemv::Epilogue;
 use super::ggml_ty;
 use super::qmatmul::{matmul_tiled, matmul_tiled_fused, Weight};
+use super::weight_rows::WeightRows;
+use crate::interleaved::Interleaved;
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, simd};
 
@@ -95,6 +97,19 @@ pub(super) fn matmul_quant(
     Ok(())
 }
 
+/// `out = x · Wᵀ` over an interleaved weight.
+pub(super) fn matmul_interleaved(w: &Interleaved, x: &[f32], out: &mut [f32], dims: (usize, usize, usize)) -> anyhow::Result<()> {
+    let ran = matmul_tiled_fused(&[interleaved_weight(w)?], x, out, dims, Epilogue::Store);
+    ensure!(ran, "one weight reads one activation format");
+    Ok(())
+}
+
+fn interleaved_weight(w: &Interleaved) -> anyhow::Result<Weight<'_>> {
+    let id = w.kernel().layout.type_id;
+    let q = simd::quant_dot(id).ok_or_else(|| anyhow!("interleaved type {id} has no integer kernel"))?;
+    Ok(Weight { q, rows: WeightRows::Interleaved(w) })
+}
+
 /// `Backend::matmul_swiglu` (`ws = [gate, up]`) or `matmul_add` (`ws = [w]`) over more
 /// than one token as ONE tiled region with the epilogue applied in place
 /// ([`matmul_tiled_fused`]); `None` when a weight is not on the tiled path (F32, a
@@ -110,10 +125,17 @@ pub(super) fn matmul_fused(ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -
             return Ok(None);
         }
         dims = Some(d);
-        let Storage::Quant { ggml_id, bytes, .. } = &w.storage else { return Ok(None) };
+        let (ggml_id, bytes) = match &w.storage {
+            Storage::F32(_) => return Ok(None),
+            Storage::Interleaved(w) => {
+                weights.push(interleaved_weight(w)?);
+                continue;
+            }
+            Storage::Quant { ggml_id, bytes, .. } => (ggml_id, bytes),
+        };
         let ty = ggml_ty(*ggml_id)?;
         let Some(q) = simd::quant_dot(ty.id).filter(|_| d.2.is_multiple_of(ty.block_elems)) else { return Ok(None) };
-        weights.push(Weight { q, bytes, row_bytes: d.2 / ty.block_elems * ty.block_bytes });
+        weights.push(Weight { q, rows: WeightRows::Gguf(bytes, d.2 / ty.block_elems * ty.block_bytes) });
     }
     let Some((n_tokens, n_out, n_in)) = dims else { return Ok(None) };
     if let Epilogue::Add(residual) = epilogue {

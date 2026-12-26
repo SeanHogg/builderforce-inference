@@ -4,10 +4,13 @@
 use super::decode_pick::{self, Part};
 use super::ggml_ty;
 use super::matmul::RowKernel;
+use super::weight_rows::interleaved_dots;
+use crate::interleaved::Interleaved;
 use crate::simd;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::decode_rows::DecodeActs;
-use crate::simd::decode_step::{self, StepKernel};
+use crate::simd::decode_step::{self, DecodeStep, StepKernel, GROUP_STEPS};
+use crate::simd::layout::LayoutDot;
 use crate::simd::{QuantDot, QuantTile};
 use crate::tensor::{Storage, Tensor};
 
@@ -19,8 +22,20 @@ pub(super) enum Kernel<'a> {
     /// (`simd::decode_step`: the tile, or an 8-row pass, with or without prefetch); a
     /// single row ([`Kernel::dot`]) runs the type's tile. All give the same bits.
     Tile(&'static QuantDot, StepKernel, &'a [u8], usize),
+    /// A weight stored as interleaved groups, on one of its layout's two kernels (with or
+    /// without prefetch), 16 rows at a time. The tile's bits.
+    Group(&'a Interleaved, LayoutDot),
     Row(RowKernel, &'a [u8], usize),
     F32(&'a [f32], usize),
+}
+
+/// `out[i]` = row `r0 + i` of `w` · the activations its layout reads.
+#[inline]
+fn group_dots(w: &Interleaved, dot: LayoutDot, r0: usize, a: &Acts<'_>, out: &mut [f32]) {
+    match dot {
+        LayoutDot::Q8K(dot) => interleaved_dots(w, dot, r0, a.q8k, out),
+        LayoutDot::Q8_0(dot) => interleaved_dots(w, dot, r0, a.q8_0, out),
+    }
 }
 
 #[cfg(test)]
@@ -40,14 +55,24 @@ pub(super) struct Acts<'a> {
 }
 
 impl<'a> Kernel<'a> {
+    /// Whether the quantized activations [`Kernel::dot`] reads are `Q8_K` (else `Q8_0`);
+    /// `None` for a kernel over the f32 ones.
+    fn quantized_as_q8k(&self) -> Option<bool> {
+        match self {
+            Kernel::Tile(q, ..) => Some(matches!(q.tile, QuantTile::Q8K(..))),
+            Kernel::Group(_, dot) => Some(matches!(dot, LayoutDot::Q8K(_))),
+            Kernel::Row(..) | Kernel::F32(..) => None,
+        }
+    }
+
     /// Whether [`Kernel::dot`] reads the `Q8_0` activations.
     pub(super) fn reads_q8_0(&self) -> bool {
-        matches!(self, Kernel::Tile(QuantDot { tile: QuantTile::Q8_0(..), .. }, ..))
+        self.quantized_as_q8k() == Some(false)
     }
 
     /// Whether [`Kernel::dot`] reads the `Q8_K` activations.
     pub(super) fn reads_q8k(&self) -> bool {
-        matches!(self, Kernel::Tile(QuantDot { tile: QuantTile::Q8K(..), .. }, ..))
+        self.quantized_as_q8k() == Some(true)
     }
 
     /// Whether [`Kernel::dots`] runs a decode-rows pass that reads the `Q8_0` sums.
@@ -76,6 +101,7 @@ impl<'a> Kernel<'a> {
                     QuantTile::Q8_0(tile, _) => tile(row, a.q8_0, a.q8_0.len(), y),
                 }
             }
+            Kernel::Group(w, dot) => group_dots(w, dot, o, a, std::slice::from_mut(&mut y)),
             Kernel::Row(k, w, rb) => y = k.dot(&w[o * rb..(o + 1) * rb], a.x),
             Kernel::F32(w, n_in) => y = simd::dot_f32(&w[o * n_in..(o + 1) * n_in], a.x),
         }
@@ -104,6 +130,7 @@ impl<'a> Kernel<'a> {
                     *v = self.dot(r0 + i, a);
                 }
             }
+            Kernel::Group(w, dot) => group_dots(w, dot, r0, a, out),
             _ => {
                 for (i, v) in out.iter_mut().enumerate() {
                     *v = self.dot(r0 + i, a);
@@ -112,34 +139,45 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    /// How many decode steps the weight's type lists (1 for a type without a tile).
-    pub(super) fn n_steps(&self) -> usize {
+    /// The decode steps the weight lists (none for a type without a tile).
+    fn steps(&self) -> &'static [DecodeStep] {
         match self {
-            Kernel::Tile(q, ..) => decode_step::steps(q.type_id).len(),
-            _ => 1,
+            Kernel::Tile(q, ..) => decode_step::steps(q.type_id),
+            Kernel::Group(..) => GROUP_STEPS,
+            _ => &[],
         }
     }
 
-    /// This kernel on candidate `c` of its type's decode steps.
+    /// How many candidates a region with this weight has at least.
+    pub(super) fn n_steps(&self) -> usize {
+        self.steps().len().max(1)
+    }
+
+    /// This kernel on candidate `c` of its decode steps.
     pub(super) fn on_candidate(self, c: usize) -> Self {
         match self {
             Kernel::Tile(q, _, w, rb) => {
                 let step = decode_pick::step_of(decode_step::steps(q.type_id), c);
                 Kernel::Tile(q, decode_step::step_kernel(q.type_id, step), w, rb)
             }
+            Kernel::Group(w, _) => {
+                let ahead = decode_pick::step_of(GROUP_STEPS, c) == DecodeStep::GroupsAhead;
+                Kernel::Group(w, if ahead { w.kernel().dot_ahead } else { w.kernel().dot })
+            }
             k => k,
         }
     }
 
-    /// The weight as a region key holds it (in job 0); only tile types choose a step, so any other
-    /// has type id 0 (F32) and its bytes per row.
+    /// The weight as a region key holds it (in job 0): its GGML type where it runs integer
+    /// kernels, else type id 0 (F32) and its bytes per row.
     pub(super) fn part(&self) -> Part {
         let (type_id, bytes, row_bytes) = match *self {
             Kernel::Tile(q, _, w, rb) => (q.type_id, w.len(), rb),
+            Kernel::Group(w, _) => (w.kernel().layout.type_id, w.n_rows() * w.row_bytes(), w.row_bytes()),
             Kernel::Row(_, w, rb) => (0, w.len(), rb),
             Kernel::F32(w, n_in) => (0, 4 * w.len(), 4 * n_in),
         };
-        Part { job: 0, type_id, row_bytes, rows: bytes / row_bytes.max(1) }
+        Part { job: 0, type_id, row_bytes, rows: bytes / row_bytes.max(1), steps: self.steps() }
     }
 
     /// The kernel `matmul_q` would run for one token of `w`, or `None` when that path
@@ -147,6 +185,7 @@ impl<'a> Kernel<'a> {
     pub(super) fn of(w: &Tensor, n_in: usize) -> anyhow::Result<Option<Kernel<'_>>> {
         let (ggml_id, bytes) = match &w.storage {
             Storage::F32(v) => return Ok(Some(Kernel::F32(v, n_in))),
+            Storage::Interleaved(w) => return Ok(Some(Kernel::Group(w, w.kernel().dot))),
             Storage::Quant { ggml_id, bytes, .. } => (*ggml_id, bytes.as_slice()),
         };
         Kernel::packed(ggml_id, bytes, n_in)

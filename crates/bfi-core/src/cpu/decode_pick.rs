@@ -5,7 +5,8 @@
 //! system: software prefetch makes every type faster on a Xeon 6975P-C, while on a
 //! Neoverse-N2 it makes `Q1_0` faster, `Q8_0` slower and, with these tiles, `Q4_K` slower
 //! (Qwen3-0.6B Q4_K_M: 67.07 against 72.85 tok/s forced; bench-engines run 51746051569,
-//! docs/bench/decode-steps-2026-12-25.md). So there is no CPU list: the first regions of each
+//! docs/bench/decode-steps-2026-12-25.md). Interleaved weights split the same way
+//! (docs/bench/weight-layout-2026-12-25.md). So there is no CPU list: the first regions of each
 //! shape run the candidates in turn, timed, and the shape keeps the fastest.
 //!
 //! - **Key**: the region's shape ([`Shape`]): each weight's type, row bytes, row count and
@@ -221,6 +222,8 @@ pub(super) struct Part {
     pub type_id: u32,
     pub row_bytes: usize,
     pub rows: usize,
+    /// The steps it lists: a weight in groups and one in GGUF rows are two keys.
+    pub steps: &'static [DecodeStep],
 }
 
 /// Most weights of a region that is timed: `Q`, `K`, `V` and a gate in a qwen35 layer.
@@ -359,7 +362,7 @@ fn line(shape: &Shape, p: &Picker) -> String {
         })
         .collect();
     let steps = |c: usize| {
-        let widest = shape.weights().map(|w| crate::simd::decode_step::steps(w.type_id)).max_by_key(|s| s.len());
+        let widest = shape.weights().map(|w| w.steps).max_by_key(|s| s.len());
         widest.and_then(|s| s.get(c)).map_or("?", |s| s.name())
     };
     let medians: Vec<String> = (0..p.n)

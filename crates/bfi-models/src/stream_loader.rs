@@ -1,6 +1,6 @@
 //! Streaming load onto a host-tensor [`Backend`]: the CPU engine's one loader, for every
 //! family [`crate::streamed`] lists for it. Each tensor arrives from
-//! [`bfi_gguf::TensorStream`], goes onto the backend through the SAME `adapted_weight` the
+//! [`bfi_gguf::TensorStream`], goes onto the backend through the SAME `Tables::place` the
 //! file loader uses (matrices stay packed: `Q1_0` is 18 bytes per 128 weights in wasm
 //! memory; a LoRA target is merged and kept f32), and the model is assembled by the SAME
 //! `assemble` as the family's file load ([`StreamedConfig`]) — this file only collects
@@ -17,7 +17,7 @@ use crate::kv_plan::KvShape;
 use crate::lora::{LoraAdapter, StreamMerge};
 use crate::session::Session;
 use crate::streamed::{accepted, StreamBackend, StreamedConfig};
-use crate::weights::adapted_weight;
+use crate::weights::Tables;
 
 /// The engine named when a streamed header is refused ([`accepted`]).
 const ENGINE: &str = "CPU engine";
@@ -26,6 +26,7 @@ pub struct StreamLoader {
     backend: Arc<dyn Backend>,
     cfg: Box<dyn StreamedConfig>,
     shape: KvShape,
+    tables: Tables,
     tensors: HashMap<String, Tensor>,
     params: u64,
     /// The adapter merged as its targets arrive (every one must, before [`Self::finish`]).
@@ -44,7 +45,7 @@ impl StreamLoader {
         let mut cfg = accepted(header, StreamBackend::Cpu, ENGINE)?.open(header)?;
         let shape = cfg.attention().kv_shape();
         let merge = StreamMerge::for_base(adapter, header)?;
-        Ok(Self { backend, cfg, shape, tensors: HashMap::new(), params: 0, merge })
+        Ok(Self { backend, cfg, shape, tables: Tables::of(header), tensors: HashMap::new(), params: 0, merge })
     }
 
     /// The KV-relevant shape, for [`crate::kv_plan::cpu_served_context`].
@@ -57,7 +58,7 @@ impl StreamLoader {
         let info = t.info;
         self.params += info.n_elems();
         let adapter = self.merge.as_ref().map(StreamMerge::adapter);
-        let tensor = adapted_weight(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, &t.bytes, adapter)?;
+        let tensor = self.tables.place(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, &t.bytes, adapter)?;
         drop(t.bytes);
         if let Some(merge) = &mut self.merge {
             merge.arrived(&info.name);

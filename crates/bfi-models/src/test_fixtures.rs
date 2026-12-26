@@ -167,9 +167,18 @@ pub fn streamed_whole(bytes: &[u8]) -> (TensorStream, Vec<StreamedTensor>) {
 
 /// `bytes` loaded as `BfiEngine`'s CPU backend does, for `n_ctx` tokens of F32 cache.
 pub fn stream_session(bytes: &[u8], adapter: Option<&crate::LoraAdapter>, n_ctx: usize) -> anyhow::Result<crate::Session> {
+    stream_session_onto(std::sync::Arc::new(bfi_core::CpuBackend), bytes, adapter, n_ctx)
+}
+
+/// [`stream_session`] onto `backend`.
+pub fn stream_session_onto(
+    backend: std::sync::Arc<dyn bfi_core::Backend>,
+    bytes: &[u8],
+    adapter: Option<&crate::LoraAdapter>,
+    n_ctx: usize,
+) -> anyhow::Result<crate::Session> {
     let (stream, tensors) = streamed_whole(bytes);
     let adapter = adapter.map(|a| std::sync::Arc::new(a.clone()));
-    let backend = std::sync::Arc::new(bfi_core::CpuBackend);
     let mut loader = crate::StreamLoader::new_adapted(backend, stream.header().unwrap(), adapter)?;
     for t in tensors {
         loader.accept(t)?;

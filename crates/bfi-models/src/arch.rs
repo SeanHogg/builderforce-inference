@@ -16,6 +16,12 @@ pub trait Architecture: Send + Sync {
     /// one) gives a sequence, over the blocks it runs. Refuses what the load refuses of a
     /// header: it is the load's own parse.
     fn kv_shape(&self, header: &ModelHeader) -> anyhow::Result<KvShape>;
+    /// Whether the load cuts tensor `name` into several weights: it is then read by row, and
+    /// never multiplied by itself.
+    fn splits(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
     /// Load with no adapter.
     fn load_gguf(
         &self,

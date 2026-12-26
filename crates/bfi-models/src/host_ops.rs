@@ -97,10 +97,7 @@ pub(crate) fn split_rows(b: &dyn Backend, w: &Tensor, rows: &[usize]) -> anyhow:
         let shape = [r, n_in];
         out.push(match &w.storage {
             Storage::F32(v) => b.upload_f32(&shape, &v[start * n_in..(start + r) * n_in])?,
-            Storage::Quant { bytes, .. } => {
-                let row = bytes.len() / n_out;
-                b.upload_quant(&shape, w.dtype, &bytes[start * row..(start + r) * row])?
-            }
+            Storage::Quant { .. } | Storage::Interleaved(_) => b.upload_quant(&shape, w.dtype, &w.packed_rows(start..start + r)?)?,
         });
         start += r;
     }
@@ -122,6 +119,7 @@ pub(crate) fn cache_rows(cache: &Tensor, start: usize, len: usize) -> anyhow::Re
             let row = bytes.len() / s[0];
             Storage::Quant { ggml_id: *ggml_id, pin: Pin::NONE, bytes: bytes[start * row..(start + len) * row].to_vec() }
         }
+        Storage::Interleaved(_) => anyhow::bail!("cache_rows: an interleaved weight is not a KV cache"),
     };
     Ok(Tensor { shape: vec![len, s[1], s[2]], dtype: cache.dtype, storage })
 }

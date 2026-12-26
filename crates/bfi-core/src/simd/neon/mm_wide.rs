@@ -24,10 +24,11 @@ use core::arch::aarch64::*;
 
 use super::i8mm::smmla;
 use super::i8mm_group::{by_tokens, q8_tile, store, TokenPairs, PAIRS};
+use super::mm_expand;
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::repack::{put_mm, repack_pq2_0_mm, repack_ptq1_0_mm, repack_q1_0_mm, repack_q8_0_mm, RepackFn, GROUP_BLOCK_BYTES, GROUP_ROWS, MM_CHUNK};
-use crate::simd::wide::{wide_blocks, PanelBlock, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
+use crate::simd::wide::{wide_blocks, Expand, PanelBlock, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
 use bfi_gguf::{
     unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, QK_K, TYPE_PQ2_0, TYPE_PTQ1_0,
     TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -39,18 +40,26 @@ use bfi_gguf::{
 const Q8_TOKENS: usize = 8;
 const K_TOKENS: usize = 4;
 
+/// Fewest tokens for which packing a stored group beats its one-token kernel per token, on
+/// two Neoverse N2 hosts and a V3 (run 51780109656, 3072x1024 and 9728x2560). One token less,
+/// `Q8_0` is slower on both CPUs, and `Q4_K` and `Q6_K` on the N2.
+const Q8_EXPAND_MIN_TOKENS: usize = 4;
+const Q4_K_EXPAND_MIN_TOKENS: usize = 4;
+const Q6_K_EXPAND_MIN_TOKENS: usize = 3;
+
 /// Byte offsets inside a half's k block of `subs` scaled sub-blocks: `d[8]` (f32) first,
 /// `m[8]`, the 8 offsets of 32 weights per row (mm order), the scales (i32, one vector
-/// `[a, a, a', a']` per sub-block and row pair), the codes (mm order).
-struct KBytes;
+/// `[a, a, a', a']` per sub-block and row pair), the codes (mm order). With 16 sub-blocks
+/// (`Q6_K`) no kernel reads `m` and the offsets, and nothing writes them.
+pub(super) struct KBytes;
 impl KBytes {
-    const M: usize = 4 * GROUP_ROWS;
-    const B: usize = 2 * Self::M;
-    const A: usize = Self::B + PAIRS * 16;
-    const fn codes(subs: usize) -> usize {
+    pub(super) const M: usize = 4 * GROUP_ROWS;
+    pub(super) const B: usize = 2 * Self::M;
+    pub(super) const A: usize = Self::B + PAIRS * 16;
+    pub(super) const fn codes(subs: usize) -> usize {
         Self::A + subs * PAIRS * 16
     }
-    const fn len(subs: usize) -> usize {
+    pub(super) const fn len(subs: usize) -> usize {
         Self::codes(subs) + QK_K * GROUP_ROWS
     }
 }
@@ -58,13 +67,13 @@ impl KBytes {
 /// The wide kernels, by type. SAFETY of the table: `super::prefill` returns it only after
 /// it detected `i8mm`.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(repack_q1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES },
-    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(repack_pq2_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES },
-    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(repack_ptq1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8) },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8) },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16) },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: Some(Expand { expand: mm_expand::q8_0, min_tokens: Q8_EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(repack_q1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(repack_pq2_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(repack_ptq1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: Some(Expand { expand: mm_expand::q4_k, min_tokens: Q4_K_EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: None },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16), expand: Some(Expand { expand: mm_expand::q6_k, min_tokens: Q6_K_EXPAND_MIN_TOKENS }) },
 ];
 
 /// The 16 rows as two 8-row groups of `repack`, one after the other.
@@ -84,10 +93,12 @@ fn repack_k_mm<const SUBS: usize>(rows: &[&[u8]], block_bytes: usize, unpack: KU
         for (blk, g) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(KBytes::len(SUBS))) {
             let k = unpack(blk);
             g[4 * r..4 * r + 4].copy_from_slice(&k.d.to_le_bytes());
-            g[KBytes::M + 4 * r..][..4].copy_from_slice(&k.m.to_le_bytes());
-            // The 16-weight offsets come in equal pairs where they are used (`SUBS == 8`).
-            let b: [u8; MM_CHUNK] = core::array::from_fn(|p| k.b[2 * p] as u8);
-            put_mm(&mut g[KBytes::B..KBytes::A], r, &b);
+            if SUBS == 8 {
+                g[KBytes::M + 4 * r..][..4].copy_from_slice(&k.m.to_le_bytes());
+                // The 16-weight offsets come in equal pairs.
+                let b: [u8; MM_CHUNK] = core::array::from_fn(|p| k.b[2 * p] as u8);
+                put_mm(&mut g[KBytes::B..KBytes::A], r, &b);
+            }
             for j in 0..SUBS {
                 let a = i32::from(k.a[j * k.a.len() / SUBS]).to_le_bytes();
                 let at = KBytes::A + (j * PAIRS + r / 2) * 16 + (r % 2) * 8;

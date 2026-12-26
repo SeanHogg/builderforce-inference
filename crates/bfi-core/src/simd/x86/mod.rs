@@ -5,8 +5,7 @@
 //! the AVX2 1-row tiles and the widths ([`x86_tiles!`]).
 //!
 //! - [`float`]: the f32 dot and `axpy`.
-//! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
-//! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
+//! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` tiles; [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` tiles.
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
@@ -16,10 +15,10 @@
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
 //!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
-//!   16-row groups.
+//!   16-row groups. [`layout512`]: one-token kernels over interleaved weights; [`grouped`]:
+//!   which types a CPU stores that way.
 //!
-//! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
-//! conversion).
+//! Block scales convert with F16C (f16 → f32 is exact: the scalar conversion's value).
 
 use core::arch::x86_64::*;
 
@@ -34,10 +33,14 @@ use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 mod attn512;
 mod decode_rows;
 mod exp512;
+mod expand512;
 mod float;
 mod group;
 mod k_row;
 mod kquant;
+pub(super) mod grouped;
+pub(super) mod layout512;
+mod layout512_write;
 mod q8;
 mod q8_seq;
 mod repack512;

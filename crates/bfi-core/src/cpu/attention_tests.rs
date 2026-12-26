@@ -4,6 +4,7 @@ use super::*;
 use bfi_gguf::synthetic_floats;
 
 use crate::cpu::kv;
+use crate::par::on_threads;
 use crate::{Backend, CpuBackend, DType, Tensor};
 
 /// The former single-threaded copy-then-attend loop, verbatim: the reference the
@@ -83,18 +84,6 @@ fn regression_an_f32_head_wider_than_512_attends() {
     let got = attention_rows(&q, &k, &v, (tq, hq, d), (tk, hkv), true);
     let want = reference(&q, &k, &v, (tq, hq, d), (tk, hkv));
     assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
-}
-
-/// `attention_rows` on a `threads`-thread pool (natively), so a split really happens
-/// even when the test runner has one thread.
-fn on_threads(threads: usize, f: impl FnOnce() -> Vec<f32> + Send) -> Vec<f32> {
-    #[cfg(not(target_arch = "wasm32"))]
-    return rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = threads;
-        f()
-    }
 }
 
 #[test]

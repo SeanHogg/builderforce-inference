@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bfi_core::{CpuBackend, Storage, Tensor};
+use bfi_core::{CpuBackend, Tensor};
 use bfi_gguf::writer::{write_gguf, TensorWrite};
 use bfi_gguf::{le_bytes_of, lookup_type, GgufFile, MetaValue, TYPE_F32};
 use bfi_models::SeqState;
@@ -101,11 +101,7 @@ fn shape_of(gguf: &[u8], kv_dtype: DType) -> FitShape {
 
 /// The bytes `tensors` hold.
 fn bytes<'a>(tensors: impl IntoIterator<Item = &'a Tensor>) -> u64 {
-    let of = |t: &Tensor| match &t.storage {
-        Storage::F32(values) => std::mem::size_of_val(&values[..]),
-        Storage::Quant { bytes, .. } => bytes.len(),
-    };
-    tensors.into_iter().map(|t| of(t) as u64).sum()
+    tensors.into_iter().map(|t| t.stored_bytes() as u64).sum()
 }
 
 #[test]

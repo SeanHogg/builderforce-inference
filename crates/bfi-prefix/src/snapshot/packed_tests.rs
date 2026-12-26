@@ -24,7 +24,7 @@ fn packed(n: usize, dtype: DType) -> Tensor {
 fn bytes(t: &Tensor) -> &[u8] {
     match &t.storage {
         Storage::Quant { bytes, .. } => bytes,
-        Storage::F32(_) => panic!("expected a packed tensor"),
+        Storage::F32(_) | Storage::Interleaved(_) => panic!("expected a packed tensor"),
     }
 }
 

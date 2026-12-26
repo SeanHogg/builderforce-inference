@@ -87,6 +87,7 @@ pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize
             Some(kernel) => kernel,
             None => bail!("attention_cached: head dim {d} is not whole {:?} blocks", k.dtype),
         },
+        Storage::Interleaved(_) => bail!("attention_cached: an interleaved weight is not a KV cache"),
     };
     let values = match &v.storage {
         Storage::F32(data) => Values::F32(&data[from * d..to * d]),
@@ -96,6 +97,7 @@ pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize
             let row_bytes = row_bytes(ty, d);
             Values::Packed { ty, bytes: &bytes[from * row_bytes..], row_bytes }
         }
+        Storage::Interleaved(_) => bail!("attention_cached: an interleaved weight is not a KV cache"),
     };
     let out = attend_window(q.as_f32()?, keys, values, (tq, hq, d), (n_kv - first, hkv), true, window);
     Ok(Tensor::f32(vec![tq, hq, d], out))
@@ -131,6 +133,7 @@ mod tests {
         match &t.storage {
             Storage::F32(v) => v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect(),
             Storage::Quant { bytes, .. } => bytes.clone(),
+            Storage::Interleaved(_) => panic!("a cache is never interleaved"),
         }
     }
 

@@ -83,6 +83,12 @@ pub fn for_each_chunk_indexed<T: Send>(
     out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
 }
 
+/// [`for_each_chunk_indexed`] outside any forward step (placing weights at load), so on rayon
+/// and never on the spinning team.
+pub(crate) fn for_each_chunk_at_load<T: Send>(out: &mut [T], chunk: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    for_each_chunk_indexed(Pool { team: false }, out, chunk, f);
+}
+
 /// Most tokens a forward step may cover and still be decode-sized: a decode, a
 /// spec-decode verify batch, a small chunk. Its regions are short and many, so a rayon
 /// wake-up per region costs more than the work.
@@ -296,6 +302,19 @@ pub fn init_global_pool() -> usize {
 #[cfg(target_arch = "wasm32")]
 pub fn init_global_pool() -> usize {
     current_threads()
+}
+
+/// `f` on a `threads`-thread pool (natively), so a split really happens even when the test
+/// runner has one thread.
+#[cfg(test)]
+pub(crate) fn on_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    return rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        f()
+    }
 }
 
 #[cfg(test)]

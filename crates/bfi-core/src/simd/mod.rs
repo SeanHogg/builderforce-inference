@@ -14,6 +14,7 @@
 //!   per matmul ([`act`]: `Q8_K` for the K-quants, `Q8_0` for `Q8_0` / `Q1_0`) and dot
 //!   it in integers, ggml's `vec_dot_*_q8_*` scheme. A tile unpacks each weight block
 //!   ONCE and dots it against up to `max_tokens` activation rows.
+//! - [`layout`]: weights stored as interleaved 16-row groups, with their one-token kernels.
 //! - `decode_rows` ([`mod@decode_rows`]): the one-token kernel of the x86 and NEON
 //!   tables for `Q1_0` and `Q8_0`, eight rows per pass so each activation load and
 //!   reduction is shared. The other types decode on their 1-row tile.
@@ -39,6 +40,7 @@ pub(crate) mod act;
 pub(crate) mod tile;
 pub(crate) use tile::tile_width;
 mod lanes;
+pub(crate) mod layout;
 // Read by the decode-rows passes (and on x86_64 the attention's own key prefetch).
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) mod ahead;
@@ -70,6 +72,8 @@ pub(crate) mod wide;
 pub(crate) mod gmacs_tests;
 #[cfg(test)]
 mod prefill_tests;
+#[cfg(test)]
+mod expand_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]

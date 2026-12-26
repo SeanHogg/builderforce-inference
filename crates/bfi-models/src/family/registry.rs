@@ -79,6 +79,10 @@ impl Architecture for Family {
         Ok(self.parse(header)?.base.kv_shape())
     }
 
+    fn splits(&self, name: &str) -> bool {
+        self.fused.splits(name)
+    }
+
     fn load_gguf_adapted(
         &self,
         file: &GgufFile,
