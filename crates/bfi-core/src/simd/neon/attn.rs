@@ -48,7 +48,7 @@ impl RowKernels for NeonRows {
                         continue;
                     }
                     for (a, &v) in acc.iter_mut().zip(&v) {
-                        *a = vaddq_f32(*a, vmulq_n_f32(v, w));
+                        *a = vfmaq_n_f32(*a, v, w);
                     }
                 }
             }

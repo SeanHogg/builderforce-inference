@@ -50,12 +50,12 @@ pub(super) fn axpy_neon(out: &mut [f32], w: f32, x: &[f32]) {
         unsafe {
             vst1q_f32(
                 po.add(i),
-                vaddq_f32(ld(po.add(i)), vmulq_f32(wv, ld(px.add(i)))),
+                vfmaq_f32(ld(po.add(i)), wv, ld(px.add(i))),
             )
         };
         i += 4;
     }
     for j in i..n {
-        out[j] += w * x[j];
+        out[j] = w.mul_add(x[j], out[j]);
     }
 }

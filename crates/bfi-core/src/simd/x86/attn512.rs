@@ -64,8 +64,7 @@ impl RowKernels for Avx512Rows {
                     // `w != 0.0`, true for a NaN as in the scalar test.
                     let used = if ZEROS { _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(w, _mm512_setzero_ps()) } else { !0 };
                     for n in 0..N {
-                        let p = _mm512_mul_ps(w, v[n]);
-                        acc[r][n] = if ZEROS { _mm512_mask_add_ps(acc[r][n], used, acc[r][n], p) } else { _mm512_add_ps(acc[r][n], p) };
+                        acc[r][n] = if ZEROS { _mm512_mask3_fmadd_ps(w, v[n], acc[r][n], used) } else { _mm512_fmadd_ps(w, v[n], acc[r][n]) };
                     }
                 }
             }

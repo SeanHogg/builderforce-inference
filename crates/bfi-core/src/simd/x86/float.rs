@@ -52,12 +52,12 @@ pub(super) fn axpy_avx2(out: &mut [f32], w: f32, x: &[f32]) {
     while i + 8 <= n {
         // SAFETY: i + 8 <= n for both slices; `out` is uniquely borrowed.
         unsafe {
-            let r = _mm256_add_ps(load8(po.add(i)), _mm256_mul_ps(wv, load8(px.add(i))));
+            let r = _mm256_fmadd_ps(wv, load8(px.add(i)), load8(po.add(i)));
             _mm256_storeu_ps(po.add(i), r);
         }
         i += 8;
     }
     for j in i..n {
-        out[j] += w * x[j];
+        out[j] = w.mul_add(x[j], out[j]);
     }
 }
