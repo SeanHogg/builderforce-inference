@@ -5,9 +5,7 @@
 //! whole file. `BfiEngine` on a GPU hands each finished tensor straight to its
 //! GPU buffer and drops the host copy.
 
-use std::io;
-
-use crate::error::{length, GgufError, Result};
+use crate::error::{length, refused, GgufError, Result};
 use crate::header::{ModelHeader, TensorInfo};
 use crate::header_buf::HeaderBuf;
 
@@ -145,9 +143,8 @@ impl TensorStream {
             }
             if self.cur.is_empty() {
                 let bytes = length(end - start)?;
-                self.cur.try_reserve_exact(bytes).map_err(|e| {
-                    io::Error::new(io::ErrorKind::OutOfMemory, format!("tensor {} of {bytes} bytes: {e}", info.name))
-                })?;
+                let given = self.cur.try_reserve_exact(bytes);
+                given.map_err(|e| refused(format_args!("tensor {} of {bytes} bytes", info.name), e))?;
             }
             let take = until(end);
             self.cur.extend_from_slice(&chunk[..take]);

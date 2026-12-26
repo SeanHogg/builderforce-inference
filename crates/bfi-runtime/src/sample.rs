@@ -144,7 +144,7 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     let within = |a: &HashSet<u32>| every().map(|(id, v)| (id, if a.contains(&id) { v } else { f32::NEG_INFINITY })).collect();
     let best = || match &allowed {
         Some(a) => argmax(every().filter(|(id, _)| a.contains(id))),
-        None => argmax(every()),
+        None => argmax_of(logits),
     };
     if p.temperature <= 0.0 && !penalised {
         return Target::Token(best());
@@ -211,6 +211,33 @@ fn argmax(vals: impl Iterator<Item = (u32, f32)>) -> u32 {
         }
     }
     best_i
+}
+
+/// [`argmax`] of a whole vocabulary. Only the block with the first of the largest values is
+/// looked through for its id; of the others, no more than the largest value is needed.
+fn argmax_of(logits: &[f32]) -> u32 {
+    const BLOCK: usize = 1024;
+    let (mut from, mut best) = (0, f32::NEG_INFINITY);
+    for (i, block) in logits.chunks(BLOCK).enumerate() {
+        let most = largest(block);
+        if most > best {
+            (from, best) = (i * BLOCK, most);
+        }
+    }
+    argmax((from as u32..).zip(logits[from..].iter().copied()).take(BLOCK))
+}
+
+/// The largest value, -inf when none beats that: a NaN never does. In lanes, which the
+/// compiler makes one vector of.
+fn largest(vals: &[f32]) -> f32 {
+    let larger = |a: f32, b: f32| if b > a { b } else { a };
+    let lanes = vals.chunks_exact(16);
+    let rest = lanes.remainder().iter().copied().fold(f32::NEG_INFINITY, larger);
+    let each = lanes.fold([f32::NEG_INFINITY; 16], |mut most, lane| {
+        most.iter_mut().zip(lane).for_each(|(m, &v)| *m = larger(*m, v));
+        most
+    });
+    each.into_iter().fold(rest, larger)
 }
 
 #[cfg(test)]

@@ -43,6 +43,25 @@ fn regression_nan_logits_weigh_nothing_and_never_reach_the_sort() {
 }
 
 #[test]
+fn the_argmax_of_a_vocabulary_is_the_first_id_of_the_largest_logit() {
+    let mut g = Gen::new(6);
+    // Few values, so that the largest is there more than once, in one block and in several.
+    let values = [f32::NAN, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 2.0, f32::INFINITY];
+    for len in (1..40).chain([1_023, 1_024, 1_025, 3_000, 5_000]) {
+        for most in 1..=values.len() {
+            let logits: Vec<f32> = (0..len).map(|_| values[g.below(most)]).collect();
+            assert_eq!(argmax_of(&logits), argmax((0u32..).zip(logits.iter().copied())), "{len} of {most} values");
+        }
+        // One number among NaNs: anywhere, last, and at both sides of a block's edge.
+        for at in [g.below(len), len - 1, 1_023, 1_024].into_iter().filter(|&at| at < len) {
+            let mut one = vec![f32::NAN; len];
+            one[at] = -3.0;
+            assert_eq!(argmax_of(&one) as usize, at, "{len}");
+        }
+    }
+}
+
+#[test]
 fn regression_with_everything_masked_every_temperature_is_greedy() {
     for logits in [vec![f32::NEG_INFINITY; 300], vec![f32::NAN; 300]] {
         for p in cuts(0.8).into_iter().chain(cuts(1e-38)) {

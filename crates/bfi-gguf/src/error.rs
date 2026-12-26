@@ -1,4 +1,5 @@
-use std::io;
+use std::collections::TryReserveError;
+use std::{fmt, io};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -36,6 +37,11 @@ pub enum GgufError {
 }
 
 pub type Result<T> = std::result::Result<T, GgufError>;
+
+/// The error of memory for `what` that the allocator did not give.
+pub(crate) fn refused(what: fmt::Arguments<'_>, e: TryReserveError) -> GgufError {
+    io::Error::new(io::ErrorKind::OutOfMemory, format!("{what}: {e}")).into()
+}
 
 /// A 64-bit GGUF length as this platform's `T`: one that does not fit (over 4 GiB on
 /// wasm32) is an error, never cut to its low bits.

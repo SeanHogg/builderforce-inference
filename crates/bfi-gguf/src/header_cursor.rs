@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::{length, GgufError, Result};
+use crate::error::{length, refused, GgufError, Result};
 use crate::header::{
     align_up, MetaValue, ModelHeader, TensorInfo, DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION_MAX, GGUF_VERSION_MIN,
 };
@@ -15,15 +15,15 @@ use crate::types::require_type;
 /// recurses into each, and a file must not choose how much stack that takes.
 const MAX_ARRAY_DEPTH: usize = 4;
 /// The most bytes a header's parsed values may add up to. A metadata value takes 32 bytes
-/// however few it has in the file, so a header under [`MAX_HEADER_BYTES`] of one-byte
-/// values would take 4 GB. A vocabulary of 262,144 tokens with twice as many merges takes
-/// about a tenth of this. It counts the sizes of the values: what the allocator adds to
-/// each, and the copy a list makes while it grows, come on top.
+/// (16 on wasm32) however few it has in the file, so a header under [`MAX_HEADER_BYTES`] of
+/// one-byte values would take 4 GB (1 GB on wasm32). A vocabulary of 262,144 tokens with
+/// twice as many merges takes about a tenth of this. It counts the sizes of the values: what
+/// the allocator adds to each comes on top.
 pub(crate) const MAX_PARSED_BYTES: usize = 4 * MAX_HEADER_BYTES;
 /// The most dims a tensor has: the format's limit.
 const MAX_DIMS: usize = 4;
-/// The most items a list reserves room for before they are read ([`Cursor::list`]).
-const RESERVE_ITEMS: usize = 1024;
+/// The fewest bytes a tensor takes in the file: an empty name's length, no dims, type, offset.
+const LEAST_TENSOR: usize = 24;
 
 const VT_UINT8: u32 = 0;
 const VT_INT8: u32 = 1;
@@ -38,6 +38,19 @@ const VT_ARRAY: u32 = 9;
 const VT_UINT64: u32 = 10;
 const VT_INT64: u32 = 11;
 const VT_FLOAT64: u32 = 12;
+
+/// The fewest bytes a value of type `ty` takes in the file: a string its length, an array its
+/// item type and count.
+fn least_bytes(ty: u32) -> Result<usize> {
+    Ok(match ty {
+        VT_UINT8 | VT_INT8 | VT_BOOL => 1,
+        VT_UINT16 | VT_INT16 => 2,
+        VT_UINT32 | VT_INT32 | VT_FLOAT32 => 4,
+        VT_STRING | VT_UINT64 | VT_INT64 | VT_FLOAT64 => 8,
+        VT_ARRAY => 12,
+        other => return Err(GgufError::UnknownValueType(other)),
+    })
+}
 
 /// Where the parse of a header is in its bytes.
 pub(crate) struct Cursor<'a> {
@@ -106,25 +119,43 @@ impl<'a> Cursor<'a> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    /// A list of `n` items, reserved for at most [`RESERVE_ITEMS`]: the count is only a
-    /// claim until the items behind it are read, so the rest grows as they are. What the
-    /// growing left spare is given back: a vocabulary's lists stay for the model's life.
-    fn list<T>(&mut self, n: usize, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
-        // An item is a byte or more of the file, so no more than what is left are ever held.
-        self.charge::<T>(n.min(self.remaining()))?;
-        let mut items = Vec::with_capacity(n.min(RESERVE_ITEMS));
+    /// A list of `n` items of `least` or more bytes of the file each. The count is only a
+    /// claim, so room is made for no more of them than the bytes that are left could be, once
+    /// that is charged. A list that is read to its end has exactly its room: none is copied to
+    /// grow, and none is spare, for a vocabulary's lists stay for the model's life.
+    fn list<T>(&mut self, n: usize, least: usize, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let most = n.min(self.remaining() / least);
+        self.charge::<T>(most)?;
+        let mut items = Vec::new();
+        items.try_reserve_exact(most).map_err(|e| refused(format_args!("a header's list of {most} items"), e))?;
         for _ in 0..n {
             items.push(item(self)?);
         }
-        items.shrink_to_fit();
         Ok(items)
     }
 
     fn string(&mut self) -> Result<String> {
         let len = length(self.u64()?)?;
-        let text = String::from_utf8_lossy(self.take(len)?);
-        self.charge::<u8>(text.len())?;
-        Ok(text.into_owned())
+        let bytes = self.take(len)?;
+        // A replacement character takes at least as many bytes as the sequence it replaces.
+        let too_large = || GgufError::HeaderTooLarge { limit: self.limit };
+        if len > self.limit.saturating_sub(self.taken) {
+            return Err(too_large());
+        }
+        let whole = std::str::from_utf8(bytes);
+        // Charged before it is made, at the size it gets: it may be longer than its bytes.
+        let size = match whole {
+            Ok(text) => text.len(),
+            Err(_) => lossy(bytes).try_fold(0usize, |n, part| n.checked_add(part.len())).ok_or_else(too_large)?,
+        };
+        self.charge::<u8>(size)?;
+        let mut text = String::new();
+        text.try_reserve_exact(size).map_err(|e| refused(format_args!("a header's text of {size} bytes"), e))?;
+        match whole {
+            Ok(whole) => text.push_str(whole),
+            Err(_) => text.extend(lossy(bytes)),
+        }
+        Ok(text)
     }
 
     /// A value inside `depth` arrays.
@@ -145,7 +176,7 @@ impl<'a> Cursor<'a> {
                 }
                 let elem = self.u32()?;
                 let n = length(self.u64()?)?;
-                MetaValue::Array(self.list(n, |c| c.value(elem, depth + 1))?)
+                MetaValue::Array(self.list(n, least_bytes(elem)?, |c| c.value(elem, depth + 1))?)
             }
             VT_UINT64 => MetaValue::U64(self.u64()?),
             VT_INT64 => MetaValue::I64(self.i64()?),
@@ -160,7 +191,7 @@ impl<'a> Cursor<'a> {
         if n_dims > MAX_DIMS {
             return Err(GgufError::Corrupt(format!("tensor {name} has {n_dims} dims, over {MAX_DIMS}")));
         }
-        let dims = self.list(n_dims, Self::u64)?;
+        let dims = self.list(n_dims, size_of::<u64>(), Self::u64)?;
         let mut info = TensorInfo { name, dims, ggml_type: self.u32()?, offset: self.u64()? };
         require_type(info.ggml_type, &info.name)?;
         info.checked_elems()?;
@@ -188,7 +219,7 @@ impl<'a> Cursor<'a> {
             let val = self.value(ty, 0)?;
             metadata.insert(key, val);
         }
-        let tensors = self.list(tensor_count, Self::tensor)?;
+        let tensors = self.list(tensor_count, LEAST_TENSOR, Self::tensor)?;
 
         let alignment = metadata
             .get("general.alignment")
@@ -206,6 +237,12 @@ impl<'a> Cursor<'a> {
             index: TensorIndex::default(),
         })
     }
+}
+
+/// The parts of the text `bytes` are read as, U+FFFD for what is none: together
+/// [`String::from_utf8_lossy`].
+fn lossy(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes.utf8_chunks().flat_map(|c| [c.valid(), if c.invalid().is_empty() { "" } else { "\u{FFFD}" }])
 }
 
 /// Leave out the 1s at the end of `dims`, all but a first one, which a tensor without dims
