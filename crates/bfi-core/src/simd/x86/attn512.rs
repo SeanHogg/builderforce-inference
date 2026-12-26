@@ -3,7 +3,7 @@
 //!   Accumulators 0 and 1 are the halves of one zmm here, 2 and 3 of another, fed the
 //!   same `fma(k, q, acc)` per lane, then added in its order: `(a0 + a1) + (a2 + a3)`,
 //!   low + high 128 bits, lanes `(0 + 2) + (1 + 3)`.
-//! - `strip`: `float::axpy_avx2` is `o + w·v` (a multiply, then an add) per element.
+//! - `strip`: `float::axpy_avx2` is `fma(w, v, o)` per element.
 
 use core::arch::x86_64::*;
 
@@ -57,8 +57,7 @@ impl RowKernels for Avx512Rows {
                     // `w != 0.0`, true for a NaN as in the scalar test.
                     let used = if ZEROS { _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(w, _mm512_setzero_ps()) } else { !0 };
                     for n in 0..N {
-                        let p = _mm512_mul_ps(w, v[n]);
-                        acc[r][n] = if ZEROS { _mm512_mask_add_ps(acc[r][n], used, acc[r][n], p) } else { _mm512_add_ps(acc[r][n], p) };
+                        acc[r][n] = if ZEROS { _mm512_mask3_fmadd_ps(w, v[n], acc[r][n], used) } else { _mm512_fmadd_ps(w, v[n], acc[r][n]) };
                     }
                 }
             }

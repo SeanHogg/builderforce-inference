@@ -1,6 +1,7 @@
 //! wasm32 SIMD128 kernels (the browser engine's CPU backend). The f32 dot and the
 //! `Q1_0` row dot accumulate in four lanes and equal their [`super::lanes`] twins bit
-//! for bit; `axpy` is element-wise and equals the scalar reference outright.
+//! for bit; `axpy` multiplies, then adds, as the scalar reference does (SIMD128 has no fused
+//! multiply-add; the native tables use one, so their bits can differ from these).
 
 use core::arch::wasm32::*;
 
