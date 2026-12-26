@@ -13,7 +13,7 @@
 //! host reads to build the store's fingerprint — never a constant of its own. The entry of an
 //! input that was cut also has `cut_tokens`, how many of its tokens the vector leaves out.
 
-use bfi_models::{embed_input_ids, EmbedRecipe, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPES};
+use bfi_models::{EmbedRecipe, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPES};
 use serde_json::{json, Map, Value};
 
 use crate::errors::{classify, error, EngineError, Kind};
@@ -94,7 +94,6 @@ pub async fn embed(
 ) -> Result<String, EngineError> {
     let texts = parse_inputs(request_json)?;
     let cap = MAX_INPUT_TOKENS.min(loaded.model.n_ctx());
-    let eos = loaded.tokenizer.eos();
     let mut rows = Vec::with_capacity(texts.len());
     let mut cut = Vec::with_capacity(texts.len());
     let mut prompt_tokens = 0;
@@ -102,14 +101,13 @@ pub async fn embed(
         if stop() {
             return Err(error(Kind::Aborted, ""));
         }
-        let of_text = loaded
+        let input = loaded
             .tokenizer
-            .encode(text, false)
+            .embed_input(text, cap)
             .map_err(|e| classify(Kind::Engine, &e.context("tokenize")))?;
-        let ids = embed_input_ids(&of_text, eos, cap);
-        cut.push(of_text.len() + usize::from(eos.is_some()) - ids.len());
-        prompt_tokens += ids.len();
-        rows.push(loaded.model.embed(&ids, host).await?);
+        cut.push(input.cut);
+        prompt_tokens += input.ids.len();
+        rows.push(loaded.model.embed(&input.ids, host).await?);
     }
     let mut response = response_json(loaded.tokenizer.embed_recipe(), &rows, prompt_tokens);
     mark_cut(&mut response, &cut);

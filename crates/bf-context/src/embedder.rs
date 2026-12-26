@@ -164,6 +164,9 @@ fn load(_: Option<&EmbedModel>) -> Result<Loaded, String> {
 #[cfg(feature = "embeddings")]
 fn read_header(model: &EmbedModel) -> Result<Header, String> {
     let file = bfi_gguf::GgufFile::open(&model.gguf).map_err(|e| format!("{e:#}"))?;
+    if let Some(refusal) = bfi_runtime::EmbedRefusal::of(file.header()) {
+        return Err(refusal.to_string());
+    }
     let dimension = file
         .header()
         .arch_u64("embedding_length")
@@ -271,14 +274,18 @@ mod tests {
         assert_eq!(fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
     }
 
-    /// A GGUF that is only a header: `keys` and a width.
     #[cfg(feature = "embeddings")]
-    fn header_only(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, model_id: &str) -> Arc<LazyEmbedder> {
+    const QWEN: [(&str, &str); 2] = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
+
+    /// A GGUF that is only a header: `keys`, a width and an end token.
+    #[cfg(feature = "embeddings")]
+    fn header_only(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_token: u32, model_id: &str) -> Arc<LazyEmbedder> {
         use bfi_gguf::MetaValue;
         let mut meta: std::collections::BTreeMap<String, MetaValue> =
             keys.iter().map(|(k, v)| (k.to_string(), MetaValue::String(v.to_string()))).collect();
         meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
         meta.insert("qwen3.embedding_length".into(), MetaValue::U32(width));
+        meta.insert("tokenizer.ggml.eos_token_id".into(), MetaValue::U32(end_token));
         let gguf = dir.join(format!("{model_id}.gguf"));
         std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[]).unwrap()).unwrap();
         LazyEmbedder::new(Some(EmbedModel { gguf, model_id: model_id.into() }))
@@ -290,13 +297,23 @@ mod tests {
         // regression: one revision and equal weights stood for every model, so a recipe of one
         // model's own would have made the others' indexes stale and changed their ranking.
         let dir = tempfile::tempdir().unwrap();
-        let qwen = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
-        let qwen = header_only(dir.path(), &qwen, 1024, "qwen3-embedding-0.6b-q8_0");
+        let qwen = header_only(dir.path(), &QWEN, 1024, 151_643, "qwen3-embedding-0.6b-q8_0");
         assert_eq!(qwen.fingerprint(), "emb1|bfi|qwen3-embedding-0.6b-q8_0|r3|1024|last-token|l2");
         assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0, min_share: 0.75 });
 
-        let bonsai = header_only(dir.path(), &[("general.basename", "Bonsai")], 2560, "bonsai-4b-q1_0");
+        let bonsai = header_only(dir.path(), &[("general.name", "Bonsai-4B")], 2560, 151_645, "bonsai-4b-q1_0");
         assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
         assert_eq!(bonsai.fusion(), Fusion::EQUAL);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn regression_a_file_with_another_end_token_leaves_the_search_to_keywords_and_says_why() {
+        // regression: its vectors were stored as the model's own.
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = header_only(dir.path(), &QWEN, 1024, 151_645, "qwen3-embedding-0.6b-q8_0");
+        assert_eq!(wrong.fingerprint(), "", "no vectors are read or written");
+        let notice = wrong.notice().unwrap();
+        assert!(notice.contains("embedding_refused: ") && notice.contains("151645"), "{notice}");
     }
 }
