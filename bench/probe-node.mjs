@@ -10,9 +10,9 @@ import { runEngine } from './probe-engine.mjs';
 const [dir, gguf, prompt] = process.argv.slice(2);
 try {
   const { BfiEngine } = createRequire(import.meta.url)(join(resolve(dir), 'index.js')).loadBfiNode();
-  const { info, text, finish } = await runEngine(BfiEngine, Readable.toWeb(createReadStream(gguf)), statSync(gguf).size, prompt);
+  const { info, text, end } = await runEngine(BfiEngine, Readable.toWeb(createReadStream(gguf)), statSync(gguf).size, prompt);
   console.error(`loaded ${JSON.stringify(info)}`);
-  console.error(`finish_reason ${finish}`);
+  console.error(`ended: ${end}`);
   console.log(text);
   process.exit(0);
 } catch (e) {

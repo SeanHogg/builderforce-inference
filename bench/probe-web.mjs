@@ -25,13 +25,13 @@ try {
   await mod.default({ module_or_path: '/pkg/bfi_web_bg.wasm' });
   if (mod.initThreads) await mod.initThreads(navigator.hardwareConcurrency);
   const model = await fetch(${JSON.stringify(`/model/${encodeURIComponent(basename(gguf))}`)});
-  const { info, text, finish } = await runEngine(mod.BfiEngine, model.body, ${statSync(gguf).size}, ${JSON.stringify(prompt)});
-  postMessage({ info, text, finish, threads: mod.initThreads ? navigator.hardwareConcurrency : 1 });
+  const { info, text, end } = await runEngine(mod.BfiEngine, model.body, ${statSync(gguf).size}, ${JSON.stringify(prompt)});
+  postMessage({ info, text, end, threads: mod.initThreads ? navigator.hardwareConcurrency : 1 });
 } catch (e) {
   postMessage({ error: String(e?.message ?? e) });
 }`;
 
-const { error, info, text, finish, threads } = await inChrome({
+const { error, info, text, end, threads } = await inChrome({
   pages: {
     '/': PAGE,
     '/worker.js': WORKER,
@@ -47,7 +47,7 @@ const { error, info, text, finish, threads } = await inChrome({
 }).catch((e) => ({ error: e.message }));
 if (error === undefined) {
   console.error(`loaded ${JSON.stringify(info)}, ${threads} threads`);
-  console.error(`finish_reason ${finish}`);
+  console.error(`ended: ${end}`);
   console.log(text);
 } else {
   console.error(`error: ${error}`);
