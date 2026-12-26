@@ -64,18 +64,22 @@ impl Host for Now {
 
 /// A four-token turn.
 pub fn chat(engine: &mut EngineState) -> Result<Value, EngineError> {
-    ask(engine, "hi", &mut |_| Ok(()), false)
+    ask(engine, &saying("hi"), &mut |_| Ok(()), false)
 }
 
-/// A four-token answer to `content`, each chunk of it given to `on_chunk`.
+/// A request for four tokens in answer to `content`.
+pub fn saying(content: &str) -> Value {
+    json!({ "messages": [{ "role": "user", "content": content }], "max_tokens": 4, "temperature": 0 })
+}
+
+/// The answer to `request`, each chunk of a streamed one given to `on_chunk`.
 pub fn ask(
     engine: &mut EngineState,
-    content: &str,
+    request: &Value,
     on_chunk: &mut dyn FnMut(&str) -> Result<(), EngineError>,
     stop: bool,
 ) -> Result<Value, EngineError> {
     let mut loaded = engine.begin_chat()?;
-    let request = json!({ "messages": [{ "role": "user", "content": content }], "max_tokens": 4, "temperature": 0 }).to_string();
-    let answer = block_on(EngineState::chat(&mut loaded, &request, &Now, on_chunk, &|| stop));
+    let answer = block_on(EngineState::chat(&mut loaded, &request.to_string(), &Now, on_chunk, &|| stop));
     engine.finish_chat(loaded, answer).map(|text| serde_json::from_str(&text).unwrap())
 }

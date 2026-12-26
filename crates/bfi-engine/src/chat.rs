@@ -24,26 +24,9 @@ mod speculative;
 /// Run one request. `on_chunk` receives each chunk JSON (when `stream: true`); `stop` is
 /// polled before every step (the host's abort, `unload`, a lost device). Resolves with
 /// the final completion JSON (`usage`, `finish_reason`, `tool_calls`). What the prefix cache
-/// had no memory for is in the result, or in the message of the error.
+/// had no memory for is in the result, or in the message of an error that came after it was
+/// asked: a request refused before that says nothing of an earlier turn's.
 pub async fn chat(
-    loaded: &mut Loaded,
-    request_json: &str,
-    host: &impl Host,
-    on_chunk: &mut dyn FnMut(&str) -> Result<(), EngineError>,
-    stop: &dyn Fn() -> bool,
-) -> Result<String, EngineError> {
-    let answered = answer(loaded, request_json, host, on_chunk, stop).await;
-    if answered.as_ref().is_err_and(|e| e.kind == Kind::Aborted) {
-        return answered; // The bare word is contract: the next turn's result says it.
-    }
-    let Some(why) = loaded.prefix.take_refusal() else { return answered };
-    match answered {
-        Ok(completion) => Ok(with_field(&completion, "prefixCacheError", why.into())),
-        Err(e) => Err(e.noting(why)),
-    }
-}
-
-async fn answer(
     loaded: &mut Loaded,
     request_json: &str,
     host: &impl Host,
@@ -62,7 +45,7 @@ async fn answer(
         return Err(error(Kind::InvalidRequest, "the rendered prompt is empty"));
     }
     let created = host.now_secs();
-    let mut turn = ChatTurn::new(
+    let turn = ChatTurn::new(
         &plan,
         &ids,
         loaded.model.n_ctx(),
@@ -70,6 +53,27 @@ async fn answer(
         created,
     )
     .map_err(|e| error(Kind::ContextExceeded, e))?;
+    let answered = answer(loaded, turn, ids, speculative::draft_len(req.speculative.as_ref()), host, on_chunk, stop).await;
+    if answered.as_ref().is_err_and(|e| e.kind == Kind::Aborted) {
+        return answered; // The bare word is contract: the next turn's result says it.
+    }
+    let Some(why) = loaded.prefix.take_refusal() else { return answered };
+    match answered {
+        Ok(completion) => Ok(with_field(&completion, "prefixCacheError", why.into())),
+        Err(e) => Err(e.noting(why)),
+    }
+}
+
+/// [`chat`] from the prefix cache on: `turn` over the prompt `ids`.
+async fn answer(
+    loaded: &mut Loaded,
+    mut turn: ChatTurn,
+    ids: Vec<u32>,
+    draft_len: Option<usize>,
+    host: &impl Host,
+    on_chunk: &mut dyn FnMut(&str) -> Result<(), EngineError>,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, EngineError> {
     let pieces: Arc<Vec<String>> = if turn.needs_pieces() {
         loaded.pieces()
     } else {
@@ -82,7 +86,7 @@ async fn answer(
     let Generated { held, logits, speculative } = decode(
         &mut loaded.model,
         loaded.draft.as_mut().map(|d| &mut d.model),
-        speculative::draft_len(req.speculative.as_ref()),
+        draft_len,
         &loaded.tokenizer,
         &pieces,
         &mut turn,

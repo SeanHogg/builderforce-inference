@@ -73,7 +73,7 @@ pub struct PrefixCache {
     budget_bytes: usize,
     tick: u64,
     forwarded: u64,
-    refused: Option<String>,
+    refused: Vec<String>,
 }
 
 impl Default for PrefixCache {
@@ -97,7 +97,7 @@ impl PrefixCache {
             budget_bytes,
             tick: 0,
             forwarded: 0,
-            refused: None,
+            refused: Vec::new(),
         }
     }
 
@@ -160,7 +160,7 @@ impl PrefixCache {
             false => self.snap.restore(hit, self.tick),
         };
         restored.unwrap_or_else(|e| {
-            self.refuse(format!("{} cached tokens could not be restored: {e:#}", hit.restore));
+            self.note_refusal(format!("{} cached tokens could not be restored: {e:#}", hit.restore));
             None
         })
     }
@@ -176,7 +176,7 @@ impl PrefixCache {
         }
         match state.snapshot() {
             Some(rows) => self.insert_whole(Entry::new(tokens.to_vec(), rows, logits.values.clone())),
-            None => self.refuse_copy(state, n),
+            None => self.refuse_copy(state, n, n),
         }
     }
 

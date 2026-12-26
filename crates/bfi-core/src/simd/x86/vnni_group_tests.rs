@@ -216,10 +216,13 @@ fn assert_q8_group(name: &str, vnni: GroupFn<BlockQ8_0>, edges: usize, block_cou
     }
 }
 
+/// A format, how its reference unpacks it and whether merged, its AVX2 group and the one under test.
+type KCase = (Fmt, KUnpackFn, bool, GroupFn<BlockQ8K>, GroupFn<BlockQ8K>);
+
 /// `vnni` (pair form for `Q4_K` / `Q5_K`, merged for `Q6_K`) equals the AVX2 group and
 /// the scalar reference bit for bit, on every activation pattern up to `edges`.
 fn assert_k_groups(name: &str, pair: GroupFn<BlockQ8K>, merged: GroupFn<BlockQ8K>, edges: usize, block_counts: &[usize]) {
-    let formats: [(Fmt, KUnpackFn, bool, GroupFn<BlockQ8K>, GroupFn<BlockQ8K>); 3] = [
+    let formats: [KCase; 3] = [
         (Fmt { id: TYPE_Q4_K, repack: repack_q4_k, codes: Some(4..144) }, unpack_q4_k, false, group_k_sum4, pair),
         (Fmt { id: TYPE_Q5_K, repack: repack_q5_k, codes: Some(4..176) }, unpack_q5_k, false, group_k_sum4, pair),
         (Fmt { id: TYPE_Q6_K, repack: repack_q6_k, codes: Some(0..208) }, unpack_q6_k, true, group_k, merged),

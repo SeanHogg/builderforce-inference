@@ -125,7 +125,7 @@ fn what_cannot_be_served_is_reported_not_dropped() {
     let reasons: Vec<&str> = scan.refused.iter().map(|r| r.reason.as_str()).collect();
     assert_eq!(scan.refused.len(), 3, "{reasons:?}");
     // regression: the coded reason is exactly the code and the base ref.
-    assert!(reasons.iter().any(|r| *r == "adapter_base_missing: tenant/art_base1"), "{reasons:?}");
+    assert!(reasons.contains(&"adapter_base_missing: tenant/art_base1"), "{reasons:?}");
     assert!(reasons.iter().any(|r| r.starts_with(MANIFEST_FILE)), "{reasons:?}");
     assert!(reasons.iter().any(|r| r.contains("format evermind is not served")), "{reasons:?}");
 }

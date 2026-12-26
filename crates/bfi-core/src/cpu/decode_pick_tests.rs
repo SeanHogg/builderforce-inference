@@ -216,10 +216,10 @@ fn a_forced_step_runs_where_the_type_lists_it_and_the_first_elsewhere() {
     use DecodeStep::{Rows, RowsAhead, Tile, TileAhead};
     const TILES: &[DecodeStep] = &[Tile, TileAhead];
     const PASSES: &[DecodeStep] = &[Rows, RowsAhead];
-    for c in 0..2 {
+    for (c, &pass) in PASSES.iter().enumerate() {
         assert_eq!(step_under(Some(TileAhead), TILES, c), TileAhead);
         assert_eq!(step_under(Some(TileAhead), PASSES, c), Rows);
-        assert_eq!(step_under(None, PASSES, c), PASSES[c]);
+        assert_eq!(step_under(None, PASSES, c), pass);
     }
     assert_eq!(step_under(None, TILES, 2), Tile, "a type with fewer candidates runs its first");
 }

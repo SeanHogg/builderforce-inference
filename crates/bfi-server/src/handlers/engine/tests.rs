@@ -92,7 +92,10 @@ fn a_request_for_the_loaded_model_never_resolves_it_in_the_store_again() {
     let state = AppState::new(ServerConfig::default());
     crate::test_support::install(&state, name, Scripted::saying(&["a"], 3));
     for asked in [name, "", name] {
-        assert!(with_loaded(&state, asked, || false, |loaded| Ok(assert_eq!(loaded.name, name))).is_ok(), "{asked:?}");
+        assert!(with_loaded(&state, asked, || false, |loaded| {
+            assert_eq!(loaded.name, name);
+            Ok(())
+        }).is_ok(), "{asked:?}");
     }
     assert!(matches!(with_loaded(&state, "another_bfi_no_scan_test", || false, |_| Ok(())), Err(ApiError::NoModel)));
 }
@@ -120,7 +123,7 @@ fn regression_a_tenant_model_whose_base_is_missing_is_a_503_leading_with_adapter
         models: Vec::new(),
         refused: vec![StoreRefusal { path: "store/tenant/l1".into(), reason, model: Some("tenant/l1".into()) }],
     };
-    let api = resolve_in(&refused(missing.to_string()), "tenant/l1", &EngineOptions::default()).err().expect("refused");
+    let api = resolve_in(&refused(missing.to_string()), "tenant/l1", &EngineOptions::default()).expect_err("refused");
     assert!(matches!(&api, ApiError::BaseMissing(_)));
     // The leading code is what `bfiErrors.ts` reads (`/^([a-z_]+):/`): base missing → 503 and
     // a download offer; an `adapter_refused:` prefix would make it a 422 and hide the offer.

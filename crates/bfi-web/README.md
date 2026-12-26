@@ -194,7 +194,7 @@ always a whole number of pages.
 When the memory to restore a cached prefix, or to keep a copy of this conversation, cannot
 be had, the answer is computed without it and the result carries `prefixCacheError`, a text
 that says why. When the turn fails as well, its error's message ends with that text. An
-aborted turn's message stays `aborted`, and the next result carries the text.
+aborted turn's message stays `aborted`, and the next answer's result carries the text.
 
 ### Speculative decoding
 

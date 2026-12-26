@@ -275,8 +275,8 @@ impl Engine {
         if n > 0 && n <= all_ids.len() {
             all_ids.truncate(n);
             self.prefix_cache.insert_owned(all_ids, state, logits);
-            self.report_refusal("");
         }
+        self.report_refusal("");
         generated
     }
 
@@ -369,6 +369,8 @@ enum Pushed {
     Continue,
 }
 
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod decode_tests;
 #[cfg(test)]
