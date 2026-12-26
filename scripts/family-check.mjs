@@ -92,7 +92,9 @@ async function native(file, env, { prompt, max }) {
   } finally {
     clearTimeout(timer);
     server.kill();
+    const stuck = setTimeout(() => server.kill('SIGKILL'), 10_000);
     await ended;
+    clearTimeout(stuck);
   }
 }
 

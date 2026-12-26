@@ -4,7 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
+import { spawnCapture } from './engines-bench.mjs';
 import { probe, toMarkdown } from './release-probe.mjs';
 import { runProbe } from './run-probe.mjs';
 
@@ -42,8 +44,8 @@ test('regression: a probe that answered and never exits is killed soon, and its 
   // regression: the check waited 40 minutes for it, of the job's 45, and then dropped the answer.
   const { code, out, err, killed, lines } = await run(ANSWER + HANG, { exitMs: SHORT });
   assert.deepEqual([code, out, killed], [0, 'Paris\n', true]);
-  assert.deepEqual(lines, ['probe killed: toy, web: answered and did not exit in 0.5 s']);
-  assert.equal(err, `ended: stop after 1 tokens\n${lines[0]}\n`);
+  assert.deepEqual(lines, ['::warning::probe killed: toy, web: answered and did not exit in 0.5 s']);
+  assert.equal(err, 'ended: stop after 1 tokens\nprobe killed: toy, web: answered and did not exit in 0.5 s\n');
 });
 
 test('a probe that hangs without a whole answer fails', async () => {
@@ -58,8 +60,8 @@ test('a probe that hangs without a whole answer fails', async () => {
     ['text without its final newline', `process.stdout.write("Par"); ${ENDED}`, partial],
   ]) {
     const r = await run(code + HANG, limits);
-    assert.deepEqual([r.code, r.killed, r.lines], [null, true, [`probe killed: toy, web: ${why}`]], what);
-    assert.ok(r.err.endsWith(`error: ${r.lines[0]}\n`), r.err);
+    assert.deepEqual([r.code, r.killed, r.lines], [null, true, [`::warning::probe killed: toy, web: ${why}`]], what);
+    assert.ok(r.err.endsWith(`error: probe killed: toy, web: ${why}\n`), r.err);
   }
 });
 
@@ -100,8 +102,17 @@ test('both probes print the end after the whole text, and nothing after it', () 
 test("a probe finds its limit, and the browser's wait ends before it", async () => {
   const { out } = await run(`console.log(process.env.PROBE_LIMIT_MS); ${ENDED}`);
   assert.equal(out, `${LONG}\n`);
-  const [, share] = readFileSync(new URL('probe-web.mjs', import.meta.url), 'utf8').match(/^const WAIT_MS = ([\d.]+) \* Number\(process\.env\.PROBE_LIMIT_MS \?\? /m);
+  const [, share] = readFileSync(new URL('probe-web.mjs', import.meta.url), 'utf8').match(/^const WAIT_MS = ([\d.]+) \* Number\(limit\);/m);
   assert.ok(share > 0 && share < 1, share);
+});
+
+test('regression: a limit that is no number is refused by its name', async () => {
+  // regression: an empty one ended the wait at once, as "no result after 0 s".
+  const script = fileURLToPath(new URL('probe-web.mjs', import.meta.url));
+  for (const limit of ['', 'soon', '0', '-5', '1e99']) {
+    const { code, err } = await spawnCapture(process.execPath, [script, 'dir', 'no.gguf', 'Q'], { ...process.env, PROBE_LIMIT_MS: limit }, LONG);
+    assert.deepEqual([code, err], [1, `error: PROBE_LIMIT_MS is "${limit}", not a number of milliseconds\n`]);
+  }
 });
 
 test('the release report does not take a build that answered and never exits for one that ran', async () => {
