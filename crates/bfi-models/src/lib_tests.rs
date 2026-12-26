@@ -29,6 +29,9 @@ mod padded_dims_tests;
 #[path = "lib_state_tests.rs"]
 mod state_tests;
 
+#[path = "lib_pass_tests.rs"]
+mod pass_tests;
+
 #[test]
 fn registry_lookup_by_architecture_name() {
     let arch = architecture_for("qwen3").expect("qwen3 must self-register via inventory");
