@@ -268,11 +268,12 @@ fn regression_a_matrix_read_only_by_row_is_not_reordered_for_matmuls() {
     // regression: an untied token embedding, and a fused tensor about to be split, were
     // uploaded in the CPU's matmul layout: rewritten for a kernel that never reads them.
     use bfi_core::{Backend, DType, Storage};
-    use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
-    let data = synthetic_blocks(TYPE_Q8_0, 48, 5).unwrap();
-    let matrix = |name: &str| TensorWrite { name: name.into(), dims: vec![32, 48], ty: bfi_gguf::lookup_type(TYPE_Q8_0).unwrap(), data: data.clone() };
+    use bfi_gguf::{synthetic_blocks, TYPE_Q4_K};
+    // Q4_K: every CPU that stores any type in groups by itself stores this one.
+    let data = synthetic_blocks(TYPE_Q4_K, 48, 5).unwrap();
+    let matrix = |name: &str| TensorWrite { name: name.into(), dims: vec![256, 48], ty: bfi_gguf::lookup_type(TYPE_Q4_K).unwrap(), data: data.clone() };
     let in_groups = |t: &bfi_core::Tensor| matches!(t.storage, Storage::Interleaved(_));
-    let layout = in_groups(&CpuBackend.upload_quant(&[48, 32], DType::Q8_0, &data).unwrap());
+    let layout = in_groups(&CpuBackend.upload_quant(&[48, 256], DType::Q4_K, &data).unwrap());
     if !layout {
         bfi_core::skip_test("no weight is stored in groups here");
     }

@@ -103,6 +103,11 @@ jobs:
           at_least 110 --release -p bfi-core --lib -- cpu::
           at_least 7 --release -p bfi-models --lib -- full_prompt incremental_decode single_token_decodes prefills_bits decodes_finite load_and_forward
           ! grep 'SKIPPED .*AVX-VNNI not detected' "$RUNNER_TEMP/tests.txt"
+      # The emulated CPU keeps its GGUF rows by itself, so the steps above read no stored group.
+      - name: Weights stored in groups, read back on the AVX2 group kernels
+        env:
+          BFI_WEIGHT_LAYOUT: groups
+        run: bash scripts/retry-emulator-abort.sh bash scripts/cargo-test-at-least.sh 5 --release -p bfi-core --lib -- interleaved::tests::
 
   # Most users run Windows, and macOS has a libm of its own: the same tests there (no timings).
   test-desktop:
