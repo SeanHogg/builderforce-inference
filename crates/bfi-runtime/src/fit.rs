@@ -267,6 +267,9 @@ fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
 }
 
 #[cfg(test)]
+#[path = "fit/header_fixture.rs"]
+mod header_fixture;
+#[cfg(test)]
 #[path = "fit/tests.rs"]
 mod tests;
 #[cfg(test)]
