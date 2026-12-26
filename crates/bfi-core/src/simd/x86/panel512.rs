@@ -59,7 +59,7 @@ unsafe fn lane<const M: usize>(pk: *const f32, stride: usize, panel: &[Lanes], j
 /// `a[m] + b[m]`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-fn add<const M: usize>(mut a: [__m512; M], b: [__m512; M]) -> [__m512; M] {
+fn sum<const M: usize>(mut a: [__m512; M], b: [__m512; M]) -> [__m512; M] {
     for (a, b) in a.iter_mut().zip(b) {
         *a = _mm512_add_ps(*a, b);
     }
@@ -71,13 +71,13 @@ fn add<const M: usize>(mut a: [__m512; M], b: [__m512; M]) -> [__m512; M] {
 unsafe fn score_keys<const M: usize>(pk: *const f32, stride: usize, panel: &[Lanes], scale: f32, out: &mut [Lanes]) {
     assert_eq!(out.len(), M);
     // SAFETY: the caller's.
-    let sum = unsafe {
+    let dots = unsafe {
         // Lanes j + (j + 4), then (0 + 2) + (1 + 3).
-        let half = |j| add::<M>(lane::<M>(pk, stride, panel, j), lane::<M>(pk, stride, panel, j + 4));
-        let even = add::<M>(half(0), half(2));
-        add::<M>(even, add::<M>(half(1), half(3)))
+        let half = |j| sum::<M>(lane::<M>(pk, stride, panel, j), lane::<M>(pk, stride, panel, j + 4));
+        let even = sum::<M>(half(0), half(2));
+        sum::<M>(even, sum::<M>(half(1), half(3)))
     };
-    for (o, s) in out.iter_mut().zip(sum) {
+    for (o, s) in out.iter_mut().zip(dots) {
         // SAFETY: 16 aligned floats.
         unsafe { _mm512_store_ps(o.0.as_mut_ptr(), _mm512_mul_ps(s, _mm512_set1_ps(scale))) };
     }
