@@ -18,6 +18,7 @@ const MENTIONS_ONLY = {
   'bfi-core/src/cpu/rope_angles.rs': 'the RoPE formula; names which of its two pairings llama.cpp calls NEOX',
   'bfi-core/src/dtype.rs': 'names the GGUF type ids',
   'bfi-core/src/gpu_kernels.rs': 'takes the GGUF type id as `ggml_type`',
+  'bfi-core/src/simd/x86/grouped.rs': 'a test comment compares measured decode speed with llama.cpp',
   'bfi-engine/src/loader.rs': 'names the Q8_0 block bfi-gguf implements',
   'bfi-gguf/src/header_cursor.rs': "undoes the padding ggml's writer gives a tensor's dims",
   'bfi-gguf/src/lib.rs': 'points at types/ (listed)',

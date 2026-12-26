@@ -21,6 +21,11 @@ This was written before the first run of this build. `bench/paired-rule.mjs` hol
 - **Invalid:** the off build, the base or a rival fails, or a build did not run its kernels (`bfi_amx` must report
   `amx-int8` and `bfi_off` `avx512-vnni` in every run). A cell that has all 10 rounds and loses still makes it lost.
 
+Two more conditions were fixed before timing. They apply even if the script cannot finish its report.
+
+- If we cancel after the start marker, the draw is lost.
+- If a job ends early and a cell already has at least nine losing rounds with a median loss over 2 %, the draw is lost.
+
 ## Draws
 
 **A draw is used as soon as the first `bfi_amx` timing exists, however the job ends:** a verdict, invalid, a crash, a
@@ -55,7 +60,24 @@ the marker is what counts.
 
 ## Runs
 
-None yet.
+[Run 51973422870, job 3](https://github.com/SeanHogg/builderforce-inference/actions/runs/51973422870/job/160693280402)
+gave **lands** on draw 1. Commit `88250fa`, Xeon 6975P-C, 2 threads, Qwen3-0.6B, ten interleaved rounds.
+AMX won all ten pp512 rounds against the same binary with AMX off on each file. The median of the paired
+gains was 10.8 % on Q4_K_M and 6.3 % on Q8_0. No cell met the loss rule in either comparison. The decision
+is final. No second draw.
+
+The artifact `amx-rule` holds `runs.json` and `rule.md`. These are medians (min–max) in tokens/s. For pp512
+the bfi builds read 513 tokens and the other engines read 512 as explained above.
+
+| File | Cell | AMX on | AMX off | Base | llama.cpp | ik_llama.cpp |
+|---|---|---|---|---|---|---|
+| Q4_K_M | pp512 | 517.8 (512.4–525.8) | 469.5 (457.7–474.9) | 467.4 (454.9–470.9) | 461.7 (454.1–464.4) | 485.4 (482.3–492.0) |
+| Q4_K_M | tg128 | 60.6 (59.2–61.5) | 60.8 (58.9–62.2) | 60.3 (58.3–61.9) | 39.1 (37.2–40.6) | 28.3 (26.8–33.0) |
+| Q8_0 | pp512 | 580.4 (568.1–598.2) | 545.4 (527.0–559.7) | 542.2 (532.3–559.8) | 464.0 (457.3–468.1) | 572.1 (564.8–576.5) |
+| Q8_0 | tg128 | 42.3 (41.4–43.0) | 42.2 (41.8–43.1) | 42.5 (41.3–43.3) | 40.9 (40.2–41.3) | 32.4 (31.9–32.8) |
+
+The AMX-on and AMX-off ranges were disjoint for pp512 and overlapped for tg128 on both files.
+The Q8_0 pp512 ranges for AMX on and ik_llama.cpp overlapped.
 
 ## Background: the earlier build
 

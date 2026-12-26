@@ -8,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
+
+test('regression: the AVX2 emulator runs stored groups with a YAML-safe Rust module filter', () => {
+  // A plain YAML value ending in :: stops GitHub from loading the workflow.
+  const workflow = readFileSync(script('../.github/workflows/cpu-kernels.yml'), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(workflow, /BFI_WEIGHT_LAYOUT: groups\n +run: \|\n +bash scripts\/retry-emulator-abort\.sh bash scripts\/cargo-test-at-least\.sh 6 --release -p bfi-core --lib -- interleaved::tests::\n/);
+});
+
 const dirs = [];
 after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
