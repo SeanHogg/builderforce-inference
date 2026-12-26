@@ -2,8 +2,9 @@
 # by pushing the reviewed commit to bench/ai15-amx-rule, and by nothing else.
 #
 # Hosted runners do not say which CPU they get, so up to 12 jobs try one after another. The first on an
-# AMX host decides; the ones after it find its result and do nothing. A job that fails (a kernel test,
-# an invalid bench) cancels the rest: nothing is tried again by itself.
+# AMX host draws; the ones after it find its marker and do nothing. A job that fails (a kernel test,
+# an invalid bench) cancels the rest. bench/paired-draw.mjs says whether a job may draw at all: the marker
+# goes up right before the first timing, and later runs and re-runs find it.
 name: AMX rule
 on:
   push:
@@ -13,6 +14,7 @@ permissions:
   actions: read
 concurrency:
   group: amx-rule
+  cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
   BASE_COMMIT: 8748f9183ef70732df2095254117a6eb1d336da3
@@ -25,7 +27,7 @@ defaults:
 jobs:
   decide:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 330
     strategy:
       fail-fast: true
       max-parallel: 1
@@ -33,14 +35,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Is this an AMX host, and is the decision still open?
+      - name: May this run draw?
         env:
           GH_TOKEN: ${{ github.token }}
+        run: node bench/paired-draw.mjs
+      - name: Is this an AMX host?
+        if: env.DRAW
         run: |
           echo "CPU $(lscpu | grep 'Model name' | sed 's/.*: *//'), commit $GITHUB_SHA, run $GITHUB_RUN_ID, try ${{ matrix.try }}"
-          decided=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '[.artifacts[] | select(.name == "amx-rule")] | length')
-          if [ "$decided" != 0 ]; then echo "decided by an earlier job"
-          elif grep -qw amx_int8 /proc/cpuinfo; then echo "AMX host"; echo GO=1 >> "$GITHUB_ENV"
+          if grep -qw amx_int8 /proc/cpuinfo; then echo "AMX host"; echo GO=1 >> "$GITHUB_ENV"
           else echo "no AMX"; fi
           echo "THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
@@ -71,13 +74,22 @@ jobs:
           u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
           for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o "../$q.gguf" "$u/Qwen3-0.6B-$q.gguf"; done
           printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a ../Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c ../Q8_0.gguf | sha256sum -c -
+      # The draw counts from here. No marker, no timing.
+      - name: Mark the draw
+        if: env.GO
+        run: echo "run $GITHUB_RUN_ID try ${{ matrix.try }} commit $GITHUB_SHA $(lscpu | grep 'Model name')" | tee amx-rule-started.txt
+      - uses: actions/upload-artifact@v4
+        if: env.GO
+        with: { name: amx-rule-started, path: amx-rule-started.txt, if-no-files-found: error, retention-days: 90 }
       - name: The run
         if: env.GO
+        timeout-minutes: 210
         run: |
           w=$(cd .. && pwd)
           node bench/paired-run.mjs --out amx-rule --threads "$THREADS" --new "$w/bfi-new" --new-commit "$GITHUB_SHA" --base "$w/bfi-base" --base-commit "$BASE_COMMIT" \
             --llamacpp "$w/llama/build/bin/llama-bench" --ik "$w/ik/build/bin/llama-bench" --q4 "$w/Q4_K_M.gguf" --q8 "$w/Q8_0.gguf"
           cat amx-rule/rule.md >> "$GITHUB_STEP_SUMMARY"
+      # On a cancel and a timeout too. A runner that dies uploads nothing: the job log has every run then.
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && env.GO }}
-        with: { name: amx-rule, path: amx-rule, if-no-files-found: ignore }
+        if: ${{ always() && env.GO }}
+        with: { name: amx-rule, path: amx-rule, if-no-files-found: ignore, retention-days: 90 }
