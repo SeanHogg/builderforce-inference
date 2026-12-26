@@ -47,3 +47,17 @@ jobs:
       - run: cargo build --release -p bfi-node && cp target/release/libbfi_node.so target/release/bfi_node.node
       - run: cd crates/bfi-web && npm run build
       - run: node bench/embed-refusal.mjs "$GGUF"
+      - name: Vectors with weights in rows and in groups, x86-64
+        if: always()
+        run: bash bench/embed-grouped.sh "$GGUF"
+  grouped-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: node bench/models.mjs models qwen3-embedding | sed "s/^qwen3-embedding=/GGUF=/" >> "$GITHUB_ENV"
+      - run: bash bench/embed-grouped.sh "$GGUF"
