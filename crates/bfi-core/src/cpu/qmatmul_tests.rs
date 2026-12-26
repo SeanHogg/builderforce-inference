@@ -227,7 +227,7 @@ fn regression_a_fused_calls_second_products_take_one_tasks_rows() {
     let (n_tokens, n_out, n_in) = (40, 40 * MAX_TASK_ROWS, 256);
     let w = synthetic_blocks(TYPE_Q4_K, n_out, 31).unwrap();
     let q = quant_dot(TYPE_Q4_K);
-    let Some(q) = q else { return };
+    let Some(q) = q else { return crate::skip_test("no Q4_K integer kernel at this SIMD level") };
     let weight = || Weight { q, rows: WeightRows::Gguf(&w, w.len() / n_out) };
     let x = synthetic_floats(n_tokens * n_in, 32);
     let mut out = vec![f32::NAN; n_tokens * n_out];

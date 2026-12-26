@@ -293,18 +293,18 @@ impl Backend for CpuBackend {
     }
 
     fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
-        self.matmul_swiglu_in(Vec::new(), gate, up, x)
+        Ok(self.matmul_swiglu_in(Vec::new(), gate, up, x)?.0)
     }
 
-    fn matmul_swiglu_in(&self, spare: Vec<f32>, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+    fn matmul_swiglu_in(&self, spare: Vec<f32>, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<(Tensor, bool)> {
         match gemv::matmul_swiglu(gate, up, x)? {
-            Some(out) => Ok(out),
+            Some(out) => Ok((out, false)),
             None => match matmul_fused_in(spare, &[gate, up], x, gemv::Epilogue::SwiGlu)? {
                 Some(out) => {
                     let (n_tokens, n_out, _) = matmul_dims(gate, x)?;
-                    Ok(Tensor::f32(vec![n_tokens, n_out], out))
+                    Ok((Tensor::f32(vec![n_tokens, n_out], out), true))
                 }
-                None => compose::matmul_swiglu(self, gate, up, x),
+                None => Ok((compose::matmul_swiglu(self, gate, up, x)?, false)),
             },
         }
     }
