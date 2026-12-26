@@ -114,9 +114,11 @@ impl Route {
 }
 
 /// The toy's byte-level vocabulary, and after it the end marker a chat model says; its
-/// end-of-text token is `eos`. With none it goes on until something stops it.
+/// end-of-text token is `eos`. With none it has no end marker either, which ends an answer by
+/// its text, and goes on until something stops it.
 fn toy(eos: Option<u32>) -> (AppState, tempfile::TempDir) {
-    let tokens = [byte_level_letters(), vec!["<|im_end|>".into()]].concat();
+    let last = if eos.is_some() { "<|im_end|>" } else { "ok" };
+    let tokens = [byte_level_letters(), vec![last.into()]].concat();
     let mut keys = vec![("model", MetaValue::String("gpt2".into())), ("tokens", strings(tokens))];
     keys.extend(eos.map(|id| ("eos_token_id", MetaValue::U32(id))));
     serve(&keys)
