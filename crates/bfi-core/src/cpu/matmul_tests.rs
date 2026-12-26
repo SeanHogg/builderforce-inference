@@ -178,7 +178,7 @@ fn regression_swiglu_into_spare_memory_gives_the_bits_of_a_new_buffer() {
             let bits = |t: Tensor| (t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), t.shape);
             let want = bits(b.matmul_swiglu(&gate, &up, &x).unwrap());
             for held in [n_tokens * n_out, 200 * n_out, 3] {
-                let run = || bits(b.matmul_swiglu_in(vec![f32::NAN; held], &gate, &up, &x).unwrap());
+                let run = || bits(b.matmul_swiglu_in(vec![f32::NAN; held], &gate, &up, &x).unwrap().0);
                 assert_eq!(run(), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}");
                 assert_eq!(crate::par::with_sequential(run), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}, sequential");
                 for threads in [1, 2, 3, 4] {
@@ -186,6 +186,41 @@ fn regression_swiglu_into_spare_memory_gives_the_bits_of_a_new_buffer() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn regression_a_multi_token_swiglu_result_is_written_in_the_spare_memory() {
+    // regression: equal bits alone also pass when the spare is freed and a new buffer taken.
+    use crate::simd::quant_dot;
+    if quant_dot(DType::Q4_K.ggml_id()).is_none() {
+        // Without one the call composes and frees the spare.
+        return crate::skip_test("no Q4_K integer kernel at this SIMD level");
+    }
+    let (n_tokens, n_out, n_in) = (5, 40, 512);
+    let (gate, up) = (quant(DType::Q4_K, n_out, n_in, 51), quant(DType::Q4_K, n_out, n_in, 52));
+    let x = Tensor::f32(vec![n_tokens, n_in], synthetic_floats(n_tokens * n_in, 53));
+    let spare = vec![f32::NAN; n_tokens * n_out];
+    let at = spare.as_ptr();
+    let (got, reusable) = CpuBackend.matmul_swiglu_in(spare, &gate, &up, &x).unwrap();
+    assert_eq!(got.as_f32().unwrap().as_ptr(), at);
+    assert!(reusable);
+}
+
+#[test]
+fn regression_a_swiglu_result_that_did_not_fuse_is_not_reported_reusable() {
+    // regression: the caller kept any multi-token result as its next spare, also one from a
+    // path that never writes into a spare.
+    let (n_out, n_in) = (40, 512);
+    let f32s = |rows: usize, seed| Tensor::f32(vec![rows, n_in], synthetic_floats(rows * n_in, seed));
+    let q4 = quant(DType::Q4_K, n_out, n_in, 61);
+    for (case, gate, up, n_tokens) in [
+        ("F32", f32s(n_out, 62), f32s(n_out, 63), 5),
+        ("two activation formats", quant(DType::Q8_0, n_out, n_in, 64), q4.clone(), 5),
+        ("one-token GEMV", q4.clone(), q4, 1),
+    ] {
+        let (_, reusable) = CpuBackend.matmul_swiglu_in(Vec::new(), &gate, &up, &f32s(n_tokens, 65)).unwrap();
+        assert!(!reusable, "{case}");
     }
 }
 
