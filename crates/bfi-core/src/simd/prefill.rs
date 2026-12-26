@@ -107,7 +107,8 @@ pub(crate) fn active() -> &'static Prefill {
 }
 
 /// The kernels a long prompt's 16-row groups run on in this process: `amx-int8`, `avx512-vnni`,
-/// `i8mm`, or `none`.
+/// `i8mm`, or `none`. The first call chooses them, which on Linux asks for the AMX grant
+/// (`arch_prctl`) where the CPU has AMX.
 pub fn prefill_groups() -> &'static str {
     active().groups
 }

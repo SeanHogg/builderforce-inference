@@ -8,7 +8,8 @@
 //   node bench/paired-run.mjs --out out --threads 2 --new /p/bfi --new-commit <sha> --base /p/bfi-base \
 //     --base-commit <sha> --llamacpp /p/llama-bench --ik /p/llama-bench --q4 /m/Q4_K_M.gguf --q8 /m/Q8_0.gguf
 //
-// Writes runs.json and rule.md, and exits 0 for a decision ('lands', 'lost', 'undecided'), 1 for none.
+// Writes runs.json after every run, and rule.md at the end. Each run is also a line of the log. Exits 0 for a
+// decision ('lands', 'lost', 'undecided'), 1 for none.
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
@@ -27,7 +28,16 @@ export function cellCommand(engine, exe, gguf, cell, threads) {
 
 /// `{ value, groups, tokens }` of a run's output: tok/s, the prefill kernels a bfi build says it
 /// chose, and the prompt tokens it read (null where not printed).
+/// Output that cannot be read is no value.
 export function parseCell(engine, cell, out, err) {
+  try {
+    return readCell(engine, cell, out, err);
+  } catch (e) {
+    return { value: null, groups: null, tokens: null, error: `unreadable output: ${e.message}` };
+  }
+}
+
+function readCell(engine, cell, out, err) {
   if (cell === 'tg128') {
     const t = parseBenchOutput(out);
     return { value: (engine.startsWith('bfi') ? t.tg_lb : t.tg) ?? null, groups: out.match(/^prefill groups: (\S+)/m)?.[1] ?? null, tokens: null };
@@ -55,13 +65,14 @@ export async function runAll(measure, log = () => {}) {
 }
 
 const range = (v) => {
+  if (!v.length) return 'unmeasured';
   const s = stats(v);
   return `${s.median.toFixed(1)} (${s.min.toFixed(1)}-${s.max.toFixed(1)})`;
 };
 
 function pairTable(runs, next, base) {
   const rows = pairCells(runs, next, base).map((c) => `| ${c.model} | ${c.cell} | ${c.wins} | ${c.losses} | ${percent(c.change)} | ${loses(c) ? 'loses' : gains(c) ? 'gains' : 'neither'} |`);
-  return [`## ${next} against ${base}, ${ROUNDS} rounds`, '', '| Model | Cell | Rounds faster | Rounds slower | Median change | Rule |', '|---|---|---|---|---|---|', ...rows, ''];
+  return [`## ${next} against ${base}, the cells with all ${ROUNDS} rounds`, '', '| Model | Cell | Rounds faster | Rounds slower | Median change | Rule |', '|---|---|---|---|---|---|', ...rows, ''];
 }
 
 /// `active` for a build: 'yes' or 'no' when every run says the same, else 'unknown'.
@@ -75,19 +86,17 @@ export function report(runs, { verdict, reason }, meta) {
   const L = [`# AMX prefill rule: ${verdict}`, '', reason, ''];
   L.push('| Fact | Value |', '|---|---|', ...Object.entries(meta).map(([k, v]) => `| ${k} | ${v} |`));
   for (const e of [ON, OFF]) L.push(`| AMX active, ${e} | ${amxActive(runs, e)} |`);
-  L.push('');
-  const complete = verdict !== 'invalid' && runs.length === ENGINES.length * MODELS.length * CELLS.length * ROUNDS && runs.every((r) => r.value > 0);
-  if (complete) {
-    L.push(...pairTable(runs, ON, OFF), ...pairTable(runs, OFF, BASE));
-    L.push('## tok/s, median (min-max)', '', `| Model | Cell | Tokens a call | ${ENGINES.join(' | ')} |`, `|---|---|---|${'---|'.repeat(ENGINES.length)}`);
-    for (const model of MODELS) {
-      for (const cell of CELLS) {
-        const of = (e) => runs.filter((r) => r.model === model && r.cell === cell && r.engine === e);
-        L.push(`| ${model} | ${cell} | ${of(ON)[0].tokens ?? 1} | ${ENGINES.map((e) => range(of(e).map((r) => r.value))).join(' | ')} |`);
-      }
+  L.push(`| AMX active, ${BASE} | no AMX code in this commit |`, '');
+  L.push(...pairTable(runs, ON, OFF), ...pairTable(runs, OFF, BASE));
+  L.push('## tok/s, median (min-max)', '', `| Model | Cell | Tokens a call | ${ENGINES.join(' | ')} |`, `|---|---|---|${'---|'.repeat(ENGINES.length)}`);
+  for (const model of MODELS) {
+    for (const cell of CELLS) {
+      const of = (e) => runs.filter((r) => r.model === model && r.cell === cell && r.engine === e && r.value > 0);
+      const tokens = cell === 'tg128' ? 1 : (of(ON)[0]?.tokens ?? 'unmeasured');
+      L.push(`| ${model} | ${cell} | ${tokens} | ${ENGINES.map((e) => range(of(e).map((r) => r.value))).join(' | ')} |`);
     }
-    L.push('');
   }
+  L.push('');
   L.push('## Other load before the runs, % of the machine (every run counts)', '', '| Round | Median | Most |', '|---|---|---|');
   for (let round = 1; round <= ROUNDS; round++) {
     const load = runs.filter((r) => r.round === round && Number.isFinite(r.load_pct)).map((r) => r.load_pct);
@@ -131,13 +140,17 @@ async function main() {
     [BASE]: `${o['base-commit']}, binary ${sha(o.base)}`,
     Started: new Date().toISOString(),
   };
-  const runs = await runAll(measure, (r) => console.log(JSON.stringify(r)));
-  writeFileSync(join(o.out, 'runs.json'), JSON.stringify({ meta, runs }, null, 1));
+  const kept = [];
+  const runs = await runAll(measure, (r) => {
+    console.log(JSON.stringify(r));
+    kept.push(r);
+    writeFileSync(join(o.out, 'runs.json'), JSON.stringify({ meta, runs: kept }));
+  });
   const decision = decide(runs);
   const md = report(runs, decision, meta);
   writeFileSync(join(o.out, 'rule.md'), md);
   console.log(md);
-  if (decision.verdict === 'invalid') process.exitCode = 1;
+  if (!['lands', 'lost', 'undecided'].includes(decision.verdict)) process.exitCode = 1;
 }
 
 if (process.argv[1]?.endsWith('paired-run.mjs')) await main();
