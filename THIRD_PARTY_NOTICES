@@ -731,6 +731,7 @@ Each line: crate, version, the licence it is used under, and the binaries that c
   unicode-ident 1.0.26  Unicode-3.0  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   unicode-normalization 0.1.26  MIT  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   unicode-normalization 0.1.26  Unicode-3.0  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
+  unicode-normalization-alignments 0.1.12  MIT  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   unicode-segmentation 1.13.3  MIT  (bfi-node, bfi-web)
   unicode-width 0.2.2  MIT  (bfi-node)
   unicode-xid 0.2.6  MIT  (bfi-node, bfi-web)
@@ -4048,7 +4049,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-MIT: gimli 0.32.3, heck 0.5.0, unicode-normalization 0.1.26, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+MIT: gimli 0.32.3, heck 0.5.0, unicode-normalization 0.1.26, unicode-normalization-alignments 0.1.12, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The Rust Project Developers
@@ -9717,7 +9718,8 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-MIT: unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+MIT: unicode-normalization-alignments 0.1.12, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+unicode-normalization-alignments 0.1.12: its COPYRIGHT
 unicode-segmentation 1.13.3: its COPYRIGHT
 unicode-width 0.2.2: its COPYRIGHT
 unicode-xid 0.2.6: its COPYRIGHT

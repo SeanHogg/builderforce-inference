@@ -167,10 +167,14 @@ export interface BfiSupport {
   /** @deprecated Use maxBufferSizeBytes. */
   maxBufferBytes: number; requestedPowerPreference: string; f16: boolean;
   backends: { webgpu: BfiWebGpuSupport; cpu: BfiCpuSupport };
-  /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
-   *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
+  /** The recipe of this engine's `embed()` for a model that `embeddingModels` does not list, before
+   *  any model is loaded: the same values as `bfi` in its response. Fixed when the engine was built; it needs no adapter, but this promise also
    *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
    *  model on the GPU rejects it. Absent in engines older than the field. */
-  embedding?: BfiEmbeddingRecipe
+  embedding?: BfiEmbeddingRecipe;
+  /** The same for each model with a recipe of its own, by its name without the quantisation. A model
+   *  is known by its GGUF header; its responses carry these values. Absent in engines older than the
+   *  field, which give every model the recipe in `embedding`. */
+  embeddingModels?: Record<string, BfiEmbeddingRecipe>
 }
 "#;

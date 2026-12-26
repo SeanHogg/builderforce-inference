@@ -12,8 +12,8 @@
 //! `embedding` objects plus `bfi: { dimensions, pooling, normalised, revision }`, which a
 //! host reads to build the store's fingerprint — never a constant of its own.
 
-use bfi_models::{embed_input_ids, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
-use serde_json::{json, Value};
+use bfi_models::{embed_input_ids, EmbedRecipe, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPES};
+use serde_json::{json, Map, Value};
 
 use crate::errors::{classify, error, EngineError, Kind};
 use crate::host::Host;
@@ -44,14 +44,20 @@ pub fn parse_inputs(request_json: &str) -> Result<Vec<String>, EngineError> {
     Ok(texts)
 }
 
-/// What made a vector: `support().embedding`, and part of every response's `bfi`.
-pub(crate) fn recipe_json() -> Value {
-    json!({ "revision": EMBED_RECIPE_REVISION, "pooling": EMBED_POOLING, "normalised": EMBED_NORMALISED })
+/// What makes a model's vectors: part of every response's `bfi`.
+pub(crate) fn recipe_json(recipe: &EmbedRecipe) -> Value {
+    json!({ "revision": recipe.revision, "pooling": EMBED_POOLING, "normalised": EMBED_NORMALISED })
 }
 
-/// The response JSON for `rows` (one vector per input).
-pub fn response_json(rows: &[Vec<f32>], prompt_tokens: usize) -> Value {
-    let mut bfi = recipe_json();
+/// The same for every model with a recipe of its own, by `EmbedRecipe::model`:
+/// `support().embeddingModels`, which is asked before any model is loaded.
+pub(crate) fn recipes_json() -> Value {
+    EMBED_RECIPES.iter().map(|r| (r.model.to_string(), recipe_json(r))).collect::<Map<_, _>>().into()
+}
+
+/// The response JSON for `rows` (one vector per input), made by `recipe`.
+pub fn response_json(recipe: &EmbedRecipe, rows: &[Vec<f32>], prompt_tokens: usize) -> Value {
+    let mut bfi = recipe_json(recipe);
     bfi["dimensions"] = json!(rows.first().map_or(0, Vec::len));
     json!({
         "object": "list",
@@ -91,12 +97,13 @@ pub async fn embed(
         prompt_tokens += ids.len();
         rows.push(loaded.model.embed(&ids, host).await?);
     }
-    Ok(response_json(&rows, prompt_tokens).to_string())
+    Ok(response_json(loaded.tokenizer.embed_recipe(), &rows, prompt_tokens).to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bfi_models::EMBED_RECIPE_REVISION;
 
     #[test]
     fn a_string_or_an_array_of_strings_is_the_input() {
@@ -115,7 +122,7 @@ mod tests {
 
     #[test]
     fn the_response_names_the_recipe_a_fingerprint_is_built_from() {
-        let v = response_json(&[vec![0.6, 0.8], vec![1.0, 0.0]], 7);
+        let v = response_json(&EmbedRecipe::GENERAL, &[vec![0.6, 0.8], vec![1.0, 0.0]], 7);
         assert_eq!(v["object"], "list");
         assert_eq!(v["data"][1]["index"], 1);
         assert_eq!(v["data"][0]["embedding"].as_array().unwrap().len(), 2);
@@ -134,6 +141,21 @@ mod tests {
         let mut embedding = crate::Support { webgpu, cpu }.to_json()["embedding"].take();
         assert_eq!(embedding["revision"], EMBED_RECIPE_REVISION);
         embedding["dimensions"] = json!(2);
-        assert_eq!(embedding, response_json(&[vec![0.6, 0.8]], 1)["bfi"]);
+        assert_eq!(embedding, response_json(&EmbedRecipe::GENERAL, &[vec![0.6, 0.8]], 1)["bfi"]);
+    }
+
+    #[test]
+    fn regression_a_model_reports_its_own_revision_and_support_lists_it() {
+        // regression: one revision stood for every model, so a change to one model's recipe
+        // made the vectors stored for all the others stale.
+        let webgpu = crate::AdapterInfo::unsupported("no adapter");
+        let cpu = crate::CpuInfo { simd: true, threads: 1, kv_budget_bytes: 1, max_memory_bytes: 2, device_memory_bytes: None };
+        let support = crate::Support { webgpu, cpu }.to_json();
+        assert_eq!(
+            support["embeddingModels"],
+            json!({ "qwen3-embedding-0.6b": { "revision": "r3", "pooling": "last-token", "normalised": true } })
+        );
+        assert_eq!(support["embedding"]["revision"], "r2");
+        assert_eq!(response_json(&EMBED_RECIPES[0], &[vec![1.0]], 1)["bfi"]["revision"], "r3");
     }
 }
