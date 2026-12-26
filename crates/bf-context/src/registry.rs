@@ -149,6 +149,11 @@ impl Registry {
         }
     }
 
+    /// Why a search runs without its embedding model, when it does ([`LazyEmbedder::notice`]).
+    pub fn search_notice(&self) -> Option<String> {
+        self.embedder.notice()
+    }
+
     /// The index for `root`, opening and starting it on first use. Idempotent.
     pub fn ensure(self: &Arc<Self>, root: &Path) -> Result<Arc<Index>> {
         let root = paths::canonical_root(root).map_err(|e| anyhow!("workspace {} not found: {e}", root.display()))?;
