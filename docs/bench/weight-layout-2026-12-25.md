@@ -6,7 +6,8 @@ bits in another order, so a model takes the same memory and gives the same token
 where the layout is on, a long prompt packs its tiles from the groups.
 
 **It is on for the kinds of CPU below, each of which has a member that was measured to gain:** Neoverse-N2, EPYC 9V74,
-Xeon 6973P-C, Xeon 6975P-C, and for Q4_K and Q6_K alone a Xeon Platinum 8573C whose VM hid AMX and a Xeon Platinum 8370C. Every other CPU that
+Xeon 6973P-C, Xeon 6975P-C, and for Q4_K and Q6_K alone a Xeon Platinum 8573C whose VM hid AMX, a Xeon Platinum 8370C and an EPYC 7763
+([AMD evidence note](weight-layout-amd-avx2-2026-12-26.md)). Every other CPU that
 reports the same features stores groups unmeasured, such as an Apple chip or another Neoverse with `i8mm`, or a Zen 5
 that runs at half width. A wrong choice costs speed, never output, and `BFI_WEIGHT_LAYOUT=gguf` undoes it. Below, "rows"
 is the GGUF order and "layout" what the build chose by itself unless the heading says it was forced, both from the same
@@ -32,7 +33,7 @@ value is what the CPU model or the build's choice implies.
 | Xeon Platinum 8573C, VM hides AMX | Intel, no width, AVX-512 VNNI, no AMX | AMX measured (51873562723, leaf 7 EDX `20000010`; 51887485641); VNNI measured (51887485641); width measured (51873562723, 51887485641, raw EAX `00000000`) | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine, run 51887485641 |
 | EPYC 9V45 | no width (EAX 2) | width measured (51873562723) | rows | 1 machine each, runs 51873562723 and 51866894198 |
 | Xeon Platinum 8370C | Intel, no width, no AMX | AMX measured (51874971451, leaf 7 EDX `20000010`); no widths leaf (51874971451, max extended leaf `80000008`); rest inferred | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine each, runs 51854093930 and 51874971451 (groups forced) |
-| EPYC 7763 | no AVX-512 | inferred | rows | 1 machine, run 51873562723 |
+| EPYC 7763 | AMD, no AVX-512 | inferred | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine, run [51912023545](weight-layout-amd-avx2-2026-12-26.md) |
 
 - **Run 51854093930 logged no CPUID for any machine.** Its build stored groups on every AVX-512 VNNI CPU, so groups on
   its 6975P-C and 8573C machines are no evidence of the AMX bit. Its 8370C bits were not logged either.
@@ -47,6 +48,8 @@ value is what the CPU model or the build's choice implies.
   features and not on model names: AVX-512 VNNI visible and AMX not visible. So it also takes in **unmeasured CPUs, for
   example Cascade Lake, Tiger Lake and Rocket Lake** (not an exhaustive list). Only their speed is at risk, never their
   output, and `BFI_WEIGHT_LAYOUT=gguf` undoes it.
+- **AMD without AVX-512 stores Q4_K and Q6_K in groups on the word of one machine type**, the EPYC 7763. Other such CPUs
+  are unmeasured.
 - Every other x64 CPU keeps rows. A CPU not in the table is unmeasured.
 
 ## Results: run 51873562723
@@ -63,7 +66,8 @@ What held across the machines of this run:
   ik_llama.cpp had the highest pp512 median on every model; on 0.6B Q4_K_M the ranges overlapped.
   1.7B Q4_K_M pp512 against the build before the layout (`8c4e0b0`): 177.52 (168.64–187.14) → 171.98 (163.41–183.63),
   median 3.1% lower, ranges overlapped, one machine.
-- **EPYC 7763, one machine:** nothing changed, and bfi was still behind both rivals on the three Q4_K_M models.
+- **EPYC 7763, one machine:** that build kept rows, so nothing changed, and bfi was still behind both rivals on the three
+  Q4_K_M models.
 - **EPYC 9V45:** the build kept rows. This machine had low samples in most cells and nearly everything overlaps. In
   run 51866894198 the rows path decoded only 0.6B Q4_K_M and Q8_0 faster than both; 1.7B and 4B Q4_K_M overlapped, and
   ik_llama.cpp was ahead at pp512 on all four (tables below).
