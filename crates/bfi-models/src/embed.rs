@@ -6,9 +6,10 @@
 //! index, `bfi-node`, `bfi-web`) reaches it through [`Model::embed_last`] and
 //! [`embed_ids`] — none pools on its own.
 //!
-//! The recipe has a revision. Anything that changes the vector for the same text (the
-//! pooling, the end token, the norm, how a model's positions are rotated) bumps
-//! [`EMBED_RECIPE_REVISION`], and the TypeScript fingerprint (`embedderChain.ts` in
+//! What a single model needs besides is its entry in [`crate::EMBED_RECIPES`], with a revision
+//! of its own. Every other model has [`EMBED_RECIPE_REVISION`]. Anything that changes the
+//! vector for the same text (the pooling, the end token, the norm, how a model's positions
+//! are rotated) bumps the revision of the models it changes, and the TypeScript fingerprint (`embedderChain.ts` in
 //! builderforce-memory) bumps its own `revision` with it, so a store of the old vectors
 //! reads as stale.
 
@@ -17,7 +18,7 @@ use anyhow::{ensure, Result};
 use crate::arch::Model;
 use crate::state::SeqState;
 
-/// The recipe's revision. Mirrors the `revision` of the declared Bonsai link in
+/// The revision of a model without an entry in [`crate::EMBED_RECIPES`]. Mirrors the `revision` of the declared Bonsai link in
 /// builderforce-memory's `EMBEDDER_CHAIN`.
 ///
 /// - `r2`: a model's RoPE scaling is applied (Bonsai asks for YaRN). `r1` ignored it.
