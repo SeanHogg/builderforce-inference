@@ -62,6 +62,7 @@ impl Decoder for DenseModel {
             crate::host_ops::scale_in_place(&mut x, (cfg.n_embd as f32).sqrt())?;
         }
         let (dims, eps) = (self.dims(), cfg.rms_eps);
+        let mut spare = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let w = &layer.dense;
             let h = b.rms_norm(&x, &w.attn_norm, eps)?;
@@ -79,7 +80,7 @@ impl Decoder for DenseModel {
                 None => (None, None),
             };
             x = residual(b, &w.wo, &attn, &x, post_attn, eps)?;
-            x = w.ffn_with(b, &x, eps, self.family.act, post_ffn)?;
+            x = w.ffn_with(b, &x, eps, self.family.act, post_ffn, &mut spare)?;
         }
         state.n += tokens.len();
         Ok(x)

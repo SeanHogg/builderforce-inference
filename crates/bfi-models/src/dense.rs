@@ -6,7 +6,7 @@
 use std::borrow::Borrow;
 
 use anyhow::ensure;
-use bfi_core::{Backend, Tensor};
+use bfi_core::{Backend, Storage, Tensor};
 
 use crate::hadamard::{folded, Fold};
 use crate::state::SeqState;
@@ -155,17 +155,23 @@ pub(crate) struct Ffn<T> {
 
 impl<T: Borrow<Tensor>> Ffn<T> {
     /// `x + down(act(gate·h, up·h))` with `h = rms_norm(x)`; `post`, when given, is an RMS
-    /// norm on the output before the residual add (gemma3's `post_ffw_norm`).
-    pub(crate) fn run(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
+    /// norm on the output before the residual add (gemma3's `post_ffw_norm`). `spare` hands
+    /// the hidden rows' memory, a forward pass's largest result, from one layer to the next.
+    pub(crate) fn run(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>, spare: &mut Vec<f32>) -> anyhow::Result<Tensor> {
         let (gate, up) = (self.gate.borrow(), self.up.borrow());
         let h = b.rms_norm(x, self.norm.borrow(), eps)?;
         let h = folded(&self.folds[0], b, &h)?;
         let hidden = match act {
-            Act::SwiGlu => b.matmul_swiglu(gate, up, &h)?,
+            Act::SwiGlu => b.matmul_swiglu_in(std::mem::take(spare), gate, up, &h)?,
             Act::GeGluTanh => crate::host_ops::geglu(&b.matmul_q(gate, &h)?, &b.matmul_q(up, &h)?)?,
         };
-        let hidden = folded(&self.folds[1], b, &hidden)?;
-        residual(b, self.down.borrow(), &hidden, x, post, eps)
+        let input = folded(&self.folds[1], b, &hidden)?;
+        let y = residual(b, self.down.borrow(), &input, x, post, eps)?;
+        drop(input);
+        if let Storage::F32(values) = hidden.storage {
+            *spare = values;
+        }
+        Ok(y)
     }
 }
 
@@ -199,15 +205,10 @@ impl DenseWeights {
         })
     }
 
-    /// The FFN half of a layer: `x + down(swiglu(gate·h, up·h))` with `h = rms_norm(x)`.
-    pub(crate) fn ffn(&self, b: &dyn Backend, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
-        self.ffn_with(b, x, eps, Act::SwiGlu, None)
-    }
-
-    /// [`Self::ffn`] with the gated activation `act` and the norm `post` ([`Ffn::run`]).
-    pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>) -> anyhow::Result<Tensor> {
+    /// The FFN half of a layer ([`Ffn::run`]).
+    pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>, spare: &mut Vec<f32>) -> anyhow::Result<Tensor> {
         let (norm, gate, up, down) = (&self.ffn_norm, &self.gate, &self.up, &self.down);
-        Ffn { norm, gate, up, down, folds: [None, None] }.run(b, x, eps, act, post)
+        Ffn { norm, gate, up, down, folds: [None, None] }.run(b, x, eps, act, post, spare)
     }
 
     /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).
@@ -229,6 +230,12 @@ mod tests {
     use crate::tutil::zeros_f32;
 
     const DIMS: LayerDims = LayerDims { n_embd: 4, n_ff: 6, n_head: 2, n_head_kv: 1, head_dim: 2 };
+
+    impl DenseWeights {
+        fn ffn(&self, b: &dyn Backend, x: &Tensor, eps: f32) -> anyhow::Result<Tensor> {
+            self.ffn_with(b, x, eps, Act::SwiGlu, None, &mut Vec::new())
+        }
+    }
 
     fn f32s(shape: Vec<usize>, seed: usize) -> Tensor {
         let n = shape.iter().product();
@@ -260,6 +267,18 @@ mod tests {
         let h = b.rms_norm(&x, &w.ffn_norm, 1e-6).unwrap();
         let want = b.matmul_add(&w.down, &b.matmul_swiglu(&w.gate, &w.up, &h).unwrap(), &x).unwrap();
         assert_eq!(tutil::as_f32(&got).unwrap(), tutil::as_f32(&want).unwrap());
+    }
+
+    #[test]
+    fn the_hidden_rows_of_one_layer_are_the_spare_memory_of_the_next() {
+        let b = bfi_core::CpuBackend;
+        let mut w = layer(0);
+        (w.ffn_norm, w.gate, w.up, w.down) = (f32s(vec![4], 1), f32s(vec![6, 4], 2), f32s(vec![6, 4], 3), f32s(vec![4, 6], 4));
+        let x = f32s(vec![2, 4], 5);
+        let mut spare = vec![f32::NAN; 40];
+        let got = w.ffn_with(&b, &x, 1e-6, Act::SwiGlu, None, &mut spare).unwrap();
+        assert_eq!(tutil::as_f32(&got).unwrap(), tutil::as_f32(&w.ffn(&b, &x, 1e-6).unwrap()).unwrap());
+        assert_eq!(spare.len(), 2 * 6, "the hidden rows, handed back");
     }
 
     #[test]

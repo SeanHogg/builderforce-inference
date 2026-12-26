@@ -159,6 +159,7 @@ impl Decoder for Qwen35Model {
             fold.undo(b, &mut x)?;
         }
 
+        let mut spare = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
             let (attn, out) = match &layer.attn {
@@ -166,7 +167,7 @@ impl Decoder for Qwen35Model {
                 Attn::Full(a) => (a.forward(b, &dims, &h, eps, (pos, &self.rope), state, i)?, &a.out),
             };
             x = b.matmul_add(out, &attn, &x)?;
-            x = layer.ffn.run(b, &x, eps, Act::SwiGlu, None)?;
+            x = layer.ffn.run(b, &x, eps, Act::SwiGlu, None, &mut spare)?;
         }
 
         // MTP tensors live on `self.mtp` and are never forwarded.

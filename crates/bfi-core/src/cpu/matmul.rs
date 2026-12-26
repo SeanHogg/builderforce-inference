@@ -27,7 +27,7 @@ use super::qmatmul::{matmul_tiled, matmul_tiled_fused, Weight};
 use super::weight_rows::WeightRows;
 use crate::interleaved::Interleaved;
 use crate::tensor::{matmul_dims, Storage, Tensor};
-use crate::{par, simd};
+use crate::{par, scratch, simd};
 
 pub(super) fn matmul_f32(
     w: &[f32],
@@ -116,6 +116,11 @@ fn interleaved_weight(w: &Interleaved) -> anyhow::Result<Weight<'_>> {
 /// type with no integer kernel, rows that are not whole blocks, gate and up reading
 /// different activation formats) or the shapes disagree; the caller then composes.
 pub(super) fn matmul_fused(ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -> anyhow::Result<Option<Vec<f32>>> {
+    matmul_fused_in(Vec::new(), ws, x, epilogue)
+}
+
+/// [`matmul_fused`] into the memory of `spare` when it is large enough.
+pub(super) fn matmul_fused_in(spare: Vec<f32>, ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -> anyhow::Result<Option<Vec<f32>>> {
     let x_f = x.as_f32()?;
     let mut dims = None;
     let mut weights = Vec::with_capacity(ws.len());
@@ -143,7 +148,8 @@ pub(super) fn matmul_fused(ws: &[&Tensor], x: &Tensor, epilogue: Epilogue<'_>) -
             return Ok(None);
         }
     }
-    let mut out = vec![0.0f32; n_tokens * n_out];
+    // Every task writes its rows of every token, whatever the buffer held.
+    let mut out = scratch::reused(spare, n_tokens * n_out);
     Ok(matmul_tiled_fused(&weights, x_f, &mut out, (n_tokens, n_out, n_in), epilogue).then_some(out))
 }
 
