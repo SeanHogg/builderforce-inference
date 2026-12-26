@@ -30,11 +30,13 @@ enum Units {
 ///
 /// - `Half`: whole models on an EPYC 9V74 (run 51854093930). Unmeasured: every other CPU that
 ///   reports it, such as a Zen 5 part that has, or is set to, half width.
-/// - `Full`: whole models on an EPYC 9V45, where groups were slower (run 51836324118).
+/// - `Full`: no CPU that reports it was measured. Its row kernels should already read as fast
+///   as memory gives, as those of an EPYC 9V45 do.
 /// - `Amx`: whole models on two Xeon 6975P-C and two Xeon Platinum 8573C (run 51854093930).
 ///   The Xeon 6973P-C has kernel timings only (run 51866894198).
-/// - `Other`: nothing changed. One such CPU was measured, a Xeon Platinum 8370C (same run),
-///   and gained; which bits would tell its like from the unmeasured rest is open.
+/// - `Other`: nothing changed. Two such CPUs were measured. An EPYC 9V45, whose hypervisor
+///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198);
+///   a Xeon Platinum 8370C gained (run 51854093930).
 const STORED: [(Units, &[u32]); 4] = [
     (Units::Half, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::Full, &[]),
@@ -113,8 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn regression_full_width_units_keep_their_gguf_rows() {
-        // regression: every AVX-512 CPU stored groups, and an EPYC 9V45 decoded Qwen3-4B Q4_K_M 15% slower.
+    fn full_width_units_keep_their_gguf_rows() {
         for leaf7_edx in [0, AMX_INT8] {
             let full = Reported { widths: Some(FP256 | FP512), leaf7_edx, ..PLAIN };
             assert_eq!((units(full), stored(full)), (Units::Full, &[][..]), "the width goes before AMX");
@@ -146,6 +147,14 @@ mod tests {
                 assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?} intel {intel}");
             }
         }
+    }
+
+    #[test]
+    fn regression_an_epyc_9v45_keeps_its_gguf_rows() {
+        // regression: every AVX-512 CPU stored groups, and this one decoded Qwen3-4B Q4_K_M 15% slower.
+        // It reports EAX 2: neither width bit.
+        let epyc_9v45 = Reported { widths: Some(0x2), ..PLAIN };
+        assert_eq!((units(epyc_9v45), stored(epyc_9v45)), (Units::Other, &[][..]));
     }
 
     #[test]
