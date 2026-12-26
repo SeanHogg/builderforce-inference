@@ -4,6 +4,7 @@
 use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, Tensor};
 
+use crate::arch::Parts;
 use crate::hadamard::{folded, Fold, Folding};
 use crate::streamed::Take;
 use crate::tutil;
@@ -76,8 +77,8 @@ pub(super) struct Projections<const N: usize> {
 }
 
 impl<const N: usize> Projections<N> {
-    /// `fused` when the layer has it, else each of `parts` (name, width), all from `n_in`.
-    pub(super) fn load(at: &mut LayerSource<'_, '_>, fused: &str, parts: [(&str, usize); N], n_in: usize) -> anyhow::Result<Self> {
+    /// `fused` when the layer has it, else each of `parts`, all from `n_in`.
+    pub(super) fn load(at: &mut LayerSource<'_, '_>, (fused, parts): Parts<N>, n_in: usize) -> anyhow::Result<Self> {
         let widths = parts.map(|(_, width)| width);
         if let Some(w) = at.optional_matrix(fused, n_in, widths.iter().sum())? {
             return Ok(Self { weights: vec![w], widths, fold: at.fold(&[fused], n_in)? });

@@ -14,7 +14,7 @@
 //! Always: `StreamLoader` → [`Session`], a model streamed onto a host-tensor
 //! `Backend` (`BfiEngine`'s CPU backend). [`streamed_architectures`]: the families each
 //! of `BfiEngine`'s backends accepts.
-//! [`lora`]: a PEFT LoRA adapter merged into its qwen3 / qwen35 base at load
+//! [`lora`]: a PEFT LoRA adapter merged into its base ([`lora::LORA_ARCHITECTURES`]) at load
 //! ([`load_model_with`], `StreamLoader::new_adapted`).
 
 mod arch;
@@ -47,7 +47,7 @@ mod tutil;
 mod weights;
 
 pub use arch::{
-    architecture_for, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, Model,
+    architecture_for, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, FusedTensor, Model,
 };
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use decoder::Decoder;
