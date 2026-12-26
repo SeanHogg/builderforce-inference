@@ -2,6 +2,8 @@
 //! loops, bit for bit on every platform: both compute `simd::expf`.
 
 use super::*;
+use crate::simd::prefill::{Lanes, PANEL_ROWS};
+use crate::skip_test;
 use bfi_gguf::synthetic_floats;
 
 fn assert_same(got: &[f32], want: &[f32], what: &str) {
@@ -87,6 +89,38 @@ fn regression_a_batchs_norms_equal_each_rows_ordered_sum_bit_for_bit() {
                 assert_eq!(rms.as_f32().unwrap()[r * d + i].to_bits(), (row[i] * s * weight[i]).to_bits(), "rms rows={rows} d={d} [{r}][{i}]");
                 assert_eq!(l2.as_f32().unwrap()[r * d + i].to_bits(), (row[i] * n).to_bits(), "l2 rows={rows} d={d} [{r}][{i}]");
             }
+        }
+    }
+}
+
+#[test]
+fn a_panels_softmax_equals_the_scalar_one_per_row() {
+    let Some(p) = prefill::active().panels.as_ref() else { return skip_test("no attention panels at this level") };
+    let inf = f32::INFINITY;
+    for n_keys in [0, 1, 2, 5, 16, 130, 513] {
+        // Lanes 0..8 spread from weights that all count to ones that underflow; then rows with
+        // masked ends, a NaN, a +inf, no finite score at all, and one finite score.
+        let x = synthetic_floats(n_keys * PANEL_ROWS, 9);
+        let score = |s: usize, r: usize| {
+            let v = x[s * PANEL_ROWS + r];
+            match r {
+                0..8 => v * 4.0f32.powi(r as i32),
+                8 if s < n_keys / 3 => -inf,
+                9 if s > n_keys / 2 => -inf,
+                10 if s % 7 == 3 => f32::NAN,
+                11 if s % 5 == 1 => inf,
+                12 => -inf,
+                13 => f32::NAN,
+                14 if s != n_keys / 2 => -inf,
+                _ => v,
+            }
+        };
+        let mut got: Vec<Lanes> = (0..n_keys).map(|s| Lanes(core::array::from_fn(|r| score(s, r)))).collect();
+        (p.softmax)(&mut got);
+        for r in 0..PANEL_ROWS {
+            let mut want: Vec<f32> = (0..n_keys).map(|s| score(s, r)).collect();
+            softmax_row_scalar(&mut want);
+            assert_eq!(got.iter().map(|s| s.0[r].to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{n_keys} keys, row {r}");
         }
     }
 }

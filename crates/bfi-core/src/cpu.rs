@@ -10,6 +10,7 @@ use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_int
 mod attention;
 mod attention_blocks;
 mod attention_dequant;
+mod attention_panels;
 mod attention_prefetch;
 mod elementwise;
 mod decode_pick;

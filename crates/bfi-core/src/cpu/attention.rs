@@ -25,7 +25,7 @@ use bfi_gguf::{dequant_tensor, GgmlType};
 
 #[cfg(test)]
 use super::attention_prefetch::PREFETCH_KEYS;
-use super::attention_blocks;
+use super::{attention_blocks, attention_panels};
 use super::attention_prefetch::{prefetch_ahead, PREFETCH_MIN_KEYS};
 use super::elementwise::softmax_row;
 use super::gemv::{Acts, Kernel};
@@ -229,6 +229,9 @@ fn attend_unit(
                 rows[i] = (((p.t * hkv + h) * reps + p.r0 + r) * d, to, from);
                 i += 1;
             }
+        }
+        if let (Kernel::F32(k, _), Values::F32(v), Some(p)) = (keys, values, attention_panels::kernels(n_rows, d)) {
+            return attention_panels::attend(p, pieces, q, rows, (k, v), (h, hkv, d), scale);
         }
         let n_keys = rows.iter().map(|r| r.1).max().unwrap_or(0);
         let prefetch = n_keys >= PREFETCH_MIN_KEYS;

@@ -15,7 +15,7 @@
 //! - [`vnni`]: the decode passes' VNNI integer dots; [`vnni_group`]: the VNNI prefill group
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
-//!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
+//!   several query rows, [`panel512`] over panels of 16, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
 //!   16-row groups.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact, so this equals the scalar
@@ -27,7 +27,7 @@ use super::act::{BlockQ8K, BlockQ8_0};
 use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::decode_step::{DecodeStep, DECODE_STEPS, DECODE_STEPS_STREAM};
-use super::prefill::{AttnRows, Prefill, NONE};
+use super::prefill::{AttnPanels, AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
 use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
@@ -38,6 +38,7 @@ mod float;
 mod group;
 mod k_row;
 mod kquant;
+mod panel512;
 mod q8;
 mod q8_seq;
 mod repack512;
@@ -91,6 +92,14 @@ static PREFILL_AVX512: Prefill = Prefill {
         dots: |k, q, out| unsafe { attn_rows::dots::<attn512::Avx512Rows>(k, q, out) },
         add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn512::Avx512Rows>(outs, w, v, stride) },
         min_rows: 2,
+    }),
+    panels: Some(AttnPanels {
+        pack: |q, panel| unsafe { panel512::pack(q, panel) },
+        score: |panel, k, stride, scale, out| unsafe { panel512::score(panel, k, stride, scale, out) },
+        softmax: |scores| unsafe { exp512::softmax_lanes(scores) },
+        add: |outs, w, v, stride| unsafe { attn_rows::add_panel::<attn512::Avx512Rows>(outs, w, v, stride) },
+        step: panel512::STEP,
+        min_rows: 8,
     }),
     softmax: Some(|row| unsafe { exp512::softmax(row) }),
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),

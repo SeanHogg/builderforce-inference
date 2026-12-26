@@ -8,6 +8,8 @@ use std::hint::black_box;
 
 use super::attention::Piece;
 use super::attention_blocks::{accumulate, score};
+use super::attention_panels;
+use super::elementwise::softmax_row;
 use super::kv::store_by;
 use crate::simd::gmacs_tests::seconds;
 use crate::simd::prefill::{self, AttnRows};
@@ -32,6 +34,20 @@ fn blocked<const BLOCK: usize>(a: AttnRows, rows: usize, keys: usize) -> f64 {
     s * 1e9 / (rows * keys) as f64
 }
 
+/// The same by panels (`attention_panels`), softmax and score scale included, for a head and
+/// row count the level has them for.
+fn panels(rows: usize, keys: usize) -> f64 {
+    let Some(p) = prefill::active().panels.as_ref() else { return f64::NAN };
+    let (q, k, _) = unit(rows, keys);
+    let seen: Vec<(usize, usize, usize)> = (0..rows).map(|r| (r * D, keys, 0)).collect();
+    let mut out = vec![0.0f32; rows * D];
+    let s = seconds(20, || {
+        attention_panels::attend(p, &mut [Piece { unit: (0, 0, 0), t: 0, r0: 0, out: &mut out }], &q, &seen, (&k, &k), (0, HKV, D), 0.1);
+    });
+    black_box(&out);
+    s * 1e9 / (rows * keys) as f64
+}
+
 /// The same through one `dot_f32` and one `axpy` per pair.
 fn per_pair(rows: usize, keys: usize) -> f64 {
     let (q, k, w) = unit(rows, keys);
@@ -53,6 +69,18 @@ fn per_pair(rows: usize, keys: usize) -> f64 {
     s * 1e9 / (rows * keys) as f64
 }
 
+/// Nanoseconds per (query, key) of the softmax the other columns leave out.
+fn softmax(rows: usize, keys: usize) -> f64 {
+    let w = synthetic_floats(rows * keys, 3);
+    let mut row = w.clone();
+    let s = seconds(20, || {
+        row.copy_from_slice(&w);
+        row.chunks_exact_mut(keys).for_each(softmax_row);
+    });
+    black_box(&row);
+    s * 1e9 / (rows * keys) as f64
+}
+
 fn unit(rows: usize, keys: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     (synthetic_floats(rows * D, 1), synthetic_floats(keys * HKV * D, 2), synthetic_floats(rows * keys, 3))
 }
@@ -61,11 +89,11 @@ fn unit(rows: usize, keys: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
 #[ignore]
 fn time_prefill_gmacs_of_attention_units() {
     let Some(a) = prefill::active().attn else { return };
-    println!("attention unit, ns per (query, key) of {D} floats\n| rows | keys | per pair | key block 32 | 64 | 128 | 256 | 512 |\n|---|---|---|---|---|---|---|---|");
+    println!("attention unit, ns per (query, key) of {D} floats\n| rows | keys | per pair | key block 32 | 64 | 128 | 256 | 512 | panels, softmax included | softmax by rows |\n|---|---|---|---|---|---|---|---|---|---|");
     for keys in [128, 512, 2048] {
         for rows in [1, 2, 4, 8, 16, 32] {
             let b = [blocked::<32>(a, rows, keys), blocked::<64>(a, rows, keys), blocked::<128>(a, rows, keys), blocked::<256>(a, rows, keys), blocked::<512>(a, rows, keys)];
-            println!("| {rows} | {keys} | {:.1} | {} |", per_pair(rows, keys), b.map(|v| format!("{v:.1}")).join(" | "));
+            println!("| {rows} | {keys} | {:.1} | {} | {:.1} | {:.1} |", per_pair(rows, keys), b.map(|v| format!("{v:.1}")).join(" | "), panels(rows, keys), softmax(rows, keys));
         }
     }
 }

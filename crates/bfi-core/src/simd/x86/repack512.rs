@@ -60,7 +60,7 @@ unsafe fn f16s(blocks: &Blocks, at: usize) -> __m512 {
 /// dword `k`. SAFETY (caller): 32 readable bytes there in each block.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
+pub(super) unsafe fn columns(blocks: &Blocks, at: usize) -> [__m512i; 8] {
     // Rows r and r + 8 in one vector: an 8×8 transpose in each 256-bit half.
     let v: [__m512i; 8] = core::array::from_fn(|r| {
         // SAFETY: the caller's.
@@ -99,7 +99,7 @@ pub(super) fn q8_0(rows: &[&[u8]], out: &mut [u8]) {
     let top = _mm512_set1_epi8(-128);
     each_block(rows, BLOCK_Q8_0_BYTES, Q8_BYTES, out, |blk, g| {
         // SAFETY: a block is a 2-byte scale and 32 codes.
-        let (d, s) = unsafe { (f16s(blk, 0), steps(blk, 2)) };
+        let (d, s) = unsafe { (f16s(blk, 0), columns(blk, 2)) };
         put(g, 0, _mm512_castps_si512(d));
         for (k, s) in s.into_iter().enumerate() {
             put(g, 64 + 64 * k, _mm512_xor_si512(s, top));
@@ -184,7 +184,7 @@ pub(super) fn q4_k(rows: &[&[u8]], out: &mut [u8]) {
         unsafe { head_q45(blk, g) };
         for n in 0..4 {
             // SAFETY: as above.
-            let s = unsafe { steps(blk, 16 + 32 * n) };
+            let s = unsafe { columns(blk, 16 + 32 * n) };
             for (k, s) in s.into_iter().enumerate() {
                 let at = k_q(WIDE_ROWS) + 64 * (16 * n + k);
                 put(g, at, _mm512_and_si512(s, low));
@@ -209,11 +209,11 @@ pub(super) fn q5_k(rows: &[&[u8]], out: &mut [u8]) {
         // SAFETY: the header, 32 bytes of high bits at 16, 128 of nibbles at 48.
         let high = unsafe {
             head_q45(blk, g);
-            steps(blk, 16)
+            columns(blk, 16)
         };
         for n in 0..4 {
             // SAFETY: as above.
-            let s = unsafe { steps(blk, 48 + 32 * n) };
+            let s = unsafe { columns(blk, 48 + 32 * n) };
             for (k, s) in s.into_iter().enumerate() {
                 let at = k_q(WIDE_ROWS) + 64 * (16 * n + k);
                 put(g, at, _mm512_or_si512(_mm512_and_si512(s, low), high_bits(high[k], 2 * n, one)));
@@ -242,7 +242,7 @@ pub(super) fn q6_k(rows: &[&[u8]], out: &mut [u8]) {
             put(g, k_b(WIDE_ROWS) + 64 * p, pair(offset(a0), offset(a1)));
         }
         for n in 0..2 {
-            let (lo, hi, high) = unsafe { (steps(blk, 64 * n), steps(blk, 64 * n + 32), steps(blk, 128 + 32 * n)) };
+            let (lo, hi, high) = unsafe { (columns(blk, 64 * n), columns(blk, 64 * n + 32), columns(blk, 128 + 32 * n)) };
             for k in 0..8 {
                 let at = |quarter: usize| k_q(WIDE_ROWS) + 64 * (32 * n + 8 * quarter + k);
                 for (i, s) in [lo[k], hi[k]].into_iter().enumerate() {
