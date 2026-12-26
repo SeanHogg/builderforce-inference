@@ -2,7 +2,7 @@
 //! - [`dots4`]: `dot_f32_neon` keeps four 4-lane accumulators over 16-float steps, added
 //!   `(a0 + a1) + (a2 + a3)`, then pairwise across. One row alone leaves the multiplier
 //!   waiting on its four chains; four rows fill it.
-//! - `strip`: `axpy_neon` is `o + w·v`, a multiply, then an add.
+//! - `strip`: `axpy_neon` is `fma(w, v, o)` per element.
 
 use core::arch::aarch64::*;
 
@@ -43,7 +43,7 @@ impl RowKernels for NeonRows {
                         continue;
                     }
                     for (a, &v) in acc.iter_mut().zip(&v) {
-                        *a = vaddq_f32(*a, vmulq_n_f32(v, w));
+                        *a = vfmaq_n_f32(*a, v, w);
                     }
                 }
             }
