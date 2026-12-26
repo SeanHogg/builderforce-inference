@@ -59,3 +59,13 @@ test('regression: a cut text is held to the Engine at the same cut', () => {
   assert.match(node, /bfi-node's least cosine: 0\.999800\./);
   assert.match(node, /\| a \| bfi-node \| 2000 \| 1024 \| 0\.999800 \|/);
 });
+
+test('regression: invalid host vectors fail even when web drift has its own verdict', () => {
+  for (const vector of [null, [], [1], [1, 0, 0], [0, 0], [2, 0], [NaN, 1], [null, 1]]) {
+    const bad = response(9);
+    bad.data[0].embedding = vector;
+    const result = both(engine(9), bad);
+    for (const host of ['bfi-node', 'bfi-web']) assert.ok(result.failures.includes(`a, ${host}: invalid embedding vector`));
+    assert.match(markdown(result), /\*\*NOT MET\*\*/);
+  }
+});

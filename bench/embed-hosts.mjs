@@ -26,7 +26,7 @@ import { parseArgs } from 'node:util';
 import { inChrome, inCrate } from '../crates/bfi-web/in-chrome.mjs';
 import { checkEmbeddingModels, QWEN } from '../scripts/embed-recipe.mjs';
 import { TEXTS } from './embed-parity-texts.mjs';
-import { cosine, INPUT_LIMIT } from './embed-parity.mjs';
+import { cosine, INPUT_LIMIT, LIMITS as PARITY } from './embed-parity.mjs';
 
 export const LIMITS = { cosine: 0.9999, tokens: INPUT_LIMIT };
 const CHROME_LIMIT_MS = 90 * 60_000;
@@ -38,7 +38,12 @@ export function compare(names, engine, hosts) {
     // The Engine cuts this model too: the whole text is what it read and what it says it left out.
     const [full, tokens] = [engine[i].ids.length + (engine[i].cut_tokens ?? 0), hosts[host][i].usage.prompt_tokens];
     const cut = full > LIMITS.tokens;
-    const row = { name, host, full, tokens, cosine: cosine(hosts[host][i].data[0].embedding, engine[i].vector) };
+    const vector = hosts[host][i].data[0].embedding;
+    const valid = Array.isArray(vector) && vector.length === engine[i].vector.length &&
+      vector.every(Number.isFinite) && Math.abs(Math.hypot(...vector) - 1) <= PARITY.length;
+    const row = { name, host, full, tokens, cosine: valid ? cosine(vector, engine[i].vector) : NaN };
+    // Only numerical drift between well-formed vectors can be reported separately for the web host.
+    if (!Number.isFinite(row.cosine)) failures.push(`${name}, ${host}: invalid embedding vector`);
     if (tokens !== Math.min(full, LIMITS.tokens)) failures.push(`${name}, ${host}: ${tokens} tokens read of ${full}`);
     const said = hosts[host][i].data[0].cut_tokens;
     if (said !== (cut ? full - LIMITS.tokens : undefined)) failures.push(`${name}, ${host}: cut_tokens ${said} for ${full} tokens`);
