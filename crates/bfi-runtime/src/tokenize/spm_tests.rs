@@ -39,24 +39,19 @@ const SP_HE: u32 = 14;
 const USER: u32 = 15;
 
 fn spm_tok(extra: Vec<(&str, MetaValue)>) -> Tokenizer {
-    spm_of(&VOCAB, extra)
-}
-
-/// The SentencePiece tokenizer of `vocab` with `extra` metadata.
-pub(crate) fn spm_of(vocab: &[(&str, f32, i32)], extra: Vec<(&str, MetaValue)>) -> Tokenizer {
     let mut meta = BTreeMap::new();
     meta.insert("tokenizer.ggml.model".into(), MetaValue::String("llama".into()));
     meta.insert(
         "tokenizer.ggml.tokens".into(),
-        MetaValue::Array(vocab.iter().map(|v| MetaValue::String(v.0.into())).collect()),
+        MetaValue::Array(VOCAB.iter().map(|v| MetaValue::String(v.0.into())).collect()),
     );
     meta.insert(
         "tokenizer.ggml.scores".into(),
-        MetaValue::Array(vocab.iter().map(|v| MetaValue::F32(v.1)).collect()),
+        MetaValue::Array(VOCAB.iter().map(|v| MetaValue::F32(v.1)).collect()),
     );
     meta.insert(
         "tokenizer.ggml.token_type".into(),
-        MetaValue::Array(vocab.iter().map(|v| MetaValue::I32(v.2)).collect()),
+        MetaValue::Array(VOCAB.iter().map(|v| MetaValue::I32(v.2)).collect()),
     );
     for (k, v) in extra {
         meta.insert(k.to_string(), v);

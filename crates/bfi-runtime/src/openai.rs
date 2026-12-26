@@ -22,6 +22,10 @@ pub use turn::{ChatTurn, Step};
 /// Sampling temperature when the request omits it (same as `bfi serve`).
 pub const DEFAULT_TEMPERATURE: f32 = 0.8;
 
+/// Decoded single-token pieces that end the assistant turn even when they are
+/// not `tokenizer.ggml.eos_token_id` (ChatML / Llama-3 / SentencePiece).
+pub const END_OF_TURN_PIECES: &[&str] = &["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"];
+
 /// One OpenAI / Anthropic-style message as clients send it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncomingMessage {
@@ -354,7 +358,5 @@ pub fn completion_value(
     })
 }
 
-#[cfg(test)]
-mod end_tests;
 #[cfg(test)]
 mod tests;

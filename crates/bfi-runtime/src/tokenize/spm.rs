@@ -13,13 +13,14 @@ use anyhow::Result;
 use bfi_gguf::ModelHeader;
 
 use super::merge::Merger;
-use super::meta::{meta_bool, token_scores, NORMAL_TOKEN_TYPE as TYPE_NORMAL, USER_DEFINED_TOKEN_TYPE as TYPE_USER_DEFINED};
+use super::meta::{meta_bool, token_scores, NORMAL_TOKEN_TYPE as TYPE_NORMAL};
 use super::Tokenizer;
 
 /// SentencePiece word-boundary marker.
 const SPACE: char = '\u{2581}';
 
-/// GGUF `tokenizer.ggml.token_type` of a byte token.
+/// GGUF `tokenizer.ggml.token_type` values.
+const TYPE_USER_DEFINED: i64 = 4;
 const TYPE_BYTE: i64 = 6;
 
 /// SPM-only vocab data.

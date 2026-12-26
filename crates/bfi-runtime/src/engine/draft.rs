@@ -16,7 +16,7 @@ use bfi_models::{Model, Rewind, SeqState};
 
 use crate::draft_sync::{check_draft_vocab, resync_keep};
 use crate::sample::{sample, SampleParams};
-use crate::tokenize::{EndTokens, Tokenizer};
+use crate::tokenize::Tokenizer;
 
 /// What the draft must match of its target: the vocabulary (tokenizer and logits per
 /// row) and the context it serves.
@@ -35,7 +35,7 @@ pub(crate) struct DraftModel {
     /// Every token `state` holds; `logits` follow the last.
     held: Vec<u32>,
     logits: Vec<f32>,
-    ends: EndTokens,
+    eos: Option<u32>,
     /// Tokens drafted per verify pass; 0 keeps the draft loaded but unused.
     pub(crate) k: usize,
 }
@@ -62,7 +62,7 @@ impl DraftModel {
         );
         let n_ctx = model.n_ctx().min(target.n_ctx).max(1);
         let state = model.new_state(n_ctx)?;
-        Ok(Self { model, state, n_ctx, held: Vec::new(), logits: Vec::new(), ends: tokenizer.ends().clone(), k })
+        Ok(Self { model, state, n_ctx, held: Vec::new(), logits: Vec::new(), eos: tokenizer.eos(), k })
     }
 
     /// The context the draft serves: its own, capped at the target's.
@@ -83,7 +83,7 @@ impl DraftModel {
     }
 
     /// Bring the draft to exactly `ctx`, then propose up to `k` greedy tokens after it
-    /// (fewer when it proposes an end token). The caller bounds `k` by the room both models have
+    /// (fewer when it proposes EOS). The caller bounds `k` by the room both models have
     /// left (`spec::propose`), so the draft never feeds past its context.
     pub(crate) fn propose(&mut self, ctx: &[u32], k: usize) -> Result<Vec<u32>> {
         if k == 0 || ctx.is_empty() {
@@ -95,7 +95,7 @@ impl DraftModel {
         for i in 0..k {
             let t = sample(&self.logits, &[], &greedy);
             out.push(t);
-            if self.ends.contains(t) || i + 1 == k {
+            if Some(t) == self.eos || i + 1 == k {
                 break;
             }
             self.feed(&[t])?;

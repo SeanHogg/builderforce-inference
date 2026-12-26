@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::holdback::Holdback;
 use super::stream_text::StreamText;
 use super::{
-    chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish,
+    chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish, END_OF_TURN_PIECES,
 };
 use crate::engine::{judge, slot_rng, Verdict};
 use crate::sample::{constrains, masked, sample, target, Rng, SampleParams};
@@ -151,8 +151,13 @@ impl ChatTurn {
         if self.finish.is_some() {
             return (Step::Done, Vec::new());
         }
+        let end_of_turn = tok.eos() == Some(next)
+            || tok
+                .decode(&[next])
+                .map(|p| END_OF_TURN_PIECES.contains(&p.as_str()))
+                .unwrap_or(false);
         let mut feed = None;
-        if tok.is_end(next) {
+        if end_of_turn {
             self.finish = Some(Finish::Stop);
         } else {
             self.generated.push(next);

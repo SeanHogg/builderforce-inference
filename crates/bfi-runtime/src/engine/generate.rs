@@ -213,7 +213,7 @@ impl Engine {
         if !slot.done {
             let first = self.pick(&slot.logits.values, slot, params);
             slot.pending = Some(first);
-            if !self.tokenizer.is_end(first) {
+            if self.tokenizer.eos() != Some(first) {
                 reported = 1;
                 if on_token(Progress::Token(&self.tokenizer, first)).is_break() {
                     slot.done = true;
