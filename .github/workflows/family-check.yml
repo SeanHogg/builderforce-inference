@@ -66,9 +66,11 @@ jobs:
           cargo build --release -p bfi
           node crates/bfi-node/build.mjs
           (cd crates/bfi-web && npm run build)
-      # Its own tests, which no other workflow runs before a release.
+      # Their own tests, which no other workflow runs before a release.
       - name: The chat, tokenizer and decode-loop tests
         run: cargo test --release -p bfi-runtime --lib
+      - name: The server's and the command line's tests
+        run: cargo test --release -p bfi-server -p bfi
       - run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
       # The two Bonsai 2 files take about half an hour together, too long for every push to main.
