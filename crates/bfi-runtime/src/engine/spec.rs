@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bfi_models::Checkpoint;
 
+use super::lookup::LookupIndex;
 use super::options::SpecLookup;
-use super::{Engine, GenSlot, LookupIndex, Pushed};
+use super::{Engine, GenSlot, Pushed};
 use crate::sample::{draw, target, weight, SampleParams, Target};
 
 /// Where a speculative step's draft comes from.

@@ -7,6 +7,7 @@ mod generate;
 mod lookup;
 mod options;
 mod prefill;
+mod slot;
 mod spec;
 mod tool_stop;
 
@@ -20,18 +21,17 @@ use bfi_gguf::GgufFile;
 
 use crate::openai::Finish;
 use crate::prompt_error::PromptError;
-use crate::sample::{masked_next, target, token_pieces, ReplyPrefix, Rng, SampleParams};
+use crate::sample::{masked_next, target, token_pieces, SampleParams};
 use crate::tokenize::Tokenizer;
 use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 use self::draft::{DraftModel, DraftTarget};
-use self::lookup::LookupIndex;
 pub use self::forward_only::ForwardOnlyRun;
 pub use self::generate::{TextEvent, TokenEvent};
 pub use self::options::{EngineOptions, LoraDir, SpecDraft, SpecLookup, DEFAULT_PREFIX_CACHE_BYTES};
+use self::slot::{GenSlot, Pushed};
 use self::spec::Proposer;
-use self::tool_stop::ToolStop;
 pub use self::spec::{SpecStats, Verdict};
 pub(crate) use self::spec::judge;
 
@@ -180,12 +180,6 @@ impl Engine {
         self.last_unforwarded
     }
 
-    /// Of `generated` tokens past `prompt_len`, how many the slot's state never forwarded.
-    fn unforwarded(slot: &GenSlot) -> usize {
-        let generated = slot.all_ids.len().saturating_sub(slot.prompt_len);
-        generated - slot.state.n.saturating_sub(slot.prompt_len).min(generated)
-    }
-
     /// Prompt tokens of the last single-prompt generate call (for usage counts).
     pub fn last_prompt_tokens(&self) -> usize {
         self.last_prompt
@@ -243,15 +237,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Marks the slot done once it has generated `max_tokens`; returns `slot.done`.
-    fn budget_spent(&self, slot: &mut GenSlot) -> bool {
-        if !slot.done && slot.all_ids.len() - slot.prompt_len >= slot.max_tokens {
-            slot.done = true;
-            slot.finish = Finish::Length;
-        }
-        slot.done
-    }
-
     /// `logits` with the output constraint (grammar / JSON / tool call) applied: the
     /// logits themselves, uncopied, when the request has no constraint (every token of a
     /// plain request), else a masked copy (the slot's logits stay what the model produced).
@@ -264,27 +249,6 @@ impl Engine {
     /// The next token plain decode emits from the slot's logits.
     fn pick(&self, slot: &mut GenSlot, params: &SampleParams) -> Result<u32, PromptError> {
         Ok(target(&self.masked(&slot.logits.values, slot, params)?, &slot.all_ids, params).pick(&mut slot.rng))
-    }
-
-    /// Append a chosen token under the stop rules. An end token is never appended; the token that
-    /// completes a tool call or a constrained answer is, and ends the sequence without being
-    /// forwarded.
-    fn push_token(&self, slot: &mut GenSlot, tok: u32) -> Pushed {
-        if self.tokenizer.is_end(tok) {
-            slot.done = true;
-            return Pushed::Eos;
-        }
-        slot.all_ids.push(tok);
-        let called = slot.tool_stop.as_mut().is_some_and(|t| t.push(&self.tokenizer, tok));
-        let complete = slot.constraint.as_mut().is_some_and(|c| {
-            c.push(&self.tokenizer.decode(&[tok]).unwrap_or_default());
-            c.complete()
-        });
-        if called || complete {
-            slot.done = true;
-            return Pushed::Stopped;
-        }
-        Pushed::Continue
     }
 
     /// Cache the finished sequence (prompt + generated, as far as the state has
@@ -351,43 +315,6 @@ impl Engine {
     pub fn n_embd(&self) -> usize {
         self.model.n_embd()
     }
-}
-
-struct GenSlot {
-    all_ids: Vec<u32>,
-    prompt_len: usize,
-    state: bfi_models::SeqState,
-    /// Next-token logits after `all_ids[..state.n]`.
-    logits: bfi_models::Logits,
-    done: bool,
-    finish: Finish,
-    /// At most the room the prompt left in the context.
-    max_tokens: usize,
-    /// A token already chosen but not yet appended: the first token
-    /// [`Engine::generate_with_first`] reported, or the replacement a speculative verify
-    /// pass drew for its first rejected draft.
-    pending: Option<u32>,
-    /// The logits after the prompt when nothing caches it until `finish`: the error path
-    /// caches the prompt with them ([`Engine::finish_after`]).
-    prompt_logits: Option<bfi_models::Logits>,
-    /// Watches the reply for a completed tool call (`None` = the request has no tools).
-    tool_stop: Option<ToolStop>,
-    /// Follows the reply to where its constraint is complete (`None` = its text has none).
-    constraint: Option<ReplyPrefix>,
-    /// Prompt lookup's index of `all_ids`.
-    lookup: LookupIndex,
-    /// The request's one generator: every draw of the sequence moves it on.
-    rng: Rng,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pushed {
-    /// An end token ([`Tokenizer::is_end`]): not appended, slot done.
-    Eos,
-    /// Appended and the sequence is complete (a tool call or a constrained answer): not
-    /// forwarded.
-    Stopped,
-    Continue,
 }
 
 #[cfg(test)]

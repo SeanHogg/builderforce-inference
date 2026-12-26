@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 
-use super::{Engine, GenSlot, LookupIndex, ToolStop};
+use super::lookup::LookupIndex;
+use super::tool_stop::ToolStop;
+use super::{Engine, GenSlot};
 use crate::openai::Finish;
 use crate::sample::{ReplyPrefix, Rng, SampleParams};
 

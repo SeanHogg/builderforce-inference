@@ -1,6 +1,7 @@
 //! What one native decode step does for a constrained reply or one with tools.
 
 use super::decode_tests::{engine, greedy, run, PROMPT};
+use super::tool_stop::ToolStop;
 use super::*;
 use crate::test_work::{byte_tokenizer, count, cut, Gen, Work};
 use crate::tools::{parse_tool_calls, ToolChoice};
