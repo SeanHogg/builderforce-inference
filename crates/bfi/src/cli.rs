@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use bfi_runtime::LORA_ARCHITECTURES;
 use clap::{Args, Parser, Subcommand};
 
 /// Builderforce native inference CLI.
@@ -31,10 +32,16 @@ pub struct EngineFlags {
     /// Prefix-cache budget in MiB (cached K/V of earlier prompts). Default 1024.
     #[arg(long)]
     pub prefix_cache_mb: Option<usize>,
-    /// A PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
-    /// merged into the model at load (qwen3 / qwen35). Merged tensors are held as f32.
-    #[arg(long)]
+    #[arg(long, help = adapter_help())]
     pub adapter: Option<PathBuf>,
+}
+
+fn adapter_help() -> String {
+    format!(
+        "A PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`) merged into \
+         the model at load ({}). Merged tensors are held as f32",
+        LORA_ARCHITECTURES.join(", ")
+    )
 }
 
 #[derive(Subcommand, Debug)]
@@ -308,6 +315,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn regression_the_adapter_flags_help_names_every_family_that_takes_one() {
+        // regression: it went on naming qwen3 and qwen35 alone.
+        let help = Cli::try_parse_from(["bfi", "run", "--help"]).unwrap_err().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("at load ({})", LORA_ARCHITECTURES.join(", "))), "{help}");
     }
 
     #[test]
