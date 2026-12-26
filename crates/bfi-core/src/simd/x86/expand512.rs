@@ -17,7 +17,14 @@ use bfi_gguf::{QK8_0, QK_K};
 #[inline(always)]
 fn each_block(layout: &Layout, group: &[u8], out_block: usize, out: &mut [u8], f: impl Fn(*const u8, &mut [u8])) {
     expand_blocks(layout, group, out_block, out);
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let at = *AT.get_or_init(|| std::env::var("BFI_EXPAND").map_or(0, |v| v.parse().unwrap()));
     for (g, o) in group.chunks_exact(layout.group_bytes()).zip(out.chunks_exact_mut(out_block)) {
+        if at > 0 {
+            for l in (0..g.len()).step_by(64) {
+                crate::simd::ahead::prefetch_line(g.as_ptr().wrapping_add(at + l));
+            }
+        }
         f(g.as_ptr(), o);
     }
 }

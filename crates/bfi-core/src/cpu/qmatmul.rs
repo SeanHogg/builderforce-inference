@@ -155,6 +155,7 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
 }
 
 fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
+    let t0 = std::time::Instant::now();
     let stride = s.n_in / B::ELEMS;
     // The second weight's products (swiglu's `up`), consumed by the epilogue: every
     // entry a task's epilogue reads, that task's tiles wrote first.
@@ -211,6 +212,10 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
             par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
         });
     });
+    if s.n_tokens == 512 && std::env::var_os("BFI_PROBE").is_some() {
+        let [p, d] = [0, 1].map(|i| super::qmatmul_wide::PROBE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        eprintln!("MM {} {} {} {:.3} {p:.3} {d:.3}", ops.len(), s.n_in, s.n_out, t0.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 /// `rows` per task cut to what each weight's repack (`packs`: bytes per 8 rows) leaves in

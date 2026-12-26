@@ -17,6 +17,9 @@ use crate::simd::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
 use crate::par;
 use crate::scratch::{self, line_start, LINE};
 
+/// Probe: nanoseconds packing and in the kernels, all threads.
+pub(super) static PROBE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 thread_local! {
     /// The call's token panels, on the calling thread.
     static PANELS: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
@@ -86,9 +89,12 @@ pub(super) fn run_wide<B: PanelBlock>(
         // Line-aligned, so no 64-byte load of the kernels crosses two lines.
         let pad = line_start(buf);
         let packed = &mut buf[pad..pad + bytes];
+        let t0 = std::time::Instant::now();
         for (i, dst) in packed.chunks_exact_mut(per_group).enumerate() {
             pack(rows.start + WIDE_ROWS * i, dst);
         }
+        PROBE[0].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
         let mut lanes = [[0.0f32; WIDE_ROWS]; WIDE_TOKENS];
         for b0 in (0..n_tokens).step_by(block) {
             let b1 = (b0 + block).min(n_tokens);
@@ -104,5 +110,6 @@ pub(super) fn run_wide<B: PanelBlock>(
                 }
             }
         }
+        PROBE[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     });
 }
