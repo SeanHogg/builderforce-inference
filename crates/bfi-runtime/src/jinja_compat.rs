@@ -5,12 +5,32 @@
 //! `tool.items()`), which minijinja does not provide. This is the subset the
 //! Qwen2/Qwen3 (and Bonsai) templates use, plus `raise_exception`.
 
-use minijinja::value::{Value, ValueKind};
-use minijinja::{Environment, Error, ErrorKind, State};
+use minijinja::value::{StringInput, Value, ValueKind};
+use minijinja::{filters, AutoEscape, Environment, Error, ErrorKind, State};
 
-/// Register the shims on `env`.
-pub fn install(env: &mut Environment<'_>) {
-    env.set_unknown_method_callback(unknown_method);
+use crate::chat::Room;
+
+/// The most bytes that one byte is escaped to, in HTML (`&quot;`) and in JSON (`\u0000`).
+const ESCAPED_BYTES: usize = 6;
+
+/// Register the shims on `env`. What `replace` makes, the method and minijinja's filter,
+/// comes out of `room`.
+pub fn install(env: &mut Environment<'_>, room: Room) {
+    let of_filter = room.clone();
+    env.add_filter("replace", move |state: &State, s: StringInput<'_>, from: StringInput<'_>, to: StringInput<'_>| {
+        // A safe argument has the others escaped, and the replacing is done in that text.
+        let escapes = !matches!(state.auto_escape(), AutoEscape::None) && (s.is_safe() || from.is_safe() || to.is_safe());
+        let made = if escapes {
+            // Charged before the copies are made, at the most they can be.
+            of_filter.take(s.as_str().len().saturating_add(to.as_str().len()).saturating_mul(ESCAPED_BYTES))?;
+            replaced_len(&s.format(state)?, from.as_str(), &to.format(state)?)
+        } else {
+            replaced_len(s.as_str(), from.as_str(), to.as_str())
+        };
+        of_filter.take(made)?;
+        filters::replace(state, s, from, to)
+    });
+    env.set_unknown_method_callback(move |_, value, method, args| unknown_method(value, method, args, &room));
     env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
         Err(Error::new(ErrorKind::InvalidOperation, msg))
     });
@@ -20,9 +40,15 @@ fn arg_str(args: &[Value], i: usize) -> Option<String> {
     args.get(i).and_then(|v| v.as_str().map(str::to_string))
 }
 
-fn unknown_method(_: &State, value: &Value, method: &str, args: &[Value]) -> Result<Value, Error> {
+/// The bytes of `s.replace(from, to)`.
+fn replaced_len(s: &str, from: &str, to: &str) -> usize {
+    let n = s.matches(from).count();
+    (s.len() - n * from.len()).saturating_add(n.saturating_mul(to.len()))
+}
+
+fn unknown_method(value: &Value, method: &str, args: &[Value], room: &Room) -> Result<Value, Error> {
     if let Some(s) = value.as_str() {
-        return str_method(s, method, args);
+        return str_method(s, method, args, room);
     }
     if value.kind() == ValueKind::Map {
         return map_method(value, method, args);
@@ -30,7 +56,7 @@ fn unknown_method(_: &State, value: &Value, method: &str, args: &[Value]) -> Res
     Err(Error::from(ErrorKind::UnknownMethod))
 }
 
-fn str_method(s: &str, method: &str, args: &[Value]) -> Result<Value, Error> {
+fn str_method(s: &str, method: &str, args: &[Value], room: &Room) -> Result<Value, Error> {
     let chars = arg_str(args, 0);
     let strip_set = |c: char| match &chars {
         Some(set) => set.contains(c),
@@ -45,7 +71,10 @@ fn str_method(s: &str, method: &str, args: &[Value]) -> Result<Value, Error> {
         "lower" => Value::from(s.to_lowercase()),
         "upper" => Value::from(s.to_uppercase()),
         "replace" => match (arg_str(args, 0), arg_str(args, 1)) {
-            (Some(a), Some(b)) => Value::from(s.replace(&a, &b)),
+            (Some(a), Some(b)) => {
+                room.take(replaced_len(s, &a, &b))?;
+                Value::from(s.replace(&a, &b))
+            }
             _ => return Err(Error::from(ErrorKind::MissingArgument)),
         },
         "split" => {
@@ -94,7 +123,7 @@ mod tests {
 
     fn render(src: &str, ctx: Value) -> String {
         let mut env = Environment::new();
-        install(&mut env);
+        install(&mut env, Room::new(usize::MAX));
         env.add_template("t", src).unwrap();
         env.get_template("t").unwrap().render(ctx).unwrap()
     }

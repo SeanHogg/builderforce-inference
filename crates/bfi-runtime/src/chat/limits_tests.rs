@@ -34,6 +34,45 @@ fn regression_a_template_that_does_not_end_is_a_typed_error() {
     assert!(refused.starts_with("template_limit: "), "{refused}");
 }
 
+/// Text that is built and not written, over the limits of the test that has them refused.
+const BUILT: [&str; 7] = [
+    "{% set ns = namespace(x='ab') %}{% for i in range(22) %}{% set y %}{{ ns.x }}{{ ns.x }}{% endset %}{% set ns.x = y %}{% endfor %}ok",
+    "{% macro m() %}{% for i in range(4000) %}{{ messages[0].content }}{% endfor %}{% endmacro %}{% set y = m() %}ok",
+    "{% set y %}{% for i in range(400) %}{{ [messages[0].content] * 10 }}{% endfor %}{% endset %}ok",
+    "{% set ns = namespace(x='ab') %}{% for i in range(22) %}{% set ns.x = ns.x.replace('a', 'aa') %}{% endfor %}ok",
+    "{% set ns = namespace(x='ab') %}{% for i in range(22) %}{% set ns.x = ns.x | replace('a', 'aa') %}{% endfor %}ok",
+    "{% autoescape true %}{% set y %}{% for i in range(4000) %}{{ messages[0].content }}{% endfor %}{% endset %}{% endautoescape %}ok",
+    "{% autoescape true %}{% set y = ('<' * 4000) | replace('&', messages[0].content | safe) %}{% endautoescape %}ok",
+];
+
+#[test]
+fn regression_a_string_that_is_built_and_not_written_is_bounded() {
+    // regression: only what was written counted.
+    let messages = Value::from_serialize([ChatMessage { role: "user".into(), content: "word ".repeat(200) }]);
+    let small = TemplateLimits { instructions: LIMITS.instructions, bytes: LIMITS.bytes / 100 };
+    let kept: Vec<_> = BUILT
+        .into_iter()
+        .filter_map(|source| match render_within(small, source.into(), messages.clone(), None, true) {
+            Ok(text) => Some(format!("{source}: {text}")),
+            Err(e) => {
+                assert!(matches!(e.downcast_ref(), Some(PromptError::Template(_))), "{source}: {e}");
+                None
+            }
+        })
+        .collect();
+    assert!(kept.is_empty(), "not refused: {kept:#?}");
+}
+
+#[test]
+fn values_are_written_as_minijinja_writes_them() {
+    let source = "{{ missing }}|{{ none }}|{{ true }}|{{ 7 }}|{{ 1.0 }}|{{ 'é\n' }}|{{ [1, 'a', none] }}|{{ {'k': [2]} }}|\
+        {{ {'k': '<'} | tojson }}|{{ 'aXbX' | replace('X', '<') }}|{{ 'ab' | replace('', '-') }}|\
+        {% autoescape true %}{{ '<a & b>' }}{{ '<b>' | safe }}{{ none }}{{ missing }}{{ ['<'] }}{{ '<X>' | safe | replace('X', '&') }}{{ 'a<b' | replace('<', '>' | safe) }}{{ '<a>' | replace('a', '&') }}{% endautoescape %}";
+    let plain = Environment::new().render_str(source, ()).unwrap();
+    assert!(plain.contains("&lt;a &amp; b&gt;<b>"), "{plain}");
+    assert_eq!(render_within(LIMITS, source.into(), Value::from(()), None, false).unwrap(), plain);
+}
+
 #[test]
 fn a_long_conversation_with_tools_takes_a_tenth_of_the_limits() {
     let tools: Vec<_> = (0..64)

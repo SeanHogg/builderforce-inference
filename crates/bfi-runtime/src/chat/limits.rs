@@ -1,19 +1,22 @@
 //! What a chat template may cost. It comes with the model file, and it renders while the
 //! engine is held, so one that does not end would hold up every request.
 
+use std::fmt;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use anyhow::Result;
-use minijinja::{Error, ErrorKind, Template, Value};
+use minijinja::{escape_formatter, AutoEscape, Environment, Error, ErrorKind, Output, Template, Value};
 
 use crate::prompt_error::PromptError;
 
-/// The template instructions a render may run, and the bytes it may write.
+/// The template instructions a render may run, and the bytes it may write. As many bytes again
+/// may come out of its `{{ }}` (before any escaping) and `replace`, all together, also where a
+/// `{% set %}` block or a macro captures the text.
 ///
-/// Neither bounds a string the template builds without writing it. `~`, `+`, a `{% set %}`
-/// block and the like make a whole string in one instruction, and minijinja calls nothing of
-/// ours there, so a template that doubles one some 40 times asks for terabytes, which ends the
-/// process. Only a hostile model file does that.
+/// Not a full bound on what a template costs: minijinja 2.24 has no hook in its other
+/// operators and filters.
 #[derive(Debug, Clone, Copy)]
 pub struct TemplateLimits {
     pub instructions: u64,
@@ -23,7 +26,61 @@ pub struct TemplateLimits {
 /// Over ten times what a conversation of a million tokens takes.
 pub(super) const LIMITS: TemplateLimits = TemplateLimits { instructions: 20_000_000, bytes: 32 << 20 };
 
-/// Render `template`, whose environment has the fuel of `limits`.
+/// The bytes a render's strings may still take. Its clones share them.
+#[derive(Clone)]
+pub(crate) struct Room(Arc<AtomicUsize>);
+
+impl Room {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    /// Takes `bytes`, or fails as the end of the fuel does.
+    pub(crate) fn take(&self, bytes: usize) -> Result<(), Error> {
+        let left = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes));
+        left.map(drop).map_err(|_| Error::new(ErrorKind::OutOfFuel, "the template's strings are too long"))
+    }
+}
+
+/// Takes what is written out of `room`, and passes it on where there is an `out`.
+struct Counted<'a, 'o> {
+    out: Option<&'a mut Output<'o>>,
+    room: &'a Room,
+    refused: Option<Error>,
+}
+
+impl fmt::Write for Counted<'_, '_> {
+    fn write_str(&mut self, more: &str) -> fmt::Result {
+        if let Err(e) = self.room.take(more.len()) {
+            self.refused = Some(e);
+            return Err(fmt::Error);
+        }
+        self.out.as_mut().map_or(Ok(()), |out| out.write_str(more))
+    }
+}
+
+/// Holds the templates of `env` to `limits`, except for the bytes written, which [`render`]
+/// counts. The room is for the shims that build strings.
+pub(super) fn bound(env: &mut Environment, limits: TemplateLimits) -> Room {
+    env.set_fuel(Some(limits.instructions));
+    let room = Room::new(limits.bytes);
+    let made = room.clone();
+    env.set_formatter(move |out, state, value| {
+        // Unescaped, a value is written as it displays: counted on its way out. To escape one
+        // is minijinja's work, so it is counted first.
+        let plain = matches!(state.auto_escape(), AutoEscape::None);
+        let mut counted = Counted { out: plain.then_some(&mut *out), room: &made, refused: None };
+        let written = fmt::write(&mut counted, format_args!("{value}"));
+        match counted.refused {
+            Some(refused) => Err(refused),
+            None if plain => Ok(written?),
+            None => escape_formatter(out, state, value),
+        }
+    });
+    room
+}
+
+/// Render `template`, whose environment [`bound`] holds to `limits`.
 pub(super) fn render(template: &Template, context: Value, limits: TemplateLimits) -> Result<String> {
     let mut out = Capped { bytes: Vec::new(), room: limits.bytes, full: false };
     let rendered = template.render_captured_to(context, &mut out).map(drop);

@@ -13,6 +13,7 @@ use crate::prompt_error::PromptError;
 mod limits;
 
 pub use limits::TemplateLimits;
+pub(crate) use limits::Room;
 use limits::LIMITS;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -148,12 +149,12 @@ fn render_within(
     add_generation_prompt: bool,
 ) -> Result<String> {
     let mut env = Environment::new();
-    env.set_fuel(Some(limits.instructions));
+    let room = limits::bound(&mut env, limits);
     // What chat templates are written for: transformers and llama.cpp set both. A trailing
     // newline of the template is dropped by default here, as in Jinja2.
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
-    crate::jinja_compat::install(&mut env);
+    crate::jinja_compat::install(&mut env, room);
     env.add_template("chat", template.source)?;
     let tmpl = env.get_template("chat")?;
     let tools = tools
