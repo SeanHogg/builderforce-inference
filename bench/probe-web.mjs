@@ -1,15 +1,15 @@
 // A vendored bfi-web build on one GGUF, in a worker of headless Chrome as its hosts run it:
 // prints the answer, exits 1 with the error. A build with `initThreads` gets a thread per core.
-// Run: node bench/probe-web.mjs <dir of bfi_web.js> <gguf> <prompt>   (CHROME: the browser)
+// Run: node bench/probe-web.mjs <dir of bfi_web.js> <gguf> <prompt> [max tokens]   (CHROME: the browser)
 import { readFileSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { inChrome } from '../crates/bfi-web/in-chrome.mjs';
 
-const [dir, gguf, prompt] = process.argv.slice(2);
-/** Below release-probe.mjs's limit, which kills this process and would leave Chrome running. */
-const LIMIT_MS = 840_000;
+const [dir, gguf, prompt, maxTokens = 32] = process.argv.slice(2);
+/** For 32 tokens below release-probe.mjs's limit, which kills this process and would leave Chrome running. */
+const LIMIT_MS = 840_000 * Math.max(1, maxTokens / 64);
 
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
 const report = (body) => fetch('/result', { method: 'POST', body: JSON.stringify(body) });
@@ -25,13 +25,16 @@ try {
   await mod.default({ module_or_path: '/pkg/bfi_web_bg.wasm' });
   if (mod.initThreads) await mod.initThreads(navigator.hardwareConcurrency);
   const model = await fetch(${JSON.stringify(`/model/${encodeURIComponent(basename(gguf))}`)});
-  const { info, text, finish } = await runEngine(mod.BfiEngine, model.body, ${statSync(gguf).size}, ${JSON.stringify(prompt)});
-  postMessage({ info, text, finish, threads: mod.initThreads ? navigator.hardwareConcurrency : 1 });
+  let end;
+  const { info, text } = await runEngine(mod.BfiEngine, model.body, ${statSync(gguf).size}, ${JSON.stringify(prompt)}, ${Number(maxTokens)}, (finish, tokens) => {
+    end = \`ended: \${finish} after \${tokens} tokens\`;
+  });
+  postMessage({ info, text, end, threads: mod.initThreads ? navigator.hardwareConcurrency : 1 });
 } catch (e) {
   postMessage({ error: String(e?.message ?? e) });
 }`;
 
-const { error, info, text, finish, threads } = await inChrome({
+const { error, info, text, end, threads } = await inChrome({
   pages: {
     '/': PAGE,
     '/worker.js': WORKER,
@@ -47,7 +50,7 @@ const { error, info, text, finish, threads } = await inChrome({
 }).catch((e) => ({ error: e.message }));
 if (error === undefined) {
   console.error(`loaded ${JSON.stringify(info)}, ${threads} threads`);
-  console.error(`finish_reason ${finish}`);
+  console.error(end);
   console.log(text);
 } else {
   console.error(`error: ${error}`);

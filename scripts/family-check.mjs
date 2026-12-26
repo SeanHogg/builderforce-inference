@@ -3,9 +3,9 @@
  * A family is listed for `BfiEngine`'s CPU backend (crates/bfi-models/src/streamed.rs) once a
  * real file of it answers there as the native engine does: the text of 32 greedy tokens of one
  * chat, from `bfi serve`, which loads files its own way, against the Node addon and the wasm
- * artifact in Chrome. A short answer is compared too, and must end by itself. That the native
- * engine answers as llama.cpp does, on the same files, is bench/arch-parity.mjs: a family needs
- * both.
+ * artifact in Chrome. A short answer is compared too, and must end where the family's turn does.
+ * That the native engine answers as llama.cpp does, on the same files, is bench/arch-parity.mjs:
+ * a family needs both.
  *
  *   node scripts/family-check.mjs --bfi <bfi> --node <package dir> --web <dir of bfi_web.js>
  *     --dir <models> <name in bench/models.mjs>...
@@ -25,21 +25,23 @@ const { values, positionals } = parseArgs({
   options: { bfi: text, node: text, web: text, dir: text, port: { type: 'string', default: '18434' } },
   allowPositionals: true,
 });
-const MAX_TOKENS = 32;
-/** The first answer is longer than MAX_TOKENS. The second must `end` before: at the family's end of turn. */
-const QUESTIONS = [
-  { prompt: 'Name three animals that live in the sea and say one thing about each.', ends: false },
-  { prompt: 'What is the capital of France? Answer with one word.', ends: true },
-];
-/** Qwen3 thinks first, for longer than MAX_TOKENS, unless told not to. */
-const SHORTER = { qwen3: ' /no_think' };
-/** Files without a chat template: nothing tells such a model that its turn is over. */
-const NO_TEMPLATE = ['llama-mistral'];
+/** The first answer is cut at `max` tokens. The second must end by itself `within` so many. */
+const LONG = { prompt: 'Name three animals that live in the sea and say one thing about each.', max: 32 };
+const SHORT = { prompt: 'What is the capital of France? Answer with one word.', max: 32, within: 10 };
+/** An engine that misses a turn's end goes on after it: past the bound, or with its marker as text. */
+const END_MARKER = /<\|\w+\|>|<end_of_turn>|<\/s>/;
+/** The questions of a model that is not asked those two. */
+const QUESTIONS = {
+  // It thinks first, for longer than that, unless told not to.
+  qwen3: [LONG, { ...SHORT, prompt: `${SHORT.prompt} /no_think` }],
+  // The file has no chat template: nothing tells the model that its turn is over.
+  'llama-mistral': [LONG],
+};
 /** Over the limit bench/probe-web.mjs sets itself. */
-const PROBE_LIMIT_MS = 900_000;
+const PROBE_LIMIT_MS = 2_400_000;
 
-/** `bfi serve`'s answer, `{ text, ended }`, the request being the one of bench/probe-engine.mjs. */
-async function native(file, env, prompt) {
+/** `bfi serve`'s answer, `{ text, tokens }`, the request being the one of bench/probe-engine.mjs. */
+async function native(file, env, { prompt, max }) {
   const args = ['serve', '--port', values.port, '--models-dir', dirname(file)];
   const server = spawn(resolve(values.bfi), args, { stdio: 'inherit', env: { ...process.env, ...env } });
   const ended = new Promise((settle) => server.once('close', settle));
@@ -55,12 +57,12 @@ async function native(file, env, prompt) {
       });
     }
     const messages = [{ role: 'user', content: prompt }];
-    const request = { model: models.data[0].id, stream: false, max_tokens: MAX_TOKENS, temperature: 0, messages };
+    const request = { model: models.data[0].id, stream: false, max_tokens: max, temperature: 0, messages };
     const { choices, usage } = await postJson(Number(values.port), '/v1/chat/completions', request);
     console.log(`bfi serve: ${JSON.stringify(usage)}`);
     const text = choices[0].message.content || choices[0].message.reasoning_content || '';
-    // Its finish_reason is "stop" at the limit too.
-    return { text, ended: usage.completion_tokens < MAX_TOKENS };
+    // Its finish_reason is "stop" at the limit too: the tokens tell.
+    return { text, tokens: usage.completion_tokens };
   };
   try {
     return await Promise.race([ask(), early]);
@@ -70,12 +72,13 @@ async function native(file, env, prompt) {
   }
 }
 
-/** The answer of bench/probe-<kind>.mjs, `{ text, ended }`. */
-async function probe(kind, file, prompt) {
+/** The answer of bench/probe-<kind>.mjs, `{ text, tokens, finish }`. */
+async function probe(kind, file, { prompt, max }) {
   const script = fileURLToPath(new URL(`../bench/probe-${kind}.mjs`, import.meta.url));
-  const { code, out, err } = await spawnCapture(process.execPath, [script, resolve(values[kind]), file, prompt], process.env, PROBE_LIMIT_MS);
+  const { code, out, err } = await spawnCapture(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, PROBE_LIMIT_MS);
   if (code !== 0) throw new Error(`probe-${kind} exited ${code}: ${err}`);
-  return { text: out.replace(/\n$/, ''), ended: /^finish_reason stop$/m.test(err) };
+  const [, finish, tokens] = err.match(/^ended: (\w+) after (\d+) tokens$/m);
+  return { text: out.replace(/\n$/, ''), tokens: Number(tokens), finish };
 }
 
 /**
@@ -86,12 +89,12 @@ async function probe(kind, file, prompt) {
 const KERNELS = { node: {}, web: { BFI_SIMD: 'scalar' } };
 
 /** One question to one build: the line to print. */
-async function compare(model, file, kind, { prompt, ends }) {
-  const asked = ends ? prompt + (SHORTER[model.name] ?? '') : prompt;
+async function compare(file, kind, question) {
   try {
-    const want = await native(file, KERNELS[kind], asked);
-    const got = await probe(kind, file, asked);
-    const same = want.text !== '' && got.text === want.text && got.ended === want.ended && (want.ended || !ends);
+    const want = await native(file, KERNELS[kind], question);
+    const got = await probe(kind, file, question);
+    const ended = got.finish === 'stop' && got.tokens <= question.within && !END_MARKER.test(got.text);
+    const same = want.text !== '' && got.text === want.text && got.tokens === want.tokens && (!question.within || ended);
     return `${same ? 'ok  ' : 'FAIL'} ${kind}: ${JSON.stringify(got)}${same ? '' : `, native ${JSON.stringify(want)}`}`;
   } catch (e) {
     return `FAIL ${kind}: ${e.message}`;
@@ -106,9 +109,9 @@ for (const model of pickModels(positionals)) {
   mkdirSync(dir, { recursive: true });
   const file = await fetchModel(model, dir);
   console.log(`\n== ${model.name} (${model.file})`);
-  for (const question of QUESTIONS.filter((q) => !q.ends || !NO_TEMPLATE.includes(model.name))) {
+  for (const question of QUESTIONS[model.name] ?? [LONG, SHORT]) {
     for (const kind of Object.keys(KERNELS)) {
-      const result = await compare(model, file, kind, question);
+      const result = await compare(file, kind, question);
       console.log(result);
       asked += 1;
       failed += result.startsWith('ok') ? 0 : 1;

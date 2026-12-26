@@ -8,13 +8,19 @@ on:
   push:
     branches: [main, 'bench/families-*']
     paths:
+      - 'Cargo.lock'
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
       - 'crates/bfi-runtime/**'
       - 'crates/bfi-engine/**'
+      - 'crates/bfi-node/**'
+      - 'crates/bfi-server/**'
       - 'crates/bfi-web/**'
       - 'scripts/family-check.mjs'
       - 'bench/models.mjs'
       - 'bench/probe-*.mjs'
+      - 'bench/release-probe*.mjs'
       - '.github/workflows/family-check.yml'
 
 permissions:
@@ -52,6 +58,10 @@ jobs:
           cargo build --release -p bfi
           node crates/bfi-node/build.mjs
           (cd crates/bfi-web && npm run build)
+      # Its own tests, which no other workflow runs before a release.
+      - name: The chat, tokenizer and decode-loop tests
+        run: cargo test --release -p bfi-runtime --lib
+      - run: node --test bench/release-probe.test.mjs
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
       - name: A long and a short answer, native, Node and Chrome
         run: >
