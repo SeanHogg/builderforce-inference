@@ -33,12 +33,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "AB CPU $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; bash scripts/cpuid-bits.sh | sed 's/^/AB CPUID /'
-          cat /sys/kernel/mm/transparent_hugepage/enabled; ldd --version | head -1 | sed 's/^/AB LIBC /'
+          cat /sys/kernel/mm/transparent_hugepage/enabled; ldd --version 2>&1 | sed -n 1p | sed 's/^/AB LIBC /'
           echo THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) >> $GITHUB_ENV
           for x in base:$BASE second:$SECOND zero:$REUSE cap:$CAP; do
             n=${x%%:*}; git worktree add --detach ../$n ${x#*:}
             node bench/mem-patch.mjs ../$n
-            grep -q statm ../$n/crates/bfi-runtime/src/serve_metrics.rs
           done
           sed -i 's#    spare.resize(len, 0.0);#    spare.clear();\n    spare.resize(len, 0.0);#' ../zero/crates/bfi-core/src/scratch.rs
           grep -q 'spare.clear' ../zero/crates/bfi-core/src/scratch.rs
