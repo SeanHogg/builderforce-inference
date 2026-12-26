@@ -6,25 +6,32 @@ use super::real_templates::BONSAI;
 use super::*;
 use crate::openai::ChatRequest;
 
-/// Instructions, then bytes: each endless in practice, and quick to refuse.
+/// Instructions, instructions inside a macro, then bytes: each endless in practice.
 const ENDLESS: [&str; 3] = [
     "{% for a in range(100000) %}{% for b in range(100000) %}{% endfor %}{% endfor %}",
     "{% macro m() %}{% for a in range(100000) %}{% for b in range(100000) %}{% endfor %}{% endfor %}{% endmacro %}{{ m() }}",
-    "{% for a in range(100000) %}{{ messages[0].content }}{% endfor %}",
+    WRITES,
 ];
+const WRITES: &str = "{% for a in range(100000) %}{{ messages[0].content }}{% endfor %}";
 
 #[test]
 fn regression_a_template_that_does_not_end_is_a_typed_error() {
     // regression: nested ranges ran for 10 s and made 30 MB while the engine was held.
     let message = ChatMessage { role: "user".into(), content: "word ".repeat(1_000) };
+    let messages = Value::from_serialize([&message]);
+    // A hundredth of the limits: an unoptimised build is slow to run all the instructions.
+    let small = TemplateLimits { instructions: LIMITS.instructions / 100, bytes: LIMITS.bytes / 100 };
     for source in ENDLESS {
-        let refused = chat_prompt(source, std::slice::from_ref(&message)).unwrap_err();
-        assert!(matches!(refused, PromptError::Template(_)), "{source}: {refused}");
-        // On the OpenAI route too, where no other prompt is made instead.
-        let request = json!({ "messages": [&message] }).to_string();
-        let refused = ChatRequest::from_json(&request).unwrap().plan(source).unwrap_err();
-        assert!(refused.starts_with("template_limit: "), "{source}: {refused}");
+        let refused = render_within(small, source.into(), messages.clone(), None, true).unwrap_err();
+        assert!(matches!(refused.downcast_ref(), Some(PromptError::Template(_))), "{source}: {refused}");
     }
+    // The routes that use the limits themselves, the OpenAI one too, where no other prompt
+    // is made instead.
+    let refused = chat_prompt(WRITES, std::slice::from_ref(&message)).unwrap_err();
+    assert!(matches!(refused, PromptError::Template(_)), "{refused}");
+    let request = json!({ "messages": [&message] }).to_string();
+    let refused = ChatRequest::from_json(&request).unwrap().plan(WRITES).unwrap_err();
+    assert!(refused.starts_with("template_limit: "), "{refused}");
 }
 
 #[test]
