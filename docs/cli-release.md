@@ -19,6 +19,10 @@ texts into a separate index for each model, host and revision. While rebuilding,
 keyword search or keep the old engine paired with its old index. Switch queries and
 stored vectors together. Never relabel `r2` vectors or copy them into the new index.
 
+Keep separate native indexes for `bfi-node` and `bf-context` or `bfi serve`.
+For Bonsai, the addon caps input at 1,024 tokens while the other native hosts use
+the model context limit. Longer texts can produce different vectors even at `r4`.
+
 In the [28-text Bonsai comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/51986434660)
 against `6205b6c`, the minimum cosine was 0.99990944 on x64 and 0.99985919 on ARM64
 (Neoverse N2, “mark after a token”). Reusing `r2` required at least 0.9999 on both.
