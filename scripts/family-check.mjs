@@ -34,8 +34,8 @@ const { values, positionals } = parseArgs({
 if (values.quantize !== undefined && !existsSync(values.quantize)) throw new Error(`--quantize: no file "${values.quantize}"`);
 /**
  * `limitMs` is what an engine gets for one answer. The slowest to the first two questions, phi3 in
- * Chrome, takes 3.5 minutes, and to THOUGHT, Bonsai 2 4B there, about 12. The check itself takes
- * about 14 minutes of the job's 45 on main, and half an hour more of 120 on a branch: either way two
+ * Chrome, takes 3.5 minutes, and to THOUGHT, Bonsai 2 4B there, about 12. The job takes about 16
+ * of its 45 minutes on main, and half an hour more of its 120 on a branch: either way two
  * questions may hang and the job still ends with its report.
  */
 const MINUTE = 60_000;
