@@ -20,6 +20,8 @@ const MAX_ARRAY_DEPTH: usize = 4;
 /// about a tenth of this. It counts the sizes of the values: what the allocator adds to
 /// each, and the copy a list makes while it grows, come on top.
 pub(crate) const MAX_PARSED_BYTES: usize = 4 * MAX_HEADER_BYTES;
+/// The most dims a tensor has: the format's limit.
+const MAX_DIMS: usize = 4;
 /// The most items a list reserves room for before they are read ([`Cursor::list`]).
 const RESERVE_ITEMS: usize = 1024;
 
@@ -155,10 +157,14 @@ impl<'a> Cursor<'a> {
     fn tensor(&mut self) -> Result<TensorInfo> {
         let name = self.string()?;
         let n_dims = self.u32()? as usize;
+        if n_dims > MAX_DIMS {
+            return Err(GgufError::Corrupt(format!("tensor {name} has {n_dims} dims, over {MAX_DIMS}")));
+        }
         let dims = self.list(n_dims, Self::u64)?;
-        let info = TensorInfo { name, dims, ggml_type: self.u32()?, offset: self.u64()? };
+        let mut info = TensorInfo { name, dims, ggml_type: self.u32()?, offset: self.u64()? };
         require_type(info.ggml_type, &info.name)?;
         info.checked_elems()?;
+        normalize(&mut info.dims);
         Ok(info)
     }
 
@@ -199,5 +205,15 @@ impl<'a> Cursor<'a> {
             tensor_data_offset,
             index: TensorIndex::default(),
         })
+    }
+}
+
+/// Leave out the 1s at the end of `dims`, all but a first one, which a tensor without dims
+/// (one value) gets. ggml's writer pads every tensor's dims to four with them, others write a
+/// matrix of one row as `[n, 1]`: one tensor has one shape here, however its file says it.
+fn normalize(dims: &mut Vec<u64>) {
+    match dims.iter().rposition(|&d| d != 1) {
+        Some(last) => dims.truncate(last + 1),
+        None => *dims = vec![1],
     }
 }

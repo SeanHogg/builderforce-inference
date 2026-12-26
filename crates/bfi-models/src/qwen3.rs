@@ -152,8 +152,12 @@ impl Qwen3Config {
         }
     }
 
-    /// `token_embd.weight` checked against `[n_vocab, n_embd]`; sets `n_vocab` from it.
-    pub(crate) fn checked_embedding(&mut self, tok_embd: Tensor) -> anyhow::Result<Tensor> {
+    /// `token_embd.weight` checked against `[n_vocab, n_embd]` (`[n_embd]` for one token); sets
+    /// `n_vocab` from it.
+    pub(crate) fn checked_embedding(&mut self, mut tok_embd: Tensor) -> anyhow::Result<Tensor> {
+        if tok_embd.shape.len() == 1 {
+            tok_embd.shape.insert(0, 1);
+        }
         ensure!(
             tok_embd.shape.len() >= 2,
             "token_embd.weight expected [n_vocab, n_embd], got {:?}",

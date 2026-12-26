@@ -110,7 +110,8 @@ fn dequantized(name: &str, ggml_type: u32, shape: &[usize], bytes: &[u8]) -> any
     Ok(data)
 }
 
-/// `w` is a `[n_out, n_in]` matrix (any leading dims folded into `n_out`).
+/// `w` is a `[n_out, n_in]` matrix (any leading dims folded into `n_out`), or `[n_in]` for one
+/// row: a file's header does not tell the two apart.
 pub(crate) fn check_in_out(
     w: &Tensor,
     n_in: usize,
@@ -118,11 +119,6 @@ pub(crate) fn check_in_out(
     layer: usize,
     name: &str,
 ) -> anyhow::Result<()> {
-    ensure!(
-        w.shape.len() >= 2,
-        "blk.{layer}.{name} expected rank >= 2, got {:?}",
-        w.shape
-    );
     let got_in = last_dim(w);
     ensure!(
         got_in == n_in && n_in > 0 && w.n_elems() / n_in == n_out,
