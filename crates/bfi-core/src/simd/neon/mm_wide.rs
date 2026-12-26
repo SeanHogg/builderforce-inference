@@ -28,7 +28,7 @@ use super::mm_expand;
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::repack::{put_mm, repack_pq2_0_mm, repack_ptq1_0_mm, repack_q1_0_mm, repack_q8_0_mm, RepackFn, GROUP_BLOCK_BYTES, GROUP_ROWS, MM_CHUNK};
-use crate::simd::wide::{wide_blocks, Expand, PanelBlock, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
+use crate::simd::wide::{wide_blocks, Expand, PanelBlock, PanelShape, WideGroup, K_HEAD, UNIT, WIDE_ROWS};
 use bfi_gguf::{
     unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, QK_K, TYPE_PQ2_0, TYPE_PTQ1_0,
     TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -67,13 +67,13 @@ impl KBytes {
 /// The wide kernels, by type. SAFETY of the table: `super::prefill` returns it only after
 /// it detected `i8mm`.
 pub(super) static WIDE: [WideGroup; 7] = [
-    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: Some(Expand { expand: mm_expand::q8_0, min_tokens: Q8_EXPAND_MIN_TOKENS }) },
-    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(repack_q1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
-    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(repack_pq2_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
-    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(repack_ptq1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
-    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: Some(Expand { expand: mm_expand::q4_k, min_tokens: Q4_K_EXPAND_MIN_TOKENS }) },
-    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, group_bytes: 2 * KBytes::len(8), expand: None },
-    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, group_bytes: 2 * KBytes::len(16), expand: Some(Expand { expand: mm_expand::q6_k, min_tokens: Q6_K_EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q8_0, repack: |r, o| halves(repack_q8_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: Some(Expand { expand: mm_expand::q8_0, min_tokens: Q8_EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q1_0, repack: |r, o| halves(repack_q1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PQ2_0, repack: |r, o| halves(repack_pq2_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_PTQ1_0, repack: |r, o| halves(repack_ptq1_0_mm, r, o), dot: q8_mm::<Q8_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * GROUP_BLOCK_BYTES, expand: None },
+    WideGroup { type_id: TYPE_Q4_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q4_K_BYTES, unpack_q4_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * KBytes::len(8), expand: Some(Expand { expand: mm_expand::q4_k, min_tokens: Q4_K_EXPAND_MIN_TOKENS }) },
+    WideGroup { type_id: TYPE_Q5_K, repack: |r, o| halves(|r, o| repack_k_mm::<8>(r, BLOCK_Q5_K_BYTES, unpack_q5_k, 0, o), r, o), dot: k_mm::<8, K_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * KBytes::len(8), expand: None },
+    WideGroup { type_id: TYPE_Q6_K, repack: |r, o| halves(|r, o| repack_k_mm::<16>(r, BLOCK_Q6_K_BYTES, unpack_q6_k, 32, o), r, o), dot: k_mm::<16, K_TOKENS>, panel: PanelShape::UNITS, group_bytes: 2 * KBytes::len(16), expand: Some(Expand { expand: mm_expand::q6_k, min_tokens: Q6_K_EXPAND_MIN_TOKENS }) },
 ];
 
 /// The 16 rows as two 8-row groups of `repack`, one after the other.

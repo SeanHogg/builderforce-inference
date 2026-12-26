@@ -91,10 +91,12 @@ pub(crate) struct Prefill {
     pub quantize: Option<QuantizeFn>,
     /// 16-row group kernels by GGML weight type.
     pub wide: &'static [WideGroup],
+    /// The ones to run in their place on fewer tokens than this, where that is faster.
+    pub wide_short: Option<(usize, &'static [WideGroup])>,
 }
 
 /// No entry: every caller runs its own loop.
-pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[] };
+pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[], wide_short: None };
 
 /// The active level's table ([`NONE`] under `BFI_SIMD=scalar`).
 pub(crate) fn active() -> &'static Prefill {
@@ -102,9 +104,35 @@ pub(crate) fn active() -> &'static Prefill {
     ACTIVE.get_or_init(|| if super::level() == super::SimdLevel::Scalar { &NONE } else { best() })
 }
 
-/// The active 16-row group kernel for GGML type `type_id`, if this level has one.
+/// Every 16-row group table this CPU can run, the active one included.
+#[cfg(test)]
+pub(crate) fn wide_tables() -> Vec<&'static [WideGroup]> {
+    #[cfg(target_arch = "x86_64")]
+    return super::x86::wide_tables();
+    #[cfg(not(target_arch = "x86_64"))]
+    vec![active().wide]
+}
+
+/// The 16-row group kernel a call of `n_tokens` runs for GGML type `type_id`, if the active
+/// level has one.
+pub(crate) fn wide_for(type_id: u32, n_tokens: usize) -> Option<&'static WideGroup> {
+    active().wide_for(n_tokens).iter().find(|w| w.type_id == type_id)
+}
+
+impl Prefill {
+    /// The 16-row group kernels for calls of `n_tokens`.
+    fn wide_for(&self, n_tokens: usize) -> &'static [WideGroup] {
+        match self.wide_short {
+            Some((from, short)) if n_tokens < from => short,
+            _ => self.wide,
+        }
+    }
+}
+
+/// [`wide_for`] a long prompt.
+#[cfg(test)]
 pub(crate) fn wide(type_id: u32) -> Option<&'static WideGroup> {
-    active().wide.iter().find(|w| w.type_id == type_id)
+    wide_for(type_id, usize::MAX)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -120,4 +148,20 @@ fn best() -> &'static Prefill {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn best() -> &'static Prefill {
     &NONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_call_runs_the_short_tables_groups_and_every_type_is_in_both() {
+        let same = |a: &'static [WideGroup], b: &'static [WideGroup]| std::ptr::eq(a, b);
+        let Some((from, short)) = active().wide_short else {
+            return assert!(same(active().wide_for(1), active().wide));
+        };
+        assert!(same(active().wide_for(from - 1), short) && same(active().wide_for(from), active().wide));
+        let types = |t: &[WideGroup]| t.iter().map(|g| g.type_id).collect::<Vec<_>>();
+        assert_eq!(types(short), types(active().wide));
+    }
 }

@@ -23,6 +23,7 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-core/src/simd/x86/group.rs        8-row interleaved GEMM tiles (ik_llama.cpp _r8 kernels)
 - bfi-core/src/simd/x86/repack512.rs    vector repack into the 16-row interleaved groups (ik_llama.cpp _r8 layout)
 - bfi-core/src/simd/x86/vnni_wide.rs    16-row interleaved GEMM tiles (ik_llama.cpp _r8 layout)
+- bfi-core/src/simd/x86/amx_wide.rs     the same groups on AMX int8 tiles (ik_llama.cpp _r8 layout)
 - bfi-core/src/simd/x86/decode_rows.rs  the Q8_0 byte dot, eight rows at a time (ggml)
 - bfi-core/src/simd/neon/q8.rs          as x86/q8.rs, NEON (ggml, PrismML fork)
 - bfi-core/src/simd/neon/kquant.rs      as x86/kquant.rs, NEON (ggml, ik_llama.cpp)
