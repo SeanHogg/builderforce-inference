@@ -106,7 +106,10 @@ export interface BfiEmbeddingRecipe { revision: string; pooling: "last-token"; n
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {
   object: "list";
-  data: Array<{ object: "embedding"; index: number; embedding: number[] }>;
+  /** `cut_tokens`: this input was longer than `embed()` reads (1,024 tokens, the end token
+   *  included), and so many tokens at its end are not in the vector. Absent when it was read
+   *  whole, and in engines from before the field, which cut without saying so. */
+  data: Array<{ object: "embedding"; index: number; embedding: number[]; cut_tokens?: number }>;
   usage: { prompt_tokens: number; total_tokens: number };
   /** What a host builds the store's fingerprint from — read, never assumed. */
   bfi: BfiEmbeddingRecipe & { dimensions: number }

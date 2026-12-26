@@ -59,6 +59,8 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
     // 35 with equal weights. The questions were doc comments; none was a search for a name.
     // With vectors for a tenth of the chunks MRR@10 was 0.10 and for half of them 0.33, by
     // keywords alone 0.38, with three quarters 0.47 (all 300 questions): so not before those.
+    // Those vectors were made by `bfi_runtime::Engine`, which cuts no chunk; bfi-node and bfi-web
+    // cut at 1,024 tokens (`bfi_engine::embed`), which were 4 of the 6,624 chunks searched.
     // The model card's instruction before a query is left out: it did not add enough there.
     EmbedRecipe {
         model: "qwen3-embedding-0.6b",
