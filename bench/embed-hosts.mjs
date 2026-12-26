@@ -5,7 +5,9 @@
 //
 // The limits, fixed before the first run: as many tokens as the Engine reads, and a cosine of at
 // least 0.9999 with its vector. The hosts cut an input at 1,024 tokens. There the count must be
-// 1,024 and the two hosts are held to each other; how far the cut moves a vector is only reported.
+// 1,024, the response must say how many were left out, and the two hosts are held to each other;
+// how far the cut moves a vector is only reported. What each host's support() and its last answer
+// say is printed whole, but for the numbers of the vector: other programs read those fields.
 // A host reports how many tokens it read, not which; a wrong id would show in the vector.
 import assert from 'node:assert/strict';
 import { createReadStream, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -32,6 +34,8 @@ export function compare(names, engine, hosts) {
     const cut = full > LIMITS.tokens;
     const row = { name, host, full, tokens, cosine: cosine(vector(host, i), engine[i].vector), toFirst: cosine(vector(host, i), vector(first, i)) };
     if (tokens !== Math.min(full, LIMITS.tokens)) failures.push(`${name}, ${host}: ${tokens} tokens read of ${full}`);
+    const said = hosts[host][i].data[0].cut_tokens;
+    if (said !== (cut ? full - LIMITS.tokens : undefined)) failures.push(`${name}, ${host}: cut_tokens ${said} for ${full} tokens`);
     if (!((cut ? row.toFirst : row.cosine) >= LIMITS.cosine)) failures.push(`${name}, ${host}: cosine ${(cut ? row.toFirst : row.cosine).toFixed(6)} with ${cut ? first : 'the Engine'}`);
     if (hosts[host][i].bfi.revision !== RECIPE.revision) failures.push(`${name}, ${host}: revision ${hosts[host][i].bfi.revision}`);
     return row;
@@ -50,7 +54,7 @@ export const markdown = ({ rows, failures }) => [
   '',
 ].join('\n');
 
-async function inNode(addon, gguf, texts) {
+export async function inNode(addon, gguf, texts) {
   const { BfiEngine } = createRequire(import.meta.url)('../crates/bfi-node/index.js').loadBfiNode(resolve(addon));
   const support = await BfiEngine.support();
   const engine = await BfiEngine.create({ backend: 'cpu' });
@@ -78,6 +82,20 @@ try {
 await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
 </script>`;
 
+export async function inWeb(gguf, texts) {
+  const dirs = { '/pkg/': inCrate('pkg'), '/model/': dirname(resolve(gguf)) };
+  const web = await inChrome({ pages: { '/': page(gguf, texts) }, dirs, timeoutMs: CHROME_LIMIT_MS });
+  assert.equal(web.error, undefined);
+  return web;
+}
+
+/** A host's support() and one answer as they are, the vector replaced by its length. */
+export const contract = (name, { support, responses }) => {
+  const answer = JSON.parse(responses.at(-1));
+  for (const entry of answer.data) entry.embedding = `${entry.embedding.length} numbers`;
+  return `${name} support(): ${JSON.stringify(support, null, 2)}\n${name} embed(): ${JSON.stringify(answer, null, 2)}`;
+};
+
 if (process.argv[1]?.endsWith('embed-hosts.mjs')) {
   const text = { type: 'string' };
   const { values: o } = parseArgs({ options: { addon: text, gguf: text, out: text } });
@@ -86,8 +104,8 @@ if (process.argv[1]?.endsWith('embed-hosts.mjs')) {
   const used = TEXTS.map((t, i) => ({ ...t, i })).filter((t) => t.text !== '');
   const texts = used.map((t) => t.text);
   const node = await inNode(o.addon, o.gguf, texts);
-  const web = await inChrome({ pages: { '/': page(o.gguf, texts) }, dirs: { '/pkg/': inCrate('pkg'), '/model/': dirname(resolve(o.gguf)) }, timeoutMs: CHROME_LIMIT_MS });
-  assert.equal(web.error, undefined);
+  const web = await inWeb(o.gguf, texts);
+  console.log(contract('bfi-node', node), contract('bfi-web', web));
   for (const { support } of [node, web]) assert.equal(support.embeddingModels[RECIPE.model].revision, RECIPE.revision);
   const parsed = (r) => r.responses.map((json) => JSON.parse(json));
   const result = compare(used.map((t) => t.name), used.map((t) => engine[t.i]), { 'bfi-node': parsed(node), 'bfi-web': parsed(web) });

@@ -5,6 +5,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+const engine = readFileSync(new URL('../crates/bfi-engine/src/embed.rs', import.meta.url), 'utf8');
+/** The longest input embed() reads, in tokens. */
+const MAX_INPUT_TOKENS = Number(engine.match(/const MAX_INPUT_TOKENS: usize = (\d+);/)[1]);
 const source = readFileSync(new URL('../crates/bfi-models/src/embed.rs', import.meta.url), 'utf8');
 const constant = (name) => JSON.parse(source.match(new RegExp(`const ${name}: [^=]+ = ([^;]+);`))[1]);
 
@@ -15,8 +18,9 @@ export const RECIPE = {
   normalised: constant('EMBED_NORMALISED'),
 };
 
-/** The inputs both hosts embed: a string, an array of one, an array of several. */
-export const INPUTS = ['a', ['b'], ['c', 'd e', 'f']];
+/** The inputs both hosts embed: a string, an array of one, an array of several, one of them longer
+ *  than embed() reads. The toy model has a token per byte and no end token. */
+export const INPUTS = ['a', ['b'], ['c', 'd e', 'f'], ['g', 'h'.repeat(MAX_INPUT_TOKENS + 476), 'i'.repeat(MAX_INPUT_TOKENS)]];
 
 /** Check the response JSON to `{ input }` against `support()`, which was asked first. */
 export function checkEmbedResponse(support, input, json) {
@@ -26,4 +30,7 @@ export function checkEmbedResponse(support, input, json) {
   assert.deepEqual(recipe, RECIPE, 'bfi');
   assert.equal(response.data.length, [input].flat().length);
   for (const { embedding } of response.data) assert.equal(embedding.length, dimensions);
+  // regression: a text was cut and nothing in the response said so.
+  const cut = [input].flat().map((text) => (text.length > MAX_INPUT_TOKENS ? text.length - MAX_INPUT_TOKENS : undefined));
+  assert.deepEqual(response.data.map((d) => d.cut_tokens), cut, 'cut_tokens');
 }

@@ -180,7 +180,7 @@ output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the 
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
 before the first `embed`, and `support().embeddingModels` the recipes of the models with their own. Inputs are cut at 1024 tokens (tail first,
-end token kept). It needs a `qwen3` model (the other families reject with `engine_error:`)
+end token kept); the entry of a cut input says so in `cut_tokens`, the number of tokens left out. It needs a `qwen3` model (the other families reject with `engine_error:`)
 on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
