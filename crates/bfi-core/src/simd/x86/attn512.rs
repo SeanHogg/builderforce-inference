@@ -9,7 +9,6 @@ use core::arch::x86_64::*;
 
 use super::float::{axpy_avx2, dot_f32_avx2};
 use crate::simd::attn_rows::RowKernels;
-use crate::simd::prefill::Lanes;
 
 /// Queries per pass.
 const DOT_ROWS: usize = 8;
@@ -33,12 +32,6 @@ impl RowKernels for Avx512Rows {
     }
     unsafe fn dots_block(key: &[f32], queries: &[f32], out: &mut [f32]) {
         unsafe { dots8(key, queries, out) }
-    }
-    #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-    unsafe fn any_zero(weights: &[Lanes]) -> bool {
-        // SAFETY: 16 aligned floats.
-        let zeros = |w: &Lanes| unsafe { _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_load_ps(w.0.as_ptr()), _mm512_setzero_ps()) };
-        weights.iter().fold(0, |any, w| any | zeros(w)) != 0
     }
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
     // `n` and `r` index a vector array and offset a raw pointer in the same statement; the

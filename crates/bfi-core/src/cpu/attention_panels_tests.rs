@@ -76,3 +76,14 @@ fn a_unit_comes_here_from_the_levels_min_rows_and_with_whole_heads() {
     }
     assert!(kernels(PANEL_ROWS, p.step + 1).is_none(), "a head with a tail stays on the per-pair kernels");
 }
+
+#[test]
+fn regression_a_units_tokens_fill_whole_panels() {
+    // regression: 129 tokens were cut into 8 units of 15 and one of 9, whose 18 rows ran on
+    // the slower kernels.
+    let here = kernels(PANEL_ROWS, 128).is_some();
+    for (tokens, rows, want) in [(15, 2, 16), (13, 2, 16), (8, 2, 8), (16, 1, 16), (13, 1, 16), (3, 4, 4), (5, 3, 5), (1, 2, 1), (4, 2, 4), (16, 3, 16)] {
+        let got = whole_panels(Plan { tokens, rows }, 128);
+        assert_eq!(got, if here { want } else { tokens }, "{tokens} tokens of {rows} rows");
+    }
+}

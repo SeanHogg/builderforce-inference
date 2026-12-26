@@ -22,7 +22,7 @@ use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::decode_step::DECODE_STEPS;
 use super::repack::GROUP_ROWS;
-use super::prefill::{self, AttnPanels, AttnRows, Prefill};
+use super::prefill::{self, AttnRows, Prefill};
 use super::{Kernels, SimdLevel};
 
 mod attn;
@@ -88,14 +88,6 @@ pub(super) fn prefill() -> &'static Prefill {
         add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn::NeonRows>(outs, w, v, stride) },
         min_rows: 2,
     };
-    const PANELS: AttnPanels = AttnPanels {
-        pack: attn::pack,
-        score: |panel, k, stride, scale, out| unsafe { attn::score(panel, k, stride, scale, out) },
-        softmax: |scores| unsafe { expf::softmax_lanes(scores) },
-        add: |outs, w, v, stride| unsafe { attn_rows::add_panel::<attn::NeonRows>(outs, w, v, stride) },
-        step: attn::STEP,
-        min_rows: 15,
-    };
     static NEON: Prefill = Prefill {
         attn: Some(AttnRows { min_rows: usize::MAX, ..ATTN }),
         softmax: Some(|row| unsafe { expf::softmax(row) }),
@@ -103,7 +95,7 @@ pub(super) fn prefill() -> &'static Prefill {
         quantize: Some(quantize::quantize),
         ..prefill::NONE
     };
-    static I8MM: Prefill = Prefill { attn: Some(ATTN), panels: Some(PANELS), wide: &mm_wide::WIDE, ..NEON };
+    static I8MM: Prefill = Prefill { attn: Some(ATTN), wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
 }
 

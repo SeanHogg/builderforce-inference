@@ -11,7 +11,7 @@
 //! accumulators, and an element's keys are added in the same order whether it is reloaded
 //! per key or not.
 
-use super::prefill::{Lanes, ADD_ROWS, PANEL_ROWS};
+use super::prefill::ADD_ROWS;
 
 /// One level's register kernels under [`dots`] and [`add_rows`].
 pub(super) trait RowKernels {
@@ -28,8 +28,6 @@ pub(super) trait RowKernels {
     unsafe fn axpy(out: &mut [f32], w: f32, x: &[f32]);
     /// [`dots`] for exactly `DOT_ROWS` queries of whole `STEP`s.
     unsafe fn dots_block(key: &[f32], queries: &[f32], out: &mut [f32]);
-    /// Whether any weight is 0.
-    unsafe fn any_zero(weights: &[Lanes]) -> bool;
     /// `N · LANES` floats of `R` output rows, held in registers over `keys` keys; with
     /// `ZEROS` a zero weight's key is skipped; row `r`'s weight of key `s` is `pw.0[r][s · pw.1]`.
     /// SAFETY (caller): each `po[r]` has the strip's floats, each `pw.0[r]` its `keys` weights, and `pv[s · stride..]` the strip's floats for every
@@ -107,7 +105,7 @@ unsafe fn common_keys<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], we
 /// The strips of `R` output rows over `keys` keys, for as many elements as whole strips
 /// cover; returns that many.
 /// SAFETY (caller): [`RowKernels::strip`]'s, for every element of the `R` equal rows.
-unsafe fn strips<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights: ([*const f32; R], usize), (pv, stride): (*const f32, usize), keys: usize, zeros: bool) -> usize {
+pub(super) unsafe fn strips<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights: ([*const f32; R], usize), (pv, stride): (*const f32, usize), keys: usize, zeros: bool) -> usize {
     let d = outs[0].len();
     let po: [*mut f32; R] = core::array::from_fn(|r| outs[r].as_mut_ptr());
     let mut j = 0;
@@ -124,42 +122,4 @@ unsafe fn strips<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights
         j += K::LANES;
     }
     j
-}
-
-/// Keys whose value rows meet a panel's every output row before the next ones are read.
-/// One K/V head's rows are a page apart, so all of them share the same few L1 sets: more
-/// keys than L1 has ways would be fetched from L2 again for every [`ADD_ROWS`] rows.
-const PANEL_KEYS: usize = 8;
-
-/// [`add_rows`] with the weights in panel order: `weights[s].0[r]` is row `r`'s for key `s`.
-/// SAFETY (caller): the CPU has `K`'s features.
-pub(super) unsafe fn add_panel<K: RowKernels>(outs: &mut [&mut [f32]], weights: &[Lanes], values: &[f32], stride: usize) {
-    let (Some(d), Some(last)) = (outs.first().map(|o| o.len()), weights.len().checked_sub(1)) else { return };
-    assert!(outs.len() <= PANEL_ROWS && outs.iter().all(|o| o.len() == d) && d.is_multiple_of(K::LANES), "add_panel: {} rows of {d}", outs.len());
-    assert!(last * stride + d <= values.len(), "add_panel: {} keys of {d}, stride {stride}", weights.len());
-    for (b, ws) in weights.chunks(PANEL_KEYS).enumerate() {
-        let v = (values[b * PANEL_KEYS * stride..].as_ptr(), stride);
-        // SAFETY: the caller's.
-        let zeros = unsafe { K::any_zero(ws) };
-        for (g, rows) in outs.chunks_mut(ADD_ROWS).enumerate() {
-            let w = ws.as_ptr().cast::<f32>().wrapping_add(g * ADD_ROWS);
-            // SAFETY: the rows and the values were checked above; row r's weights are lane
-            // g · ADD_ROWS + r of each of `ws`.
-            unsafe {
-                match rows.len() {
-                    1 => panel_strips::<K, 1>(rows, w, v, ws.len(), zeros),
-                    2 => panel_strips::<K, 2>(rows, w, v, ws.len(), zeros),
-                    3 => panel_strips::<K, 3>(rows, w, v, ws.len(), zeros),
-                    _ => panel_strips::<K, ADD_ROWS>(rows, w, v, ws.len(), zeros),
-                }
-            }
-        }
-    }
-}
-
-/// [`strips`] for `R` neighbouring lanes, the first one's weights at `w`.
-/// SAFETY (caller): [`strips`]'.
-unsafe fn panel_strips<K: RowKernels, const R: usize>(rows: &mut [&mut [f32]], w: *const f32, v: (*const f32, usize), keys: usize, zeros: bool) {
-    // SAFETY: the caller's.
-    unsafe { strips::<K, R>(rows, (core::array::from_fn(|r| w.wrapping_add(r)), PANEL_ROWS), v, keys, zeros) };
 }

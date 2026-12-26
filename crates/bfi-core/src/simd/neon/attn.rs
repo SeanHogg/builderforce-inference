@@ -2,18 +2,16 @@
 //! - [`dots4`]: `dot_f32_neon` keeps four 4-lane accumulators over 16-float steps, added
 //!   `(a0 + a1) + (a2 + a3)`, then pairwise across. One row alone leaves the multiplier
 //!   waiting on its four chains; four rows fill it.
-//! - [`pack`] and [`score`]: a panel is its 16 queries back to back, dotted by [`dots4`].
 //! - `strip`: `axpy_neon` is `o + w·v`, a multiply, then an add.
 
 use core::arch::aarch64::*;
 
 use super::float::{axpy_neon, dot_f32_neon};
 use crate::simd::attn_rows::RowKernels;
-use crate::simd::prefill::{Lanes, PANEL_ROWS};
 
 /// Queries per pass, and the floats of a step (4 accumulators × 4 lanes).
 const DOT_ROWS: usize = 4;
-pub(super) const STEP: usize = 16;
+const STEP: usize = 16;
 
 pub(super) struct NeonRows;
 
@@ -31,9 +29,6 @@ impl RowKernels for NeonRows {
     }
     unsafe fn dots_block(key: &[f32], queries: &[f32], out: &mut [f32]) {
         unsafe { dots4(key, queries, out) }
-    }
-    unsafe fn any_zero(weights: &[Lanes]) -> bool {
-        weights.iter().fold(false, |any, w| w.0.iter().fold(any, |any, &w| any | (w == 0.0)))
     }
     #[target_feature(enable = "neon")]
     unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], (pw, step): ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize) {
@@ -83,32 +78,4 @@ fn dots4(key: &[f32], queries: &[f32], out: &mut [f32]) {
     let all = vpaddq_f32(vpaddq_f32(s[0], s[1]), vpaddq_f32(s[2], s[3]));
     // SAFETY: `out` is 4 floats.
     unsafe { vst1q_f32(out.as_mut_ptr(), all) };
-}
-
-/// `queries` back to back in `panel`, zeros after the last.
-pub(super) fn pack(queries: &[&[f32]], panel: &mut [Lanes]) {
-    let d = panel.len();
-    assert!(queries.len() <= PANEL_ROWS && queries.iter().all(|q| q.len() == d), "pack: {} queries for {d} columns", queries.len());
-    // SAFETY: `Lanes` is `PANEL_ROWS` floats and nothing else (repr C, 64 bytes, align 64).
-    let floats = unsafe { core::slice::from_raw_parts_mut(panel.as_mut_ptr().cast::<f32>(), PANEL_ROWS * d) };
-    let (used, rest) = floats.split_at_mut(queries.len() * d);
-    for (o, q) in used.chunks_exact_mut(d.max(1)).zip(queries) {
-        o.copy_from_slice(q);
-    }
-    rest.fill(0.0);
-}
-
-/// `out[s].0[r] = dot_f32_neon(key s, query r) · scale`, key `s` at `keys[s · stride..]`.
-#[target_feature(enable = "neon")]
-pub(super) fn score(panel: &[Lanes], keys: &[f32], stride: usize, scale: f32, out: &mut [Lanes]) {
-    let d = panel.len();
-    // SAFETY: as in [`pack`].
-    let queries = unsafe { core::slice::from_raw_parts(panel.as_ptr().cast::<f32>(), PANEL_ROWS * d) };
-    for (s, out) in out.iter_mut().enumerate() {
-        let key = &keys[s * stride..s * stride + d];
-        for (q, o) in queries.chunks_exact(DOT_ROWS * d).zip(out.0.chunks_exact_mut(DOT_ROWS)) {
-            dots4(key, q, o);
-        }
-        out.0.iter_mut().for_each(|o| *o *= scale);
-    }
 }

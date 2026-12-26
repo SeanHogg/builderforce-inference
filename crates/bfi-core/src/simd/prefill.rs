@@ -65,8 +65,10 @@ pub(crate) type SoftmaxFn = fn(scores: &mut [Lanes]);
 pub(crate) type AddPanelFn = fn(outs: &mut [&mut [f32]], weights: &[Lanes], values: &[f32], stride: usize);
 
 /// Attention over F32 K/V with a unit's scores kept key by key, [`PANEL_ROWS`] query rows
-/// side by side: a softmax and its running sums take a register of rows per key.
+/// side by side: a softmax and its running sums take a register of rows per key. AVX-512
+/// only: with NEON's registers of 4 a Neoverse V3 prompt was no faster (run 51882335405).
 #[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct AttnPanels {
     pub pack: PackFn,
     pub score: ScoreFn,

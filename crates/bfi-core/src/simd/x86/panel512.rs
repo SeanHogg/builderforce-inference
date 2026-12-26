@@ -8,8 +8,10 @@
 
 use core::arch::x86_64::*;
 
+use super::attn512::Avx512Rows;
 use super::repack512::columns;
-use crate::simd::prefill::{Lanes, PANEL_ROWS};
+use crate::simd::attn_rows::strips;
+use crate::simd::prefill::{Lanes, ADD_ROWS, PANEL_ROWS};
 
 /// Keys per pass: 4 chains of each fill 16 registers; the sums and a column take 13 more.
 const KEYS: usize = 4;
@@ -95,4 +97,50 @@ pub(super) fn score(panel: &[Lanes], keys: &[f32], stride: usize, scale: f32, ou
     for (s, o) in rest.chunks_exact_mut(1).enumerate() {
         unsafe { score_keys::<1>(keys.as_ptr().add((whole + s) * stride), stride, panel, scale, o) };
     }
+}
+
+/// Keys whose value rows meet a panel's every output row before the next ones are read.
+/// One K/V head's rows are a page apart, so all of them share the same few L1 sets: more
+/// keys than L1 has ways would be fetched from L2 again for every [`ADD_ROWS`] rows.
+const PANEL_KEYS: usize = 8;
+
+/// Whether any weight is 0.
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+fn any_zero(weights: &[Lanes]) -> bool {
+    // SAFETY: 16 aligned floats.
+    let zeros = |w: &Lanes| unsafe { _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(_mm512_load_ps(w.0.as_ptr()), _mm512_setzero_ps()) };
+    weights.iter().fold(0, |any, w| any | zeros(w)) != 0
+}
+
+/// `simd::attn_rows::add_rows` with the weights in panel order: `weights[s].0[r]` is row
+/// `r`'s for key `s`.
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn add(outs: &mut [&mut [f32]], weights: &[Lanes], values: &[f32], stride: usize) {
+    let (Some(d), Some(last)) = (outs.first().map(|o| o.len()), weights.len().checked_sub(1)) else { return };
+    assert!(outs.len() <= PANEL_ROWS && outs.iter().all(|o| o.len() == d) && d.is_multiple_of(STEP), "add: {} rows of {d}", outs.len());
+    assert!(last * stride + d <= values.len(), "add: {} keys of {d}, stride {stride}", weights.len());
+    for (b, ws) in weights.chunks(PANEL_KEYS).enumerate() {
+        let v = (values[b * PANEL_KEYS * stride..].as_ptr(), stride);
+        let zeros = any_zero(ws);
+        for (g, rows) in outs.chunks_mut(ADD_ROWS).enumerate() {
+            let w = ws.as_ptr().cast::<f32>().wrapping_add(g * ADD_ROWS);
+            // SAFETY: the rows and the values were checked above; row r's weights are lane
+            // g · ADD_ROWS + r of each of `ws`.
+            unsafe {
+                match rows.len() {
+                    1 => panel_strips::<1>(rows, w, v, ws.len(), zeros),
+                    2 => panel_strips::<2>(rows, w, v, ws.len(), zeros),
+                    3 => panel_strips::<3>(rows, w, v, ws.len(), zeros),
+                    _ => panel_strips::<ADD_ROWS>(rows, w, v, ws.len(), zeros),
+                }
+            }
+        }
+    }
+}
+
+/// [`strips`] for `R` neighbouring lanes, the first one's weights at `w`.
+/// SAFETY (caller): [`strips`]', and AVX-512 VNNI.
+unsafe fn panel_strips<const R: usize>(rows: &mut [&mut [f32]], w: *const f32, v: (*const f32, usize), keys: usize, zeros: bool) {
+    // SAFETY: the caller's.
+    unsafe { strips::<Avx512Rows, R>(rows, (core::array::from_fn(|r| w.wrapping_add(r)), PANEL_ROWS), v, keys, zeros) };
 }

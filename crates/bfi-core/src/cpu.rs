@@ -11,6 +11,7 @@ mod attention;
 mod attention_blocks;
 mod attention_dequant;
 mod attention_panels;
+mod attention_plan;
 mod attention_prefetch;
 mod elementwise;
 mod decode_pick;

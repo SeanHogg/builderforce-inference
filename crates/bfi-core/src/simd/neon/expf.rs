@@ -5,7 +5,6 @@
 use core::arch::aarch64::*;
 
 use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32};
-use crate::simd::prefill::{Lanes, PANEL_ROWS};
 
 /// `exp` of two f64 values in `[EXP_LO, 0]` (a NaN stays NaN), before the rounding to f32.
 #[inline]
@@ -30,15 +29,6 @@ fn exp_nonpositive(x: float32x4_t) -> float32x4_t {
     // `fmax` keeps a NaN.
     let x = vmaxq_f32(vdupq_n_f32(EXP_LO), x);
     vcvt_high_f32_f64(vcvt_f32_f64(exp2(vcvt_f64_f32(vget_low_f32(x)))), exp2(vcvt_high_f64_f32(x)))
-}
-
-/// `exp(v − max)`, and 0 for a score that is not finite: adding that 0 leaves the running
-/// sum's bits.
-#[inline]
-#[target_feature(enable = "neon")]
-fn weight(v: float32x4_t, max: float32x4_t) -> float32x4_t {
-    let finite = vcltq_f32(vabsq_f32(v), vdupq_n_f32(f32::INFINITY));
-    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(exp_nonpositive(vsubq_f32(v, max))), finite))
 }
 
 /// `f` over `xs` 4 at a time; a last short chunk goes through a zero-padded copy.
@@ -66,10 +56,14 @@ pub(super) fn softmax(row: &mut [f32]) {
         max = vmaxnmq_f32(max, unsafe { vld1q_f32(c.as_ptr()) });
     }
     let max = rest.iter().fold(vmaxnmvq_f32(max), |m, &v| if v > m { v } else { m });
-    let max = vdupq_n_f32(max);
+    let (max, inf) = (vdupq_n_f32(max), vdupq_n_f32(f32::INFINITY));
     by_four(row, |_, c| {
         // SAFETY (load and store): 4 floats.
-        unsafe { vst1q_f32(c.as_mut_ptr(), weight(vld1q_f32(c.as_ptr()), max)) };
+        let v = unsafe { vld1q_f32(c.as_ptr()) };
+        // Non-finite scores weigh 0; adding that 0 leaves the running sum's bits.
+        let finite = vcltq_f32(vabsq_f32(v), inf);
+        let e = vandq_u32(vreinterpretq_u32_f32(exp_nonpositive(vsubq_f32(v, max))), finite);
+        unsafe { vst1q_f32(c.as_mut_ptr(), vreinterpretq_f32_u32(e)) };
     });
     let mut sum = 0.0f32;
     for &e in row.iter() {
@@ -78,34 +72,6 @@ pub(super) fn softmax(row: &mut [f32]) {
     if sum > 0.0 {
         for s in row.iter_mut() {
             *s /= sum;
-        }
-    }
-}
-
-/// `cpu::elementwise::softmax_row_scalar` of each lane: its max, its running sum in order,
-/// its divide.
-#[target_feature(enable = "neon")]
-pub(super) fn softmax_lanes(scores: &mut [Lanes]) {
-    for r in (0..PANEL_ROWS).step_by(4) {
-        let mut max = vdupq_n_f32(f32::NEG_INFINITY);
-        // SAFETY (every load and store): r + 4 <= the lanes.
-        for s in scores.iter() {
-            max = vmaxnmq_f32(max, unsafe { vld1q_f32(s.0[r..r + 4].as_ptr()) });
-        }
-        let mut sum = vdupq_n_f32(0.0);
-        for s in scores.iter_mut() {
-            let s = &mut s.0[r..r + 4];
-            let w = weight(unsafe { vld1q_f32(s.as_ptr()) }, max);
-            sum = vaddq_f32(sum, w);
-            unsafe { vst1q_f32(s.as_mut_ptr(), w) };
-        }
-        let some = vcgtq_f32(sum, vdupq_n_f32(0.0));
-        for s in scores.iter_mut() {
-            let s = &mut s.0[r..r + 4];
-            unsafe {
-                let w = vld1q_f32(s.as_ptr());
-                vst1q_f32(s.as_mut_ptr(), vbslq_f32(some, vdivq_f32(w, sum), w));
-            }
         }
     }
 }

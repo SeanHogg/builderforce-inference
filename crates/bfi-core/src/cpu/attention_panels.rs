@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 
-use super::attention::Piece;
+use super::attention::{Piece, Plan, MAX_UNIT_TOKENS};
 use super::attention_blocks::KEY_BLOCK;
 use crate::scratch;
 use crate::simd::prefill::{self, AttnPanels, Lanes, PANEL_ROWS};
@@ -23,6 +23,18 @@ thread_local! {
 /// step's or one of 17 rows, stays whole on `attention_blocks` or the per-pair loop.
 pub(super) fn kernels(n_rows: usize, d: usize) -> Option<&'static AttnPanels> {
     prefill::active().panels.as_ref().filter(|p| n_rows > 0 && n_rows >= p.min_rows * n_rows.div_ceil(PANEL_ROWS) && d.is_multiple_of(p.step))
+}
+
+/// `plan.tokens` for a call over F32 K/V of heads of `d`: raised to the next count whose rows
+/// fill whole panels, where a unit has a panel's rows at all and stays under twice its size. (129 tokens of 2 query heads a
+/// K/V head were 8 units of 15 tokens and one of 9; they are 8 of 16 and one of 1.)
+pub(super) fn whole_panels(plan: Plan, d: usize) -> usize {
+    match kernels(PANEL_ROWS, d) {
+        Some(p) if plan.tokens * plan.rows >= p.min_rows => {
+            (plan.tokens..(2 * plan.tokens).min(MAX_UNIT_TOKENS + 1)).find(|t| (t * plan.rows).is_multiple_of(PANEL_ROWS)).unwrap_or(plan.tokens)
+        }
+        _ => plan.tokens,
+    }
 }
 
 /// The unit's output rows. `rows` are `attention::attend_unit`'s `(first query value, keys

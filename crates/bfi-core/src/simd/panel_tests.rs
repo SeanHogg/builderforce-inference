@@ -79,5 +79,5 @@ fn panels_refuse_rows_that_do_not_fit() {
     use super::prefill_tests::assert_refused;
     let (d, row) = (p.step, vec![0.0f32; p.step]);
     assert_refused(|| (p.pack)(&[&row[1..]], &mut vec![Lanes::ZERO; d]), "pack");
-    assert_refused(|| (p.add)(&mut [&mut row.clone()[..]], &[Lanes::ZERO; 2], &row, d), "add_panel");
+    assert_refused(|| (p.add)(&mut [&mut row.clone()[..]], &[Lanes::ZERO; 2], &row, d), "add:");
 }
