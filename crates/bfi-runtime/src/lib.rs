@@ -43,6 +43,8 @@ pub use engine::{
 pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 /// A refused LoRA adapter, typed, for hosts of the engine (`bfi serve`).
 pub use bfi_models::LoraError;
+/// The architectures that take one.
+pub use bfi_models::lora::LORA_ARCHITECTURES;
 pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use prompt_error::PromptError;
 /// For a host to check when it starts, before a model needs the backend.
