@@ -11,6 +11,8 @@
 use std::cell::Cell;
 use std::thread::LocalKey;
 
+use crate::zeroed::zeroed_vec;
+
 /// Largest buffer kept between calls (bytes).
 pub(crate) const RETAIN_BYTES: usize = 16 << 20;
 
@@ -45,15 +47,16 @@ pub(crate) fn with<T: Copy, R>(
 
 /// A buffer of `len` values in `spare`'s memory, or a new one of zeros when that is too small.
 /// For a result that leaves the call, which [`with`] cannot hold: the caller hands back the
-/// one it is done with. Contents are UNSPECIFIED, as in [`with`].
-pub(crate) fn reused(mut spare: Vec<f32>, len: usize) -> Vec<f32> {
+/// one it is done with. Contents are UNSPECIFIED, as in [`with`]. Memory the system refuses
+/// is an error.
+pub(crate) fn reused(mut spare: Vec<f32>, len: usize) -> anyhow::Result<Vec<f32>> {
     if spare.capacity() < len {
         // Before the new one is made, so the two never take memory together.
         drop(spare);
-        return vec![0.0; len];
+        return zeroed_vec(len);
     }
     spare.resize(len, 0.0);
-    spare
+    Ok(spare)
 }
 
 #[cfg(test)]
@@ -64,12 +67,21 @@ mod tests {
     fn a_spare_buffer_with_room_is_the_result() {
         let spare = vec![7.0f32; 64];
         let at = spare.as_ptr();
-        let shorter = reused(spare, 32);
+        let shorter = reused(spare, 32).unwrap();
         assert_eq!((shorter.as_ptr(), shorter.len()), (at, 32));
-        let longer = reused(shorter, 64);
+        let longer = reused(shorter, 64).unwrap();
         assert_eq!((longer.as_ptr(), longer.len()), (at, 64));
-        assert_eq!(reused(longer, 65), [0.0; 65], "a new one: too small");
-        assert!(reused(Vec::new(), 0).is_empty());
+        assert_eq!(reused(longer, 65).unwrap(), [0.0; 65], "a new one: too small");
+        assert!(reused(Vec::new(), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn regression_a_result_the_system_has_no_memory_for_is_an_error() {
+        // regression: a prompt's hidden rows ended the process when their memory was refused.
+        for len in [1 << 50, usize::MAX] {
+            assert!(reused(vec![1.0; 8], len).is_err(), "{len}");
+        }
     }
 
     thread_local! {
