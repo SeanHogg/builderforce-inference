@@ -1,16 +1,18 @@
 //! The service's embedder: the ONE embedding model, loaded once, lazily, shared by every
 //! workspace index.
 //!
-//! The model is Bonsai 4B on bfi's own engine (`bfi_runtime::Engine`): the model's hidden
-//! state by the one recipe in `bfi_models::embed` (last-token pooling, L2). Its GGUF is the
+//! The model is whichever one the launcher names (Bonsai 4B, Qwen3-Embedding 0.6B, ...), run on
+//! bfi's own engine (`bfi_runtime::Engine`): last-token pooling and L2 (`bfi_models::embed`),
+//! the rest by the recipe its GGUF header selects (`bfi_models::EmbedRecipe`). Its GGUF is the
 //! file the editor's model store already holds — the launcher names it with
 //! `BF_CONTEXT_EMBED_GGUF` and the catalog's id for it with `BF_CONTEXT_EMBED_MODEL`, so
 //! the model id is written in one place (builderforce-memory's declared chain) and never
-//! here. With neither set, or the file missing, the index serves keyword + structure and
-//! `state()` says why.
+//! here. An id that claims another recipe than the file's, or other weights than its recipe's,
+//! is refused. With neither set, the file missing or refused, the index serves keyword +
+//! structure and says why.
 //!
 //! The fingerprint is `bf_index::embed::embedding_fingerprint`, built from the id and, by the
-//! GGUF header, the revision of the model's recipe (`bfi_models::EmbedRecipe`) and its width — known before the model loads,
+//! GGUF header, the revision of the model's recipe and its width — known before the model loads,
 //! because it keys the stored vectors. Loading the weights must not delay keyword search, so
 //! indexes open with this handle immediately and it resolves the real model on first use.
 
@@ -174,6 +176,9 @@ fn read_header(model: &EmbedModel) -> Result<Header, String> {
         .filter(|n| *n > 0)
         .ok_or_else(|| "the GGUF names no embedding_length".to_string())?;
     let recipe = bfi_models::EmbedRecipe::of(file.header());
+    if let Some(mismatch) = mismatch(recipe, &model.model_id) {
+        return Err(mismatch);
+    }
     let fusion = Fusion { k: recipe.rank_damping, vector_weight: recipe.vector_weight, min_share: recipe.min_vector_share };
     Ok(Header { dimension, revision: recipe.revision, fusion })
 }
@@ -181,6 +186,26 @@ fn read_header(model: &EmbedModel) -> Result<Header, String> {
 #[cfg(not(feature = "embeddings"))]
 fn read_header(_: &EmbedModel) -> Result<Header, String> {
     Err("built without the embeddings feature".into())
+}
+
+/// Why a file with `recipe` is not embedded with under `model_id`: the fingerprint would name
+/// vectors as something they are not. What is wrong with the file itself is
+/// `bfi_runtime::EmbedRefusal`'s to say.
+#[cfg(feature = "embeddings")]
+fn mismatch(recipe: &bfi_models::EmbedRecipe, model_id: &str) -> Option<String> {
+    let claimed = bfi_models::EmbedRecipe::claimed_by(model_id);
+    if claimed != recipe {
+        return Some(if recipe.model.is_empty() {
+            format!("{EMBED_MODEL_ENV} {model_id:?} claims {}, which the GGUF header does not name", claimed.model)
+        } else {
+            format!(
+                "{EMBED_MODEL_ENV} {model_id:?} contradicts the GGUF header, which names {}: set a matching model id (that name, with or without owner/ before it and a quantisation after it)",
+                recipe.model
+            )
+        });
+    }
+    let other = recipe.other_quantisation(model_id)?;
+    Some(format!("{EMBED_MODEL_ENV} {model_id:?} names {other} weights, which {} is not embedded with: set a matching model id", recipe.model))
 }
 
 /// What is said of input `input` of an [`Embedder::embed`] call when `cut` tokens of it are not
@@ -247,118 +272,4 @@ impl Embedder for LazyEmbedder {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_model_is_what_the_launcher_names_and_nothing_else() {
-        assert_eq!(EmbedModel::from_values(None, None), None);
-        assert_eq!(EmbedModel::from_values(Some("/m.gguf".into()), None), None);
-        assert_eq!(EmbedModel::from_values(None, Some("bonsai-4b-q1_0".into())), None);
-        assert_eq!(EmbedModel::from_values(Some("  ".into()), Some("bonsai-4b-q1_0".into())), None);
-        assert_eq!(
-            EmbedModel::from_values(Some(" /m.gguf ".into()), Some("bonsai-4b-q1_0".into())),
-            Some(EmbedModel { gguf: PathBuf::from("/m.gguf"), model_id: "bonsai-4b-q1_0".into() })
-        );
-    }
-
-    #[test]
-    fn with_no_model_the_embedder_is_disabled_and_its_fingerprint_is_empty() {
-        let e = LazyEmbedder::new(None);
-        assert!(!e.configured());
-        assert_eq!(e.state(), EmbedderState::Disabled);
-        assert_eq!(e.fingerprint(), "");
-        e.warm();
-        assert_eq!(e.state(), EmbedderState::Disabled);
-        assert!(e.embed(&["x".into()]).unwrap_err().to_string().contains("embedder unavailable"));
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn a_missing_gguf_is_unavailable_with_its_reason_and_an_empty_fingerprint() {
-        let e = LazyEmbedder::new(Some(EmbedModel { gguf: PathBuf::from("/definitely/not/here.gguf"), model_id: "bonsai-4b-q1_0".into() }));
-        assert!(e.configured());
-        assert_eq!(e.state(), EmbedderState::Loading);
-        assert_eq!(e.fingerprint(), "");
-        e.warm();
-        assert_eq!(e.state(), EmbedderState::Unavailable);
-        assert!(e.error().is_some());
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn the_fingerprint_is_the_canonical_one_for_the_recipe() {
-        assert_eq!(fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn only_a_cut_input_is_reported_with_its_cut_tokens() {
-        assert_eq!(cut_report(3, 0), None);
-        assert_eq!(cut_report(3, 977).unwrap(), "embedding input 3 was cut: cut_tokens 977");
-    }
-
-    #[cfg(feature = "embeddings")]
-    const QWEN: [(&str, &str); 2] = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
-
-    /// A GGUF to read the header of: `keys`, a width, an end token and one Q8_0 matrix.
-    #[cfg(feature = "embeddings")]
-    fn header_only(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_token: u32, model_id: &str) -> Arc<LazyEmbedder> {
-        header_of_type(dir, keys, width, end_token, model_id, bfi_gguf::TYPE_Q8_0)
-    }
-
-    /// [`header_only`] with its matrix of GGML type `type_id`.
-    #[cfg(feature = "embeddings")]
-    fn header_of_type(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_token: u32, model_id: &str, type_id: u32) -> Arc<LazyEmbedder> {
-        use bfi_gguf::MetaValue;
-        let mut meta: std::collections::BTreeMap<String, MetaValue> =
-            keys.iter().map(|(k, v)| (k.to_string(), MetaValue::String(v.to_string()))).collect();
-        meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
-        meta.insert("qwen3.embedding_length".into(), MetaValue::U32(width));
-        meta.insert("tokenizer.ggml.eos_token_id".into(), MetaValue::U32(end_token));
-        let gguf = dir.join(format!("{model_id}.gguf"));
-        let ty = bfi_gguf::lookup_type(type_id).unwrap();
-        let data = vec![0; ty.bytes_for_elems(32).unwrap() as usize];
-        let matrix = bfi_gguf::writer::TensorWrite { name: "token_embd.weight".into(), dims: vec![32, 1], ty, data };
-        std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[matrix]).unwrap()).unwrap();
-        LazyEmbedder::new(Some(EmbedModel { gguf, model_id: model_id.into() }))
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn regression_a_model_brings_its_own_revision_and_weights() {
-        // regression: one revision and equal weights stood for every model, so a recipe of one
-        // model's own would have made the others' indexes stale and changed their ranking.
-        let dir = tempfile::tempdir().unwrap();
-        let qwen = header_only(dir.path(), &QWEN, 1024, 151_643, "qwen3-embedding-0.6b-q8_0");
-        assert_eq!(qwen.fingerprint(), "emb1|bfi|qwen3-embedding-0.6b-q8_0|r3|1024|last-token|l2");
-        assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0, min_share: 0.75 });
-
-        let bonsai = header_only(dir.path(), &[("general.name", "Bonsai-4B")], 2560, 151_645, "bonsai-4b-q1_0");
-        assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
-        assert_eq!(bonsai.fusion(), Fusion::EQUAL);
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn regression_a_file_with_another_end_token_leaves_the_search_to_keywords_and_says_why() {
-        // regression: its vectors were stored as the model's own.
-        let dir = tempfile::tempdir().unwrap();
-        let wrong = header_only(dir.path(), &QWEN, 1024, 151_645, "qwen3-embedding-0.6b-q8_0");
-        assert_eq!(wrong.fingerprint(), "", "no vectors are read or written");
-        let notice = wrong.notice().unwrap();
-        assert!(notice.contains("embedding_refused: ") && notice.contains("151645"), "{notice}");
-    }
-
-    #[cfg(feature = "embeddings")]
-    #[test]
-    fn regression_a_file_with_another_matrix_type_leaves_the_search_to_keywords_and_says_why() {
-        // regression: an F16 conversion's vectors were stored as the Q8_0 file's.
-        let dir = tempfile::tempdir().unwrap();
-        let wrong = header_of_type(dir.path(), &QWEN, 1024, 151_643, "qwen3-embedding-0.6b-f16", bfi_gguf::TYPE_F16);
-        assert_eq!(wrong.fingerprint(), "", "no vectors are read or written");
-        let notice = wrong.notice().unwrap();
-        let f16 = bfi_gguf::lookup_type(bfi_gguf::TYPE_F16).unwrap().name;
-        assert!(notice.contains("embedding_refused: ") && notice.contains(f16), "{notice}");
-    }
-}
+mod tests;
