@@ -43,6 +43,13 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/SeanHogg/builderforce-inference"
 
+# A crate opts in with `[lints] workspace = true`.
+[workspace.lints.clippy]
+# The kernels walk blocks of a constant size with `chunks_exact`. `as_chunks` is another type
+# (arrays, not slices) and so another loop, which nobody has timed; a kernel may move to it
+# with its own measurement.
+chunks_exact_to_as_chunks = "allow"
+
 [workspace.dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
