@@ -44,6 +44,9 @@ impl Index {
 
     fn clean_up_with(&self, now: i64, free_disk_space: impl Fn(&Path) -> Result<u64>) -> Result<CleanUp> {
         let mut done = CleanUp::default();
+        if self.is_closed() {
+            return Ok(done);
+        }
         let Some(recipe) = self.find_recipe()? else { return Ok(done) };
         let round = {
             let store = self.store.lock().unwrap();
@@ -54,6 +57,9 @@ impl Index {
         if round.usual {
             done.deleted = self.delete_orphans()? + self.delete_unused(round.observed)?;
             self.delete_legacy(round.observed)?;
+        }
+        if self.is_closed() {
+            return Ok(done);
         }
         let alone = self.alone()?;
         done.vacuumed = self.give_space_back(alone, free_disk_space)?;
@@ -75,20 +81,21 @@ impl Index {
 
     fn delete_orphans(&self) -> Result<usize> {
         let (mut after, mut deleted) = (i64::MIN, 0);
-        loop {
+        while !self.is_closed() {
             let looked = self.store.lock().unwrap().delete_orphans(after, LOOK)?;
-            let Some((last, n)) = looked else { return Ok(deleted) };
+            let Some((last, n)) = looked else { break };
             after = last;
             deleted += n;
             std::thread::sleep(if n > 0 { PAUSE } else { LOOK_PAUSE });
         }
+        Ok(deleted)
     }
 
     fn delete_unused(&self, observed: i64) -> Result<usize> {
         let mut deleted = 0;
         let recipes = self.store.lock().unwrap().unused_recipes(observed)?;
         for recipe in recipes {
-            loop {
+            while !self.is_closed() {
                 let n = self.store.lock().unwrap().delete_unused(recipe, observed, BATCH)?;
                 if n == 0 {
                     break;
@@ -105,12 +112,13 @@ impl Index {
             return Ok(());
         }
         let mut after = i64::MIN;
-        loop {
+        while !self.is_closed() {
             let last = self.store.lock().unwrap().delete_legacy_vectors(after, BATCH)?;
-            let Some(last) = last else { return Ok(()) };
+            let Some(last) = last else { break };
             after = last;
             std::thread::sleep(PAUSE);
         }
+        Ok(())
     }
 
     /// Give the free pages back when they are over a quarter of the file and the index is
@@ -150,7 +158,7 @@ impl Index {
     }
 
     fn free_in_steps(&self) -> Result<bool> {
-        while self.store.lock().unwrap().free_pages(FREE_PAGES)? == FREE_PAGES {
+        while !self.is_closed() && self.store.lock().unwrap().free_pages(FREE_PAGES)? == FREE_PAGES {
             std::thread::sleep(PAUSE);
         }
         self.store.lock().unwrap().write_log_back()?;

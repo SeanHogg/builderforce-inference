@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::embed::stub::HashEmbedder;
-use crate::index::vectors::tests::{left, old_file, open, three_sets, write, DAY};
+use crate::index::vectors::tests::{left, old_file, open, sql, three_sets, write, DAY};
 
 #[test]
 fn regression_an_edit_by_this_release_does_not_keep_the_old_column() {
@@ -41,6 +41,43 @@ fn regression_two_services_that_only_clean_up_do_not_keep_an_old_file_large() {
     // The second one deletes on day 14, an hour after the time is over.
     assert_eq!(shrunk, [(15, 1)], "in its next round");
     assert_eq!(left(dir.path()), [100, 0, 0]);
+}
+
+#[test]
+fn regression_a_closed_index_ends_its_clean_up() {
+    // regression: it deleted to the end, and the removal of its workspace gave up waiting.
+    const ROWS: &str = "WITH RECURSIVE n(i) AS (SELECT 1001 UNION ALL SELECT i + 1 FROM n WHERE i < 9000)";
+    const OF_OTHER: &str = "(SELECT id FROM recipes WHERE fingerprint = 'other')";
+    let vectors = format!("INSERT INTO vectors {ROWS} SELECT {OF_OTHER}, i, x'00', x'00' FROM n;");
+    let chunks = |embedding: &str| {
+        let columns = "id, path, start_line, end_line, kind, text, embedding";
+        format!("INSERT INTO chunks({columns}) {ROWS} SELECT i, 'a', 1, 1, 'x', 't', {embedding} FROM n;")
+    };
+    // Each loop: what it deletes, whether that has to get old first, and how to count it.
+    for (rows, old, left) in [
+        (vectors.clone(), false, "SELECT COUNT(*) FROM vectors WHERE chunk > 1000"),
+        (chunks("NULL") + &vectors, true, "SELECT COUNT(*) FROM vectors WHERE chunk > 1000"),
+        (chunks("x'00'"), true, "SELECT COUNT(*) FROM chunks WHERE id > 1000 AND embedding IS NOT NULL"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = three_sets(dir.path(), 1);
+        let file = sql(dir.path());
+        let left = || file.query_row(left, [], |r| r.get::<_, usize>(0)).unwrap();
+        let (days, start) = (if old { 15 } else { 0 }, now());
+        file.execute_batch(&rows).unwrap();
+        for day in 0..days {
+            index.clean_up_at(start + day * DAY).unwrap();
+        }
+        assert_eq!(left(), 8000);
+        std::thread::scope(|s| {
+            let clean_up = s.spawn(|| index.clean_up_at(start + days * DAY).unwrap());
+            while left() == 8000 && !clean_up.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            index.close();
+        });
+        assert!((1..8000).contains(&left()), "{} left: {rows}", left());
+    }
 }
 
 #[test]
