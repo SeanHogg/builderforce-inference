@@ -10,7 +10,8 @@
 //!
 //! Request: `{ "input": "text" | ["text", …] }`. Response: the OpenAI `list` of
 //! `embedding` objects plus `bfi: { dimensions, pooling, normalised, revision }`, which a
-//! host reads to build the store's fingerprint — never a constant of its own.
+//! host reads to build the store's fingerprint — never a constant of its own. The entry of an
+//! input that was cut also has `cut_tokens`, how many of its tokens the vector leaves out.
 
 use bfi_models::{embed_input_ids, EmbedRecipe, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPES};
 use serde_json::{json, Map, Value};
@@ -21,6 +22,9 @@ use crate::loader::Loaded;
 
 /// The longest input fed to the model, end token included. Embedding cost grows with the
 /// input and a 1-bit 4B model on a CPU is not fast, so a long text is cut at its tail.
+/// Of 6,624 chunks of code of at most 2,000 characters 4 were longer in Qwen3-Embedding's tokens:
+/// long tables of strings. Dense text of that length is too: rare Chinese (3,801), digits (2,001),
+/// base64 (1,801).
 pub const MAX_INPUT_TOKENS: usize = 1024;
 
 /// The request's texts: `input` as one string or a non-empty array of non-empty strings.
@@ -72,6 +76,14 @@ pub fn response_json(recipe: &EmbedRecipe, rows: &[Vec<f32>], prompt_tokens: usi
     })
 }
 
+/// Say in a [`response_json`] which inputs were cut: `cut[i]` tokens of input `i` were left
+/// out. Nothing is added for an input read whole.
+fn mark_cut(response: &mut Value, cut: &[usize]) {
+    for (i, tokens) in cut.iter().enumerate().filter(|(_, tokens)| **tokens > 0) {
+        response["data"][i]["cut_tokens"] = json!(tokens);
+    }
+}
+
 /// Run one request. `stop` is polled before every input (the host's abort, `unload`, a
 /// lost device). Resolves with the response JSON.
 pub async fn embed(
@@ -84,20 +96,24 @@ pub async fn embed(
     let cap = MAX_INPUT_TOKENS.min(loaded.model.n_ctx());
     let eos = loaded.tokenizer.eos();
     let mut rows = Vec::with_capacity(texts.len());
+    let mut cut = Vec::with_capacity(texts.len());
     let mut prompt_tokens = 0;
     for text in &texts {
         if stop() {
             return Err(error(Kind::Aborted, ""));
         }
-        let ids = loaded
+        let of_text = loaded
             .tokenizer
             .encode(text, false)
             .map_err(|e| classify(Kind::Engine, &e.context("tokenize")))?;
-        let ids = embed_input_ids(&ids, eos, cap);
+        let ids = embed_input_ids(&of_text, eos, cap);
+        cut.push(of_text.len() + usize::from(eos.is_some()) - ids.len());
         prompt_tokens += ids.len();
         rows.push(loaded.model.embed(&ids, host).await?);
     }
-    Ok(response_json(loaded.tokenizer.embed_recipe(), &rows, prompt_tokens).to_string())
+    let mut response = response_json(loaded.tokenizer.embed_recipe(), &rows, prompt_tokens);
+    mark_cut(&mut response, &cut);
+    Ok(response.to_string())
 }
 
 #[cfg(test)]
@@ -142,6 +158,18 @@ mod tests {
         assert_eq!(embedding["revision"], EMBED_RECIPE_REVISION);
         embedding["dimensions"] = json!(2);
         assert_eq!(embedding, response_json(&EmbedRecipe::GENERAL, &[vec![0.6, 0.8]], 1)["bfi"]);
+    }
+
+    #[test]
+    fn regression_the_response_says_which_inputs_were_cut() {
+        // regression: the end of a long text was left out of its vector and nothing said so.
+        // Through the engine: scripts/embed-recipe.mjs, for bfi-node and bfi-web.
+        let whole = response_json(&EmbedRecipe::GENERAL, &[vec![1.0], vec![1.0]], 1025);
+        let mut marked = whole.clone();
+        mark_cut(&mut marked, &[0, 937]);
+        assert_eq!(marked["data"][1]["cut_tokens"], 937);
+        marked["data"][1].as_object_mut().unwrap().remove("cut_tokens");
+        assert_eq!(marked, whole, "nothing else changes");
     }
 
     #[test]
