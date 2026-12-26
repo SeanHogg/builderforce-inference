@@ -1,0 +1,58 @@
+# Branch-only: how often each version of Intel's emulator aborts on the same test binary.
+name: emulator-aborts
+on:
+  push:
+    branches: ['bench/sde-*']
+permissions:
+  contents: read
+jobs:
+  count:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cpu-kernels-avx-vnni
+      - name: Fetch both versions
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o old.tar.xz https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-lin.tar.xz
+          curl -fsSL --retry 5 -o new.tar.xz https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
+          echo "9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43  old.tar.xz" | sha512sum -c -
+          echo "94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50  new.tar.xz" | sha256sum -c -
+          for v in old new; do mkdir $v; tar -xJf $v.tar.xz -C $v --strip-components=1; done
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Both emulate the same CPU, and the AVX-VNNI table is the one that runs
+        run: |
+          for v in old new; do
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/$v/sde64 -adl --"
+            echo "RESULT $v $("$RUNNER_TEMP/$v/sde64" -version 2>&1 | head -1)"
+            "$RUNNER_TEMP/$v/sde64" -help 2>&1 | grep -iE '^ *-adl' || true
+            for i in 1 2 3; do
+              cargo test --release -p bfi-core --lib -- --ignored --exact simd::x86::tests::the_avx_vnni_table_is_the_one_this_cpu_runs > out.txt 2>&1 && break
+            done
+            grep 'test result' out.txt | sed "s/^/RESULT $v table: /"
+            grep -q '1 passed' out.txt
+          done
+      - name: Count, no retries
+        run: |
+          uname -r; lscpu | grep 'Model name'
+          cargo test --release -p bfi-core --lib --no-run
+          abort='Non-fixed application mmap request overlapping with existing Pin mapping'
+          declare -A n
+          for i in $(seq 60); do for v in old new; do for g in cpu:: simd::x86::; do
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/$v/sde64 -adl --"
+            if RUST_TEST_NOCAPTURE=1 cargo test --release -p bfi-core --lib -- "$g" > out.txt 2>&1; then k=passed; if grep -q 'SKIPPED .*AVX-VNNI not detected' out.txt; then k=failed; fi
+            elif grep -qF "$abort" out.txt && ! grep -q FAILED out.txt; then k=aborted
+            else k=failed; echo "::group::$v $g run $i"; tail -40 out.txt; echo "::endgroup::"; fi
+            n[$v,$g,$k]=$((${n[$v,$g,$k]:-0} + 1))
+          done; done; done
+          for v in old new; do for g in cpu:: simd::x86::; do echo "RESULT $v $g passed ${n[$v,$g,passed]:-0} aborted ${n[$v,$g,aborted]:-0} failed ${n[$v,$g,failed]:-0}"; done; done
+          for g in cpu:: simd::x86::; do [ "${n[new,$g,passed]:-0}" = 60 ] || bad=1; done
+          [ -z "${bad:-}" ]
