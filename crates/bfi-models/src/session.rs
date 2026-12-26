@@ -22,10 +22,11 @@ pub struct Session {
 }
 
 impl Session {
-    /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows).
-    pub fn new(model: Box<dyn Model>, params: u64) -> Self {
-        let state = SeqState::allocate(&model.state_layout());
-        Self { model, state, params }
+    /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows); an
+    /// error when that memory cannot be had.
+    pub fn try_new(model: Box<dyn Model>, params: u64) -> Result<Self> {
+        let state = model.new_state(model.n_ctx())?;
+        Ok(Self { model, state, params })
     }
 
     pub fn architecture(&self) -> &'static str {

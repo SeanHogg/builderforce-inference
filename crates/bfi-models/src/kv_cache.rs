@@ -57,9 +57,12 @@ pub fn row_bytes(dtype: DType, n_head_kv: usize, head_dim: usize) -> u64 {
 
 /// A zeroed cache `[n_ctx, n_head_kv, head_dim]` in [`effective`]`(dtype, head_dim)`.
 pub fn zeroed(shape: [usize; 3], dtype: DType) -> Tensor {
-    CpuBackend
-        .alloc(&shape, effective(dtype, shape[2]))
-        .expect("a KV cache of whole blocks allocates")
+    try_zeroed(shape, dtype).expect("a KV cache of whole blocks allocates")
+}
+
+/// [`zeroed`], or an error when the memory cannot be had.
+pub fn try_zeroed(shape: [usize; 3], dtype: DType) -> anyhow::Result<Tensor> {
+    CpuBackend.alloc(&shape, effective(dtype, shape[2]))
 }
 
 #[cfg(test)]

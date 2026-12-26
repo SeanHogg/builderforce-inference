@@ -112,14 +112,14 @@ impl SnapshotStore {
         (restore > 0).then_some(Hit { id, matched, restore, paged: false })
     }
 
-    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> Option<(SeqState, Option<Logits>)> {
-        let e = self.entries.get_mut(&hit.id)?;
+    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> anyhow::Result<Option<(SeqState, Option<Logits>)>> {
+        let Some(e) = self.entries.get_mut(&hit.id) else { return Ok(None) };
         self.lru.remove(e.last_used, hit.id);
         self.lru.insert(tick, hit.id);
         e.last_used = tick;
-        let state = e.rows.restore(hit.restore);
+        let state = e.rows.restore(hit.restore)?;
         let logits = (hit.restore == e.tokens.len()).then(|| Logits { values: e.logits.clone() });
-        Some((state, logits))
+        Ok(Some((state, logits)))
     }
 
     pub(crate) fn insert(&mut self, mut e: Entry, tick: u64) {

@@ -191,6 +191,9 @@ miss, or with `prefixCacheBudgetBytes: 0`). The same number is reported as
 `usage.prompt_tokens_details.cached_tokens`. With `kvPageTokens` above 0 it is
 always a whole number of pages.
 
+When a cached prefix is found but the memory to restore it cannot be had, the prompt
+is computed whole and the result carries `prefixCacheError`, a text that says why.
+
 ### Speculative decoding
 
 Load a small **draft model** beside the target, then ask for it per request:

@@ -72,6 +72,7 @@ pub struct PrefixCache {
     budget_bytes: usize,
     tick: u64,
     forwarded: u64,
+    refused: Option<String>,
 }
 
 impl Default for PrefixCache {
@@ -95,6 +96,7 @@ impl PrefixCache {
             budget_bytes,
             tick: 0,
             forwarded: 0,
+            refused: None,
         }
     }
 
@@ -149,12 +151,22 @@ impl PrefixCache {
     }
 
     /// Rebuild the state of `hit` (and its logits when it resumes at a whole entry's end).
+    /// `None` is a miss; the caller reports [`Self::take_refusal`] then.
     pub fn restore(&mut self, hit: Hit) -> Option<(bfi_models::SeqState, Option<bfi_models::Logits>)> {
         self.tick += 1;
-        if hit.paged {
-            return self.pages.restore(hit, self.tick).map(|s| (s, None));
-        }
-        self.snap.restore(hit, self.tick)
+        let restored = match hit.paged {
+            true => self.pages.restore(hit, self.tick).map(|s| s.map(|s| (s, None))),
+            false => self.snap.restore(hit, self.tick),
+        };
+        restored.unwrap_or_else(|e| {
+            self.refused = Some(format!("{} cached tokens could not be restored: {e:#}", hit.restore));
+            None
+        })
+    }
+
+    /// Why the last [`Self::restore`] that failed did (its memory could not be had), once.
+    pub fn take_refusal(&mut self) -> Option<String> {
+        self.refused.take()
     }
 
     /// Cache a state the caller keeps using (copies its used rows).

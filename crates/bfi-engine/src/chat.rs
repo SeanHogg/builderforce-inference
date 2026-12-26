@@ -57,7 +57,9 @@ pub async fn chat(
         Arc::new(Vec::new())
     };
 
-    let Prefilled { reused, logits } = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await?;
+    let prefilled = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await;
+    let refused = loaded.prefix.take_refusal();
+    let Prefilled { reused, logits } = prefilled?;
     turn.set_cached_tokens(reused);
     // `held`: every token the backend holds, in order — the prompt, then each fed token.
     let Generated { held, logits, speculative } = decode(
@@ -80,7 +82,10 @@ pub async fn chat(
     if loaded.prefix.fits(loaded.model.snapshot_bytes(held.len())) {
         loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await?;
     }
-    let completion = with_reuse(&turn.completion_json(), reused);
+    let mut completion = with_reuse(&turn.completion_json(), reused);
+    if let Some(why) = refused {
+        completion = with_field(&completion, "prefixCacheError", why.into());
+    }
     Ok(match &speculative {
         Some(report) => report.apply(&completion),
         None => completion,
@@ -166,9 +171,14 @@ async fn prefill(
 /// The completion JSON plus a top-level `reusedPrefixTokens`: the prompt tokens this call
 /// served from the prefix cache (0 on a miss).
 fn with_reuse(completion_json: &str, reused: usize) -> String {
+    with_field(completion_json, "reusedPrefixTokens", reused.into())
+}
+
+/// The completion JSON plus the top-level field `name`.
+fn with_field(completion_json: &str, name: &str, value: serde_json::Value) -> String {
     match serde_json::from_str::<serde_json::Value>(completion_json) {
         Ok(mut v) => {
-            v["reusedPrefixTokens"] = reused.into();
+            v[name] = value;
             v.to_string()
         }
         Err(_) => completion_json.to_string(),

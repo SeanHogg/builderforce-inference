@@ -482,6 +482,7 @@ dependencies = [
 name = "bfi-prefix"
 version = "2026.12.23"
 dependencies = [
+ "anyhow",
  "bfi-core",
  "bfi-models",
 ]

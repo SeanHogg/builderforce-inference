@@ -71,3 +71,6 @@ serde_json = { workspace = true, optional = true }
 # The SIMD128-vs-scalar proof runs under `wasm-pack test --node crates/bfi-core`.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3.79"
+
+[lints]
+workspace = true

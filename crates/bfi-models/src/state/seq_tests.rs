@@ -144,7 +144,7 @@ fn a_snapshot_copied_or_moved_restores_the_used_rows_at_full_capacity() {
         assert_eq!(s.snapshot_bytes(3), bytes, "4 tensors of 3 rows of 2, and 2 layers' memories");
         for rows in [s.snapshot().unwrap(), filled(3, n_recurrent).into_snapshot().unwrap()] {
             assert_eq!(rows.bytes(), bytes);
-            let back = rows.restore(3);
+            let back = rows.restore(3).unwrap();
             assert_eq!(back.n, 3);
             assert_eq!(kv(&back), want);
             assert_eq!(back.host().unwrap().recurrent.iter().flatten().count(), 2 * n_recurrent);
