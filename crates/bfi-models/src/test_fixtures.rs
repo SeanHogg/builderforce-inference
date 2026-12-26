@@ -128,6 +128,11 @@ fn f32_twin((meta, t): (BTreeMap<String, MetaValue>, Vec<TensorWrite>)) -> Vec<u
 
 /// A one-layer qwen3 whose every matrix has type `ty`: 256 wide, whole blocks of any type.
 pub fn typed_toy(ty: &'static GgmlType) -> Vec<u8> {
+    typed_toy_of(ty, 32)
+}
+
+/// [`typed_toy`] with a trained context of `n_ctx` tokens.
+pub fn typed_toy_of(ty: &'static GgmlType, n_ctx: u32) -> Vec<u8> {
     let (e, vocab) = (256u64, 8u64);
     let s = |v: &str| MetaValue::String(v.into());
     let meta: BTreeMap<String, MetaValue> = [
@@ -135,7 +140,7 @@ pub fn typed_toy(ty: &'static GgmlType) -> Vec<u8> {
         ("qwen3.block_count", MetaValue::U32(1)),
         ("qwen3.embedding_length", MetaValue::U32(e as u32)),
         ("qwen3.feed_forward_length", MetaValue::U32(e as u32)),
-        ("qwen3.context_length", MetaValue::U32(32)),
+        ("qwen3.context_length", MetaValue::U32(n_ctx)),
         ("qwen3.attention.head_count", MetaValue::U32(2)),
         ("qwen3.attention.head_count_kv", MetaValue::U32(1)),
         ("qwen3.attention.key_length", MetaValue::U32(128)),

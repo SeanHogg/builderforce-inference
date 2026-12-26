@@ -8,6 +8,7 @@
 use anyhow::{anyhow, ensure};
 use bfi_core::{Backend, Tensor};
 
+use crate::arch::Model;
 use crate::state::{Logits, SeqState};
 use crate::tutil;
 
@@ -20,15 +21,35 @@ pub trait Decoder: Send + Sync {
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>>;
 }
 
-/// Last-token logits: the stack over `tokens`, then the head over the last row only.
-pub(crate) fn forward_last(
-    d: &dyn Decoder,
+/// Most tokens one pass of the stack takes when only the last row is wanted. A pass holds
+/// `tokens x n_ff` values and each thread buffers of `tokens` rows, which this bounds
+/// whatever the length of the prompt.
+pub(crate) const PASS_TOKENS: usize = 512;
+
+/// The last token's hidden row `[1, n_embd]`: the stack over `tokens`, in passes of at most
+/// [`PASS_TOKENS`]. A row does not depend on the pass its token is in, so its bits are those
+/// of one pass. On an error a state that can rewind holds the tokens it held before.
+pub(crate) fn last_hidden<M: Model + Decoder>(m: &M, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
+    let start = state.n;
+    check_step(tokens, pos, start, m.n_ctx())?;
+    let mut last = None;
+    for (tokens, pos) in tokens.chunks(PASS_TOKENS).zip(pos.chunks(PASS_TOKENS)) {
+        let x = m.hidden(tokens, pos, state).inspect_err(|_| {
+            state.rewind(start);
+        })?;
+        last = Some(tutil::last_row(&x)?);
+    }
+    last.ok_or_else(|| anyhow!("forward: empty token list"))
+}
+
+/// Last-token logits: [`last_hidden`], then the head over that row.
+pub(crate) fn forward_last<M: Model + Decoder>(
+    m: &M,
     tokens: &[u32],
     pos: &[i32],
     state: &mut SeqState,
 ) -> anyhow::Result<Logits> {
-    let x = d.hidden(tokens, pos, state)?;
-    d.head(&tutil::last_row(&x)?)?
+    m.head(&last_hidden(m, tokens, pos, state)?)?
         .pop()
         .ok_or_else(|| anyhow!("forward: lm_head produced no logits"))
 }
@@ -44,16 +65,9 @@ pub(crate) fn forward_rows(
     d.head(&x)
 }
 
-/// The checks every step makes (tokens present, one position per token, room in a KV cache
-/// of `n_ctx` that already holds `n_past`), then the token embeddings `[t, n_embd]`.
-pub(crate) fn embed_step(
-    b: &dyn Backend,
-    tok_embd: &Tensor,
-    tokens: &[u32],
-    pos: &[i32],
-    n_past: usize,
-    n_ctx: usize,
-) -> anyhow::Result<Tensor> {
+/// The checks every step makes: tokens present, one position per token, room in a KV cache
+/// of `n_ctx` that already holds `n_past`.
+fn check_step(tokens: &[u32], pos: &[i32], n_past: usize, n_ctx: usize) -> anyhow::Result<()> {
     ensure!(!tokens.is_empty(), "forward: empty token list");
     ensure!(
         pos.len() == tokens.len(),
@@ -66,6 +80,19 @@ pub(crate) fn embed_step(
         n_past + t <= n_ctx,
         "forward: KV overflow n={n_past} + t={t} > n_ctx={n_ctx}"
     );
+    Ok(())
+}
+
+/// [`check_step`], then the token embeddings `[t, n_embd]`.
+pub(crate) fn embed_step(
+    b: &dyn Backend,
+    tok_embd: &Tensor,
+    tokens: &[u32],
+    pos: &[i32],
+    n_past: usize,
+    n_ctx: usize,
+) -> anyhow::Result<Tensor> {
+    check_step(tokens, pos, n_past, n_ctx)?;
     let ids: Vec<i32> = tokens.iter().map(|&tok| tok as i32).collect();
     b.get_rows(tok_embd, &ids)
 }

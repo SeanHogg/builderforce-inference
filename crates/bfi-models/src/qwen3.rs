@@ -343,8 +343,7 @@ impl Model for Qwen3Model {
         pos: &[i32],
         state: &mut SeqState,
     ) -> anyhow::Result<Vec<f32>> {
-        let x = self.hidden(tokens, pos, state)?;
-        let last = tutil::last_row(&x)?;
+        let last = decoder::last_hidden(self, tokens, pos, state)?;
         let normed = self
             .backend
             .as_ref()
