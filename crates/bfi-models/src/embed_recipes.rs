@@ -47,6 +47,9 @@ pub struct EmbedRecipe {
     /// other weights is not embedded with (`bfi_runtime::EmbedRefusal`). Tensors of one
     /// dimension, the norms, do not count. `None`: any.
     pub matrix_type: Option<u32>,
+    /// The longest input of this model in any host, end token included ([`Self::input_limit`]).
+    /// `None`: the host's own bound alone.
+    max_tokens: Option<usize>,
     /// How far the vector list counts beside the keyword list when an index fuses them
     /// (`bf_index::search::Fusion`): the damping, and the weight over the keyword list's.
     pub rank_damping: f32,
@@ -64,6 +67,7 @@ impl EmbedRecipe {
         nfc: false,
         end_token: None,
         matrix_type: None,
+        max_tokens: None,
         rank_damping: 60.0,
         vector_weight: 1.0,
         min_vector_share: 0.0,
@@ -73,6 +77,12 @@ impl EmbedRecipe {
     pub fn of(header: &ModelHeader) -> &'static Self {
         let of_file = (header.get_str("general.basename"), header.get_str("general.size_label"));
         EMBED_RECIPES.iter().find(|r| (Some(r.header.0), Some(r.header.1)) == of_file).unwrap_or(&Self::GENERAL)
+    }
+
+    /// How many tokens of one input are read, end token included, by a host that can take
+    /// `bound`: the model's own limit, or `bound` where that is smaller or there is none.
+    pub fn input_limit(&self, bound: usize) -> usize {
+        self.max_tokens.map_or(bound, |max| max.min(bound))
     }
 }
 
@@ -84,8 +94,8 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
     // 35 with equal weights. The questions were doc comments; none was a search for a name.
     // With vectors for a tenth of the chunks MRR@10 was 0.10 and for half of them 0.33, by
     // keywords alone 0.38, with three quarters 0.47 (all 300 questions): so not before those.
-    // Those vectors were made by `bfi_runtime::Engine`, which cuts no chunk; bfi-node and bfi-web
-    // cut at 1,024 tokens (`bfi_engine::embed`), which were 4 of the 6,624 chunks searched.
+    // Those vectors were made by `bfi_runtime::Engine` before it cut at `max_tokens`; bfi-node
+    // and bfi-web cut there already, which were 4 of the 6,624 chunks searched.
     // The model card's instruction before a query is left out: it did not add enough there.
     EmbedRecipe {
         model: "qwen3-embedding-0.6b",
@@ -98,6 +108,7 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
         // <|im_end|>, so a conversion may too.
         end_token: Some(151_643),
         matrix_type: Some(TYPE_Q8_0),
+        max_tokens: Some(1024),
         rank_damping: 10.0,
         vector_weight: 3.0,
         min_vector_share: 0.75,
@@ -139,6 +150,13 @@ mod tests {
         let of_file = header(&[("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")]);
         let recipe = EmbedRecipe::of(&of_file);
         assert_eq!((recipe.model, recipe.revision, recipe.nfc), ("qwen3-embedding-0.6b", "r3", true));
+    }
+
+    #[test]
+    fn the_input_limit_is_the_models_own_or_a_smaller_bound() {
+        let qwen = &EMBED_RECIPES[0];
+        assert_eq!([32_768, 1025, 1024, 64].map(|bound| qwen.input_limit(bound)), [1024, 1024, 1024, 64]);
+        assert_eq!([32_768, 64].map(|bound| EmbedRecipe::GENERAL.input_limit(bound)), [32_768, 64]);
     }
 
     #[test]

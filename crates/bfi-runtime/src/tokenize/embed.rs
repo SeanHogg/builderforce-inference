@@ -3,6 +3,7 @@
 use anyhow::Result;
 use bfi_gguf::{lookup_type, ModelHeader};
 use bfi_models::{embed_input_ids, EmbedRecipe};
+use serde_json::{json, Value};
 
 use super::ends::ends_a_turn;
 use super::meta::eos_id;
@@ -99,21 +100,30 @@ pub struct EmbedInput {
     pub cut: usize,
 }
 
+/// Say in an OpenAI `embeddings` response which inputs were cut: `cut_tokens` of entry `i` is
+/// `cut[i]`, the tokens its vector leaves out. Nothing is added for an input read whole.
+pub fn mark_cut(response: &mut Value, cut: &[usize]) {
+    for (i, tokens) in cut.iter().enumerate().filter(|(_, tokens)| **tokens > 0) {
+        response["data"][i]["cut_tokens"] = json!(tokens);
+    }
+}
+
 impl Tokenizer {
     /// How this model's file is embedded ([`EmbedRecipe::of`] its header).
     pub fn embed_recipe(&self) -> &'static EmbedRecipe {
         self.embed_recipe
     }
 
-    /// `text` and the end token, in at most `max_tokens`. An [`EmbedRefusal`] for a file that
-    /// bfi does not embed with. The end token is the one the file names, whatever its
+    /// `text` and the end token, in at most `bound` tokens, fewer where the model's recipe says
+    /// so ([`EmbedRecipe::input_limit`]). An [`EmbedRefusal`] for a file that bfi does not embed
+    /// with. The end token is the one the file names, whatever its
     /// `add_eos_token` says: that key is about text to be continued.
-    pub fn embed_input(&self, text: &str, max_tokens: usize) -> Result<EmbedInput> {
+    pub fn embed_input(&self, text: &str, bound: usize) -> Result<EmbedInput> {
         if let Some(refusal) = &self.embed_refusal {
             return Err(refusal.clone().into());
         }
         let of_text = self.encode(text, false)?;
-        let ids = embed_input_ids(&of_text, self.eos_id, max_tokens);
+        let ids = embed_input_ids(&of_text, self.eos_id, self.embed_recipe.input_limit(bound));
         let cut = of_text.len() + usize::from(self.eos_id.is_some()) - ids.len();
         Ok(EmbedInput { ids, cut })
     }

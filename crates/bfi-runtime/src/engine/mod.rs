@@ -22,7 +22,7 @@ use bfi_gguf::GgufFile;
 use crate::openai::Finish;
 use crate::prompt_error::PromptError;
 use crate::sample::{masked_next, target, token_pieces, SampleParams};
-use crate::tokenize::Tokenizer;
+use crate::tokenize::{EmbedInput, Tokenizer};
 use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
@@ -272,21 +272,23 @@ impl Engine {
 
     /// One embedding for `text`: the model's hidden state, by the one recipe in
     /// `bfi_models::embed` (the tokens + the end token, the LAST token's state after the
-    /// output norm, L2-normalised — `n_embd` floats). The input is cut to the context. A file whose
-    /// header asks for something else is an [`crate::EmbedRefusal`].
+    /// output norm, L2-normalised — `n_embd` floats). The input is cut to the context, or to the
+    /// model's own limit ([`Tokenizer::embed_input`]). A file whose header asks for something else
+    /// is an [`crate::EmbedRefusal`].
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        Ok(self.embed_counted(text)?.0)
+        Ok(self.embed_counted_cut(text)?.0)
     }
 
-    /// [`Self::embed`] and the number of tokens it read (for usage counts).
+    /// [`Self::embed`] and how many tokens it read (for usage counts).
     pub fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
-        let ids = self.embed_input(text)?;
-        Ok((self.embed_ids(&ids)?, ids.len()))
+        let (vector, input) = self.embed_counted_cut(text)?;
+        Ok((vector, input.ids.len()))
     }
 
-    /// The token ids that [`Self::embed`] reads for `text`, the end token included.
-    pub fn embed_input(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self.tokenizer.embed_input(text, self.model.n_ctx())?.ids)
+    /// [`Self::embed`], the tokens it read and how many it left out (for `cut_tokens`).
+    pub fn embed_counted_cut(&self, text: &str) -> Result<(Vec<f32>, EmbedInput)> {
+        let input = self.tokenizer.embed_input(text, self.model.n_ctx())?;
+        Ok((self.embed_ids(&input.ids)?, input))
     }
 
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to

@@ -4,10 +4,10 @@
 //   embed-hosts.mjs --addon FILE.node --gguf FILE --out DIR     after embed-parity.mjs run
 //
 // The limits, fixed before the first run: as many tokens as the Engine reads, and a cosine of at
-// least 0.9999 with its vector. The hosts cut an input at 1,024 tokens. There the count must be
-// 1,024, the response must say how many were left out, and the two hosts are held to each other;
-// how far the cut moves a vector is only reported. What each host's support() and its last answer
-// say is printed whole, but for the numbers of the vector: other programs read those fields.
+// least 0.9999 with its vector. The Engine and the hosts cut an input at the same INPUT_LIMIT
+// tokens, so a cut text is held to the Engine as any other; its response must also say how many
+// tokens were left out. What each host's support() and its last answer say is printed whole, but
+// for the numbers of the vector: other programs read those fields.
 // A host reports how many tokens it read, not which; a wrong id would show in the vector.
 //
 // Each host has a verdict of its own. bfi-web does NOT meet the cosine limit (run 51892444900: least
@@ -26,42 +26,41 @@ import { parseArgs } from 'node:util';
 import { inChrome, inCrate } from '../crates/bfi-web/in-chrome.mjs';
 import { checkEmbeddingModels, QWEN } from '../scripts/embed-recipe.mjs';
 import { TEXTS } from './embed-parity-texts.mjs';
-import { cosine } from './embed-parity.mjs';
+import { cosine, INPUT_LIMIT } from './embed-parity.mjs';
 
-export const LIMITS = { cosine: 0.9999, tokens: 1024 };
+export const LIMITS = { cosine: 0.9999, tokens: INPUT_LIMIT };
 const CHROME_LIMIT_MS = 90 * 60_000;
 
 /** One row per text, and what is outside LIMITS: `failures`, and `webVectors` for the vectors of bfi-web. `engine`: embed_texts' rows; `hosts`: `{ name: responses }`. */
 export function compare(names, engine, hosts) {
   const [failures, webVectors] = [[], []];
-  const vector = (host, i) => hosts[host][i].data[0].embedding;
-  const [first] = Object.keys(hosts);
   const rows = names.flatMap((name, i) => Object.keys(hosts).map((host) => {
-    const [full, tokens] = [engine[i].ids.length, hosts[host][i].usage.prompt_tokens];
+    // The Engine cuts this model too: the whole text is what it read and what it says it left out.
+    const [full, tokens] = [engine[i].ids.length + (engine[i].cut_tokens ?? 0), hosts[host][i].usage.prompt_tokens];
     const cut = full > LIMITS.tokens;
-    const row = { name, host, full, tokens, cosine: cosine(vector(host, i), engine[i].vector), toFirst: cosine(vector(host, i), vector(first, i)) };
+    const row = { name, host, full, tokens, cosine: cosine(hosts[host][i].data[0].embedding, engine[i].vector) };
     if (tokens !== Math.min(full, LIMITS.tokens)) failures.push(`${name}, ${host}: ${tokens} tokens read of ${full}`);
     const said = hosts[host][i].data[0].cut_tokens;
     if (said !== (cut ? full - LIMITS.tokens : undefined)) failures.push(`${name}, ${host}: cut_tokens ${said} for ${full} tokens`);
-    if (!((cut ? row.toFirst : row.cosine) >= LIMITS.cosine)) (host === 'bfi-web' ? webVectors : failures).push(`${name}, ${host}: cosine ${(cut ? row.toFirst : row.cosine).toFixed(6)} with ${cut ? first : 'the Engine'}`);
+    if (!(row.cosine >= LIMITS.cosine)) (host === 'bfi-web' ? webVectors : failures).push(`${name}, ${host}: cosine ${row.cosine.toFixed(6)} with the Engine`);
     if (hosts[host][i].bfi.revision !== QWEN.revisions[host]) failures.push(`${name}, ${host}: revision ${hosts[host][i].bfi.revision}`);
     return row;
   }));
   return { rows, failures, webVectors };
 }
 
-const least = (rows, host) => Math.min(...rows.filter((r) => r.host === host && r.full <= LIMITS.tokens).map((r) => r.cosine)).toFixed(6);
+const least = (rows, host) => Math.min(...rows.filter((r) => r.host === host).map((r) => r.cosine)).toFixed(6);
 
 export const markdown = ({ rows, failures, webVectors }) => [
-  `**${failures.length ? 'FAIL' : 'PASS'}**: bfi-node's tokens, cuts, revision and vectors, and bfi-web's tokens, cuts and revision, against bfi_runtime::Engine. bfi-node's least cosine where nothing is cut: ${least(rows, 'bfi-node')}.`,
+  `**${failures.length ? 'FAIL' : 'PASS'}**: bfi-node's tokens, cuts, revision and vectors, and bfi-web's tokens, cuts and revision, against bfi_runtime::Engine. bfi-node's least cosine: ${least(rows, 'bfi-node')}.`,
   '',
-  `**${webVectors.length ? 'NOT MET' : 'MET'}**: bfi-web's vectors within ${LIMITS.cosine} of the Engine's. Least cosine where nothing is cut: ${least(rows, 'bfi-web')}.`,
+  `**${webVectors.length ? 'NOT MET' : 'MET'}**: bfi-web's vectors within ${LIMITS.cosine} of the Engine's. Least cosine: ${least(rows, 'bfi-web')}.`,
   '',
   ...[...failures, ...webVectors].map((f) => `- ${f}`),
   '',
-  '| text | host | tokens | read | cosine with the Engine | with bfi-node |',
-  '|---|---|---|---|---|---|',
-  ...rows.map((r) => `| ${r.name} | ${r.host} | ${r.full} | ${r.tokens} | ${r.cosine.toFixed(6)} | ${r.toFirst.toFixed(6)} |`),
+  '| text | host | tokens | read | cosine with the Engine |',
+  '|---|---|---|---|---|',
+  ...rows.map((r) => `| ${r.name} | ${r.host} | ${r.full} | ${r.tokens} | ${r.cosine.toFixed(6)} |`),
   '',
 ].join('\n');
 

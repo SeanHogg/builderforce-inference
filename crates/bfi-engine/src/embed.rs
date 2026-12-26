@@ -14,14 +14,16 @@
 //! input that was cut also has `cut_tokens`, how many of its tokens the vector leaves out.
 
 use bfi_models::{EmbedRecipe, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPES};
+use bfi_runtime::mark_cut;
 use serde_json::{json, Map, Value};
 
 use crate::errors::{classify, error, EngineError, Kind};
 use crate::host::Host;
 use crate::loader::Loaded;
 
-/// The longest input fed to the model, end token included. Embedding cost grows with the
-/// input and a 1-bit 4B model on a CPU is not fast, so a long text is cut at its tail.
+/// The longest input these hosts feed any model, end token included; a model's recipe may
+/// allow fewer (`Tokenizer::embed_input`). Embedding cost grows with the input and a 1-bit 4B
+/// model on a CPU is not fast, so a long text is cut at its tail.
 /// Of 6,624 chunks of code of at most 2,000 characters 4 were longer in Qwen3-Embedding's tokens:
 /// long tables of strings. Dense text of that length is too: rare Chinese (3,801), digits (2,001),
 /// base64 (1,801).
@@ -74,14 +76,6 @@ pub fn response_json(recipe: &EmbedRecipe, rows: &[Vec<f32>], prompt_tokens: usi
         "usage": { "prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens },
         "bfi": bfi,
     })
-}
-
-/// Say in a [`response_json`] which inputs were cut: `cut[i]` tokens of input `i` were left
-/// out. Nothing is added for an input read whole.
-fn mark_cut(response: &mut Value, cut: &[usize]) {
-    for (i, tokens) in cut.iter().enumerate().filter(|(_, tokens)| **tokens > 0) {
-        response["data"][i]["cut_tokens"] = json!(tokens);
-    }
 }
 
 /// Run one request. `stop` is polled before every input (the host's abort, `unload`, a

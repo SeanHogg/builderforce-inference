@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { TEXTS, instructed } from './embed-parity-texts.mjs';
-import { END, composed, markdown, verdict } from './embed-parity.mjs';
+import { END, INPUT_LIMIT, composed, keptOf, markdown, verdict } from './embed-parity.mjs';
 
 /** The unit vector at `angle` in a plane: vectors `d` apart have the cosine cos d. */
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
@@ -28,6 +28,15 @@ test('each fault has its own message', () => {
   assert.match(failures({ bfi: [row(0.05)] }), /cosine 0\.998750 with llama\.cpp/);
   assert.match(failures({ bfi: [row(0.04)] }), /mean cosine 0\.999200/);
   assert.match(failures({ bfi: [row(0.01)], float: [row(-0.005)] }), /times as far from the float weights/);
+});
+
+test("a cut text is held to the tokenizer's ids without the tail, the end token kept", () => {
+  const ids = [...Array(INPUT_LIMIT - 1).fill(1), END];
+  const official = [[...Array(INPUT_LIMIT + 1).fill(1), END]];
+  const cut = (given, n) => ({ bfi: [{ ...row(0.01, given), cut_tokens: n }], llama: [row(0, given)], official });
+  assert.deepEqual(keptOf([1, 2, 3, END], 2), [1, END]);
+  assert.equal(failures(cut(ids, 2)), '');
+  assert.match(failures(cut([1, END], INPUT_LIMIT)), /bfi read 2 tokens and cut 1024/);
 });
 
 test('llama.cpp is given the composed text, with every special token whole', () => {

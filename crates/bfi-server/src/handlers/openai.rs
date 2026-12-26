@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bfi_runtime::openai::{completion_value, tool_calls_value};
-use bfi_runtime::{content_text, to_chat_messages};
+use bfi_runtime::{content_text, mark_cut, to_chat_messages};
 use serde_json::{json, Value};
 
 use super::{answer, chat_answer, tool_calls, Answer, ApiError, Chat, ChatWriters};
@@ -20,8 +20,10 @@ pub async fn v1_embeddings(
     State(state): State<AppState>,
     Json(req): Json<EmbeddingsRequest>,
 ) -> Answer {
-    let (name, vectors, tokens) = embed_texts(&state, req.model.clone(), req.input.texts()).await?;
-    Ok(Json(openai_embeddings(&name, &vectors, tokens)).into_response())
+    let (name, vectors, tokens, cut) = embed_texts(&state, req.model.clone(), req.input.texts()).await?;
+    let mut body = openai_embeddings(&name, &vectors, tokens);
+    mark_cut(&mut body, &cut);
+    Ok(Json(body).into_response())
 }
 
 pub async fn v1_chat_completions(

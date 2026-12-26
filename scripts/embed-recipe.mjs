@@ -45,4 +45,6 @@ export function checkEmbedResponse(host, support, input, json) {
   // regression: a text was cut and nothing in the response said so.
   const cut = [input].flat().map((text) => (text.length > MAX_INPUT_TOKENS ? text.length - MAX_INPUT_TOKENS : undefined));
   assert.deepEqual(response.data.map((d) => d.cut_tokens), cut, 'cut_tokens');
+  const read = [input].flat().reduce((sum, text) => sum + Math.min(text.length, MAX_INPUT_TOKENS), 0);
+  assert.deepEqual(response.usage, { prompt_tokens: read, total_tokens: read }, 'usage');
 }

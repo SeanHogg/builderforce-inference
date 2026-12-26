@@ -57,7 +57,7 @@ pub use store::{
     scan_store, AliasMap,
     InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
-pub use tokenize::{EmbedInput, EmbedRefusal, Tokenizer};
+pub use tokenize::{mark_cut, EmbedInput, EmbedRefusal, Tokenizer};
 pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage};
 pub use tools::{
     apply_tools, parse_tool_calls, parse_tool_choice, parse_tool_specs, prepend_tools_block,

@@ -7,6 +7,7 @@ use bfi_runtime::SpecLookup;
 
 mod answer_ends;
 mod chat;
+mod embed_cuts;
 mod refused_prompts;
 mod timings;
 mod toy_model;
