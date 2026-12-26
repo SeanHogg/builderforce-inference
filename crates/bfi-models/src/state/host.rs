@@ -130,6 +130,7 @@ impl SeqStore for HostState {
             match &mut memory.storage {
                 Storage::F32(values) => values.fill(0.0),
                 Storage::Quant { bytes, .. } => bytes.fill(0),
+                Storage::Interleaved(_) => panic!("a memory is never interleaved"),
             }
         }
     }
