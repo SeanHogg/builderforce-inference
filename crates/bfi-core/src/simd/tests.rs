@@ -45,8 +45,16 @@ fn magnitude(type_id: u32, row: &[u8], x: &[f32]) -> f32 {
     w.iter().zip(x).map(|(a, b)| (a * b).abs()).sum()
 }
 
+/// The reference `axpy` of `level`: fused where the CPU level includes the instruction.
+fn reference_axpy(level: SimdLevel, out: &mut [f32], w: f32, x: &[f32]) {
+    match level {
+        SimdLevel::Scalar | SimdLevel::Simd128 => scalar_axpy(out, w, x),
+        SimdLevel::Avx2Fma | SimdLevel::Neon => out.iter_mut().zip(x).for_each(|(o, &v)| *o = f32::mul_add(w, v, *o)),
+    }
+}
+
 /// Every kernel of `k` against its scalar reference: f32 dot over odd lengths, `axpy`
-/// bit-identical, each row kernel over 1..17 blocks.
+/// bit for bit against its level's ([`reference_axpy`]), each row kernel over 1..17 blocks.
 pub(super) fn assert_row_kernels_match_reference(k: &Kernels) {
     let name = k.level.name();
     for n in [0, 1, 3, 7, 8, 9, 31, 32, 33, 127, 128, 129, 1031, 4096] {
@@ -60,7 +68,7 @@ pub(super) fn assert_row_kernels_match_reference(k: &Kernels) {
         let mut o1 = floats(n, 3);
         let mut o2 = o1.clone();
         (k.axpy)(&mut o1, -0.37, &a);
-        scalar_axpy(&mut o2, -0.37, &a);
+        reference_axpy(k.level, &mut o2, -0.37, &a);
         assert_eq!(o1, o2, "{name} axpy n={n} is element-wise: bit-identical");
     }
     for &(id, row_dot) in k.rows {
@@ -106,14 +114,14 @@ fn sign_flip_is_exact_negation_of_clear_bits() {
 #[test]
 fn dispatch_matches_the_active_path() {
     // The scalar table IS the sequential references (bit for bit); a SIMD table equals
-    // them to float rounding. `axpy` is element-wise: identical on every path.
+    // them to float rounding. `axpy` is element-wise: its level's reference, bit for bit.
     let (a, b) = (floats(515, 5), floats(515, 6));
     let (row, x) = (q1_0_row(16, 7), floats(16 * 128, 8));
     let mut o1 = floats(515, 9);
     let mut o2 = o1.clone();
     axpy(&mut o1, 0.3, &a);
-    scalar_axpy(&mut o2, 0.3, &a);
-    assert_eq!(o1, o2, "axpy is element-wise: identical on every path");
+    reference_axpy(level(), &mut o2, 0.3, &a);
+    assert_eq!(o1, o2, "axpy is element-wise: its level's reference");
     if level() == SimdLevel::Scalar {
         assert_eq!(dot_f32(&a, &b).to_bits(), scalar_dot_f32(&a, &b).to_bits());
         assert_eq!(
@@ -262,5 +270,19 @@ fn simd_scalar_and_old_engine_agree_on_random_matrices() {
             assert_eq!(argmax(&simd), want, "{} x{seed}: SIMD argmax", ty.name);
             assert_eq!(argmax(&scalar), want, "{} x{seed}: scalar argmax", ty.name);
         }
+    }
+}
+
+#[test]
+fn regression_every_native_axpy_is_fused_and_the_portable_one_is_not() {
+    // regression: the native tables multiplied, then added. (1 + 2^-12)² - (1 + 2^-11) is
+    // 2^-24 fused; rounding the product first loses it.
+    let x = 1.0 + 2.0f32.powi(-12);
+    let o = -(1.0 + 2.0f32.powi(-11));
+    for n in 1..=40 {
+        let mut out = vec![o; n];
+        axpy(&mut out, x, &vec![x; n]);
+        let want = if matches!(level(), SimdLevel::Scalar | SimdLevel::Simd128) { 0.0 } else { 2.0f32.powi(-24) };
+        assert_eq!(out, vec![want; n], "{}", level().name());
     }
 }

@@ -21,7 +21,9 @@
 //!
 //! Numerics: the scalar table is bit-for-bit what `cpu.rs` ran before this module
 //! grew native SIMD. The `rows` kernels agree with it to float rounding (≤ 1e-5
-//! relative); `axpy` is element-wise and stays bit-identical everywhere. The `tiles`
+//! relative); `axpy` is one fused multiply-add per element in every native table, so
+//! those agree bit for bit; the scalar and wasm32 ones, which cannot count on the
+//! instruction, multiply, then add, and agree with each other. The `tiles`
 //! kernels see 8-bit activations, so they agree with the f32 path to the activation
 //! quantization step (`|x − d·q| ≤ d/2` per element), and with the f32 dot of the
 //! dequantized activations to float rounding. Inside a tile every token runs the same
@@ -271,7 +273,8 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     (kernels().dot_f32)(a, b)
 }
 
-/// `out[i] += w · x[i]` (attention's value accumulation).
+/// `out[i] += w · x[i]` (attention's value accumulation, the gated delta net's update),
+/// fused in the native tables only.
 #[inline]
 pub fn axpy(out: &mut [f32], w: f32, x: &[f32]) {
     (kernels().axpy)(out, w, x)
