@@ -10,7 +10,7 @@ mod toy;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use bfi_core::Tensor;
 use bfi_engine::{error, BackendChoice, EngineState, HostProfile, Kind};
@@ -85,7 +85,21 @@ fn reused(answer: &Value) -> u64 {
 /// Held for a whole test: the allocator is the process's.
 fn alone() -> MutexGuard<'static, ()> {
     static ALLOCATIONS: Mutex<()> = Mutex::new(());
-    ALLOCATIONS.lock().unwrap_or_else(PoisonError::into_inner)
+    let alone = ALLOCATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    set_up();
+    alone
+}
+
+/// One answer, for what a process makes once, whichever test is its first: compiling the
+/// pre-tokenizers takes 320,000 bytes at once (`regex-automata`'s table of UTF-8 states),
+/// more than `COPY` for any prompt, and that is no state's memory.
+fn set_up() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let mut engine = cpu_engine();
+        load(&mut engine, &HostProfile::WASM, &[&toy::gguf()], json!({ "kvDtype": "f32" })).0.unwrap();
+        chat(&mut engine).unwrap();
+    });
 }
 
 #[test]
