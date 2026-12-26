@@ -70,6 +70,13 @@ impl IncomingMessage {
     /// The message as a chat template sees it (`content` flattened to text,
     /// `tool_calls` / `tool_call_id` / `name` kept structured).
     pub fn template_value(&self) -> Value {
+        self.template_value_keeping(false)
+    }
+
+    /// [`Self::template_value`], with each call's `id` too where `call_ids`: folding a refused
+    /// conversation pairs results with calls by it. A first render never gets one, so what a
+    /// template writes of a call (`tojson`) is the same with or without ids.
+    fn template_value_keeping(&self, call_ids: bool) -> Value {
         let mut m = json!({ "role": self.role_or_user(), "content": content_text(&self.content) });
         if let Some(calls) = &self.tool_calls {
             let calls: Vec<Value> = calls
@@ -80,7 +87,11 @@ impl IncomingMessage {
                 .map(|c| {
                     // Qwen templates read `tool_call.function` or the call itself.
                     let f = c.get("function").cloned().unwrap_or(c.clone());
-                    json!({ "type": "function", "function": f, "name": f.get("name"), "arguments": f.get("arguments") })
+                    let mut call = json!({ "type": "function", "function": f, "name": f.get("name"), "arguments": f.get("arguments") });
+                    if let Some(id) = c.get("id").filter(|_| call_ids) {
+                        call["id"] = id.clone();
+                    }
+                    call
                 })
                 .collect();
             m["tool_calls"] = Value::from(calls);
@@ -185,6 +196,8 @@ pub struct ChatPlan {
     pub prompt: String,
     /// [`ChatPrompt::warning`].
     pub template_warning: Option<String>,
+    /// [`ChatPrompt::folded`].
+    pub folded: bool,
     pub params: SampleParams,
     pub tools_on: bool,
     pub stop: Vec<String>,
@@ -222,7 +235,7 @@ impl ChatRequest {
         }
         let (tools, tools_on) = apply_tools(&mut params, self.tools.as_ref(), self.tool_choice.as_ref())?;
         let stop = parse_stop(self.stop.as_ref())?;
-        let ChatPrompt { text: prompt, warning: template_warning } = self.render(template.into(), &tools, tools_on, &params).map_err(|e| e.to_string())?;
+        let ChatPrompt { text: prompt, warning: template_warning, folded } = self.render(template.into(), &tools, tools_on, &params).map_err(|e| e.to_string())?;
         let include_usage = self
             .stream_options
             .as_ref()
@@ -233,6 +246,7 @@ impl ChatRequest {
             model: self.model.clone(),
             prompt,
             template_warning,
+            folded,
             params,
             tools_on,
             stop,
@@ -242,12 +256,12 @@ impl ChatRequest {
     }
 
     fn render(&self, template: ChatTemplate, tools: &[ToolSpec], tools_on: bool, params: &SampleParams) -> Result<ChatPrompt, PromptError> {
-        let template_messages = || {
-            let msgs: Vec<Value> = self.messages.iter().map(IncomingMessage::template_value).collect();
+        let template_messages = |call_ids| {
+            let msgs: Vec<Value> = self.messages.iter().map(|m| m.template_value_keeping(call_ids)).collect();
             minijinja::Value::from_serialize(&msgs)
         };
         let tools_val = if tools_on { self.tools.as_ref() } else { None };
-        template.prompt(template_messages, tools_val, || {
+        template.prompt(|| template_messages(false), || template_messages(true), tools_val, || {
             let mut messages = to_chat_messages(&self.messages);
             if tools_on {
                 prepend_tools_block(&mut messages, tools, &params.tool_choice);
@@ -288,6 +302,15 @@ impl Finish {
             Finish::Length => "length",
             Finish::ToolCalls => "tool_calls",
         }
+    }
+}
+
+/// Say top-level `prompt_folded: true` beside `body`'s `usage` where the prompt was folded
+/// ([`ChatPrompt::folded`]); any other body keeps its shape. Every envelope of every host
+/// says it through here.
+pub fn mark_folded(body: &mut Value, folded: bool) {
+    if folded {
+        body["prompt_folded"] = Value::Bool(true);
     }
 }
 
@@ -360,5 +383,7 @@ pub fn completion_value(
 mod complete_tests;
 #[cfg(test)]
 mod end_tests;
+#[cfg(test)]
+mod folded_tests;
 #[cfg(test)]
 mod tests;

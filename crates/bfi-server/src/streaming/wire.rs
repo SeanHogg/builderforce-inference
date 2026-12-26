@@ -1,9 +1,11 @@
 //! The frames of each streaming API: OpenAI chat / completion SSE, Anthropic Messages
 //! events, Ollama NDJSON; and the pieces the whole (non-streamed) bodies share with them.
 
+#[cfg(test)]
+mod folded_tests;
 mod timings;
 
-use bfi_runtime::openai::{chunk_value, usage_value, Finish};
+use bfi_runtime::openai::{chunk_value, mark_folded, usage_value, Finish};
 use serde_json::{json, Value};
 
 pub(crate) use self::timings::Timings;
@@ -26,13 +28,15 @@ pub(crate) enum OllamaApi {
 }
 
 /// Token counts of a finished generation, for the closing frames and the usage fields, how
-/// it ended, and its serve timings when the engine timed it.
+/// it ended, its serve timings when the engine timed it, and whether its prompt was folded.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub finish: Finish,
     pub timings: Option<Timings>,
+    /// [`bfi_runtime::ChatPrompt::folded`].
+    pub prompt_folded: bool,
 }
 
 impl Usage {
@@ -50,16 +54,18 @@ impl Usage {
         }
     }
 
-    /// Put the `timings` object on `body`, beside its `usage`, when there are timings.
-    pub(crate) fn attach_timings(self, body: &mut Value) {
+    /// Put what goes beside `body`'s `usage` on it: the `timings` object when there are
+    /// timings, and `prompt_folded` when the prompt was folded.
+    pub(crate) fn attach_extras(self, body: &mut Value) {
         if let Some(t) = self.timings {
             body["timings"] = t.json();
         }
+        mark_folded(body, self.prompt_folded);
     }
 
-    /// `body` with its `timings` (see [`Usage::attach_timings`]).
-    pub(crate) fn with_timings(self, mut body: Value) -> Value {
-        self.attach_timings(&mut body);
+    /// `body` with its extras (see [`Usage::attach_extras`]).
+    pub(crate) fn with_extras(self, mut body: Value) -> Value {
+        self.attach_extras(&mut body);
         body
     }
 
@@ -121,9 +127,9 @@ impl Wire {
     pub(crate) fn end(self, model: &str, usage: Usage) -> String {
         let finish = Some(usage.finish.as_str());
         match self {
-            Wire::OpenAiChat => format!("{}{}", sse(&usage.with_timings(chat_chunk(model, json!({}), finish))), sse_done()),
+            Wire::OpenAiChat => format!("{}{}", sse(&usage.with_extras(chat_chunk(model, json!({}), finish))), sse_done()),
             Wire::OpenAiCompletion => {
-                format!("{}{}", sse(&usage.with_timings(completion_envelope(model, "", finish, None))), sse_done())
+                format!("{}{}", sse(&usage.with_extras(completion_envelope(model, "", finish, None))), sse_done())
             }
             Wire::Anthropic => format!("{}{}", content_block_stop(0), anthropic_message_end(usage.stop_reason(), usage)),
             Wire::Ollama(api) => ndjson(&ollama_body(api, model, "", Some(usage))),
@@ -173,7 +179,7 @@ pub(crate) fn completion_envelope(model: &str, text: &str, finish: Option<&str>,
     });
     if let Some(u) = usage {
         v["usage"] = u.openai();
-        u.attach_timings(&mut v);
+        u.attach_extras(&mut v);
     }
     v
 }
@@ -191,6 +197,7 @@ pub(crate) fn ollama_body(api: OllamaApi, model: &str, text: &str, usage: Option
         v["done_reason"] = json!(u.finish.as_str());
         v["prompt_eval_count"] = json!(u.prompt_tokens);
         v["eval_count"] = json!(u.completion_tokens);
+        mark_folded(&mut v, u.prompt_folded);
         if let Some(t) = u.timings {
             t.ollama_into(&mut v);
         }
@@ -198,10 +205,10 @@ pub(crate) fn ollama_body(api: OllamaApi, model: &str, text: &str, usage: Option
     v
 }
 
-/// An Anthropic `message` object: the whole non-streamed answer (with its `timings`
+/// An Anthropic `message` object: the whole non-streamed answer (with its extras
 /// beside `usage`), or (no content, no stop reason yet) the one `message_start` carries.
 pub(crate) fn anthropic_envelope(model: &str, content: Value, stop_reason: Option<&str>, usage: Usage) -> Value {
-    usage.with_timings(json!({
+    usage.with_extras(json!({
         "id": "msg_bfi", "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop_reason, "usage": usage.anthropic()
     }))
@@ -227,7 +234,7 @@ pub(crate) fn content_block_stop(index: usize) -> String {
 /// The Anthropic `message_delta` (stop reason, token counts) and `message_stop` events
 /// that end every stream, text or tool use.
 pub(crate) fn anthropic_message_end(stop_reason: &str, usage: Usage) -> String {
-    let delta = usage.with_timings(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": usage.anthropic() }));
+    let delta = usage.with_extras(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason }, "usage": usage.anthropic() }));
     format!("{}{}", event("message_delta", &delta), event("message_stop", &json!({ "type": "message_stop" })))
 }
 
