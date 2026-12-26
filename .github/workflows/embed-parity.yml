@@ -1,7 +1,8 @@
 # Whether bfi embeds a text as llama.cpp does, with the same official Qwen3-Embedding 0.6B file:
 # token ids, end token, pooling, norm and vector, for short, code, multibyte and long texts, each
 # as a document and as a query (bench/embed-parity.mjs holds the texts and the limits). The token
-# ids are also compared with the model's own tokenizer.json. Speed is reported, without a limit.
+# ids are also compared with the model's own tokenizer.json. Then the same texts through bfi-node and
+# bfi-web, which the product embeds with (bench/embed-hosts.mjs). Speed is reported, without a limit.
 name: Embedding parity (bfi vs llama.cpp)
 
 on:
@@ -17,7 +18,9 @@ on:
       - 'crates/bfi-runtime/src/tokenize/**'
       - 'crates/bfi-runtime/src/engine/**'
       - 'crates/bfi-runtime/examples/embed_texts.rs'
+      - 'crates/bfi-engine/src/embed.rs'
       - 'bench/embed-parity*'
+      - 'bench/embed-hosts*'
       - 'bench/parity-llama.mjs'
       - 'bench/parity-prompts.mjs'
       - 'bench/models.mjs'
@@ -34,7 +37,7 @@ jobs:
   parity:
     name: embed-parity
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       # The same release as arch-parity.yml.
       LLAMA_TAG: b13628
@@ -50,12 +53,17 @@ jobs:
           node-version: '22'
 
       - name: Unit tests of the comparison
-        run: node --test bench/embed-parity.test.mjs bench/models.test.mjs
+        run: node --test bench/embed-parity.test.mjs bench/embed-hosts.test.mjs bench/models.test.mjs
 
       # Same pin as arch-parity.yml.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: wasm-pack
 
       - name: Build bfi's embed_texts (release)
         run: cargo build --release -p bfi-runtime --example embed_texts
@@ -100,9 +108,18 @@ jobs:
           node bench/embed-parity.mjs run --server "$LLAMA_SERVER" --bfi target/release/examples/embed_texts \
             --gguf "$GGUF" --float "$GGUF_F16" --threads "$THREADS" --out embed-out
 
+      - name: The same texts through bfi-node and bfi-web
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p bfi-node
+          cp target/release/libbfi_node.so target/release/bfi_node.node
+          (cd crates/bfi-web && npm run build)
+          node bench/embed-hosts.mjs --addon target/release/bfi_node.node --gguf "$GGUF" --out embed-out
+
       - name: Job summary
         if: always()
-        run: if [ -f embed-out/results.md ]; then cat embed-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+        run: for f in results hosts; do if [ -f embed-out/$f.md ]; then cat embed-out/$f.md >> "$GITHUB_STEP_SUMMARY"; fi; done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

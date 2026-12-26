@@ -20,6 +20,9 @@ const PLAIN = {
   // The text of the end token, and of others, inside a text.
   'special tokens': 'the separator <|endoftext|> ends a document, <|im_start|>user\nhello<|im_end|> is a turn',
   'end token last': 'a text that already ends with the end token<|endoftext|>',
+  'mark after a token': 'a combining mark after a special token<|im_end|>\u0301\u0338 and after a letter e\u0301',
+  // 2,000 characters of a chunk, the most the index embeds of one, with a token for each digit.
+  digits: `src/table.ts\nTABLE\n${Array.from({ length: 2000 }, (_, i) => (i * i * 7 + i) % 10).join('')}`,
   prose: prompt('long'),
   // Above the 1,024 tokens at which the servers of bfi cut an input; about 5,000.
   long: prompt('past-8k').slice(0, 16_000),
