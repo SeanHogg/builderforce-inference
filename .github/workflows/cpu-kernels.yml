@@ -44,6 +44,7 @@ jobs:
           lscpu | grep 'Model name'
           bash scripts/cpuid-bits.sh
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
+          grep -qw avx512_vnni /proc/cpuinfo || printf '\n%s\n' "::warning::This CPU has no AVX-512 VNNI: none of the AVX-512 kernels ran (rows, groups of 16 rows, prefill), only the AVX2 ones"
       # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
       - run: bash scripts/cargo-test-at-least.sh 590 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
