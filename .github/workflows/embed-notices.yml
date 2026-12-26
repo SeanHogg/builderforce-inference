@@ -15,7 +15,7 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/crate-notices
         continue-on-error: true
-      - run: node scripts/crate-notices.mjs
+      - run: CARGO_ABOUT="$RUNNER_TEMP/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" node scripts/crate-notices.mjs
       - run: git diff > notices.patch; cat notices.patch | head -100
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
