@@ -112,7 +112,10 @@ fn each_thread_has_its_own_tiles() {
     // SAFETY (both): detected above, shapes in range.
     let _call = unsafe { configure(16, 16) };
     std::thread::spawn(|| {
-        // Whatever configuration the OS starts a thread with, no call counts on it.
+        // Linux starts a thread with its creator's tile configuration (`fpu_clone` copies all
+        // but the tile data), so the palette here is not always 0. No kernel counts on it:
+        // both that use tiles load their shape first, since `TILES` starts empty on every
+        // thread, and the last holder's drop releases it, which is each task's end.
         println!("a thread started inside a hold has palette {}", palette());
         assert_eq!(TILES.get(), (0, None));
         drop(unsafe { configure(2, 8) });
