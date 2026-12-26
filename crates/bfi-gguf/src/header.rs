@@ -182,14 +182,18 @@ impl ModelHeader {
         self.metadata.get(key).and_then(MetaValue::as_str)
     }
 
-    pub fn arch_u64(&self, field: &str) -> Option<u64> {
+    /// `<arch>.<field>` as the file writes it, of any type.
+    pub fn arch_value(&self, field: &str) -> Option<&MetaValue> {
         let arch = self.architecture()?;
-        self.get_u64(&format!("{arch}.{field}"))
+        self.get(&format!("{arch}.{field}"))
+    }
+
+    pub fn arch_u64(&self, field: &str) -> Option<u64> {
+        self.arch_value(field).and_then(MetaValue::as_u64)
     }
 
     pub fn arch_f64(&self, field: &str) -> Option<f64> {
-        let arch = self.architecture()?;
-        self.get_f64(&format!("{arch}.{field}"))
+        self.arch_value(field).and_then(MetaValue::as_f64)
     }
 
     /// Bytes of each tensor, in file order. Unknown types error with name + id.

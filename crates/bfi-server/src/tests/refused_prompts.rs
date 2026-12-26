@@ -106,9 +106,12 @@ async fn regression_a_file_not_for_embedding_is_a_422_there_and_still_chats() {
 async fn regression_a_model_in_other_weights_than_its_recipes_is_a_422_there_and_still_chats() {
     // regression: an F32 file of Qwen3-Embedding 0.6B answered with vectors. The toy is all F32.
     let text = |v: &str| MetaValue::String(v.into());
+    let mut words = byte_level_letters();
+    // The vocabulary holds the model's end token.
+    words.resize(151_644, "x".into());
     let file = [
         gpt2(),
-        ("tokens", strings(byte_level_letters())),
+        ("tokens", strings(words)),
         ("eos_token_id", MetaValue::U32(151_643)),
         ("general.basename", text("qwen3-embedding")),
         ("general.size_label", text("0.6B")),
