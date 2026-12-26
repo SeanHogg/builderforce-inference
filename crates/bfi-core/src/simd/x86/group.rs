@@ -228,13 +228,13 @@ pub(super) unsafe fn k_store<const T: usize>(acc: &[[__m256d; 2]; T], out: &mut 
 /// 8 f32 lanes as two f64 vectors (lanes 0..4, 4..8), exactly.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn wide_ps(v: __m256) -> [__m256d; 2] {
+pub(super) fn wide_ps(v: __m256) -> [__m256d; 2] {
     [_mm256_cvtps_pd(_mm256_castps256_ps128(v)), _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v))]
 }
 
 /// 8 i32 lanes as two f64 vectors (lanes 0..4, 4..8), exactly.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn wide_epi32(v: __m256i) -> [__m256d; 2] {
+pub(super) fn wide_epi32(v: __m256i) -> [__m256d; 2] {
     [_mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), _mm256_cvtepi32_pd(_mm256_extracti128_si256::<1>(v))]
 }
