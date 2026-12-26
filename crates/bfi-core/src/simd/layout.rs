@@ -178,6 +178,11 @@ pub(crate) fn of_type(type_id: u32) -> Option<&'static LayoutKernel> {
     static TYPES: OnceLock<&'static [u32]> = OnceLock::new();
     let types = TYPES.get_or_init(|| {
         let value = std::env::var_os("BFI_WEIGHT_LAYOUT").map(|v| v.to_string_lossy().into_owned());
+        match value.as_deref() {
+            Some("q4k") => return &[TYPE_Q4_K][..],
+            Some("q4k6k") => return &[TYPE_Q4_K, TYPE_Q6_K][..],
+            _ => {}
+        }
         let asked = ask(value.as_deref()).unwrap_or_else(|bad| {
             eprintln!("bfi: BFI_WEIGHT_LAYOUT={bad:?} is not one of auto, gguf, groups; ignored");
             Ask::Auto
