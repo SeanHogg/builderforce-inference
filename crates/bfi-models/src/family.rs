@@ -14,6 +14,7 @@ use bfi_gguf::{MetaValue, ModelHeader};
 
 use crate::dense::Act;
 use crate::qwen3::{parse_attention_config, Qwen3Config};
+use crate::weights::refuse_biases;
 
 pub(crate) mod registry;
 
@@ -109,8 +110,12 @@ pub(crate) struct FamilyConfig {
 }
 
 impl Family {
-    /// Parse `h` (whose `general.architecture` is this family) into its config.
+    /// Parse `h` (whose `general.architecture` is this family) into its config, first
+    /// refusing what the forward pass would ignore and so give wrong logits: any bias (no
+    /// layer here adds one). RoPE frequency factors are refused with the config
+    /// (`crate::rope_scaling`).
     pub(crate) fn parse(&self, h: &ModelHeader) -> anyhow::Result<FamilyConfig> {
+        refuse_biases(h, self.name, |_| false)?;
         let mut base = parse_attention_config(h, self.name)?;
         if h.arch_f64("rope.freq_base").is_none() {
             base.rope_freq_base = self.default_rope_base;
