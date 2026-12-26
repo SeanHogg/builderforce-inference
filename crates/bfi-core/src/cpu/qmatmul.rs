@@ -138,7 +138,7 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
     ws.iter()
         .map(|w| {
             let (tile, group) = pick(&w.q.tile)?;
-            let wide = prefill::wide(w.q.type_id);
+            let wide = prefill::wide_for(w.q.type_id, n_tokens);
             // Until then a stored weight runs its one-token kernel token by token.
             let stored = wide.and_then(|g| g.expand.as_ref()).filter(|_| matches!(w.rows, WeightRows::Interleaved(_)));
             let min_tokens = stored.map_or(group.min_tokens, |e| e.min_tokens);
@@ -170,7 +170,10 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
     let rows = packed_task_rows(task_rows(s.n_out, par::current_threads()), packs, any_wide || stored);
     scratch::with(&SECOND, n_second, 0.0, |second| {
         let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
-        with_activations(x, (s.n_tokens, s.n_in), (!all_wide, any_wide), |xs: &[B], panels| {
+        // A level's kernels for one activation format read one shape of panel.
+        let shape = ops.iter().find_map(|op| op.wide).map(|g| g.panel);
+        debug_assert!(ops.iter().filter_map(|op| op.wide).all(|g| Some(g.panel) == shape));
+        with_activations(x, (s.n_tokens, s.n_in), (!all_wide, shape), |xs: &[B], panels| {
             let task = |c: usize| {
                 let r = c * rows..((c + 1) * rows).min(s.n_out);
                 for (op, col) in ops.iter().zip(&cols) {
