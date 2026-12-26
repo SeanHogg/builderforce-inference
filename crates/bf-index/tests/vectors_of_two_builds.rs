@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
+use bf_index::search::Fusion;
 use bf_index::{Embedder, Index};
 use rusqlite::Connection;
 
@@ -127,6 +128,29 @@ impl Embedder for Wider {
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(self.0.embed(texts)?.into_iter().map(|v| [v, vec![0.0; 3]].concat()).collect())
     }
+    fn fusion(&self) -> Fusion {
+        Fusion { min_share: 0.75, ..Fusion::EQUAL }
+    }
+}
+
+#[test]
+fn regression_a_few_vectors_do_not_push_the_keyword_hits_down() {
+    // regression: while an index was being embedded, the nearest among the few chunks that
+    // had a vector came first: MRR@10 0.17 with a tenth of them, 0.38 by keywords alone.
+    let w = Workspace::new();
+    let recipe = Axes { recipe: "emb1|bfi|m|r3|7|last-token|l2", shift: 0 };
+    let index = w.open(Wider(recipe));
+    index.embed_pending().unwrap();
+    drop(index);
+    let left = |n: usize| {
+        w.sql().execute("DELETE FROM vectors WHERE chunk NOT IN (SELECT id FROM chunks ORDER BY path LIMIT ?1)", [n]).unwrap();
+        let recipe = Axes { recipe: "emb1|bfi|m|r3|7|last-token|l2", shift: 0 };
+        let index = Index::open(w.root(), &w.db(), Some(Arc::new(Wider(recipe)))).unwrap();
+        assert_eq!(index.status().embedded, n);
+        index.search("wanted", 5, None).unwrap().len()
+    };
+    assert_eq!(left(3), 3, "three of four: found by meaning alone");
+    assert_eq!(left(2), 0, "two of four: no keyword matches, and the vectors do not count yet");
 }
 
 #[test]
