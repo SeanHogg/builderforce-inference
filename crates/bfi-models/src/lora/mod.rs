@@ -3,7 +3,7 @@
 //! A PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) is merged into its
 //! base as the base's tensors are placed: for every target, `W += scale · (B @ A)` with
 //! `scale = lora_alpha / r` (`/ sqrt(r)` with rsLoRA). Every loader shares the one merge,
-//! `crate::weights::merged_values`: the file loaders (qwen3, qwen35, the native engine)
+//! `crate::weights::merged_values`: the file loaders (every family, the native engine)
 //! and the CPU streaming one (`bfi-engine`, hence bfi-node / bfi-web) upload its f32
 //! result, and the WebGPU streaming one uploads it as F16 ([`StreamMerge::resident`]).
 //!
@@ -14,6 +14,7 @@
 
 mod config;
 mod error;
+mod layout;
 mod merge;
 mod names;
 mod safetensors;
@@ -135,8 +136,20 @@ impl LoraAdapter {
 
     /// Everything that can be checked before a weight byte is placed: the base's
     /// architecture takes adapters (and is the one the adapter names), and every target is
-    /// a tensor of the base with the adapter's `[out, in]`.
+    /// a tensor of the base with the adapter's `[out, in]`. A base may hold a target in
+    /// another form: [`Self::stored_in`] is what a loader calls.
     pub fn check_base(&self, header: &ModelHeader) -> Result<(), LoraError> {
+        self.check_architecture(header)?;
+        for (tensor, (key, pair)) in &self.pairs {
+            let info = header
+                .tensor(tensor)
+                .map_err(|_| LoraError::MissingTensor { tensor: tensor.clone(), key: key.clone() })?;
+            check_shape(tensor, pair, &info.dims)?;
+        }
+        Ok(())
+    }
+
+    fn check_architecture(&self, header: &ModelHeader) -> Result<(), LoraError> {
         let base = header.architecture().unwrap_or("");
         if !LORA_ARCHITECTURES.contains(&base) {
             return Err(LoraError::UnsupportedArchitecture {
@@ -146,12 +159,6 @@ impl LoraAdapter {
         }
         if let Some(want) = self.architecture.as_deref().filter(|want| *want != base) {
             return Err(LoraError::ArchitectureMismatch { adapter: want.to_string(), base: base.to_string() });
-        }
-        for (tensor, (key, pair)) in &self.pairs {
-            let info = header
-                .tensor(tensor)
-                .map_err(|_| LoraError::MissingTensor { tensor: tensor.clone(), key: key.clone() })?;
-            check_shape(tensor, pair, &info.dims)?;
         }
         Ok(())
     }
@@ -164,11 +171,14 @@ impl LoraAdapter {
     /// Extra bytes the merged targets take over `header`'s packed tensors when each merged
     /// weight is `bytes_per_weight` bytes (4 on the CPU, 2 for an F16 GPU upload).
     pub fn extra_bytes_as(&self, header: &ModelHeader, bytes_per_weight: u64) -> u64 {
-        self.merged()
-            .filter_map(|(tensor, pair)| {
-                let info = header.tensor(tensor).ok()?;
+        // Two targets may be parts of one tensor.
+        let tensors: BTreeMap<_, _> =
+            self.merged().filter_map(|(tensor, _)| layout::stored_info(header, tensor)).map(|info| (&info.name, info)).collect();
+        tensors
+            .values()
+            .filter_map(|info| {
                 let packed = lookup_type(info.ggml_type)?.bytes_for_elems(info.n_elems())?;
-                Some(pair.merged_bytes(bytes_per_weight).saturating_sub(packed))
+                Some((info.n_elems() * bytes_per_weight).saturating_sub(packed))
             })
             .sum()
     }
@@ -185,7 +195,7 @@ impl LoraAdapter {
     }
 
     /// The pair that changes tensor `name`, when it is not exactly zero. Its shape was
-    /// checked once, by [`Self::check_base`], which every loader runs before a weight is
+    /// checked once, by [`Self::stored_in`], which every loader runs before a weight is
     /// placed (`load_model_with`, [`StreamMerge::new`]).
     pub(crate) fn delta_for(&self, name: &str) -> Option<&LoraPair> {
         self.pairs.get(name).map(|(_, pair)| pair).filter(|pair| !pair.is_zero())
@@ -220,15 +230,13 @@ fn base_in_out(dims: &[u64]) -> (usize, usize) {
 fn check_shape(tensor: &str, pair: &LoraPair, dims: &[u64]) -> Result<(), LoraError> {
     let (base_in, base_out) = base_in_out(dims);
     if base_in != pair.n_in || base_out != pair.n_out {
-        return Err(LoraError::ShapeMismatch {
-            tensor: tensor.to_string(),
-            base_out,
-            base_in,
-            adapter_out: pair.n_out,
-            adapter_in: pair.n_in,
-        });
+        return Err(shape_mismatch(tensor, pair, (base_in, base_out)));
     }
     Ok(())
+}
+
+fn shape_mismatch(tensor: &str, pair: &LoraPair, (base_in, base_out): (usize, usize)) -> LoraError {
+    LoraError::ShapeMismatch { tensor: tensor.to_string(), base_out, base_in, adapter_out: pair.n_out, adapter_in: pair.n_in }
 }
 
 #[cfg(test)]

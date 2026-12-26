@@ -160,7 +160,8 @@ const info = await engine.load(baseRes.body!, baseBytes, onProgress, {
 ```
 
 - The adapter's bytes are read **first**, before the base GGUF; progress restarts at 0 for the base.
-- Each target (`q/k/v/o_proj`, `gate/up/down_proj` on `qwen3` / `qwen35`) gets `W += scale·B·A`
+- Every family the CPU runs takes one. Each target (`q/k/v/o_proj`, `gate/up/down_proj`; phi3's
+  `qkv_proj` and `gate_up_proj`; qwen35's `linear_attn.*`) gets `W += scale·B·A`
   with `scale = alpha/r` (`alpha/sqrt(r)` with rsLoRA). A merged tensor is held as f32
   (4 bytes per weight), counted toward the CPU memory limit.
 - WebGPU: each target is merged on the CPU (the same merge) and uploaded as an F16

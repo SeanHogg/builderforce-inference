@@ -180,10 +180,8 @@ pub fn load_model_with(
     backend: Arc<dyn Backend>,
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<Box<dyn Model>> {
-    if let Some(adapter) = adapter {
-        adapter.check_base(file.header())?;
-    }
+    let adapter = adapter.map(|a| a.stored_in(file.header())).transpose()?;
     let arch = registered(file.header())?;
-    arch.load_gguf_adapted(file, backend, adapter)
+    arch.load_gguf_adapted(file, backend, adapter.as_deref())
         .with_context(|| format!("loading architecture '{}' from {}", arch.name(), file.path.display()))
 }
