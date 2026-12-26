@@ -22,6 +22,9 @@ export const MODELS = [
   { name: 'gemma3', repo: 'ggml-org/gemma-3-270m-it-GGUF', rev: 'e7647be17ae1108f2f605ed061ca0608b171afff', file: 'gemma-3-270m-it-Q8_0.gguf', sha256: '0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3' },
   { name: 'phi3', repo: 'microsoft/Phi-3-mini-4k-instruct-gguf', rev: 'a64113399c2f6b8ad3e11c394733a2ddadaa7f33', file: 'Phi-3-mini-4k-instruct-q4.gguf', sha256: '8a83c7fb9049a9b2e92266fa7ad04933bb53aa1e85136b7b30f1b8000ff2edef' },
   { name: 'qwen35', repo: 'unsloth/Qwen3.5-0.8B-GGUF', rev: '6ab461498e2023f6e3c1baea90a8f0fe38ab64d0', file: 'Qwen3.5-0.8B-Q8_0.gguf', sha256: '0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c' },
+  // bf-context's embedder (embed-parity.yml): what it runs, and the same weights as floats
+  { name: 'qwen3-embedding', repo: 'Qwen/Qwen3-Embedding-0.6B-GGUF', rev: '370f27d7550e0def9b39c1f16d3fbaa13aa67728', file: 'Qwen3-Embedding-0.6B-Q8_0.gguf', sha256: '06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439' },
+  { name: 'qwen3-embedding-f16', repo: 'Qwen/Qwen3-Embedding-0.6B-GGUF', rev: '370f27d7550e0def9b39c1f16d3fbaa13aa67728', file: 'Qwen3-Embedding-0.6B-f16.gguf', sha256: '421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340' },
   // the only file here with rope scaling: qwen3.rope.scaling.type yarn, factor 4, original context 8192
   { name: 'qwen3-bonsai-1.7b', repo: 'prism-ml/Bonsai-1.7B-gguf', rev: '210a9e99f79cb184909d49595906526eb2b3dd9a', file: 'Bonsai-1.7B-Q1_0.gguf', sha256: '3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3' },
   // Hadamard-folded weights (prism.hadamard.*), the output tied to the embedding
