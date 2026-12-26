@@ -306,7 +306,7 @@ fn the_base_is_checked_before_a_weight_is_read() {
     assert!(err.downcast_ref::<LoraError>().is_some(), "the refusal stays typed: {err:#}");
 
     let mut meta = BTreeMap::new();
-    meta.insert("general.architecture".to_string(), MetaValue::String("llama".into()));
-    let llama = ModelHeader::from_bytes(&write_gguf(&meta, &[]).unwrap()).unwrap();
-    assert!(matches!(ok.check_base(&llama), Err(LoraError::UnsupportedArchitecture { base, .. }) if base == "llama"));
+    meta.insert("general.architecture".to_string(), MetaValue::String("gpt2".into()));
+    let gpt2 = ModelHeader::from_bytes(&write_gguf(&meta, &[]).unwrap()).unwrap();
+    assert!(matches!(ok.check_base(&gpt2), Err(LoraError::UnsupportedArchitecture { base, .. }) if base == "gpt2"));
 }

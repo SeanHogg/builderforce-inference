@@ -105,8 +105,11 @@ lists tenant models with `"owned_by": "tenant"` and a `provenance` object (artif
 tenantId, format, architecture, base, adapterOf, license, provenance, metrics); other models
 are `"owned_by": "bfi"`. `/api/tags` puts the same block in `details`.
 
-`--adapter <dir>` merges any PEFT LoRA adapter at load, on `qwen3` and `qwen35`:
-`W += (alpha/r)·B·A` (`alpha/sqrt(r)` with rsLoRA) on the attention and MLP projections.
+`--adapter <dir>` merges a PEFT LoRA adapter at load:
+`W += (alpha/r)·B·A` (`alpha/sqrt(r)` with rsLoRA) on the attention and MLP projections. The
+base may be `qwen3`, `qwen35`, `llama`, `gemma3` or `phi3`, each checked with a published adapter
+against the same one merged before conversion (`phi3` on its first 4 layers; Bonsai 2's folded
+weights with made-up adapters only); any other architecture is refused by name.
 Each merged tensor is dequantized and kept as f32, so it costs 4 bytes per weight instead of
 its quantized size (a Q8_0 tensor grows about 3.8×, a Q4_K one about 7×); untouched tensors
 stay quantized, and an all-zero adapter leaves the weights bit-identical. DoRA, `fan_in_fan_out`,

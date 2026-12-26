@@ -1,0 +1,92 @@
+# A published LoRA adapter per family, merged by bfi at load, against the same adapter merged before
+# conversion (scripts/lora-check.py): what a family needs before LORA_ARCHITECTURES
+# (crates/bfi-models/src/lora/names.rs) names it. Beside it a published fine-tune per family, merged
+# by its author, against llama.cpp (scripts/finetunes.mjs, bench/arch-parity.mjs).
+name: LoRA adapters per family
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'bench/lora-*']
+    paths:
+      - 'crates/bfi-gguf/src/**'
+      - 'crates/bfi-models/src/lora/**'
+      - 'crates/bfi-models/src/weights.rs'
+      - 'crates/bfi-models/examples/lora_parity.rs'
+      - 'scripts/lora-check.py'
+      - 'scripts/finetunes.mjs'
+      - '.github/workflows/lora-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lora-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1415ad311e29777b73230f78bbe674918d01bc28 # b13628
+          path: llama.cpp
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: lora-check
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: The converter's own requirements
+        run: pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+      - name: Build the comparison
+        run: cargo build --release -p bfi-models --example lora_parity
+      - name: Adapters merged at load and before conversion
+        run: >
+          python scripts/lora-check.py --llama-cpp llama.cpp --bfi target/release/examples/lora_parity
+          --dir lora-work qwen3 llama gemma3 phi3 qwen35
+
+  finetunes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Same release and hash as arch-parity.yml.
+      LLAMA_TAG: b13628
+      LLAMA_SHA256: d68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: lora-finetunes
+      - name: Build bfi's greedy_ids
+        run: cargo build --release -p bfi-runtime --example greedy_ids
+      - name: Official prebuilt llama.cpp (CPU)
+        run: |
+          set -euo pipefail
+          mkdir -p llama-prebuilt
+          curl -fL --retry 5 -o llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_SHA256  llama.tar.gz" | sha256sum -c --strict
+          tar -xzf llama.tar.gz -C llama-prebuilt
+      - name: Fine-tunes against llama.cpp (32 tokens per prompt)
+        run: |
+          set -euo pipefail
+          node scripts/finetunes.mjs models > finetunes.txt
+          SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)
+          THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+          # name=path pairs without spaces in the paths
+          # shellcheck disable=SC2046
+          node bench/arch-parity.mjs --server "$SERVER" --bfi "$PWD/target/release/examples/greedy_ids" \
+            --threads "$THREADS" --out parity-out --prompts "prose chat" $(sed 's/^/--model /' finetunes.txt)
+      - name: Job summary
+        if: always()
+        run: if [ -f parity-out/results.md ]; then tee -a "$GITHUB_STEP_SUMMARY" < parity-out/results.md; fi
