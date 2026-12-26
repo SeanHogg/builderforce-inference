@@ -178,7 +178,12 @@ output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the 
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
 before the first `embed`, and `support().embeddingModels` the recipes of the models with their own. Inputs are cut at 1024 tokens (tail first,
-end token kept); the entry of a cut input says so in `cut_tokens`, the number of tokens left out. It needs a model on the CPU — create the engine with `{ backend: 'cpu' }`,
+end token kept); the entry of a cut input says so in `cut_tokens`, the number of tokens left out.
+The vectors differ slightly from `bfi-node`'s for the same text and file (least cosine 0.999126 in CI
+run 51892444900), so do not mix the two in one index: `revision` is the same and does not tell them
+apart. By the code, the cause is that the browser build has no integer kernels and multiplies by the
+activations as they are, where the native engine rounds them to 8 bits; that has not been measured.
+It needs a model on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
 claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the
