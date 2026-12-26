@@ -34,7 +34,7 @@ mod weight_rows;
 mod rope_angles;
 
 use crate::tensor::matmul_dims;
-use matmul::{matmul_f32, matmul_fused, matmul_interleaved, matmul_quant};
+use matmul::{matmul_f32, matmul_fused, matmul_fused_in, matmul_interleaved, matmul_quant};
 
 /// Fewest elements a `swiglu` task covers: a decode step's row stays one inline task.
 const SWIGLU_TASK_ELEMS: usize = 1 << 13;
@@ -291,9 +291,13 @@ impl Backend for CpuBackend {
     }
 
     fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+        self.matmul_swiglu_in(Vec::new(), gate, up, x)
+    }
+
+    fn matmul_swiglu_in(&self, spare: Vec<f32>, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
         match gemv::matmul_swiglu(gate, up, x)? {
             Some(out) => Ok(out),
-            None => match matmul_fused(&[gate, up], x, gemv::Epilogue::SwiGlu)? {
+            None => match matmul_fused_in(spare, &[gate, up], x, gemv::Epilogue::SwiGlu)? {
                 Some(out) => {
                     let (n_tokens, n_out, _) = matmul_dims(gate, x)?;
                     Ok(Tensor::f32(vec![n_tokens, n_out], out))
