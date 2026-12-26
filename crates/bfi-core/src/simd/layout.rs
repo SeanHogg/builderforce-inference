@@ -12,7 +12,6 @@
 //! `block_q8_0x16` in ggml-cpu/repack.h) and ik_llama.cpp (`_r8`, `_r4`). Ours are the packed
 //! 6-bit values ([`put_six`]) and which two rows share a byte.
 //!
-//!
 //! - **`Q4_K`** (2304 B): `d` f16[16]; `dmin` f16[16]; four 48-byte triples of 6-bit values
 //!   ([`put_six`]): the scales of sub-blocks 0..4 and 4..8 (row order), then the mins of
 //!   sub-blocks 0..4 and 4..8 (vector `i` = rows `4i..4i + 4`, four sub-blocks each); 64
@@ -134,7 +133,7 @@ fn best() -> &'static [LayoutKernel] {
 
 #[cfg(target_arch = "x86_64")]
 fn best() -> &'static [LayoutKernel] {
-    super::x86::layout512::layouts()
+    super::x86::layouts()
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -261,8 +260,15 @@ fn q4_k_step(s: usize) -> (usize, usize) {
     (16 + 32 * (s / 16) + 4 * (s % 8), (s / 8) % 2)
 }
 
-fn q4_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
-    let blk = rows.map(|r| &r[b * BLOCK_Q4_K_BYTES..][..BLOCK_Q4_K_BYTES]);
+/// Block `b` of every row.
+#[inline(always)]
+fn blocks_of<'a>(rows: &GroupRows<'a>, b: usize, bytes: usize) -> GroupRows<'a> {
+    rows.map(|r| &r[b * bytes..][..bytes])
+}
+
+/// All of a `Q4_K` group block but its steps.
+pub(crate) fn q4_k_head(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
+    let blk = blocks_of(rows, b, BLOCK_Q4_K_BYTES);
     let mut v = [[0u8; 16]; 16];
     for (r, q) in blk.iter().enumerate() {
         out[2 * r..2 * r + 2].copy_from_slice(&q[..2]);
@@ -276,6 +282,11 @@ fn q4_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
     for (v, o) in v.chunks_exact(4).zip(out[Q4_K_SCALES..Q4_K_CODES].chunks_exact_mut(48)) {
         put_six(v, o);
     }
+}
+
+fn q4_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
+    q4_k_head(rows, b, out);
+    let blk = blocks_of(rows, b, BLOCK_Q4_K_BYTES);
     for (s, o) in out[Q4_K_CODES..].chunks_exact_mut(4 * HALF).enumerate() {
         let (at, hi) = q4_k_step(s);
         for r in 0..HALF {
@@ -315,14 +326,19 @@ fn q6_k_step(s: usize) -> (usize, usize, usize, usize) {
     (64 * half + 32 * (k % 2) + i, k / 2, 128 + 32 * half + i, 2 * k)
 }
 
-fn q6_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
-    let blk = rows.map(|r| &r[b * BLOCK_Q6_K_BYTES..][..BLOCK_Q6_K_BYTES]);
-    for (r, q) in blk.iter().enumerate() {
+/// All of a `Q6_K` group block but its steps.
+pub(crate) fn q6_k_head(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
+    for (r, q) in blocks_of(rows, b, BLOCK_Q6_K_BYTES).iter().enumerate() {
         out[2 * r..2 * r + 2].copy_from_slice(&q[208..210]);
         for j in 0..16 {
             out[Q6_K_SCALES + 16 * j + r] = q[192 + j];
         }
     }
+}
+
+fn q6_k_write(rows: &GroupRows<'_>, b: usize, out: &mut [u8]) {
+    q6_k_head(rows, b, out);
+    let blk = blocks_of(rows, b, BLOCK_Q6_K_BYTES);
     for (s, o) in out[Q6_K_CODES..].chunks_exact_mut(Q6_K_STEP).enumerate() {
         let (lo, hi, qh, shift) = q6_k_step(s);
         let mut v = [[0u8; 16]; 4];

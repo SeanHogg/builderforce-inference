@@ -15,8 +15,9 @@
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
 //!   several query rows, [`panel512`] over panels of 16, [`exp512`] softmax / SwiGLU / activation
-//!   quantizer, [`vnni_wide`] 16-row groups. [`layout512`]: one-token kernels over interleaved
-//!   weights; [`grouped`]: which types a CPU stores that way.
+//!   quantizer, [`vnni_wide`] 16-row groups. [`layout512`], [`layout_avx2`]: one-token kernels
+//!   over interleaved weights; [`layout_avx2_pack`]: how AVX2 writes those and packs them for
+//!   [`group`]; [`grouped`]: which types a CPU stores that way.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact: the scalar conversion's value).
 
@@ -26,7 +27,9 @@ use super::act::{BlockQ8K, BlockQ8_0};
 use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
 use super::decode_step::{DecodeStep, DECODE_STEPS, DECODE_STEPS_STREAM};
+use super::layout::LayoutKernel;
 use super::prefill::{AttnPanels, AttnRows, Prefill, NONE};
+use super::wide::Expand;
 use super::{Kernels, QuantDot, SimdLevel};
 use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
@@ -39,8 +42,10 @@ mod group;
 mod k_row;
 mod kquant;
 pub(super) mod grouped;
-pub(super) mod layout512;
+mod layout512;
 mod layout512_write;
+mod layout_avx2;
+mod layout_avx2_pack;
 mod panel512;
 mod q8;
 mod q8_seq;
@@ -82,11 +87,32 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
-/// The `simd::prefill` table of this CPU: the AVX-512 ones where [`best`] is the AVX-512
-/// VNNI table, else none.
+/// The `simd::prefill` table of this CPU: the AVX-512 one where [`best`] is the AVX-512
+/// VNNI table, else the AVX2 one, which only packs `Q4_K` and `Q6_K` tiles from interleaved
+/// groups. Called only after [`available`] held.
 pub(super) fn prefill() -> &'static Prefill {
-    if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &NONE }
+    if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &PREFILL_AVX2 }
 }
+
+/// The interleaved layouts this CPU has kernels for (`simd::layout`). Called only after
+/// [`available`] held.
+pub(super) fn layouts() -> &'static [LayoutKernel] {
+    if vnni::avx512_vnni() { &layout512::LAYOUTS } else { &layout_avx2::LAYOUTS }
+}
+
+/// Fewest prefill tokens for which [`PREFILL_AVX2`] packs tiles from stored groups. An
+/// assumed threshold: no batch size was timed to choose it.
+const AVX2_HALVES_MIN_TOKENS: usize = 8;
+
+// SAFETY (every closure): `prefill()` is called only after `available()` detected AVX2 + FMA +
+// F16C.
+static PREFILL_AVX2: Prefill = Prefill {
+    halves: &[
+        (TYPE_Q4_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q4_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),
+        (TYPE_Q6_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q6_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),
+    ],
+    ..NONE
+};
 
 // SAFETY (every closure): `prefill()` returns this table only after `vnni::avx512_vnni()`
 // detected AVX-512 F/BW/VL/VNNI on top of AVX2 + FMA + F16C.
@@ -111,6 +137,7 @@ static PREFILL_AVX512: Prefill = Prefill {
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
     quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
     wide: &vnni_wide::WIDE,
+    halves: &[],
 };
 
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see

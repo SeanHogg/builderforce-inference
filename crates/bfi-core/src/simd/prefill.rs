@@ -16,7 +16,7 @@
 
 use std::sync::OnceLock;
 
-use super::wide::WideGroup;
+use super::wide::{Expand, WideGroup};
 
 /// Most output rows one [`AttnRows::add_rows`] call takes.
 pub(crate) const ADD_ROWS: usize = 4;
@@ -91,10 +91,14 @@ pub(crate) struct Prefill {
     pub quantize: Option<QuantizeFn>,
     /// 16-row group kernels by GGML weight type.
     pub wide: &'static [WideGroup],
+    /// On a level without those: a stored 16-row group (`simd::layout`) into the two 8-row
+    /// groups (`simd::repack`) of its rows, one after the other, by GGML weight type.
+    pub halves: &'static [(u32, Expand)],
 }
 
 /// No entry: every caller runs its own loop.
-pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[] };
+pub(crate) static NONE: Prefill =
+    Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[], halves: &[] };
 
 /// The active level's table ([`NONE`] under `BFI_SIMD=scalar`).
 pub(crate) fn active() -> &'static Prefill {
@@ -105,6 +109,11 @@ pub(crate) fn active() -> &'static Prefill {
 /// The active 16-row group kernel for GGML type `type_id`, if this level has one.
 pub(crate) fn wide(type_id: u32) -> Option<&'static WideGroup> {
     active().wide.iter().find(|w| w.type_id == type_id)
+}
+
+/// The active [`Prefill::halves`] entry for GGML type `type_id`.
+pub(crate) fn halves(type_id: u32) -> Option<&'static Expand> {
+    active().halves.iter().find(|(id, _)| *id == type_id).map(|(_, e)| e)
 }
 
 #[cfg(target_arch = "x86_64")]
