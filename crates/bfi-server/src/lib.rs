@@ -78,6 +78,12 @@ impl Inner {
         });
         *slot = Some(loaded);
     }
+
+    /// Drop the engine in the slot (whose lock the caller holds), and what is published of it.
+    pub(crate) fn evict(&self, slot: &mut Option<Loaded>) {
+        *self.published.write() = None;
+        *slot = None;
+    }
 }
 
 /// Shared server state. Clone is cheap (`Arc`).

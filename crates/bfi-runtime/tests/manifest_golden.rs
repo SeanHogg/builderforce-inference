@@ -10,6 +10,10 @@
 //! parent directory. A missing fixture FAILS when `BF_MANIFEST_GOLDEN` is set or the `CI`
 //! env var is (every CI runner sets it, so a CI job that forgot the checkout cannot pass by
 //! skipping); only a local checkout of this repo alone skips, with a line saying so.
+//!
+//! A fixture read but without the `fileSets` list FAILS when a caller names it with
+//! `BF_MANIFEST_GOLDEN` outside CI. On CI the workflow names it, at a ref that may predate the
+//! list (`.github/golden-ref` for a release), so there it only says so ([`file_sets_required`]).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -45,6 +49,13 @@ fn fixture_path_from(golden: Option<OsString>, ci: Option<OsString>) -> (PathBuf
 
 fn fixture_path() -> (PathBuf, bool) {
     fixture_path_from(std::env::var_os(GOLDEN_ENV), std::env::var_os(CI_ENV))
+}
+
+/// Whether a fixture without `fileSets` fails, from the values of [`GOLDEN_ENV`] and [`CI_ENV`]:
+/// only when a caller named the fixture itself, not a CI workflow (see the header).
+fn file_sets_required(golden: Option<OsString>, ci: Option<OsString>) -> bool {
+    let set = |v: Option<OsString>| v.is_some_and(|v| !v.is_empty());
+    set(golden) && !set(ci)
 }
 
 /// The fixture; `None` (with a skip line) only when it is optional and absent.
@@ -199,6 +210,37 @@ fn regression_every_golden_adapter_opens_the_files_typescript_opens() {
 }
 
 #[test]
+fn regression_every_golden_file_set_is_judged_as_typescript_judges_it() {
+    // regression: a file that is also another file's folder (a.json, a.json/config.json) was
+    // accepted. A fixture from before the cases existed has none.
+    let Some(g) = golden() else { return };
+    let Some(sets) = g.get("fileSets") else {
+        let required = file_sets_required(std::env::var_os(GOLDEN_ENV), std::env::var_os(CI_ENV));
+        assert!(!required, "{GOLDEN_ENV} names a golden fixture without the fileSets cases: {}", fixture_path().0.display());
+        eprintln!("the golden fixture at this ref has no fileSets cases");
+        return;
+    };
+    let read = |c: &Value| {
+        let files: Vec<ArtifactFile> = strings(&c["files"]).into_iter().map(file).collect();
+        let manifest = serde_json::json!({
+            "id": "base1", "tenantId": 1, "format": "gguf", "architecture": "qwen3",
+            "license": "apache-2.0", "provenance": {}, "files": files
+        });
+        ArtifactManifest::from_json_in("base1", manifest.to_string().as_bytes()).map(|_| ())
+    };
+    let (valid, conflicting) = (sets["valid"].as_array().expect("valid sets"), sets["conflicting"].as_array().expect("conflicting sets"));
+    assert!(!valid.is_empty() && !conflicting.is_empty());
+    for c in valid {
+        assert_eq!(read(c), Ok(()), "{}", c["note"]);
+    }
+    for c in conflicting {
+        let pair = strings(&c["conflict"]);
+        let reason = read(c).expect_err(c["note"].as_str().unwrap_or("?"));
+        assert!(reason.contains(&format!("duplicate file: {:?} and {:?} ", pair[0], pair[1])), "{}: {reason}", c["note"]);
+    }
+}
+
+#[test]
 fn every_golden_digest_vector_is_computed_as_stated() {
     let Some(g) = golden() else { return };
     let vectors = g["digestVectors"].as_array().expect("digestVectors");
@@ -221,6 +263,17 @@ fn regression_a_missing_fixture_fails_on_ci_even_without_the_env_var() {
     assert_eq!(fixture_path_from(some("/x/golden.json"), None), (PathBuf::from("/x/golden.json"), true));
     assert_eq!(fixture_path_from(None, None), (sibling_path(), false), "a local checkout alone skips");
     assert_eq!(fixture_path_from(None, some("")), (sibling_path(), false));
+}
+
+#[test]
+fn regression_a_named_fixture_without_file_sets_fails_outside_ci() {
+    let some = |s: &str| Some(OsString::from(s));
+    // regression: a caller's own fixture without the list passed, having checked nothing.
+    assert!(file_sets_required(some("/x/golden.json"), None));
+    assert!(file_sets_required(some("/x/golden.json"), some("")));
+    assert!(!file_sets_required(some("/x/golden.json"), some("true")), "a release's pinned ref may predate the list");
+    assert!(!file_sets_required(None, None));
+    assert!(!file_sets_required(some(""), None), "an empty path is unset");
 }
 
 #[test]

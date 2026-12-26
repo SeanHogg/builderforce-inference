@@ -2,12 +2,12 @@
 //! its artifact directory, whether the file there has the listed size, and which two paths
 //! name one file. Which paths are refused at all is `crate::artifact_path`.
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::{tally, ArtifactFile, MANIFEST_FILE};
-use crate::artifact_path::{drop_trailing, safe_path};
+use crate::artifact_path::{folded_path, safe_path};
 pub use crate::artifact_path::{is_blank, MAX_ARTIFACT_PATH_LENGTH};
 
 impl ArtifactFile {
@@ -47,16 +47,37 @@ impl ArtifactFile {
     }
 }
 
-/// The first two of `files` that name ONE file on some platform (a filesystem that ignores
-/// case, or drops trailing dots and spaces): the rule is BuilderForce's `collidingPaths`
-/// (`tenantPaths.ts`), the same on every platform. Upper then lower case, so characters that
-/// differ only in one direction (`ſ`/`s`) fold together too.
+/// One folded name in the tree of the files read so far ([`colliding_paths`]).
+struct FoldedName<'a> {
+    /// The first file listed at or below this name.
+    first: &'a str,
+    /// Whether `first` is a file AT this name, rather than below it.
+    is_file: bool,
+    children: HashMap<String, FoldedName<'a>>,
+}
+
+/// The first two of `files` that cannot both exist on some platform ([`folded_path`]): one name,
+/// or one a folder the other needs. The rule is BuilderForce's `collidingPaths`
+/// (`@builderforce/model-artifact`'s `artifactFileSet.ts`), the same on every platform. Linear in
+/// the total segments. `files` are already safe paths, so [`MAX_ARTIFACT_PATH_LENGTH`] bounds the tree's depth.
 pub(super) fn colliding_paths(files: &[ArtifactFile]) -> Option<(&str, &str)> {
-    let mut seen = HashMap::with_capacity(files.len());
-    files.iter().map(|f| f.path.as_str()).find_map(|path| {
-        let folded = path.split('/').map(drop_trailing).collect::<Vec<_>>().join("/").to_uppercase().to_lowercase();
-        seen.insert(folded, path).map(|first| (first, path))
-    })
+    let mut root: HashMap<String, FoldedName> = HashMap::new();
+    for path in files.iter().map(|f| f.path.as_str()) {
+        let folded = folded_path(path);
+        let mut segments = folded.split('/').peekable();
+        let mut level = &mut root;
+        while let Some(segment) = segments.next() {
+            let is_file = segments.peek().is_none();
+            let name = match level.entry(segment.to_string()) {
+                // A known name conflicts where this path ends, and on the way there when a file has it.
+                Entry::Occupied(known) if is_file || known.get().is_file => return Some((known.get().first, path)),
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(free) => free.insert(FoldedName { first: path, is_file, children: HashMap::new() }),
+            };
+            level = &mut name.children;
+        }
+    }
+    None
 }
 
 /// An artifact directory resolved ONCE, for every file its manifest lists: the containment

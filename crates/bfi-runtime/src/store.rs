@@ -54,6 +54,18 @@ pub(crate) fn store_path(name: &str, store: &Path) -> PathBuf {
     store_path_with(name, store, |name| aliases_for_resolve(store, |line| eprintln!("{line}")).remove(name))
 }
 
+/// The files whose coming, going or change may lead `name` elsewhere in the store `store`
+/// ([`store_path`]): the file of that very name, the alias file, and what its alias names
+/// (which counts only once it is there). For a host that keeps what a name led to: `stamp`
+/// is given each BEFORE it is read here, so a change in between shows in its stamp.
+pub fn name_lookups<T>(name: &str, store: &Path, mut stamp: impl FnMut(PathBuf) -> T) -> Vec<T> {
+    let mut stamps = vec![stamp(store.join(name)), stamp(store.join(ALIASES_FILE))];
+    // Nothing to report here: the resolution of the name reads the same file, and does.
+    let alias = aliases_for_resolve(store, |_| {}).remove(name);
+    stamps.extend(alias.map(|target| stamp(store.join(target))));
+    stamps
+}
+
 /// [`store_path`] with the alias of a name the store does not hold looked up by `alias`.
 fn store_path_with(name: &str, store: &Path, alias: impl FnOnce(&str) -> Option<String>) -> PathBuf {
     let in_store = store.join(name);

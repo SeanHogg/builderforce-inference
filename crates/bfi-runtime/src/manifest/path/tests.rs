@@ -86,6 +86,53 @@ fn regression_a_path_longer_than_512_utf16_units_is_refused() {
 }
 
 #[test]
+fn regression_paths_that_differ_only_in_unicode_form_conflict() {
+    // regression: the key folded case but not NFC/NFD, so the second file replaced the first on macOS.
+    for (a, b) in [
+        ("mod\u{e8}le.gguf", "mode\u{300}le.gguf"),
+        ("mode\u{300}le/m.gguf", "MOD\u{c8}LE"),
+        // Joined only by normalizing BEFORE the case mapping, then only by normalizing AGAIN after it.
+        ("\u{1fb4}.gguf", "\u{1fbc}\u{301}.gguf"),
+        ("\u{390}.gguf", "\u{3aa}\u{301}.gguf"),
+        // Joined only by lower case first: ẞ is not changed by upper case, ß becomes SS.
+        ("stra\u{1e9e}e.gguf", "stra\u{df}e.gguf"),
+    ] {
+        assert_eq!(colliding_paths(&[file(a), file(b)]), Some((a, b)), "the paths are named as listed");
+        assert_eq!(folded_path(&folded_path(a)), folded_path(a), "{a:?}: the key is stable");
+    }
+    assert_eq!(colliding_paths(&[file("mod\u{e8}le.gguf"), file("modele.gguf")]), None);
+}
+
+#[test]
+fn regression_the_key_of_every_character_is_its_own_key_and_that_of_its_other_spellings() {
+    // regression: U+1E9E folded to ß, whose own key is ss.
+    let mut unstable = Vec::new();
+    for c in '\0'..=char::MAX {
+        let s = c.to_string();
+        let spellings = [s.nfd().collect::<String>(), s.nfc().collect(), s.to_uppercase(), s.to_lowercase()];
+        // A character with one spelling is its own key.
+        if spellings.iter().all(|spelling| *spelling == s) {
+            continue;
+        }
+        let key = folded_path(&s);
+        if folded_path(&key) != key || spellings.iter().any(|spelling| folded_path(spelling) != key) {
+            unstable.push(c);
+        }
+    }
+    assert_eq!(unstable, Vec::<char>::new());
+}
+
+#[test]
+fn regression_a_root_name_that_folds_to_the_completion_marker_is_refused() {
+    // regression: only ASCII case was ignored, so a filesystem that folds ſ or ﬆ gave the marker's place away.
+    for bad in ["manife\u{17f}t.json", "manife\u{fb06}.json", "MANIFE\u{17f}T.JSON. /payload"] {
+        let reason = file(bad).relative_path().unwrap_err();
+        assert!(reason.contains("completion marker"), "{bad:?}: {reason}");
+    }
+    assert!(file("nested/manife\u{17f}t.json").relative_path().is_ok(), "only the root name is reserved");
+}
+
+#[test]
 fn path_in_joins_a_file_inside_the_artifact() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("sub")).unwrap();

@@ -5,6 +5,8 @@
 
 use std::path::{Component, PathBuf};
 
+use unicode_normalization::UnicodeNormalization;
+
 /// The sidecar's file name in an artifact directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
@@ -29,7 +31,7 @@ pub(crate) fn safe_path(path: &str) -> Result<PathBuf, String> {
         return refuse("is absolute (a root, drive or stream)");
     }
     let segments: Vec<&str> = path.split('/').collect();
-    if drop_trailing(segments[0]).eq_ignore_ascii_case(MANIFEST_FILE) {
+    if folded_path(segments[0]) == MANIFEST_FILE {
         return refuse("conflicts with the artifact completion marker");
     }
     if segments.contains(&"..") {
@@ -49,8 +51,24 @@ pub(crate) fn safe_path(path: &str) -> Result<PathBuf, String> {
 }
 
 /// `segment` without the trailing dots and spaces Windows drops from a file name.
-pub(crate) fn drop_trailing(segment: &str) -> &str {
+fn drop_trailing(segment: &str) -> &str {
     segment.trim_end_matches(['.', ' '])
+}
+
+/// The name a filesystem that ignores case and Unicode form, and drops trailing dots and spaces,
+/// may give `path`: a comparison key, never a path to store. In the order of BuilderForce's
+/// `foldedArtifactPath`: NFC, so one letter spelled two ways (`è` / `e` + U+0300) is one; lower,
+/// upper, lower case, so characters that differ only in one direction (`ſ`/`s`) fold together too
+/// (lower first, because upper case leaves `ẞ` alone but makes `ß` `SS`); NFC again, because a case
+/// mapping can leave a letter in pieces (`ΐ`) that its other case does not.
+///
+/// The case data is the Rust toolchain's and the normalization data the `unicode-normalization`
+/// crate's: this and a JS host agree on the characters their Unicode versions share, and can differ
+/// on one whose data is newer than either's tables.
+pub(crate) fn folded_path(path: &str) -> String {
+    let named = path.split('/').map(drop_trailing).collect::<Vec<_>>().join("/");
+    let composed: String = named.nfc().collect();
+    composed.to_lowercase().to_uppercase().to_lowercase().nfc().collect()
 }
 
 /// Whether a path (or one of its segments) is blank: empty, or every char whitespace, where

@@ -10,12 +10,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::serve_metrics::timed_load;
 
+mod freshness;
 mod source;
 mod spans;
+use source::ensure_loaded_by;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, OnceReport, PromptError, SampleParams, StoreRefusal,
+    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
     StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
@@ -213,54 +215,6 @@ pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &st
     })
 }
 
-/// [`ensure_loaded`] over `resolve` ([`resolve_model`]) and `load` ([`timed_load`]). A name
-/// the engine does not answer to is resolved; one that comes to the file and adapter already
-/// loaded keeps the engine ([`Loaded::keep_for`]).
-fn ensure_loaded_by(
-    slot: &mut Option<Loaded>,
-    inner: &Inner,
-    model: &str,
-    resolve: impl FnOnce(&str, &EngineOptions) -> Result<ToLoad, ApiError>,
-    load: impl FnOnce(&Path, EngineOptions) -> anyhow::Result<(Box<dyn ServeEngine>, f64)>,
-) -> Result<(), ApiError> {
-    let configured = inner.model_path.as_deref();
-    if slot.as_ref().is_some_and(|loaded| configured.is_some() || model.is_empty() || loaded.answers_to(model)) {
-        return Ok(());
-    }
-
-    let (path, options, trace_id) = match configured {
-        Some(p) => (p.to_path_buf(), inner.engine_options.clone(), None),
-        None if !model.is_empty() => resolve(model, &named_model_options(&inner.engine_options))?,
-        None => return Err(ApiError::NoModel),
-    };
-    let source = Source::of(model, &path, options.lora_adapter.as_ref());
-    if slot.as_mut().is_some_and(|loaded| loaded.keep_for(model, source.as_ref())) {
-        return Ok(());
-    }
-
-    let start = std::time::Instant::now();
-    match load(&path, options) {
-        Ok((engine, load_ms)) => {
-            let name = if model.is_empty() {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("default")
-                    .to_string()
-            } else {
-                model.to_string()
-            };
-            inner.install(slot, Loaded { trace_id, name, engine, unreported_load_ms: load_ms, source, template_warning: OnceReport::default() });
-            Ok(())
-        }
-        Err(e) => {
-            if let Some(trace) = trace_id.as_deref() {
-                spans::load_failed(trace, model, start.elapsed());
-            }
-            Err(load_error(&path, &e))
-        }
-    }
-}
-
 /// The options a model a REQUEST names loads under: the serve options without the
 /// serve-level adapter, which is for the served default model only. The named model then
 /// takes its own (a tenant manifest's) by the one precedence rule,
@@ -282,8 +236,8 @@ fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
     }
 }
 
-/// What a name resolves to: its GGUF, the options it loads under, its journey trace.
-type ToLoad = (PathBuf, EngineOptions, Option<String>);
+/// What a name resolves to: its GGUF, the options it loads under, and what it resolved by.
+type ToLoad = (PathBuf, EngineOptions, freshness::Origin);
 
 /// The GGUF `name` loads and the options it loads under, from the store's one scan. A scan
 /// that fails is written to the server log (as [`load_error`] does) and reads as empty.
@@ -318,10 +272,11 @@ fn resolve_in_at(scan: &StoreScan, store: &Path, name: &str, options: &EngineOpt
     if reaches_tenant(name) && tenant_artifact_id(name).is_none() {
         return Err(not_found());
     }
+    let looked_at = freshness::looked_at(store, name);
     match scan.resolve_in_store(store, name) {
         Ok(model) => {
-            let trace = model.trace_id.clone().or_else(|| tenant_artifact_id(name).map(|_| spans::new_trace()));
-            Ok((model.path.clone(), model.engine_options(options), trace))
+            let origin = freshness::Origin::of(scan, name, &model, looked_at);
+            Ok((model.path.clone(), model.engine_options(options), origin))
         }
         Err(Unresolved::Refused(refusal)) => Err(refused_model(&refusal)),
         Err(Unresolved::NotFound(_)) if reaches_tenant(name) => Err(not_found()),

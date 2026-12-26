@@ -263,6 +263,22 @@ fn regression_a_caller_with_the_aliases_in_hand_never_reads_them_again() {
 }
 
 #[test]
+fn regression_the_alias_file_is_stamped_before_it_is_read() {
+    // regression: it was read first, so one replaced before its stamp was taken passed for
+    // the one the alias came from.
+    let store = tempfile::tempdir().unwrap();
+    let aliases = store.path().join(ALIASES_FILE);
+    std::fs::write(&aliases, "[aliases]\nq = \"old.gguf\"\n").unwrap();
+    let files = name_lookups("q", store.path(), |file| {
+        if file == aliases {
+            std::fs::write(&aliases, "[aliases]\nq = \"new.gguf\"\n").unwrap();
+        }
+        file
+    });
+    assert_eq!(files, [store.path().join("q"), aliases.clone(), store.path().join("new.gguf")]);
+}
+
+#[test]
 fn regression_an_unreadable_aliases_file_is_reported_and_resolution_goes_on() {
     // regression: an aliases.toml read error was swallowed (`if let Ok`), so a broken alias
     // file silently resolved nothing by alias.

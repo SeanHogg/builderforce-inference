@@ -13,18 +13,22 @@ use crate::manifest::{tally, tenant_artifact_id, under_store_tenant};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     pub path: PathBuf,
+    /// Where `path` was found, before any link was followed: a link pointed elsewhere since
+    /// is another model by the same name.
+    pub via: PathBuf,
     pub adapter: Option<LoraDir>,
     pub trace_id: Option<String>,
 }
 
 impl Resolved {
     fn plain(path: PathBuf) -> Self {
-        Self { path, adapter: None, trace_id: None }
+        Self { via: path.clone(), path, adapter: None, trace_id: None }
     }
 
     fn of(model: &InstalledModel) -> Self {
         Self {
             path: model.path.clone(),
+            via: model.path.clone(),
             adapter: model.adapter.clone(),
             trace_id: model.provenance.as_ref().and_then(|p| p.manifest.trace_id.clone()),
         }
@@ -64,21 +68,29 @@ impl StoreScan {
     /// when the file sits in `store` ([`in_store`]). A tenant model resolves only by
     /// its exact `tenant/<id>` name from the scan, never as a file under `tenant/`. A path
     /// that resolves is the canonical path that was checked: what is opened is what was
-    /// checked (a `.gguf` link resolves to its target).
+    /// checked (a `.gguf` link resolves to its target, and is the result's `via`).
     pub fn resolve_in_store(&self, store: &Path, name: &str) -> Result<Resolved, Unresolved> {
-        self.resolve_with(name, store, || {
+        let mut via = None;
+        let found = self.resolve_with(name, store, || {
             let path = store_path(name, store);
             if !path.exists() {
                 return Err(path);
             }
             match in_store(&path, store) {
-                Ok(Some(real)) => Ok(real),
+                Ok(Some(real)) => {
+                    via = Some(path);
+                    Ok(real)
+                }
                 Ok(None) => Err(path),
                 Err(e) => {
                     eprintln!("bfi: {} is not resolved: {e}", path.display());
                     Err(path)
                 }
             }
+        })?;
+        Ok(match via {
+            Some(via) => Resolved { via, ..found },
+            None => found,
         })
     }
 
@@ -155,7 +167,12 @@ mod tests {
 
         // A tenant adapter: its base GGUF, its adapter, its trace; the flag rule applies.
         let hit = scan.resolve("tenant/l1").unwrap();
-        assert_eq!(hit, Resolved { path: "store/base.gguf".into(), adapter: Some(LoraDir::new("store/tenant/l1")), trace_id: Some("ab".into()) });
+        assert_eq!(hit, Resolved {
+            path: "store/base.gguf".into(),
+            via: "store/base.gguf".into(),
+            adapter: Some(LoraDir::new("store/tenant/l1")),
+            trace_id: Some("ab".into()),
+        });
         assert_eq!(hit.engine_options(&EngineOptions::default()).lora_adapter, hit.adapter);
         let flag = EngineOptions { lora_adapter: Some(LoraDir::new("flag")), ..EngineOptions::default() };
         assert_eq!(hit.engine_options(&flag).lora_adapter, Some(LoraDir::new("flag")), "an explicit adapter wins");
@@ -199,8 +216,9 @@ mod tests {
         assert_eq!(scan.resolve_in_store(store.path(), "Cargo.toml"), Err(Unresolved::NotFound(store.path().join("Cargo.toml"))));
         // A file in the store resolves.
         write(&store.path().join("org--m").join("Q4.gguf"), b"GGUF");
-        let canonical = bf_home::canonicalize(&store.path().join("org--m").join("Q4.gguf")).unwrap();
-        assert_eq!(scan.resolve_in_store(store.path(), "org--m/Q4.gguf"), Ok(Resolved::plain(canonical)));
+        let via = store.path().join("org--m").join("Q4.gguf");
+        let canonical = bf_home::canonicalize(&via).unwrap();
+        assert_eq!(scan.resolve_in_store(store.path(), "org--m/Q4.gguf"), Ok(Resolved { via, ..Resolved::plain(canonical) }));
     }
 
     #[test]
@@ -245,7 +263,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("m.gguf"), store.join("ollama").join("m.gguf")).unwrap();
         // It resolves to its canonical target: what was checked is what is opened.
         let target = bf_home::canonicalize(&outside.join("m.gguf")).unwrap();
-        assert_eq!(scan.resolve_in_store(&store, "ollama/m.gguf"), Ok(Resolved::plain(target)));
+        let via = store.join("ollama").join("m.gguf");
+        assert_eq!(scan.resolve_in_store(&store, "ollama/m.gguf"), Ok(Resolved { via, ..Resolved::plain(target) }));
         // One linked into tenant/ is not.
         write(&store.join("tenant").join("art_x").join("w.gguf"), b"GGUF");
         std::os::unix::fs::symlink(store.join("tenant").join("art_x").join("w.gguf"), store.join("ollama").join("w.gguf")).unwrap();

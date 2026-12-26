@@ -132,7 +132,7 @@ pub(crate) fn resolve_local_model(model: &str) -> Result<LocalModel> {
 /// `bfi serve` answers it), with the hint on stderr.
 fn resolve_in_store(dir: &Path, model: &str) -> Result<LocalModel> {
     match scan_store(dir)?.resolve(model) {
-        Ok(Resolved { path, adapter, trace_id }) => Ok(LocalModel { path, adapter, trace_id }),
+        Ok(Resolved { path, adapter, trace_id, via: _ }) => Ok(LocalModel { path, adapter, trace_id }),
         Err(Unresolved::Refused(refusal)) => Err(match refusal.adapter_refusal() {
             Some(e) => {
                 eprintln!("bfi: {model}: {BASE_MISSING_HINT}");

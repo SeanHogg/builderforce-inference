@@ -63,7 +63,8 @@ pub(super) fn stored(folder: &str, m: &ArtifactManifest) -> Result<(), String> {
     if let Some(f) = m.files.iter().find(|f| !is_sha256_hex(&f.sha256)) {
         return Err(format!("file {:?} sha256 {:?} is not 64 lowercase hex", f.path, f.sha256));
     }
-    // The second would overwrite the first, which then fails its own digest.
+    // The second would overwrite the first, which then fails its own digest, or need a folder
+    // where the other is a file.
     if let Some((first, second)) = colliding_paths(&m.files) {
         return Err(format!("duplicate file: {first:?} and {second:?} are one file on some platforms"));
     }

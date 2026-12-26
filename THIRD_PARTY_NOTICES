@@ -695,6 +695,7 @@ Each line: crate, version, the licence it is used under, and the binaries that c
   thiserror-impl 2.0.21  MIT  (bfi, bf-context, bf-teach-helper, bfi-node, bfi-web, bfi-web threads)
   tiny_http 0.12.0  MIT  (bf-context)
   tinystr 0.8.4  Unicode-3.0  (bfi, bf-context)
+  tinyvec 1.13.3  MIT  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   tokio 1.53.1  MIT  (bfi)
   tokio-macros 2.7.2  MIT  (bfi)
   toml 1.1.6+spec-1.1.0  MIT  (bfi-node, bfi-web)
@@ -727,6 +728,8 @@ Each line: crate, version, the licence it is used under, and the binaries that c
   uiautomation_derive 0.7.11  Apache-2.0  (bf-teach-helper)
   unicode-ident 1.0.26  MIT  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   unicode-ident 1.0.26  Unicode-3.0  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
+  unicode-normalization 0.1.26  MIT  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
+  unicode-normalization 0.1.26  Unicode-3.0  (bfi, bf-context, bfi-node, bfi-web, bfi-web threads)
   unicode-segmentation 1.13.3  MIT  (bfi-node, bfi-web)
   unicode-width 0.2.2  MIT  (bfi-node)
   unicode-xid 0.2.6  MIT  (bfi-node, bfi-web)
@@ -3202,7 +3205,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-MIT: ctor 0.2.9
+MIT: ctor 0.2.9, tinyvec 1.13.3
 ------------------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
@@ -4044,7 +4047,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-MIT: gimli 0.32.3, heck 0.5.0, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+MIT: gimli 0.32.3, heck 0.5.0, unicode-normalization 0.1.26, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The Rust Project Developers
@@ -9669,7 +9672,7 @@ uiautomation_derive 0.7.11: licence from https://github.com/leexgone/uiautomatio
    limitations under the License.
 
 ------------------------------------------------------------------------------
-Unicode-3.0: unicode-ident 1.0.26
+Unicode-3.0: unicode-ident 1.0.26, unicode-normalization 0.1.26
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
