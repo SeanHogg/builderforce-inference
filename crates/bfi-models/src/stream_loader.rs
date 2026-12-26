@@ -13,7 +13,7 @@ use anyhow::Result;
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, StreamedTensor};
 
-use crate::kv_plan::{KvShape, SequenceShape};
+use crate::kv_plan::SequenceShape;
 use crate::lora::{LoraAdapter, StreamMerge};
 use crate::session::Session;
 use crate::streamed::{accepted, AssembleBoxed, StreamBackend};
@@ -56,11 +56,6 @@ impl StreamLoader {
     /// What a sequence of the model keeps, for planning its context.
     pub fn sequence_shape(&self) -> SequenceShape {
         self.shape
-    }
-
-    /// The KV cache's part of [`Self::sequence_shape`].
-    pub fn kv_shape(&self) -> KvShape {
-        self.shape.kv
     }
 
     /// Put one streamed tensor on the backend; its host bytes are dropped after.
