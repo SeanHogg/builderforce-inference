@@ -1,0 +1,45 @@
+# Branch-only: state_out_of_memory on three commits, each test alone and all six repeatedly.
+name: oom-proof
+on:
+  push:
+    branches: ['bench/oom-proof']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [22770c6, 6b2595b, 21da956ec50873520e0826588194bd298a5dfb0b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout ${{ matrix.ref }} && git log -1 --oneline
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpu-kernels
+          save-if: false
+      - run: cargo test -p bfi-engine --features webgpu --test state_out_of_memory --no-run
+      - name: Repeat
+        run: |
+          set +e
+          T="cargo test -q -p bfi-engine --features webgpu --test state_out_of_memory --"
+          grep -m1 'model name' /proc/cpuinfo; nproc
+          for t in $($T --list 2>/dev/null | sed -n 's/: test$//p'); do
+            ok=0; bad=0
+            for i in 1 2 3 4 5; do
+              if RUST_BACKTRACE=1 $T --exact "$t" >out.txt 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); cp out.txt "bad-$t.txt"; fi
+            done
+            echo "ALONE $t ok=$ok bad=$bad"
+          done
+          ok=0; bad=0
+          for i in $(seq 40); do
+            if $T >out.txt 2>&1 && grep -q '6 passed' out.txt; then ok=$((ok+1)); else bad=$((bad+1)); grep -a 'memory allocation' out.txt; fi
+          done
+          echo "ALL SIX ok=$ok bad=$bad"
+          for f in bad-*.txt; do [ -f "$f" ] && { echo "== $f"; grep -aE 'memory allocation|panicked|^ +[0-9]+: ' "$f" | head -70; }; done
+          exit 0
