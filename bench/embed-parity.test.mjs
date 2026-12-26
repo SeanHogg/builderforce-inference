@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { TEXTS, instructed } from './embed-parity-texts.mjs';
-import { END, INPUT_LIMIT, composed, keptOf, markdown, verdict } from './embed-parity.mjs';
+import { END, INPUT_LIMIT, composed, floatRatioOf, keptOf, markdown, ratio, verdict } from './embed-parity.mjs';
 
 /** The unit vector at `angle` in a plane: vectors `d` apart have the cosine cos d. */
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
@@ -28,6 +28,61 @@ test('each fault has its own message', () => {
   assert.match(failures({ bfi: [row(0.05)] }), /cosine 0\.998750 with llama\.cpp/);
   assert.match(failures({ bfi: [row(0.04)] }), /mean cosine 0\.999200/);
   assert.match(failures({ bfi: [row(0.01)], float: [row(-0.005)] }), /times as far from the float weights/);
+});
+
+test('a ratio that is no finite number is null', () => {
+  assert.equal(ratio(3, 2), 1.5);
+  assert.equal(ratio(0, 2), 0);
+  assert.equal(ratio(1, 0), null);
+  assert.equal(ratio(0, 0), null);
+  assert.equal(floatRatioOf([]), null);
+  assert.equal(floatRatioOf([{ bfiFloat: 1, llamaFloat: 1 }, { bfiFloat: 5, llamaFloat: 3 }]), 1.5);
+});
+
+test('a distance just under zero counts as zero in a ratio, and one that is no number does not', () => {
+  assert.equal(floatRatioOf([{ bfiFloat: -2e-16, llamaFloat: 1 }]), 0);
+  assert.equal(floatRatioOf([{ bfiFloat: 1, llamaFloat: -2e-16 }]), null);
+  assert.equal(floatRatioOf([{ bfiFloat: -1, llamaFloat: 1 }, { bfiFloat: 1, llamaFloat: 1 }]), 0.5);
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    assert.equal(floatRatioOf([{ bfiFloat: bad, llamaFloat: 1 }]), null);
+    assert.equal(floatRatioOf([{ bfiFloat: 1, llamaFloat: bad }]), null);
+  }
+  // sqrt(3) * sqrt(3) is just under 3, so this vector's cosine with itself is just over 1.
+  const over = { ...row(0), vector: [1, 1, 1] };
+  const result = verdict(['a'], rows({ bfi: [over], llama: [{ ...row(0), vector: [1, 0, 0] }], float: [over] }));
+  assert.ok(result.rows[0].bfiFloat < 0);
+  assert.equal(result.rows[0].floatRatio, 0);
+  assert.equal(result.floatRatio, 0);
+});
+
+test('the real texts hold the empty one by the name the second float ratio leaves out', () => {
+  assert.deepEqual(TEXTS.filter((t) => t.name === 'empty').map((t) => t.text), ['']);
+});
+
+test('the empty text cannot hide that the others are too far from the float weights', () => {
+  const result = verdict(['a', 'empty'], {
+    bfi: [row(0.03), row(0.02)],
+    llama: [row(0.02), row(0.04)],
+    float: [row(0), row(0)],
+    official: [[1, 2, END], [1, 2, END]],
+  });
+  assert.ok(result.floatRatio < 1, 'the limit over every text passes');
+  assert.ok(Math.abs(result.floatRatioWithoutEmpty - 2.25) < 1e-2);
+  assert.equal(result.failures.length, 1);
+  assert.match(result.failures[0], /2\.25 times .*without the text named empty, at most 1\.5/);
+  assert.match(markdown(result, 2), /\*\*FAIL\*\*.* 0\.65 times llama\.cpp's, and 2\.25 times without/);
+  assert.match(markdown(result, 2), /\| a \|.*\| 2\.25 \|.*\n\| empty \|.*\| 0\.25 \|/);
+});
+
+test('a zero distance of llama.cpp from the float weights fails, and is reported as n/a', () => {
+  for (const angle of [0.01, 0]) {
+    const result = verdict(['a'], rows({ bfi: [row(angle)], float: [row(0)] }));
+    assert.equal(result.rows[0].floatRatio, null);
+    assert.equal(result.floatRatio, null);
+    assert.equal(result.floatRatioWithoutEmpty, null);
+    assert.equal(result.failures.filter((f) => f.includes('cannot be measured')).length, 2);
+    assert.match(markdown(result, 2), /is n\/a times.*and n\/a times(.*\n)*\| a \|.*\| n\/a \|/);
+  }
 });
 
 test("a cut text is held to the tokenizer's ids without the tail, the end token kept", () => {
