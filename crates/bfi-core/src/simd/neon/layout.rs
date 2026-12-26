@@ -7,6 +7,9 @@
 //! the high rows as `all − lo = 16 · Σ (v >> 4)·y`, a factor taken out once per block, so
 //! the only per-vector decode is one `and`.
 //!
+//! The dot by element over a group follows llama.cpp's `ggml_gemv_q4_K_8x4_q8_K` and
+//! `ggml_gemv_q8_0_4x4_q8_0` (ggml-cpu/arch/arm/repack.cpp).
+//!
 //! Every lane is its row's exact integer and the folds are `tile::k_fold`'s (`Q8_0`: the
 //! tile's one FMA per block) in the same order: the 1-row tile's bits.
 
@@ -27,8 +30,8 @@ const LANES: usize = LAYOUT_ROWS / 4;
 /// SAFETY of the table: `super::layouts` returns it only after it detected `dotprod` and
 /// `i8mm`, the features of every kernel here.
 pub(super) static LAYOUTS: [LayoutKernel; 3] = [
-    // SAFETY (all): see above. The hints are the ones that were fastest on a Neoverse-V3; an N2 is
-    // faster without (`docs/bench/weight-layout-2026-12-25.md`), so a decode times both.
+    // SAFETY (all): see above. Whether the hints help depends on the CPU, so a decode times the
+    // kernel with and without them (`cpu::decode_pick`).
     LayoutKernel {
         layout: &fmt::Q4_K,
         write: fmt::Q4_K.write,

@@ -74,6 +74,10 @@ impl Architecture for Family {
         self.name
     }
 
+    fn splits(&self, name: &str) -> bool {
+        self.fused.splits(name)
+    }
+
     fn load_gguf_adapted(
         &self,
         file: &GgufFile,

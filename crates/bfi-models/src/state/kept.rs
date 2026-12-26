@@ -1,7 +1,7 @@
 //! [`Kept`]: the used rows of one K or V tensor, sliced out of its full-context capacity.
 
 use anyhow::{bail, Context};
-use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
+use bfi_core::{copied, Backend, CpuBackend, DType, Storage, Tensor};
 
 use crate::kv_cache;
 
@@ -126,15 +126,6 @@ impl Kept {
             Kept::Whole(t) => copied_tensor(t),
         }
     }
-}
-
-/// A copy of `values`, or an error when its memory cannot be had (`to_vec` ends the process).
-fn copied<T: Copy>(values: &[T]) -> anyhow::Result<Vec<T>> {
-    let mut copy = Vec::new();
-    let refused = || format!("{} bytes could not be allocated", std::mem::size_of_val(values));
-    copy.try_reserve_exact(values.len()).with_context(refused)?;
-    copy.extend_from_slice(values);
-    Ok(copy)
 }
 
 /// [`copied`] for a whole tensor.

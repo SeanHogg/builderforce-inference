@@ -21,6 +21,14 @@ fn noise(n: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
+/// This CPU's kernels; without one the test counts as skipped.
+fn kernels_or_skip() -> &'static [LayoutKernel] {
+    if best().is_empty() {
+        crate::skip_test("no group kernel on this CPU");
+    }
+    best()
+}
+
 fn group_of(l: &Layout, bytes: &[u8]) -> Vec<u8> {
     let row = bytes.len() / LAYOUT_ROWS;
     let mut out = vec![0xaa; bytes.len()];
@@ -48,7 +56,7 @@ fn a_group_gives_every_row_back_byte_for_byte() {
 #[test]
 fn regression_this_cpus_writers_give_the_scalar_bytes() {
     // regression: the scalar writer made a load on two AVX-512 cores half as long again.
-    for k in best() {
+    for k in kernels_or_skip() {
         let l = k.layout;
         for seed in 0..8 {
             let row = 3 * l.block_bytes;
@@ -132,7 +140,7 @@ fn assert_dot_equals_tile(l: &Layout, dot: LayoutDot, bytes: &[u8], case: &str) 
 
 #[test]
 fn regression_a_group_kernel_gives_the_one_row_tile_bits() {
-    for k in best() {
+    for k in kernels_or_skip() {
         let l = k.layout;
         for blocks in [1, 2, 5] {
             assert_kernel_equals_tile(k, &synthetic_blocks(l.type_id, LAYOUT_ROWS * blocks, 77).unwrap(), "synthetic");

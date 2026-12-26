@@ -6,7 +6,12 @@
 //! layout holds exactly the GGUF block's bits in the same number of bytes, and
 //! [`Layout::read`] gives them back. The 4-bit parts store row `r` in the low and row `r + 8`
 //! in the high nibble of ONE byte: `Σ byte·y − Σ low·y = 16·Σ high·y`, so a kernel needs no
-//! shift per vector. Little endian throughout:
+//! shift per vector. Little endian throughout.
+//!
+//! Interleaving rows four columns at a time follows llama.cpp (`block_q4_Kx16`,
+//! `block_q8_0x16` in ggml-cpu/repack.h) and ik_llama.cpp (`_r8`, `_r4`). Ours are the packed
+//! 6-bit values ([`put_six`]) and which two rows share a byte.
+//!
 //!
 //! - **`Q4_K`** (2304 B): `d` f16[16]; `dmin` f16[16]; four 48-byte triples of 6-bit values
 //!   ([`put_six`]): the scales of sub-blocks 0..4 and 4..8 (row order), then the mins of
@@ -140,7 +145,7 @@ fn best() -> &'static [LayoutKernel] {
 /// What `BFI_WEIGHT_LAYOUT` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
-    /// Groups for the types this CPU is known to decode no slower with ([`auto_types`]).
+    /// Groups for the types this kind of CPU stores that way ([`auto_types`]).
     Auto,
     /// Every weight in its GGUF rows.
     Gguf,
@@ -160,9 +165,18 @@ fn ask(value: Option<&str>) -> Result<Ask, &str> {
 fn auto_types() -> &'static [u32] {
     super::x86::grouped::types()
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
 fn auto_types() -> &'static [u32] {
-    &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]
+    super::neon::grouped::types()
+}
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn auto_types() -> &'static [u32] {
+    &[]
+}
+
+/// The row of a `grouped::STORED` table for this kind of CPU; none is GGUF rows.
+pub(super) fn stored_for<K: PartialEq>(table: &[(K, &'static [u32])], kind: K) -> &'static [u32] {
+    table.iter().find(|(k, _)| *k == kind).map_or(&[], |&(_, types)| types)
 }
 
 /// The layout of GGML type `type_id` this CPU has a kernel for, stored that way or not.
@@ -172,7 +186,7 @@ pub(crate) fn kernel_of(type_id: u32) -> Option<&'static LayoutKernel> {
 }
 
 /// The layout a weight of GGML type `type_id` is stored in, `None` for GGUF rows: no kernel
-/// on this CPU, one it is not known to gain from, `BFI_SIMD=scalar` or
+/// on this CPU, a kind that keeps its rows, `BFI_SIMD=scalar` or
 /// `BFI_WEIGHT_LAYOUT=gguf` (read once per process).
 pub(crate) fn of_type(type_id: u32) -> Option<&'static LayoutKernel> {
     static TYPES: OnceLock<&'static [u32]> = OnceLock::new();

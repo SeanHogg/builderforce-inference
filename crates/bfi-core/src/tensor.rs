@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::error::CoreError;
 use crate::interleaved::Interleaved;
+use crate::zeroed::zeroed_vec;
 use crate::DType;
 
 #[derive(Clone, Debug)]
@@ -12,8 +14,9 @@ pub enum Storage {
     /// `pin` is declared before `bytes`, so a lock is released before its buffer is freed.
     Quant { ggml_id: u32, pin: Pin, bytes: Vec<u8> },
     /// A packed weight in the CPU's own row order. Never a KV cache. Its GGUF rows come from
-    /// [`Tensor::packed_rows`]; there is no way to its stored bytes.
-    Interleaved(Interleaved),
+    /// [`Tensor::packed_rows`]; there is no way to its stored bytes. Nothing writes it once it
+    /// is made, so a clone of the tensor shares it.
+    Interleaved(Arc<Interleaved>),
 }
 
 /// The page lock on a resident weight copy (`bfi_gguf::MlockGuard`, `BFI_MLOCK`), if
@@ -86,7 +89,7 @@ impl Tensor {
                 Ok(Cow::Borrowed(&bytes[rows.start * row..rows.end * row]))
             }
             Storage::Interleaved(w) => {
-                let mut out = vec![0; rows.len() * w.row_bytes()];
+                let mut out = zeroed_vec(rows.len() * w.row_bytes())?;
                 w.copy_rows(rows, &mut out);
                 Ok(Cow::Owned(out))
             }

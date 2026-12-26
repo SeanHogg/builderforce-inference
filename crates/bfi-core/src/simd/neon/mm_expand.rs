@@ -4,7 +4,7 @@
 //! Both forms keep a few neighbouring columns of all 16 rows together, so nothing is
 //! gathered: two stored steps (4 columns, one 32-bit lane a row) zip into the 8-column
 //! chunks of two row pairs, and rows `r` and `r + 8`, which share a byte, part into the two
-//! 8-row halves.
+//! 8-row halves. What it writes is the `_r8` layout of ik_llama.cpp, as [`super::mm_wide`] reads it.
 
 use core::arch::aarch64::*;
 

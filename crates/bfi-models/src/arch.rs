@@ -11,6 +11,12 @@ use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether the load cuts tensor `name` into several weights: it is then read by row, and
+    /// never multiplied by itself.
+    fn splits(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
     /// Load with no adapter.
     fn load_gguf(
         &self,

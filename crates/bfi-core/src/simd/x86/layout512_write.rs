@@ -1,6 +1,7 @@
 //! AVX-512 writers of the interleaved 16-row groups (`crate::simd::layout`): the bytes of the
 //! scalar `Layout::write`, which stays the reference. A model load runs them over every
-//! weight, so they bound its time where the cores are few.
+//! weight, so they bound its time where the cores are few. The rows' columns meet as in the
+//! repacks of ik_llama.cpp's `_r8` layout.
 //!
 //! [`steps`] turns 32 packed bytes of each row into the 8 steps they hold, row `r` in dword
 //! `r`; the nibbles and high bits are then moved 64 codes at a time.

@@ -6,6 +6,9 @@
 //! of a step with two rows per byte are 32 bytes, so one zmm takes two steps, each half
 //! against its own four activations, and the halves are added per sub-block.
 //!
+//! One lane a row under a broadcast activation follows ik_llama.cpp's `_r8` / `_r16` kernels
+//! (iqk/iqk_gemm_kquants.cpp, iqk_gemm_legacy_quants.cpp).
+//!
 //! Every lane is its row's exact integer and the folds are `tile::k_fold`'s (`Q8_0`: the
 //! tile's one FMA per block) in the same order: the 1-row tile's bits.
 

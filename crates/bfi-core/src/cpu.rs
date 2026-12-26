@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::backend::{Backend, GatedDeltaParams, KeyWindow, RopeParams};
 use crate::error::CoreError;
 use crate::interleaved::Interleaved;
@@ -5,7 +7,7 @@ use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
-use crate::zeroed::zeroed_vec;
+use crate::zeroed::{copied, zeroed_vec};
 use crate::{compose, par};
 use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_into, unary};
 
@@ -78,14 +80,15 @@ impl Backend for CpuBackend {
     }
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        match *shape {
+        let w = match *shape {
             [n_out, n_in] if dtype != DType::F32 && nbytes(shape, dtype)? == bytes.len() => {
-                match Interleaved::for_weight(dtype.ggml_id(), bytes, n_out, n_in) {
-                    Some(w) => Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(w) }),
-                    None => self.upload_table(shape, dtype, bytes),
-                }
+                Interleaved::for_weight(dtype.ggml_id(), bytes, n_out, n_in)?
             }
-            _ => self.upload_table(shape, dtype, bytes),
+            _ => None,
+        };
+        match w {
+            Some(w) => Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(Arc::new(w)) }),
+            None => self.upload_table(shape, dtype, bytes),
         }
     }
 
@@ -102,7 +105,7 @@ impl Backend for CpuBackend {
             ));
         }
         // The resident copy is what decode reads: lock it when asked (`BFI_MLOCK`).
-        let resident = bytes.to_vec();
+        let resident = copied(bytes)?;
         let pin = Pin::new(bfi_gguf::lock_if_requested(&resident));
         Ok(Tensor {
             shape: shape.to_vec(),

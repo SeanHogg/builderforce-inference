@@ -20,6 +20,14 @@ fn upload(dtype: DType, n_out: usize, bytes: &[u8]) -> Tensor {
     CpuBackend.upload_quant(&[n_out, N_IN], dtype, bytes).unwrap()
 }
 
+/// Counts the test as skipped where no type is stored in groups: what follows then runs the
+/// GGUF rows against themselves.
+fn note_without_groups() {
+    if TYPES.iter().all(|t| layout::of_type(t.ggml_id()).is_none()) {
+        crate::skip_test("no weight is stored in groups here; only GGUF rows ran");
+    }
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|v| v.to_bits()).collect()
 }
@@ -35,16 +43,14 @@ fn groups_start_on_a_line_and_give_back_any_rows_with_a_padded_last_group() {
     for (kernel, dtype) in KERNELS.iter().zip(TYPES) {
         for n in [16, 17, 31, 48, 49] {
             let bytes = gguf(dtype, n, 3);
-            let w = Interleaved::new(kernel, &bytes, n, N_IN / kernel.layout.block_elems);
+            let w = Interleaved::new(kernel, &bytes, n, N_IN / kernel.layout.block_elems).unwrap();
             let row = w.row_bytes();
             assert_eq!((w.n_rows(), w.n_bytes()), (n, n.next_multiple_of(16) * row), "{dtype:?}");
-            for w in [&w, &w.clone()] {
-                assert_eq!(w.group(0).as_ptr() as usize % LINE, 0);
-                for rows in [0..n, n - 1..n, 3..n - 2, 5..5] {
-                    let mut out = vec![0x77; rows.len() * row];
-                    w.copy_rows(rows.clone(), &mut out);
-                    assert_eq!(out, &bytes[rows.start * row..rows.end * row], "{dtype:?} {rows:?} of {n}");
-                }
+            assert_eq!(w.group(0).as_ptr() as usize % LINE, 0);
+            for rows in [0..n, n - 1..n, 3..n - 2, 5..5] {
+                let mut out = vec![0x77; rows.len() * row];
+                w.copy_rows(rows.clone(), &mut out);
+                assert_eq!(out, &bytes[rows.start * row..rows.end * row], "{dtype:?} {rows:?} of {n}");
             }
         }
     }
@@ -52,6 +58,7 @@ fn groups_start_on_a_line_and_give_back_any_rows_with_a_padded_last_group() {
 
 #[test]
 fn a_weight_is_interleaved_only_where_it_fills_a_group_of_whole_blocks() {
+    note_without_groups();
     for dtype in TYPES {
         let have = layout::of_type(dtype.ggml_id()).is_some();
         let stored = |n| matches!(upload(dtype, n, &gguf(dtype, n, 4)).storage, Storage::Interleaved(_));
@@ -66,6 +73,7 @@ fn a_weight_is_interleaved_only_where_it_fills_a_group_of_whole_blocks() {
 
 #[test]
 fn regression_a_tied_embedding_reads_its_rows_out_of_every_group() {
+    note_without_groups();
     // regression: a tied output head is interleaved and `get_rows` looks tokens up in it,
     // the last ones in a padded group.
     for dtype in TYPES {
@@ -99,6 +107,7 @@ fn by_gguf_rows(dtype: DType, bytes: &[u8], n: usize, x: &[f32]) -> Vec<u32> {
 
 #[test]
 fn regression_an_interleaved_weight_gives_the_gguf_rows_bits_at_every_batch_and_thread_count() {
+    note_without_groups();
     // One token (the group kernel), short batches (it, token by token) and long ones (GGUF
     // rows from scratch, repacked), with the fused epilogues, on 16k + 1 rows.
     let (n, t) = (16 * 9 + 1, 40);
@@ -129,6 +138,7 @@ fn regression_an_interleaved_weight_gives_the_gguf_rows_bits_at_every_batch_and_
 
 #[test]
 fn regression_a_table_keeps_its_gguf_rows_and_pairs_with_an_interleaved_weight() {
+    note_without_groups();
     // A gate in groups and an up in GGUF rows share one region: the same bits as the pair
     // stored one way, decoded, token by token and repacked.
     let (n, t_max) = (49, 70);

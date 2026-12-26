@@ -40,6 +40,7 @@ pub use par::{choose_threads, current_threads, empty_region, init_global_pool, w
 pub use resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 pub use simd::{level as simd_level, SimdLevel};
 pub use tensor::{Pin, Storage, Tensor};
+pub use zeroed::copied;
 
 /// `max_i |got - ref| / max(1e-6, max_i |ref|)` (`INFINITY` for mismatched or empty
 /// slices): how the GPU GEMVs are held to the CPU (PRD M1: ≤ 1e-3).

@@ -8,7 +8,8 @@
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
 //! - [`kquant`]: `Q4_K`, `Q5_K`, `Q6_K` weights over `Q8_K` activations (tiles).
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
-//! - [`layout`]: the one-token kernels over interleaved 16-row groups.
+//! - [`layout`]: the one-token kernels over interleaved 16-row groups; [`grouped`]: which types
+//!   a CPU stores that way.
 //! - [`attn`], [`expf`]: attention over several query rows; softmax and SwiGLU (a prefill's
 //!   and a decode step's).
 //! - [`mm_wide`]: the 16-row groups on `smmla` over token panels; [`quantize`]: the
@@ -31,6 +32,7 @@ mod decode_rows;
 mod expf;
 mod float;
 mod group;
+pub(super) mod grouped;
 mod i8mm;
 mod i8mm_group;
 mod idot;

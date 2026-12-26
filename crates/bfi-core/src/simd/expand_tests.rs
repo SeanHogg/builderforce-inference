@@ -13,6 +13,15 @@ fn expands() -> Vec<(&'static WideGroup, &'static Layout, ExpandFn)> {
     active().wide.iter().filter_map(|g| Some((g, kernel_of(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
 }
 
+/// [`expands`]; without one the test counts as skipped.
+fn expands_or_skip() -> Vec<(&'static WideGroup, &'static Layout, ExpandFn)> {
+    let all = expands();
+    if all.is_empty() {
+        skip_test("no stored group feeds a wide kernel at this level");
+    }
+    all
+}
+
 /// `bytes` (16 rows) as a stored group, and packed by the level's repack over a fill of
 /// 0xAA, which stays wherever the repack writes nothing.
 fn stored_and_packed(g: &WideGroup, l: &Layout, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -34,11 +43,7 @@ fn act_elems(g: &WideGroup) -> usize {
 
 #[test]
 fn a_stored_group_expands_to_the_repack_of_its_rows_byte_for_byte() {
-    let all = expands();
-    if all.is_empty() {
-        return skip_test("no stored group feeds a wide kernel at this level");
-    }
-    for (g, l, expand) in all {
+    for (g, l, expand) in expands_or_skip() {
         for blocks in [1, 2, 5] {
             let mut bytes = synthetic_blocks(l.type_id, LAYOUT_ROWS * blocks, 31 + blocks as u32).unwrap();
             for case in ["synthetic", "every bit pattern", "zero rows"] {
@@ -60,7 +65,7 @@ fn a_stored_group_expands_to_the_repack_of_its_rows_byte_for_byte() {
 
 #[test]
 fn an_expand_into_the_wrong_size_is_refused() {
-    for (g, l, expand) in expands() {
+    for (g, l, expand) in expands_or_skip() {
         let (stored, packed) = stored_and_packed(g, l, &synthetic_blocks(l.type_id, 2 * LAYOUT_ROWS, 3).unwrap());
         let mut out = vec![0; packed.len()];
         assert_refused(|| expand(&stored, &mut out[1..]), "expand: a group");

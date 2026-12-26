@@ -12,6 +12,7 @@ use crate::par;
 use crate::scratch::{line_start, LINE};
 use crate::simd::layout::{self, GroupRows, LayoutKernel, LAYOUT_ROWS};
 use crate::tensor::Pin;
+use crate::zeroed::zeroed_vec;
 
 /// See the module doc. `pin` is declared before `buf`, so a lock is released before its
 /// buffer is freed.
@@ -29,20 +30,24 @@ pub struct Interleaved {
 impl Interleaved {
     /// The `n_out` GGUF rows `bytes` (`n_in` values each, type `type_id`) interleaved, or
     /// `None` when this weight stays in GGUF rows: no layout for the type on this CPU, rows
-    /// that are not whole blocks, or too few rows to fill a group.
-    pub(crate) fn for_weight(type_id: u32, bytes: &[u8], n_out: usize, n_in: usize) -> Option<Self> {
-        let kernel = layout::of_type(type_id)?;
+    /// that are not whole blocks, or too few rows to fill a group. An error when its memory
+    /// cannot be had.
+    pub(crate) fn for_weight(type_id: u32, bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<Option<Self>> {
+        let Some(kernel) = layout::of_type(type_id) else { return Ok(None) };
         let l = kernel.layout;
         let fits = n_out >= LAYOUT_ROWS && n_in > 0 && n_in.is_multiple_of(l.block_elems);
-        fits.then(|| Self::new(kernel, bytes, n_out, n_in / l.block_elems))
+        fits.then(|| Self::new(kernel, bytes, n_out, n_in / l.block_elems)).transpose()
     }
 
-    fn new(kernel: &'static LayoutKernel, bytes: &[u8], n_rows: usize, blocks: usize) -> Self {
+    fn new(kernel: &'static LayoutKernel, bytes: &[u8], n_rows: usize, blocks: usize) -> anyhow::Result<Self> {
         let l = kernel.layout;
         let row = blocks * l.block_bytes;
         assert_eq!(bytes.len(), n_rows * row, "interleaved: {n_rows} rows of {row} B");
-        let mut out = Self::zeroed(kernel, n_rows, blocks);
-        let zero = vec![0u8; if n_rows.is_multiple_of(LAYOUT_ROWS) { 0 } else { row }];
+        let zero = zeroed_vec(if n_rows.is_multiple_of(LAYOUT_ROWS) { 0 } else { row })?;
+        // Room for the groups, line-aligned.
+        let buf = zeroed_vec(n_rows.div_ceil(LAYOUT_ROWS) * blocks * l.group_bytes() + LINE)?;
+        let start = line_start(&buf);
+        let mut out = Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start };
         let (group, start, len) = (LAYOUT_ROWS * row, out.start, out.n_bytes());
         par::for_each_chunk_at_load(&mut out.buf[start..start + len], group, |g, dst| {
             let rows: GroupRows<'_> = core::array::from_fn(|k| match LAYOUT_ROWS * g + k {
@@ -52,15 +57,7 @@ impl Interleaved {
             l.write_group(kernel.write, &rows, dst);
         });
         out.pin = Pin::new(bfi_gguf::lock_if_requested(out.groups()));
-        out
-    }
-
-    /// Room for the groups, line-aligned.
-    fn zeroed(kernel: &'static LayoutKernel, n_rows: usize, blocks: usize) -> Self {
-        let len = n_rows.div_ceil(LAYOUT_ROWS) * blocks * kernel.layout.group_bytes();
-        let buf = vec![0u8; len + LINE];
-        let start = line_start(&buf);
-        Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start }
+        Ok(out)
     }
 
     pub(crate) fn kernel(&self) -> &'static LayoutKernel {
@@ -97,16 +94,6 @@ impl Interleaved {
         for (r, o) in rows.zip(out.chunks_exact_mut(self.row_bytes())) {
             self.kernel.layout.read_row(self.group(r / LAYOUT_ROWS), r % LAYOUT_ROWS, o);
         }
-    }
-}
-
-/// A clone owns a new, unlocked buffer with its own alignment.
-impl Clone for Interleaved {
-    fn clone(&self) -> Self {
-        let mut c = Self::zeroed(self.kernel, self.n_rows, self.blocks);
-        let (start, len) = (c.start, c.n_bytes());
-        c.buf[start..start + len].copy_from_slice(self.groups());
-        c
     }
 }
 

@@ -5,10 +5,13 @@ one-token step then reads one stream and fills a whole vector of rows per instru
 bits in another order, so a model takes the same memory and gives the same tokens. A weight is kept in one order only;
 where the layout is on, a long prompt packs its tiles from the groups.
 
-**It is only on where a CPU was measured to gain.** Below, "rows" is the GGUF order and "layout" what the build chose by
-itself, both from the same binary (`BFI_WEIGHT_LAYOUT=gguf` for rows) in the same job. Speeds are tokens/s, median (min–max);
-tg128 is decode, 128 tokens; pp512 is a 512-token prompt. "Overlap" means the ranges overlap: no claim either way.
-Neoverse runs use 4 threads, x64 runs 2. Do not compare across CPUs or jobs.
+**It is on for the kinds of CPU below, each of which has a member that was measured to gain:** Neoverse-N2, EPYC 9V74,
+Xeon 6973P-C and Xeon 6975P-C. Every other CPU that reports the same features stores groups unmeasured, such as an Apple
+chip with `i8mm`, another Neoverse with it, or a Zen 5
+part that runs at half width. Below, "rows" is the GGUF order and "layout" what the build chose by itself, both from the same
+binary (`BFI_WEIGHT_LAYOUT=gguf` for rows) in the same job. Speeds are tokens/s, median (min–max); tg128 is decode, 128
+tokens; pp512 is a 512-token prompt. "Overlap" means the ranges overlap: no claim either way. Neoverse runs use 4 threads,
+x64 runs 2. Do not compare across CPUs or jobs.
 
 ## Which CPUs store groups
 
@@ -27,10 +30,10 @@ arm64: every CPU with `dotprod` and `i8mm`. x64: by what CPUID reports (`simd/x8
 | EPYC 7763 | no AVX-512 | rows | 1 machine, run 51873562723 |
 
 - AMX is a marker for the server Xeons that were measured. No kernel here uses it, and it is not why they gain.
-- 256-bit data paths are the criterion for AMD, measured on the EPYC 9V74 only. Every other CPU that reports them also
-  stores groups, unmeasured.
+  256-bit data paths are the criterion for AMD, measured on the EPYC 9V74 only.
 - **An 8573C gets groups only where its VM shows AMX.** Of the six 8573C VMs whose bits were logged, four hide it. The two
-  in run 51854093930 had groups forced and their bits were not logged. So there is no speed claim for "the 8573C" as such.
+  in run 51854093930 had groups forced and their bits were not logged. No decode run of an 8573C logged AMX as visible, so
+  there is no speed claim for "the 8573C" as such.
 - Every other x64 CPU keeps rows. A CPU not in the table is unmeasured.
 
 ## Results: run 51873562723
@@ -348,32 +351,32 @@ Rows → groups, pp512, medians. "Loss" is the extra time for 512 prompt tokens.
   cost 0.5 to 1.0 s on 1.7B and 1.0 to 1.4 s on 4B; that length was not measured.
 - The rule set beforehand, at most 3% of pp512 for at least 20% of decode, is **not met** on 1.7B: machine 1 loses 3.7%,
   and machine 2 gains 18.1%. The layout was accepted here on the break-even instead.
-- 1.7B and 4B Q4_K_M pp512 stay in every comparison of this layout.
 
 ## Load time and memory
 
-Medians, rows → layout. Rows here is the build before the layout.
-
-| CPU (run) | 0.6B Q4_K_M | 0.6B Q8_0 | 1.7B Q4_K_M | 4B Q4_K_M |
-|---|---|---|---|---|
-| Neoverse-N2 (51873562723, machine 1) | 248 → 237 ms | 338 → 210 ms | 488 → 453 ms | 990 → 867 ms |
-| EPYC 9V74 (51873562723, machine 1) | 297 → 240 ms | 401 → 342 ms | 614 → 454 ms | 1291 → 876 ms |
-| Xeon 6973P-C (51873562723) | 299 → 228 ms | 426 → 322 ms | 662 → 404 ms | 1358 → 752 ms |
-| Xeon 6975P-C (51854093930, machine 1) | 262 → 194 ms | 369 → 278 ms | not measured | 1211 → 648 ms |
-| Xeon Platinum 8573C, groups forced (51854093930, machine 1) | 349 → 260 ms | 487 → 350 ms | not measured | 1492 → 822 ms |
-
-Peak resident memory of a process is the same (x64: 834, 1297, 2193 and 4845 MB), and so is the engine's own count of the weights
-it keeps (374, 605, 1051 and 2377 MB). Resident memory after a prompt was not measured.
-
-## Short prompts
-
-An 8-token prompt no longer packs a tile. Rows → layout, median tokens/s, run 51873562723, rows is the build before:
+Milliseconds, rows → layout, both from the same build in the same job.
 
 | CPU | 0.6B Q4_K_M | 0.6B Q8_0 | 1.7B Q4_K_M | 4B Q4_K_M |
 |---|---|---|---|---|
-| Neoverse-N2, machine 1 | 167.8 → 232.7 | 161.6 → 226.7 | 66.0 → 104.0 | 27.7 → 47.1 |
-| EPYC 9V74, machine 1 | 134.6 → 184.8 | 77.2 → 185.6 | 51.0 → 76.9 | 21.5 → 33.8 |
-| Xeon 6973P-C | 106.1 → 185.3 | 53.9 → 172.6 | 41.1 → 78.7 | 17.2 → 35.1 |
+| Neoverse-N2, machine 1 | 245 (240–254) → 237 (234–252), overlap | 339 (334–345) → 210 (208–216) | 494 (481–498) → 453 (448–459) | 982 (976–1035) → 867 (859–885) |
+| EPYC 9V74, machine 1 | 292 (289–310) → 240 (236–251) | 407 (399–441) → 342 (335–347) | 614 (603–619) → 454 (447–456) | 1284 (1272–1297) → 876 (867–897) |
+| Xeon 6973P-C | 300 (296–315) → 228 (223–232) | 425 (424–466) → 322 (320–342) | 685 (664–716) → 404 (392–415) | 1368 (1326–1425) → 752 (741–793) |
+| Xeon 6975P-C, machine 1 (51854093930) | 262 (260–269) → 194 (190–196) | 368 (365–373) → 278 (273–280) | not measured | 1205 (1197–1208) → 648 (646–656) |
+| Xeon Platinum 8573C, groups forced, machine 1 (51854093930) | 350 (348–356) → 260 (257–264) | 483 (481–491) → 350 (345–354) | not measured | 1495 (1490–1505) → 822 (816–833) |
+
+Peak resident memory of a process is the same (x64: 834, 1297, 2193 and 4845 MB), and so is the engine's own count of the weights
+it keeps (374, 605, 1051 and 2377 MB). A clone of a weight shares its groups. Resident memory after a
+prompt was not measured.
+
+## Short prompts
+
+An 8-token prompt no longer packs a tile. Rows → layout, tokens/s, both from the same build, run 51873562723:
+
+| CPU | 0.6B Q4_K_M | 0.6B Q8_0 | 1.7B Q4_K_M | 4B Q4_K_M |
+|---|---|---|---|---|
+| Neoverse-N2, machine 1 | 166.6 (163.3–168.0) → 232.7 (227.7–233.3) | 161.0 (160.2–162.1) → 226.7 (223.8–228.6) | 65.8 (65.2–66.0) → 104.0 (102.6–105.1) | 27.8 (27.4–27.8) → 47.1 (46.4–47.5) |
+| EPYC 9V74, machine 1 | 136.1 (120.3–137.8) → 184.8 (183.8–186.2) | 77.2 (76.4–77.8) → 185.6 (183.9–188.8) | 50.9 (50.7–51.4) → 76.9 (76.6–77.1) | 21.4 (21.1–21.6) → 33.8 (33.6–34.0) |
+| Xeon 6973P-C | 105.4 (100.0–107.6) → 185.3 (172.4–187.9) | 54.7 (48.9–55.3) → 172.6 (159.9–173.9) | 40.2 (36.3–42.6) → 78.7 (70.8–79.3) | 17.0 (16.7–17.5) → 35.1 (33.7–35.6) |
 
 At 128 tokens no cell of these CPUs is slower with the ranges apart.
 

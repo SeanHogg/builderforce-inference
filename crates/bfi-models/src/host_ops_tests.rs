@@ -67,6 +67,9 @@ fn regression_split_rows_of_an_interleaved_weight_cuts_its_gguf_rows() {
     for (dtype, blocks) in [(DType::Q4_K, 1), (DType::Q6_K, 1), (DType::Q8_0, 8)] {
         let bytes = synthetic_blocks(dtype.ggml_id(), 49 * blocks, 6).unwrap();
         let w = b.upload_quant(&[49, n_in], dtype, &bytes).unwrap();
+        if !matches!(w.storage, Storage::Interleaved(_)) {
+            bfi_core::skip_test("a type is not stored in groups here");
+        }
         let row = bytes.len() / 49;
         let mut at = 0;
         for (part, n) in split_rows(&b, &w, &[20, 3, 26]).unwrap().iter().zip([20, 3, 26]) {

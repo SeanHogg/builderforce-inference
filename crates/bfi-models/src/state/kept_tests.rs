@@ -74,5 +74,8 @@ fn a_weight_stored_in_groups_is_not_copied_into_a_state() {
     let weight = CpuBackend.upload_quant(&[rows, n_in], DType::Q4_K, &bytes).unwrap();
     // GGUF rows, on a CPU without the layout, are any other packed tensor: kept whole.
     let in_groups = matches!(weight.storage, Storage::Interleaved(_));
+    if !in_groups {
+        bfi_core::skip_test("no weight is stored in groups here");
+    }
     assert_eq!(Kept::from_borrowed(&weight, 1).is_err(), in_groups);
 }

@@ -5,11 +5,50 @@ use anyhow::{anyhow, bail, ensure, Context};
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
+use crate::arch::{architecture_for, Architecture};
 use crate::lora::LoraAdapter;
 use crate::tutil;
 
 /// How a packed matrix goes to the backend: [`Backend::upload_quant`] or [`Backend::upload_table`].
 type UploadPacked = fn(&dyn Backend, &[usize], DType, &[u8]) -> anyhow::Result<Tensor>;
+
+/// The packed matrices of one file its model only reads by row, which go to the backend
+/// through [`Backend::upload_table`]: the choice the file load and the streamed one share.
+#[derive(Clone, Copy)]
+pub(crate) struct Tables {
+    arch: Option<&'static dyn Architecture>,
+    /// The file has an output head of its own.
+    untied: bool,
+}
+
+impl Tables {
+    pub(crate) fn of(h: &ModelHeader) -> Self {
+        let arch = h.architecture().and_then(architecture_for);
+        Self { arch, untied: h.tensor("output.weight").is_ok() }
+    }
+
+    /// A token embedding that is not the output head too, or a tensor its architecture's
+    /// loader splits into the weights it multiplies by.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        (name == "token_embd.weight" && self.untied) || self.arch.is_some_and(|a| a.splits(name))
+    }
+
+    /// One GGUF tensor onto `backend`: [`adapted_weight`], a table as one.
+    pub(crate) fn place(
+        &self,
+        backend: &dyn Backend,
+        name: &str,
+        ggml_type: u32,
+        dims: &[u64],
+        bytes: &[u8],
+        adapter: Option<&LoraAdapter>,
+    ) -> anyhow::Result<Tensor> {
+        if !self.has(name) {
+            return adapted_weight(backend, name, ggml_type, dims, bytes, adapter);
+        }
+        place_weight(backend, name, ggml_type, dims, bytes, adapter, |b, shape, dtype, bytes| b.upload_table(shape, dtype, bytes))
+    }
+}
 
 /// Where a file loader's weights come from: the GGUF, and the LoRA adapter merged into
 /// them as they are placed (none for a plain load).
@@ -17,37 +56,25 @@ type UploadPacked = fn(&dyn Backend, &[usize], DType, &[u8]) -> anyhow::Result<T
 pub(crate) struct WeightSource<'a> {
     pub(crate) file: &'a GgufFile,
     pub(crate) adapter: Option<&'a LoraAdapter>,
+    tables: Tables,
 }
 
 impl<'a> WeightSource<'a> {
     pub(crate) fn new(file: &'a GgufFile, adapter: Option<&'a LoraAdapter>) -> Self {
-        Self { file, adapter }
+        Self { file, adapter, tables: Tables::of(file.header()) }
     }
 
     pub(crate) fn header(&self) -> &'a ModelHeader {
         self.file.header()
     }
 
-    /// Tensor `name` onto `backend`, with the adapter. A token embedding with an `output.weight`
-    /// beside it (not the output head too) goes there as a table.
+    /// Tensor `name` onto `backend` ([`Tables::place`], with the adapter).
     pub(crate) fn load(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-        if name == "token_embd.weight" && self.header().tensor("output.weight").is_ok() {
-            return self.load_table(backend, name);
-        }
-        self.place(backend, name, |b, shape, dtype, bytes| b.upload_quant(shape, dtype, bytes))
-    }
-
-    /// [`Self::load`] of a tensor the model only reads by row ([`Backend::upload_table`]).
-    pub(crate) fn load_table(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-        self.place(backend, name, |b, shape, dtype, bytes| b.upload_table(shape, dtype, bytes))
-    }
-
-    fn place(&self, backend: &dyn Backend, name: &str, upload: UploadPacked) -> anyhow::Result<Tensor> {
         let info = self
             .file
             .tensor_info(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        place_weight(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter, upload)
+        self.tables.place(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter)
     }
 }
 

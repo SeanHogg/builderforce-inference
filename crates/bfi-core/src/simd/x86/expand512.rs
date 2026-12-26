@@ -1,7 +1,8 @@
 //! Stored 16-row groups (`simd::layout`) straight into the prefill groups of
 //! [`super::vnni_wide`]: the bytes [`super::repack512`] makes of their GGUF rows, without the
 //! rows. Both forms keep 4 columns of 16 rows in one 64-byte step, so nothing moves between
-//! rows; the packed codes only part into bytes.
+//! rows; the packed codes only part into bytes. What it writes is ik_llama.cpp's `_r8` layout at
+//! 16 rows.
 
 use core::arch::x86_64::*;
 

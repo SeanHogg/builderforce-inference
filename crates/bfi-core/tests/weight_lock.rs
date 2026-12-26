@@ -20,7 +20,9 @@ fn regression_a_weight_is_locked_once_and_released_with_its_buffer() {
     }
     let copy = w.clone();
     assert_eq!(mlock_report().locked_bytes, r.locked_bytes, "a clone locks nothing");
+    // Groups are shared with a clone, GGUF rows are not.
     drop(w);
+    assert_eq!(copy.packed_bytes().unwrap(), &bytes[..], "the clone keeps its bytes");
+    drop(copy);
     assert_eq!(mlock_report().released_bytes, r.locked_bytes, "released with the buffer");
-    assert_eq!(copy.packed_bytes().unwrap(), &bytes[..], "the clone has its own bytes");
 }

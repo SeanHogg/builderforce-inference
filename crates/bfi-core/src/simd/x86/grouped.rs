@@ -78,8 +78,7 @@ fn units(cpu: Reported) -> Units {
 }
 
 fn stored(cpu: Reported) -> &'static [u32] {
-    let units = units(cpu);
-    STORED.iter().find(|(u, _)| *u == units).map_or(&[], |&(_, types)| types)
+    crate::simd::layout::stored_for(&STORED, units(cpu))
 }
 
 /// The types this CPU stores in groups.
