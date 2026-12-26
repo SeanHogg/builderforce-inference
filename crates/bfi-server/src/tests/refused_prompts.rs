@@ -71,6 +71,24 @@ async fn regression_a_text_the_vocabulary_has_no_token_for_is_a_400() {
 }
 
 #[tokio::test]
+async fn regression_a_file_not_for_embedding_is_a_422_there_and_still_chats() {
+    // regression: a file that names a chat's end token for its embeddings answered with vectors
+    // read at the wrong place.
+    let mut words = byte_level_letters();
+    words.push("<|im_end|>".into());
+    let eos = ("eos_token_id", MetaValue::U32(words.len() as u32 - 1));
+    let chat = [gpt2(), ("tokens", strings(words)), eos];
+    let embedding = [&chat[..], &[("qwen3.pooling_type", MetaValue::U32(3))]].concat();
+    for (file, status) in [(&chat[..], StatusCode::OK), (&embedding[..], StatusCode::UNPROCESSABLE_ENTITY)] {
+        let (state, _dir) = serve(file);
+        let (got, text) = post(&state, "/v1/embeddings", r#"{"input":"hi"}"#).await;
+        assert_eq!((got, text.contains("embedding_refused: ")), (status, status != StatusCode::OK), "{text}");
+        let (got, text) = post(&state, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).await;
+        assert_eq!(got, StatusCode::OK, "{text}");
+    }
+}
+
+#[tokio::test]
 async fn regression_a_broken_tokenizer_in_the_model_file_is_not_a_400() {
     // An unknown token past the vocabulary, which was a panic.
     let unk = ("unknown_token_id", MetaValue::U32(9_999));

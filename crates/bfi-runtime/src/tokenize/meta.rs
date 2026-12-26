@@ -13,6 +13,12 @@ pub(super) fn meta_u32(h: &ModelHeader, key: &str) -> Option<u32> {
     h.get(key).and_then(|v| v.as_u64()).map(|x| x as u32)
 }
 
+/// The end token the file names. SentencePiece has one when it does not (llama.cpp's default, 2).
+pub(super) fn eos_id(h: &ModelHeader) -> Option<u32> {
+    let sentence_piece = h.get_str("tokenizer.ggml.model") == Some("llama");
+    meta_u32(h, "tokenizer.ggml.eos_token_id").or(sentence_piece.then_some(2))
+}
+
 pub(super) fn meta_bool(h: &ModelHeader, key: &str) -> Option<bool> {
     h.get(key).and_then(|v| v.as_u64()).map(|x| x != 0)
 }

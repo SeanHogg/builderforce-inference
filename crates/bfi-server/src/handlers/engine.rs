@@ -15,7 +15,7 @@ mod spans;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, OnceReport, PromptError, SampleParams, StoreRefusal,
+    list_models_in, models_dir, scan_store, EmbedRefusal, EngineOptions, InstalledModel, LoraError, OnceReport, PromptError, SampleParams, StoreRefusal,
     StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
@@ -36,6 +36,9 @@ pub(crate) enum ApiError {
     /// The model names a LoRA adapter that cannot be applied over its base (422):
     /// `adapter_refused: <refusal>`, the message `bfi-engine` gives the same refusal.
     AdapterRefused(String),
+    /// The loaded file cannot be embedded with (422): `embedding_refused: <why>`, the message
+    /// `bfi-engine` gives the same refusal. It still chats.
+    EmbeddingRefused(String),
     /// The model is an adapter whose base GGUF is not installed (503: a download away):
     /// exactly `adapter_base_missing: <base ref>`, the leading code the TS hosts read
     /// (`bfiErrors.ts`) to offer the base's download.
@@ -53,6 +56,7 @@ impl ApiError {
             ApiError::BadRequest(msg)
             | ApiError::NotFound(msg)
             | ApiError::AdapterRefused(msg)
+            | ApiError::EmbeddingRefused(msg)
             | ApiError::BaseMissing(msg)
             | ApiError::Generate(msg) => msg.clone(),
             ApiError::ClientGone => "client closed the request".into(),
@@ -64,16 +68,20 @@ impl ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::NoModel | ApiError::BaseMissing(_) => StatusCode::SERVICE_UNAVAILABLE,
-            ApiError::AdapterRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::AdapterRefused(_) | ApiError::EmbeddingRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ClientGone => StatusCode::from_u16(CLIENT_CLOSED_REQUEST).expect("499 is in 100..=999"),
         }
     }
 }
 
-/// A prompt the engine refuses ([`PromptError`]) is the request's fault, anything else ours.
+/// A prompt the engine refuses ([`PromptError`]) is the request's fault, a file it does not embed
+/// with ([`EmbedRefusal`]) the model's, anything else ours.
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        if let Some(refusal) = EmbedRefusal::in_chain(&e) {
+            return ApiError::EmbeddingRefused(refusal.to_string());
+        }
         let refused = e.downcast_ref::<PromptError>().map(|p| ApiError::BadRequest(p.to_string()));
         refused.unwrap_or_else(|| ApiError::Generate(e.to_string()))
     }

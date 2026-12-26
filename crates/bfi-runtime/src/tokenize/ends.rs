@@ -8,18 +8,24 @@ use super::meta::CONTROL_TOKEN_TYPE;
 /// `<|endoftext|>` and Gemma's `<eos>`, but their turns end with `<|end|>` and
 /// `<end_of_turn>`), each with the token type it must have, if any. One token spelled as a
 /// marker is one whatever a file types it as: llama.cpp takes a wrong type for a bug of the
-/// file and overrides it (src/llama-vocab.cpp of b13628, "control-looking token").
-const END_PIECES: &[(&str, Option<i64>)] = &[
-    ("<|im_end|>", None),
-    ("<|endoftext|>", None),
-    ("<|end_of_text|>", None),
-    ("<|eot_id|>", None),
-    ("<|eom_id|>", None),
-    ("<|end|>", None),
-    ("<end_of_turn>", None),
+/// file and overrides it (src/llama-vocab.cpp of b13628, "control-looking token"). The last
+/// field: whether it ends one turn of a chat, and not a whole text.
+const END_PIECES: &[(&str, Option<i64>, bool)] = &[
+    ("<|im_end|>", None, true),
+    ("<|endoftext|>", None, false),
+    ("<|end_of_text|>", None, false),
+    ("<|eot_id|>", None, true),
+    ("<|eom_id|>", None, true),
+    ("<|end|>", None, true),
+    ("<end_of_turn>", None, true),
     // Gemma's user-defined `</s>` is the HTML tag that closes struck-through text.
-    ("</s>", Some(CONTROL_TOKEN_TYPE)),
+    ("</s>", Some(CONTROL_TOKEN_TYPE), false),
 ];
+
+/// Whether `piece` ends a turn of a chat, and not a whole text.
+pub(super) fn ends_a_turn(piece: &str) -> bool {
+    END_PIECES.iter().any(|(end, _, turn)| *turn && *end == piece)
+}
 
 /// The ids that end an answer.
 #[derive(Debug, Clone, Default)]
@@ -30,7 +36,7 @@ impl EndTokens {
     /// vocabulary without types, where a piece counts by its text alone.
     pub(super) fn new(vocab: &HashMap<String, u32>, types: Option<&[i64]>, named: impl IntoIterator<Item = u32>) -> Self {
         let mut ids: Vec<u32> = named.into_iter().collect();
-        for (piece, required) in END_PIECES {
+        for (piece, required, _) in END_PIECES {
             let Some(&id) = vocab.get(*piece) else { continue };
             let counts = required.is_none_or(|ty| types.is_none_or(|types| types.get(id as usize) == Some(&ty)));
             if counts && !ids.contains(&id) {

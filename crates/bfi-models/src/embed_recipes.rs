@@ -22,8 +22,12 @@ pub struct EmbedRecipe {
     /// Labels the vectors in every store. Raise it with anything that changes them.
     pub revision: &'static str,
     /// Text is brought to Unicode NFC before it is split into tokens, as this model's own
-    /// tokenizer does. A GGUF does not say so.
+    /// tokenizer does. A GGUF does not say so, so a file of the same model under another
+    /// `general.basename` is read as it is written: its vectors differ for decomposed characters.
     pub nfc: bool,
+    /// The end token the model was trained with, where a file that names another is not embedded
+    /// with (`bfi_runtime::EmbedRefusal`). `None`: whichever the file names.
+    pub end_token: Option<u32>,
     /// How far the vector list counts beside the keyword list when an index fuses them
     /// (`bf_index::search::Fusion`): the damping, and the weight over the keyword list's.
     pub rank_damping: f32,
@@ -39,6 +43,7 @@ impl EmbedRecipe {
         header: ("", ""),
         revision: EMBED_RECIPE_REVISION,
         nfc: false,
+        end_token: None,
         rank_damping: 60.0,
         vector_weight: 1.0,
         min_vector_share: 0.0,
@@ -67,6 +72,9 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
         header: ("qwen3-embedding", "0.6B"),
         revision: "r3",
         nfc: true,
+        // <|endoftext|>, as in the model's config.json. Its tokenizer_config.json names the chat's
+        // <|im_end|>, so a conversion may too.
+        end_token: Some(151_643),
         rank_damping: 10.0,
         vector_weight: 3.0,
         min_vector_share: 0.75,

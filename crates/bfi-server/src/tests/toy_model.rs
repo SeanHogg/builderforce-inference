@@ -30,7 +30,7 @@ pub(super) fn strings(items: Vec<String>) -> MetaValue {
     MetaValue::Array(items.into_iter().map(MetaValue::String).collect())
 }
 
-/// Serve the toy with the metadata `tokenizer` (keys under `tokenizer.ggml.`). The file
+/// Serve the toy with the metadata `tokenizer` (keys under `tokenizer.ggml.`, or a whole key). The file
 /// lives as long as the returned directory.
 pub(super) fn serve(tokenizer: &[(&str, MetaValue)]) -> (AppState, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -51,7 +51,7 @@ fn gguf(tokenizer: &[(&str, MetaValue)]) -> Vec<u8> {
     ];
     let mut meta: BTreeMap<_, _> = sizes.map(|(key, n)| (format!("qwen3.{key}"), MetaValue::U32(n as u32))).into();
     meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
-    meta.extend(tokenizer.iter().map(|(key, v)| (format!("tokenizer.ggml.{key}"), v.clone())));
+    meta.extend(tokenizer.iter().map(|(key, v)| (if key.contains('.') { key.to_string() } else { format!("tokenizer.ggml.{key}") }, v.clone())));
     let vocab = match meta.get("tokenizer.ggml.tokens") {
         Some(MetaValue::Array(tokens)) => tokens.len() as u64,
         _ => 1,

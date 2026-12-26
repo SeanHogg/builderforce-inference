@@ -8,7 +8,7 @@ use std::fmt::{self, Display};
 #[cfg(feature = "webgpu")]
 use bfi_core::resident::ResidentError;
 use bfi_gguf::GgufError;
-use bfi_runtime::PromptError;
+use bfi_runtime::{EmbedRefusal, PromptError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -44,6 +44,9 @@ pub enum Kind {
     /// over the WebGPU device's buffer limit): the load fails rather than serve the base
     /// without it.
     AdapterRefused,
+    /// `embed` with a file whose header asks for another end token or pooling than bfi's
+    /// ([`EmbedRefusal`]). The same model still chats.
+    EmbeddingRefused,
     /// Anything else (GPU readback, tokenizer).
     Engine,
 }
@@ -64,6 +67,7 @@ impl Kind {
             Kind::CpuMemoryExceeded => "cpu_memory_exceeded",
             Kind::DraftMismatch => "draft_vocab_mismatch",
             Kind::AdapterRefused => bfi_models::lora::ADAPTER_REFUSED,
+            Kind::EmbeddingRefused => "embedding_refused",
             Kind::Engine => "engine_error",
         }
     }
@@ -133,6 +137,9 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
     // The one refusal lookup `bfi serve` runs too.
     if let Some(refusal) = bfi_models::LoraError::in_chain(e) {
         return error(Kind::AdapterRefused, refusal);
+    }
+    if let Some(refusal) = EmbedRefusal::in_chain(e) {
+        return error(Kind::EmbeddingRefused, refusal);
     }
     for cause in e.chain() {
         if let Some(refused) = cause.downcast_ref() {
@@ -229,6 +236,14 @@ mod tests {
         let over = PromptError::OverContext { tokens: 9, n_ctx: 8 };
         assert_eq!(of(over.into()), "context_exceeded: prompt is 9 tokens; the loaded context is 8");
         assert_eq!(of(anyhow::anyhow!("no merge")), "engine_error: tokenize: no merge");
+    }
+
+    #[test]
+    fn a_file_not_for_bfis_embedding_has_a_code_of_its_own() {
+        let e = anyhow::Error::from(EmbedRefusal::NoEndToken).context("tokenize");
+        let classified = classify(Kind::Engine, &e);
+        assert_eq!(classified.kind, Kind::EmbeddingRefused);
+        assert_eq!(classified.to_string(), EmbedRefusal::NoEndToken.to_string(), "the message bfi serve answers, its code once");
     }
 
     #[test]
