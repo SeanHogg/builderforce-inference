@@ -10,14 +10,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bfi_runtime::serve_metrics::timed_load;
 
+mod embed;
 mod freshness;
 mod source;
 mod spans;
+pub(super) use embed::embed_texts;
 use source::ensure_loaded_by;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EmbedRefusal, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
+    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
     StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
@@ -78,11 +80,11 @@ impl ApiError {
 }
 
 /// A prompt the engine refuses ([`PromptError`]) is the request's fault, a file it does not embed
-/// with ([`EmbedRefusal`]) the model's, anything else ours.
+/// with ([`embed::refusal`]) the model's, anything else ours.
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        if let Some(refusal) = EmbedRefusal::in_chain(&e) {
-            return ApiError::EmbeddingRefused(refusal.to_string());
+        if let Some(refused) = embed::refusal(&e) {
+            return refused;
         }
         let refused = e.downcast_ref::<PromptError>().map(|p| ApiError::BadRequest(p.to_string()));
         refused.unwrap_or_else(|| ApiError::Generate(e.to_string()))
@@ -190,31 +192,6 @@ pub(super) async fn generate(
             })
         })?;
         Ok(Generated { name: loaded.name.clone(), text, usage })
-    })
-    .await
-}
-
-/// One vector per text, the model's name, the tokens read, and per text how many of its tokens
-/// were cut. Stops between texts once the request is dropped.
-pub(super) async fn embed_texts(
-    state: &AppState,
-    model: String,
-    texts: Vec<String>,
-) -> Result<(String, Vec<Vec<f32>>, usize, Vec<usize>), ApiError> {
-    run_loaded(state, &model, move |loaded, gone| {
-        let mut vectors = Vec::with_capacity(texts.len());
-        let mut cut = Vec::with_capacity(texts.len());
-        let mut tokens = 0;
-        for t in &texts {
-            if gone.is_set() {
-                return Err(ApiError::ClientGone);
-            }
-            let (v, read) = loaded.engine.embed_counted_cut(t)?;
-            vectors.push(v);
-            cut.push(read.cut);
-            tokens += read.ids.len();
-        }
-        Ok((loaded.name.clone(), vectors, tokens, cut))
     })
     .await
 }
