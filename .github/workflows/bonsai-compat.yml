@@ -1,0 +1,83 @@
+# The Bonsai r2 compatibility gate: whether this commit embeds with Bonsai 4B (1-bit) as BASE_SHA
+# did, on x86_64 and on ARM64, so that stored r2 vectors stay usable. Both revisions are built on
+# the same runner and embed the same texts (bench/bonsai-compat.mjs holds the model pin and the
+# limit). It publishes nothing.
+name: Bonsai r2 compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['bench/bonsai-compat-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bonsai-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    name: bonsai-compat (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    env:
+      BASE_SHA: 6205b6ceff7be7a1e435c74746d8a63ce2cb5fc9
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: current
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the gate
+        working-directory: current
+        run: node --test bench/bonsai-compat.test.mjs
+
+      # Same pin as embed-parity.yml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - name: Build both revisions' bonsai_compat (release)
+        run: |
+          set -euo pipefail
+          mkdir -p base/crates/bfi-runtime/examples
+          cp current/crates/bfi-runtime/examples/bonsai_compat.rs base/crates/bfi-runtime/examples/
+          for side in current base; do
+            (cd "$side" && cargo build --release -p bfi-runtime --example bonsai_compat)
+          done
+
+      - name: Embed with both revisions and compare
+        run: |
+          set -euo pipefail
+          THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+          node current/bench/bonsai-compat.mjs \
+            --current current/target/release/examples/bonsai_compat \
+            --base base/target/release/examples/bonsai_compat \
+            --current-sha "$(git -C current rev-parse HEAD)" \
+            --base-sha "$(git -C base rev-parse HEAD)" \
+            --models models --threads "$THREADS" --out bonsai-out
+
+      - name: Job summary
+        if: always()
+        run: if [ -f bonsai-out/results.md ]; then cat bonsai-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bonsai-compat-${{ matrix.arch }}
+          path: bonsai-out/
