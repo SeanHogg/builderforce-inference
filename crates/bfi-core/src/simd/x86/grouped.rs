@@ -31,9 +31,10 @@ enum Units {
 /// - `Half`: whole models on an EPYC 9V74 (run 51854093930). Unmeasured: every other CPU that
 ///   reports it, such as a Zen 5 part that has, or is set to, half width.
 /// - `Full`: whole models on an EPYC 9V45, where groups were slower (run 51836324118).
-/// - `Amx`: whole models on two Xeon 6975P-C (run 51854093930). The Xeon 6973P-C and Platinum
-///   8573C have kernel timings only (run 51866894198).
-/// - `Other`: nothing measured, nothing changed.
+/// - `Amx`: whole models on two Xeon 6975P-C and two Xeon Platinum 8573C (run 51854093930).
+///   The Xeon 6973P-C has kernel timings only (run 51866894198).
+/// - `Other`: nothing changed. One such CPU was measured, a Xeon Platinum 8370C (same run),
+///   and gained; which bits would tell its like from the unmeasured rest is open.
 const STORED: [(Units, &[u32]); 4] = [
     (Units::Half, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::Full, &[]),
