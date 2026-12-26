@@ -23,18 +23,21 @@ arm64: every CPU with `dotprod` and `i8mm`. x64: by what CPUID reports (`simd/x8
 | Xeon 6973P-C | Intel, AMX-INT8 | groups | 1 machine, run 51873562723 |
 | Xeon 6975P-C | Intel, AMX-INT8 | groups | 2 machines, run 51854093930 |
 | Xeon Platinum 8573C, VM shows AMX | Intel, AMX-INT8 | groups | see below |
-| Xeon Platinum 8573C, VM hides AMX | Intel, no width, no AMX | rows | 1 machine, run 51873562723 |
+| Xeon Platinum 8573C, VM hides AMX | Intel, no width, no AMX | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine, run 51887485641 |
 | EPYC 9V45 | no width (EAX 2) | rows | 1 machine each, runs 51873562723 and 51866894198 |
-| Xeon Platinum 8370C | Intel, no width, no AMX | rows | groups forced: 1 machine, run 51854093930 |
+| Xeon Platinum 8370C | Intel, no width, no AMX | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine each, runs 51854093930 and 51874971451 (groups forced) |
 | EPYC 7763 | no AVX-512 | rows | 1 machine, run 51873562723 |
 
 - AMX is a marker for the server Xeons that were measured. No kernel here uses it, and it is not why they gain.
 - The 256-bit rule does not look at the vendor: any AVX-512 VNNI CPU that reports the width matches. Only AMD was measured
   (EPYC 9V74). On an AMD CPU with cores of two widths, the leaf answers for the core the process is on, unless the firmware
   makes all report the same. Such a machine can choose differently from one start to the next: its speed, never its output.
-- **An 8573C gets groups only where its VM shows AMX.** Of the six 8573C VMs whose bits were logged, four hide it. The two
-  in run 51854093930 had groups forced and their bits were not logged. No decode run of an 8573C logged AMX as visible, so
-  there is no speed claim for "the 8573C" as such.
+- **An 8573C gets groups for Q8_0 only where its VM shows AMX.** Of the seven 8573C VMs whose bits were logged, five hide
+  it. The two in run 51854093930 had groups forced and their bits were not logged. No decode run of an 8573C logged AMX as
+  visible, so there is no speed claim for one that shows it.
+- **Intel with AVX-512 VNNI and no AMX stores Q4_K and Q6_K in groups on the word of one machine**, an 8573C that hides AMX. That
+  other Intel CPUs of this kind gain as it does is an assumption: Cascade Lake, Ice Lake, Tiger Lake and Rocket Lake
+  among them. The 8370C, an Ice Lake, gained too, but not in a run made to decide this.
 - Every other x64 CPU keeps rows. A CPU not in the table is unmeasured.
 
 ## Results: run 51873562723
@@ -169,7 +172,7 @@ What holds across the machines of this run:
 | 1.7B Q4_K_M | 177.46 (162.84–179.73) | 171.98 (163.41–183.63) | −3.1%, overlap | 185.78 (178.09–194.99) | 201.03 (196.17–202.43) |
 | 4B Q4_K_M | 70.29 (66.43–74.25) | 69.18 (66.03–71.52) | −1.6%, overlap | 70.91 (68.98–73.97) | 77.65 (76.32–78.97) |
 
-### Xeon Platinum 8573C, VM hides AMX: rows on both sides
+### Xeon Platinum 8573C, VM hides AMX: rows on both sides, as that build chose
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -299,7 +302,7 @@ for 1.7B and 4B.
 
 ### Xeon Platinum 8370C, groups forced
 
-It gains on Q4_K_M and not on Q8_0. The shipped build keeps rows here.
+It gains on Q4_K_M and not on Q8_0, so only K-quants are stored in groups here.
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -317,8 +320,9 @@ It gains on Q4_K_M and not on Q8_0. The shipped build keeps rows here.
 
 ### Xeon Platinum 8370C, Q4_K and Q6_K alone in groups: run 51874971451
 
-Supporting evidence only: not one of the draws that decide whether such CPUs store K-quants as groups. It ran before that
-rule was fixed, with two more bfi variants in its rounds, and its log has the AMX bit (0) but not the AVX-512 VNNI bit.
+Supporting evidence only: run 51887485641 (below), whose limits were set before it, decided whether such CPUs store K-quants
+as groups. This one ran before that, with two more bfi variants in its rounds, and its log has the AMX bit (0) but not the
+AVX-512 VNNI bit.
 
 | | Rows | K-quant groups | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -328,6 +332,31 @@ rule was fixed, with two more bfi variants in its rounds, and its log has the AM
 | 0.6B Q4_K_M pp512 | 276.33 (273.70–279.15) | 275.14 (269.73–279.32) | −0.4%, overlap | 215.72 (211.49–216.08) | 326.32 (322.95–327.78) |
 | 1.7B Q4_K_M pp512 | 124.89 (124.29–125.51) | 125.06 (122.39–125.70) | +0.1%, overlap | 79.38 (79.13–79.68) | 137.16 (136.78–137.55) |
 | 4B Q4_K_M pp512 | 49.23 (48.95–49.35) | 49.11 (48.90–49.42) | −0.2%, overlap | 30.66 (30.59–30.85) | 54.00 (53.62–54.14) |
+
+## Intel without AMX: run 51887485641
+
+The run that decided it: a Xeon Platinum 8573C whose VM hides AMX (logged: AMX-INT8 0, AVX-512 VNNI 1), one machine, 2
+threads, seven rounds. "Groups" is Q4_K and Q6_K in groups and Q8_0 in rows.
+
+| | Rows | Groups | Change | llama.cpp | ik_llama |
+|---|---|---|---|---|---|
+| 0.6B Q4_K_M tg128 | 49.63 (47.85–50.04) | 53.95 (52.41–54.88) | +8.7% | 38.27 (37.16–38.65) | 35.16 (33.72–35.24) |
+| 1.7B Q4_K_M tg128 | 17.63 (17.50–17.85) | 20.99 (20.75–21.33) | +19.1% | 14.43 (13.99–14.67) | 13.39 (13.28–13.60) |
+| 4B Q4_K_M tg128 | 7.42 (7.31–7.44) | 9.58 (9.41–9.67) | +29.1% | 6.41 (6.20–6.51) | 6.01 (5.83–6.06) |
+| 0.6B Q8_0 tg128 | 39.16 (38.62–39.37) | 39.17 (38.47–39.28) | +0.0%, overlap | 25.72 (25.25–25.84) | 26.57 (26.37–26.77) |
+| 0.6B Q4_K_M pp512 | 358.84 (336.75–363.14) | 360.90 (350.33–367.10) | +0.6%, overlap | 249.14 (240.52–251.38) | 400.15 (393.75–403.21) |
+| 1.7B Q4_K_M pp512 | 157.59 (154.00–159.72) | 153.21 (150.98–155.21) | −2.8%, overlap | 92.28 (90.26–94.09) | 169.47 (166.89–170.78) |
+| 4B Q4_K_M pp512 | 62.26 (61.76–62.83) | 60.96 (60.27–61.37) | −2.1% | 35.92 (35.34–36.75) | 66.51 (65.93–67.45) |
+| 0.6B Q8_0 pp512 | 409.72 (406.19–416.63) | 410.76 (404.06–416.91) | +0.3%, overlap | 152.36 (149.65–154.26) | 470.28 (463.53–478.15) |
+
+- On this one machine, 128 tokens decode faster than from rows and than llama.cpp and ik_llama.cpp on the three Q4_K_M
+  models, all with the ranges apart; ik_llama.cpp leads pp512 on all of them.
+- **Long prompts read more slowly: 1.7B by 3.4%, 4B by 2.1%, both with the ranges apart.** For 1.7B that is the job's
+  runs by prompt length, 160.8 (158.8–161.5) → 155.4 (153.2–156.0) at 512 tokens; in the table above it loses 2.8% and
+  overlaps. The time is won back after 12 generated tokens on 1.7B and 6 on 4B. The limits set before the run were 4% and
+  16 tokens.
+- 8-token prompts read faster: 104.4 → 167.6, 39.3 → 73.1 and 16.5 → 33.1 tokens/s. Load falls from 356 to 265 ms, 744 to
+  453 ms and 1500 to 837 ms. Peak memory is the same.
 
 ## The 8573C reads long prompts more slowly from groups
 
@@ -396,7 +425,6 @@ candidates added over one process, the sum over region shapes of the medians of 
 
 ## Open
 
-- The Xeon Platinum 8370C and an 8573C without AMX would gain on Q4_K_M. That needs a rule of its own and a run with the
-  bits logged.
+- Intel CPUs with AVX-512 VNNI and no AMX other than the 8573C and the 8370C: not timed.
 - Neoverse-V3, other arm64 CPUs and desktop x64 CPUs: no whole-model comparison of this build.
 - CI logs the CPUID bits with every x64 test and benchmark (`scripts/cpuid-bits.sh`). Quote a speed with them.
