@@ -339,6 +339,8 @@ mod differential_tests;
 #[cfg(test)]
 mod embed_tests;
 #[cfg(test)]
+mod embed_weights_tests;
+#[cfg(test)]
 pub(crate) mod ends_tests;
 #[cfg(test)]
 mod nfc_tests;

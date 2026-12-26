@@ -1,7 +1,7 @@
 //! What of a text is embedded, and with which files bfi does not embed at all.
 
 use anyhow::Result;
-use bfi_gguf::ModelHeader;
+use bfi_gguf::{lookup_type, ModelHeader};
 use bfi_models::{embed_input_ids, EmbedRecipe};
 
 use super::ends::ends_a_turn;
@@ -12,7 +12,8 @@ use super::Tokenizer;
 const POOLING_LAST: u64 = 3;
 
 /// Why bfi does not embed with a file: by its header, its vectors would be read at a place the
-/// model was not trained to be read at, and nothing would show it. Chat is not affected.
+/// model was not trained to be read at, or computed from matrices of another type than its
+/// model is embedded with, and nothing would show it. Chat is not affected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EmbedRefusal {
     #[error("embedding_refused: this file declares pooling type {}, and bfi makes a vector from the last token only (type {})", .0, POOLING_LAST)]
@@ -25,17 +26,39 @@ pub enum EmbedRefusal {
     /// A guess: nothing in the file says that its end token is the wrong one.
     #[error("embedding_refused: this file is for embedding and names {piece} ({id}) as its end token. Embedding models normally end a text with another one: the file was probably converted with the settings of a chat model")]
     ChatEndToken { id: u32, piece: String },
+    /// Of a model with a recipe of its own, which names the type of its matrices. `found` is
+    /// the first matrix of another type, `None` for a file without any matrix.
+    #[error("embedding_refused: {}, and {model} is embedded with {} matrices only", describe_matrix(.found), type_name(.needs.to_owned()))]
+    OtherMatrixType { model: &'static str, needs: u32, found: Option<(String, u32)> },
+}
+
+fn type_name(id: u32) -> String {
+    lookup_type(id).map_or_else(|| format!("type {id}"), |ty| ty.name.into())
+}
+
+fn describe_matrix(found: &Option<(String, u32)>) -> String {
+    match found {
+        Some((tensor, id)) => format!("this file's matrix {tensor} is {}", type_name(*id)),
+        None => "this file holds no matrix".into(),
+    }
 }
 
 impl EmbedRefusal {
     /// The one check, for every host. A file without `pooling_type` does not say that it is for
     /// embedding: unless its model has a recipe of its own, it is embedded as it always was.
     pub fn of(h: &ModelHeader) -> Option<Self> {
+        let recipe = EmbedRecipe::of(h);
+        // In this order: a file wrong in both ways is refused for its pooling or end token.
+        Self::of_reading(h, recipe).or_else(|| Self::of_weights(h, recipe))
+    }
+
+    /// Where the vector would be read: the pooling and the end token.
+    fn of_reading(h: &ModelHeader, recipe: &EmbedRecipe) -> Option<Self> {
         let pooling = h.arch_u64("pooling_type");
         if let Some(other) = pooling.filter(|p| *p != POOLING_LAST) {
             return Some(Self::Pooling(other));
         }
-        let (recipe, names) = (EmbedRecipe::of(h), eos_id(h));
+        let names = eos_id(h);
         if let Some(needs) = recipe.end_token {
             return (names != Some(needs)).then_some(Self::OtherEndToken { model: recipe.model, needs, names });
         }
@@ -44,6 +67,21 @@ impl EmbedRefusal {
         let tokens = h.get("tokenizer.ggml.tokens")?.as_string_array()?;
         let piece = tokens.get(id as usize)?.to_string();
         ends_a_turn(&piece).then_some(Self::ChatEndToken { id, piece })
+    }
+
+    /// What the vector would be computed from, by the tensor table alone: `general.file_type`
+    /// and file names say what a file is meant to hold, not what it holds.
+    fn of_weights(h: &ModelHeader, recipe: &EmbedRecipe) -> Option<Self> {
+        let needs = recipe.matrix_type?;
+        let mut matrices = h.tensors.iter().filter(|t| t.dims.len() > 1).peekable();
+        let found = match matrices.peek() {
+            None => None,
+            Some(_) => {
+                let other = matrices.find(|t| t.ggml_type != needs)?;
+                Some((other.name.clone(), other.ggml_type))
+            }
+        };
+        Some(Self::OtherMatrixType { model: recipe.model, needs, found })
     }
 
     /// The refusal in an error's chain.

@@ -277,9 +277,15 @@ mod tests {
     #[cfg(feature = "embeddings")]
     const QWEN: [(&str, &str); 2] = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
 
-    /// A GGUF that is only a header: `keys`, a width and an end token.
+    /// A GGUF to read the header of: `keys`, a width, an end token and one Q8_0 matrix.
     #[cfg(feature = "embeddings")]
     fn header_only(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_token: u32, model_id: &str) -> Arc<LazyEmbedder> {
+        header_of_type(dir, keys, width, end_token, model_id, bfi_gguf::TYPE_Q8_0)
+    }
+
+    /// [`header_only`] with its matrix of GGML type `type_id`.
+    #[cfg(feature = "embeddings")]
+    fn header_of_type(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_token: u32, model_id: &str, type_id: u32) -> Arc<LazyEmbedder> {
         use bfi_gguf::MetaValue;
         let mut meta: std::collections::BTreeMap<String, MetaValue> =
             keys.iter().map(|(k, v)| (k.to_string(), MetaValue::String(v.to_string()))).collect();
@@ -287,7 +293,10 @@ mod tests {
         meta.insert("qwen3.embedding_length".into(), MetaValue::U32(width));
         meta.insert("tokenizer.ggml.eos_token_id".into(), MetaValue::U32(end_token));
         let gguf = dir.join(format!("{model_id}.gguf"));
-        std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[]).unwrap()).unwrap();
+        let ty = bfi_gguf::lookup_type(type_id).unwrap();
+        let data = vec![0; ty.bytes_for_elems(32).unwrap() as usize];
+        let matrix = bfi_gguf::writer::TensorWrite { name: "token_embd.weight".into(), dims: vec![32, 1], ty, data };
+        std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[matrix]).unwrap()).unwrap();
         LazyEmbedder::new(Some(EmbedModel { gguf, model_id: model_id.into() }))
     }
 
@@ -315,5 +324,17 @@ mod tests {
         assert_eq!(wrong.fingerprint(), "", "no vectors are read or written");
         let notice = wrong.notice().unwrap();
         assert!(notice.contains("embedding_refused: ") && notice.contains("151645"), "{notice}");
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn regression_a_file_with_another_matrix_type_leaves_the_search_to_keywords_and_says_why() {
+        // regression: an F16 conversion's vectors were stored as the Q8_0 file's.
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = header_of_type(dir.path(), &QWEN, 1024, 151_643, "qwen3-embedding-0.6b-f16", bfi_gguf::TYPE_F16);
+        assert_eq!(wrong.fingerprint(), "", "no vectors are read or written");
+        let notice = wrong.notice().unwrap();
+        let f16 = bfi_gguf::lookup_type(bfi_gguf::TYPE_F16).unwrap().name;
+        assert!(notice.contains("embedding_refused: ") && notice.contains(f16), "{notice}");
     }
 }
