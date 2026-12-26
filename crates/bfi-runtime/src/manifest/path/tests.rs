@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use serde_json::json;
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
 use crate::manifest::tests::adapter_manifest;

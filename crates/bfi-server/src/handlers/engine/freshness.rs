@@ -136,6 +136,7 @@ pub(super) struct Artifact {
 }
 
 /// How a model was found: what its name was resolved by, besides the files it loads.
+#[derive(Debug)]
 pub(super) struct Origin {
     /// The journey trace a tenant model's manifest names, if it names one.
     pub(super) trace_id: Option<String>,
