@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { inChrome } from '../crates/bfi-web/in-chrome.mjs';
 
 const [dir, gguf, prompt, maxTokens = 32] = process.argv.slice(2);
-/** For 32 tokens below release-probe.mjs's limit, so that a stall in the browser is reported as one. */
-const LIMIT_MS = 840_000 * Math.max(1, maxTokens / 64);
+/** Less than the limit run-probe.mjs gives this process, so that a stall in the browser is reported as one. */
+const WAIT_MS = 0.9 * Number(process.env.PROBE_LIMIT_MS ?? 900_000);
 
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
 const report = (body) => fetch('/result', { method: 'POST', body: JSON.stringify(body) });
@@ -46,7 +46,7 @@ const { error, info, text, end, threads } = await inChrome({
   // Shared memory, and so threads, need a cross-origin-isolated page.
   headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'same-origin' },
   args: ['--no-sandbox', '--disable-gpu'],
-  timeoutMs: LIMIT_MS,
+  timeoutMs: WAIT_MS,
 }).catch((e) => ({ error: e.message }));
 if (error === undefined) {
   console.error(`loaded ${JSON.stringify(info)}, ${threads} threads`);

@@ -6,7 +6,8 @@
 // Run: node bench/release-probe.mjs --kind cli --bin <bfi> --label <release tag>
 //        --models "qwen3 qwen35" --required "qwen3" [--dir models] [--out probe-out]
 //      --kind node --bin <packages/bfi-node>, --kind web --bin <packages/bfi-web[/threads]>
-// Exits 1 when a required model does not run. The others are only reported.
+// Exits 1 when a required model does not run. The others are only reported, and so is a build that
+// answers and never exits.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,10 +63,10 @@ export function sourceCommit(binary, hash) {
   return (file.startsWith('threads/') && source.threadsCommit) || source.commit;
 }
 
-/** One model's run: `ran` when it exited 0 (or hung in its exit: run-probe.mjs) and printed text. */
+/** One model's run: `ran` when it printed text and exited 0, or was `killed` because it did not exit (run-probe.mjs). */
 export async function probe({ kind, bin }, name, gguf, run = runProbe) {
-  const { code, out, err, seconds } = await run(...KINDS[kind].command(bin, gguf), process.env, TIMEOUT_MS);
-  return { name, file: basename(gguf), code, seconds, stdout: out, stderr: err, ran: code === 0 && out.trim() !== '' };
+  const { code, out, err, seconds, killed } = await run(...KINDS[kind].command(bin, gguf), process.env, TIMEOUT_MS, { name: `${name}, ${kind}` });
+  return { name, file: basename(gguf), code, seconds, killed, stdout: out, stderr: err, ran: code === 0 && out.trim() !== '' };
 }
 
 const cell = (text) => text.trim().replace(/\s+/g, ' ').replace(/\|/g, '/').slice(0, 300) || '-';
@@ -73,12 +74,13 @@ const cell = (text) => text.trim().replace(/\s+/g, ' ').replace(/\|/g, '/').slic
 export function toMarkdown(results, { label, kind, hash, commit, required }) {
   const rows = results.map((r) => {
     const failure = r.stderr.split('\n').filter((l) => /error/i.test(l)).join(' ');
-    return `| ${r.name} | ${r.file} | ${required.includes(r.name) ? 'yes' : 'no'} | ${r.ran ? 'ran' : 'DID NOT RUN'} | ${r.code ?? 'killed'} | ${cell(r.stdout)} | ${r.ran ? '-' : cell(failure || r.stderr)} |`;
+    const outcome = r.killed ? 'answered, did not exit' : 'ran';
+    return `| ${r.name} | ${r.file} | ${required.includes(r.name) ? 'yes' : 'no'} | ${r.ran ? outcome : 'DID NOT RUN'} | ${r.killed ? 'killed' : (r.code ?? 'killed')} | ${cell(r.stdout)} | ${r.ran ? '-' : cell(failure || r.stderr)} |`;
   });
   return [
     `## ${label} (${kind})`,
     '',
-    `sha256 ${hash}${commit ? `, built from ${commit}` : ''}. Prompt: "${PROMPT}". "ran" is exit code 0 with some text; the text is not checked.`,
+    `sha256 ${hash}${commit ? `, built from ${commit}` : ''}. Prompt: "${PROMPT}". "ran" is exit code 0 with some text; the text is not checked. "answered, did not exit" is a build that gave its text and then had to be killed.`,
     '',
     '| model | file | required | result | exit code | text | error |',
     '|---|---|---|---|---|---|---|',

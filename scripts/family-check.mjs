@@ -45,11 +45,13 @@ const QUESTIONS = {
   'llama-mistral': [LONG],
 };
 /**
- * What a probe gets for an answer of `max` tokens: 10 minutes for 32. The slowest here, phi3 in
+ * What an engine gets for an answer of `max` tokens: 10 minutes for 32. The slowest here, phi3 in
  * Chrome, takes 3.5, and the whole check about 14 of the job's 45: two questions may hang and the
  * job still ends with its report.
  */
-const probeLimitMs = (max) => (600_000 * max) / 32;
+const limitMs = (max) => (600_000 * max) / 32;
+/** The probes that did not end by themselves. */
+let killed = 0;
 
 /** `bfi serve`'s answer, `{ text, tokens }`, the request being the one of bench/probe-engine.mjs. */
 async function native(file, env, { prompt, max }) {
@@ -58,6 +60,13 @@ async function native(file, env, { prompt, max }) {
   const ended = new Promise((settle) => server.once('close', settle));
   const early = ended.then((code) => {
     throw new Error(`bfi serve ended (${code})`);
+  });
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      server.kill('SIGKILL');
+      reject(new Error(`bfi serve: no answer after ${limitMs(max) / 1000} s`));
+    }, limitMs(max));
   });
   const ask = async () => {
     let models;
@@ -76,8 +85,9 @@ async function native(file, env, { prompt, max }) {
     return { text, tokens: usage.completion_tokens };
   };
   try {
-    return await Promise.race([ask(), early]);
+    return await Promise.race([ask(), late, early]);
   } finally {
+    clearTimeout(timer);
     server.kill();
     await ended;
   }
@@ -86,10 +96,12 @@ async function native(file, env, { prompt, max }) {
 /** The answer of bench/probe-<kind>.mjs, `{ text, tokens, finish }`. */
 async function probe(kind, file, { prompt, max }) {
   const script = fileURLToPath(new URL(`../bench/probe-${kind}.mjs`, import.meta.url));
-  const { code, out, err } = await runProbe(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, probeLimitMs(max));
-  if (code !== 0) throw new Error(`probe-${kind} exited ${code}: ${err}`);
-  const [, finish, tokens] = err.match(/^ended: (\w+) after (\d+) tokens$/m);
-  return { text: out.replace(/\n$/, ''), tokens: Number(tokens), finish };
+  const name = `${basename(dirname(file))}, ${kind}`;
+  const run = await runProbe(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, limitMs(max), { name });
+  killed += run.killed ? 1 : 0;
+  if (run.code !== 0) throw new Error(`probe-${kind} exited ${run.code}: ${run.err}`);
+  const [, finish, tokens] = run.err.match(/^ended: (\w+) after (\d+) tokens$/m);
+  return { text: run.out.replace(/\n$/, ''), tokens: Number(tokens), finish };
 }
 
 /**
@@ -153,5 +165,5 @@ for (const model of pickModels(positionals)) {
     for (const kind of Object.keys(KERNELS)) report(await compare(file, given, kind, question));
   }
 }
-console.log(`\n${failed} of ${asked} comparisons failed`);
+console.log(`\n${failed} of ${asked} comparisons failed, ${killed} probes killed`);
 process.exitCode = failed ? 1 : 0;

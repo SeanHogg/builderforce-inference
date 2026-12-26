@@ -8,7 +8,7 @@ import { spawnCapture } from './engines-bench.mjs';
 const ENDED = /^ended: \w+ after \S+ tokens\r?\n/m;
 const EXIT_MS = 10_000;
 
-/** Kill `child`, started with `detached`, and all it started (a browser). */
+/** Kill `child`, started with `detached` where that makes a process group, and all it started (a browser). */
 function killTree(child) {
   if (process.platform === 'win32') {
     spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
@@ -22,20 +22,22 @@ function killTree(child) {
 }
 
 /**
- * `exe args`' `{ code, out, err, seconds }`. One without a whole answer after `limitMs` is killed:
- * code null. One that has answered gets `exitMs` to exit by itself, with a code that counts. After
- * that it is killed and its answer taken, code 0: a hang in Node's exit, cause not proven. Each
- * kill is a line of `log`, and the last line of `err`.
+ * `exe args`' `{ code, out, err, seconds, killed }`. One without a whole answer after `limitMs`,
+ * which it finds in PROBE_LIMIT_MS, is killed: code null. One that has answered gets `exitMs` to
+ * exit by itself, with a code that counts. After that it is killed and its answer taken, code 0: a
+ * hang in Node's exit, cause not proven. A kill sets `killed`, and says so of `name` in a line of
+ * `log` and in the last line of `err`.
  */
-export async function runProbe(exe, args, env, limitMs, { exitMs = EXIT_MS, log = console.log } = {}) {
-  let killed;
+export async function runProbe(exe, args, env, limitMs, { name = exe, exitMs = EXIT_MS, log = console.log } = {}) {
+  let kill;
   const watch = (child) => {
     let [out, err, exit] = ['', ''];
-    const kill = (why, code) => {
-      if (child.exitCode === null && child.signalCode === null) killed = { why, code };
+    const end = (why, code) => {
+      // One that has exited, and waits here for a process it left behind, has its own code.
+      if (child.exitCode === null && child.signalCode === null) kill = { why, code };
       killTree(child);
     };
-    const limit = setTimeout(() => kill(`no answer after ${limitMs / 1000} s`, null), limitMs);
+    const limit = setTimeout(() => end(`no answer after ${limitMs / 1000} s`, null), limitMs);
     child.stdout.on('data', (chunk) => (out += chunk));
     child.stderr.on('data', (chunk) => {
       err += chunk;
@@ -43,7 +45,7 @@ export async function runProbe(exe, args, env, limitMs, { exitMs = EXIT_MS, log 
       clearTimeout(limit);
       exit = setTimeout(() => {
         const whole = out.trim() !== '' && out.endsWith('\n');
-        kill(`${whole ? 'answered' : 'ended without its text'} and did not exit in ${exitMs / 1000} s`, whole ? 0 : null);
+        end(`${whole ? 'answered' : 'ended without its text'} and did not exit in ${exitMs / 1000} s`, whole ? 0 : null);
       }, exitMs);
     });
     for (const event of ['close', 'error']) {
@@ -54,9 +56,10 @@ export async function runProbe(exe, args, env, limitMs, { exitMs = EXIT_MS, log 
     }
   };
   // `watch` ends the run, children included; the limit of spawnCapture, which does not, comes later.
-  const result = await spawnCapture(exe, args, env, limitMs + 6 * exitMs, watch, { detached: process.platform !== 'win32' });
-  if (!killed) return result;
-  const line = `probe killed: ${killed.why}`;
+  const given = { ...env, PROBE_LIMIT_MS: String(limitMs) };
+  const result = await spawnCapture(exe, args, given, limitMs + 6 * exitMs, watch, { detached: process.platform !== 'win32' });
+  if (!kill) return { ...result, killed: false };
+  const line = `probe killed: ${name}: ${kill.why}`;
   log(line);
-  return { ...result, code: killed.code, err: `${result.err}${killed.code === 0 ? '' : 'error: '}${line}\n` };
+  return { ...result, code: kill.code, err: `${result.err}${kill.code === 0 ? '' : 'error: '}${line}\n`, killed: true };
 }
