@@ -25,6 +25,8 @@ parking_lot.workspace = true
 thiserror.workspace = true
 # NFC for the path comparison key (`artifact_path.rs`), as JS `String.prototype.normalize` does it.
 unicode-normalization = "0.1"
+# NFC as Hugging Face's tokenizers applies it: the crate that library uses, so the same tables.
+unicode-normalization-alignments = "0.1.12"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bf-home = { path = "../bf-home" }

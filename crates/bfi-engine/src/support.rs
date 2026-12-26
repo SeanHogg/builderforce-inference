@@ -119,7 +119,8 @@ impl Support {
             "requestedPowerPreference": "high-performance",
             "f16": w.f16,
             "backends": { "webgpu": w.backend_json(), "cpu": self.cpu.backend_json() },
-            "embedding": crate::embed::recipe_json(),
+            "embedding": crate::embed::recipe_json(&bfi_models::EmbedRecipe::GENERAL),
+            "embeddingModels": crate::embed::recipes_json(),
         });
         if let Some(r) = &w.reason {
             v["reason"] = json!(r);
