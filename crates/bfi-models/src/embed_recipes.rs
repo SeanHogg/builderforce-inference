@@ -28,6 +28,8 @@ pub struct EmbedRecipe {
     /// (`bf_index::search::Fusion`): the damping, and the weight over the keyword list's.
     pub rank_damping: f32,
     pub vector_weight: f32,
+    /// The share of an index's chunks that must have a vector before the list counts.
+    pub min_vector_share: f32,
 }
 
 impl EmbedRecipe {
@@ -39,6 +41,7 @@ impl EmbedRecipe {
         nfc: false,
         rank_damping: 60.0,
         vector_weight: 1.0,
+        min_vector_share: 0.0,
     };
 
     /// The recipe of the model whose GGUF header this is.
@@ -54,6 +57,8 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
     // text as it is. The weight and the damping were chosen on 150 questions about Rust and
     // TypeScript code and judged on 150 others: the first hit was right for 63 of those, for
     // 35 with equal weights. The questions were doc comments; none was a search for a name.
+    // With vectors for a tenth of the chunks MRR@10 was 0.10 and for half of them 0.33, by
+    // keywords alone 0.38, with three quarters 0.47 (all 300 questions): so not before those.
     // The model card's instruction before a query is left out: it did not add enough there.
     EmbedRecipe {
         model: "qwen3-embedding-0.6b",
@@ -62,6 +67,7 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
         nfc: true,
         rank_damping: 10.0,
         vector_weight: 3.0,
+        min_vector_share: 0.75,
     },
 ];
 
@@ -87,7 +93,8 @@ mod tests {
         for keys in [&[][..], &bonsai, &larger] {
             let recipe = EmbedRecipe::of(&header(keys));
             assert_eq!(recipe, &EmbedRecipe::GENERAL, "{keys:?}");
-            assert_eq!((recipe.revision, recipe.nfc, recipe.rank_damping, recipe.vector_weight), ("r2", false, 60.0, 1.0));
+            assert_eq!((recipe.revision, recipe.nfc), ("r2", false));
+            assert_eq!((recipe.rank_damping, recipe.vector_weight, recipe.min_vector_share), (60.0, 1.0, 0.0));
         }
     }
 
