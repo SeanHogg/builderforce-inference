@@ -54,6 +54,7 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-models/src/hadamard.rs            the prism.hadamard contract and its transforms (llama.cpp)
 - bfi-models/src/host_ops.rs            GeGLU through the fp16 GELU table, sliding-window mask (ggml, llama.cpp)
 - bfi-models/src/rope_scaling.rs        the RoPE scaling keys and their defaults (llama.cpp)
+- bfi-models/src/lora/layout.rs         the order the converter stores rows and columns in (llama.cpp)
 - bfi-models/src/qwen35/delta.rs        gated-delta (linear attention) layer (llama.cpp)
 - bfi-models/src/qwen35/full.rs         gated full-attention layer (llama.cpp)
 - bfi-models/src/qwen35/load.rs         which position rotates a RoPE pair (llama.cpp)

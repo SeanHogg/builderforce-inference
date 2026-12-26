@@ -7,6 +7,7 @@
 //! `F32`) tensor of the merged values, which the resident upload takes like any other
 //! matrix of that type. Every other tensor passes through untouched (still packed).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -69,7 +70,11 @@ impl StreamMerge {
     /// Check `adapter` against the base's `header` (architecture, targets, shapes) before
     /// any weight byte arrives.
     pub fn new(adapter: Arc<LoraAdapter>, header: &ModelHeader) -> Result<Self, LoraError> {
-        adapter.check_base(header)?;
+        let stored = match adapter.stored_in(header)? {
+            Cow::Owned(stored) => Some(Arc::new(stored)),
+            Cow::Borrowed(_) => None,
+        };
+        let adapter = stored.unwrap_or(adapter);
         let pending = adapter.targets().map(str::to_string).collect();
         Ok(Self { adapter, pending })
     }
