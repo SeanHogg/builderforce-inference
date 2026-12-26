@@ -32,6 +32,7 @@ const support = await BfiEngine.support();      // wgpu adapter probe, never a d
 support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3', 'llama', …]
 support.backends.cpu.weightTypes;               // the GGML types its weight matrices may have: ['F32', …, 'Q4_K', …]
 support.embedding;                              // embed()'s recipe: { revision, pooling, normalised }, before any load.
+support.embeddingModels;                        // the same for each model with a recipe of its own: { 'qwen3-embedding-0.6b': … }
                                                 // It does not say embed() is available: only a model on the CPU embeds
 const engine = await BfiEngine.create({ backend: 'auto' }); // 'webgpu' = the GPU via wgpu
 const info = await engine.load(readableStream, totalBytes, onProgress, { kvBudgetBytes });

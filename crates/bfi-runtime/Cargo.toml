@@ -23,6 +23,8 @@ minijinja = { workspace = true, features = ["fuel", "json"] }
 regex.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
+# NFC as Hugging Face's tokenizers applies it: the crate that library uses, so the same tables.
+unicode-normalization-alignments = "0.1.12"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bf-home = { path = "../bf-home" }

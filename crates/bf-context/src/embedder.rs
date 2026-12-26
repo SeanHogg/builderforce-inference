@@ -9,12 +9,13 @@
 //! here. With neither set, or the file missing, the index serves keyword + structure and
 //! `state()` says why.
 //!
-//! The fingerprint is `bf_index::embed::embedding_fingerprint`, built from the id, the
-//! recipe's revision and the width read from the GGUF header — known before the model loads,
+//! The fingerprint is `bf_index::embed::embedding_fingerprint`, built from the id and, by the
+//! GGUF header, the revision of the model's recipe (`bfi_models::EmbedRecipe`) and its width — known before the model loads,
 //! because it keys the stored vectors. Loading the weights must not delay keyword search, so
 //! indexes open with this handle immediately and it resolves the real model on first use.
 
 use anyhow::{anyhow, Result};
+use bf_index::search::Fusion;
 use bf_index::Embedder;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -59,10 +60,18 @@ impl EmbedModel {
 pub struct LazyEmbedder {
     model: Option<EmbedModel>,
     cell: OnceLock<Result<Loaded, String>>,
-    /// The model's width, once its header could be read; a failure is tried again.
-    dimension: OnceLock<usize>,
+    /// What the model's header says, once it could be read; a failure is tried again.
+    header: OnceLock<Header>,
     /// Why the header could not be read when the model was last wanted.
     header_error: Mutex<Option<String>>,
+}
+
+/// What is known of the model before its weights are loaded.
+#[derive(Debug, Clone, Copy)]
+struct Header {
+    dimension: usize,
+    revision: &'static str,
+    fusion: Fusion,
 }
 
 #[cfg(feature = "embeddings")]
@@ -72,7 +81,7 @@ struct Loaded(Mutex<()>);
 
 impl LazyEmbedder {
     pub fn new(model: Option<EmbedModel>) -> Arc<Self> {
-        Arc::new(Self { model, cell: OnceLock::new(), dimension: OnceLock::new(), header_error: Mutex::new(None) })
+        Arc::new(Self { model, cell: OnceLock::new(), header: OnceLock::new(), header_error: Mutex::new(None) })
     }
 
     /// Whether an embedding model is configured and this build can run it.
@@ -109,20 +118,20 @@ impl LazyEmbedder {
     /// The model, loaded on first use. Loading is tried once, and not before the header can
     /// be read: a file that is missing or half written now may be there the next time.
     fn resolve(&self) -> Result<&Loaded, String> {
-        let header = self.dimension();
+        let header = self.header();
         *self.header_error.lock().unwrap_or_else(|p| p.into_inner()) = header.clone().err();
         header?;
         self.cell.get_or_init(|| load(self.model.as_ref())).as_ref().map_err(Clone::clone)
     }
 
-    /// The model's width, read from the GGUF header (no weights loaded).
-    fn dimension(&self) -> Result<usize, String> {
-        if let Some(dimension) = self.dimension.get() {
-            return Ok(*dimension);
+    /// The model's header, read from the GGUF (no weights loaded).
+    fn header(&self) -> Result<Header, String> {
+        if let Some(header) = self.header.get() {
+            return Ok(*header);
         }
         let model = self.model.as_ref().ok_or_else(|| "no embedding model configured".to_string())?;
-        let dimension = read_dimension(model)?;
-        Ok(*self.dimension.get_or_init(|| dimension))
+        let header = read_header(model)?;
+        Ok(*self.header.get_or_init(|| header))
     }
 }
 
@@ -140,27 +149,31 @@ fn load(_: Option<&EmbedModel>) -> Result<Loaded, String> {
 }
 
 #[cfg(feature = "embeddings")]
-fn read_dimension(model: &EmbedModel) -> Result<usize, String> {
+fn read_header(model: &EmbedModel) -> Result<Header, String> {
     let file = bfi_gguf::GgufFile::open(&model.gguf).map_err(|e| format!("{e:#}"))?;
-    file.header()
+    let dimension = file
+        .header()
         .arch_u64("embedding_length")
         .map(|n| n as usize)
         .filter(|n| *n > 0)
-        .ok_or_else(|| "the GGUF names no embedding_length".to_string())
+        .ok_or_else(|| "the GGUF names no embedding_length".to_string())?;
+    let recipe = bfi_models::EmbedRecipe::of(file.header());
+    let fusion = Fusion { k: recipe.rank_damping, vector_weight: recipe.vector_weight };
+    Ok(Header { dimension, revision: recipe.revision, fusion })
 }
 
 #[cfg(not(feature = "embeddings"))]
-fn read_dimension(_: &EmbedModel) -> Result<usize, String> {
+fn read_header(_: &EmbedModel) -> Result<Header, String> {
     Err("built without the embeddings feature".into())
 }
 
-/// The fingerprint of `model_id` at `dimension` under the engine's recipe.
+/// The fingerprint of `model_id` at `dimension` under the recipe with that revision.
 #[cfg(feature = "embeddings")]
-fn fingerprint_of(model_id: &str, dimension: usize) -> String {
+fn fingerprint_of(model_id: &str, revision: &str, dimension: usize) -> String {
     bf_index::embed::embedding_fingerprint(
         EMBED_VENDOR,
         model_id,
-        bfi_models::EMBED_RECIPE_REVISION,
+        revision,
         dimension,
         bfi_models::EMBED_POOLING,
         bfi_models::EMBED_NORMALISED,
@@ -168,16 +181,16 @@ fn fingerprint_of(model_id: &str, dimension: usize) -> String {
 }
 
 #[cfg(not(feature = "embeddings"))]
-fn fingerprint_of(_: &str, _: usize) -> String {
+fn fingerprint_of(_: &str, _: &str, _: usize) -> String {
     String::new()
 }
 
 impl Embedder for LazyEmbedder {
-    /// Empty while the model's width is unknown (nothing configured, or its file unreadable):
+    /// Empty while the model's header is unknown (nothing configured, or its file unreadable):
     /// the index then neither reads nor writes vectors.
     fn fingerprint(&self) -> String {
-        match (&self.model, self.dimension()) {
-            (Some(m), Ok(dim)) => fingerprint_of(&m.model_id, dim),
+        match (&self.model, self.header()) {
+            (Some(m), Ok(h)) => fingerprint_of(&m.model_id, h.revision, h.dimension),
             _ => String::new(),
         }
     }
@@ -193,6 +206,10 @@ impl Embedder for LazyEmbedder {
             Ok(_) => Err(anyhow!("embedder unavailable: built without the embeddings feature")),
             Err(msg) => Err(anyhow!("embedder unavailable: {msg}")),
         }
+    }
+
+    fn fusion(&self) -> Fusion {
+        self.header().map_or(Fusion::EQUAL, |h| h.fusion)
     }
 }
 
@@ -238,6 +255,35 @@ mod tests {
     #[cfg(feature = "embeddings")]
     #[test]
     fn the_fingerprint_is_the_canonical_one_for_the_recipe() {
-        assert_eq!(fingerprint_of("bonsai-4b-q1_0", 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+        assert_eq!(fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+    }
+
+    /// A GGUF that is only a header: `keys` and a width.
+    #[cfg(feature = "embeddings")]
+    fn header_only(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, model_id: &str) -> Arc<LazyEmbedder> {
+        use bfi_gguf::MetaValue;
+        let mut meta: std::collections::BTreeMap<String, MetaValue> =
+            keys.iter().map(|(k, v)| (k.to_string(), MetaValue::String(v.to_string()))).collect();
+        meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
+        meta.insert("qwen3.embedding_length".into(), MetaValue::U32(width));
+        let gguf = dir.join(format!("{model_id}.gguf"));
+        std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[]).unwrap()).unwrap();
+        LazyEmbedder::new(Some(EmbedModel { gguf, model_id: model_id.into() }))
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn regression_a_model_brings_its_own_revision_and_weights() {
+        // regression: one revision and equal weights stood for every model, so a recipe of one
+        // model's own would have made the others' indexes stale and changed their ranking.
+        let dir = tempfile::tempdir().unwrap();
+        let qwen = [("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")];
+        let qwen = header_only(dir.path(), &qwen, 1024, "qwen3-embedding-0.6b-q8_0");
+        assert_eq!(qwen.fingerprint(), "emb1|bfi|qwen3-embedding-0.6b-q8_0|r3|1024|last-token|l2");
+        assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0 });
+
+        let bonsai = header_only(dir.path(), &[("general.basename", "Bonsai")], 2560, "bonsai-4b-q1_0");
+        assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+        assert_eq!(bonsai.fusion(), Fusion::EQUAL);
     }
 }

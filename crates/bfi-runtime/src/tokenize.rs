@@ -2,10 +2,13 @@
 //! llama.cpp's pre-tokenizers in [`pretok`], merges in [`bpe`]) and SentencePiece
 //! (`"llama"`, in [`spm`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
 use bfi_gguf::ModelHeader;
+use bfi_models::EmbedRecipe;
+use unicode_normalization_alignments::UnicodeNormalization;
 
 use crate::byte_level;
 use crate::prompt_error::PromptError;
@@ -61,6 +64,8 @@ pub struct Tokenizer {
     specials: Specials,
     /// The tokens that end an answer.
     ends: EndTokens,
+    /// How the model's text is embedded; its `nfc` holds for every text.
+    embed_recipe: &'static EmbedRecipe,
 }
 
 impl Tokenizer {
@@ -127,6 +132,7 @@ impl Tokenizer {
             ignore_merges: pre.ignore_merges(),
             spm,
             specials: Specials::new(specials),
+            embed_recipe: EmbedRecipe::of(h),
             ..built
         })
     }
@@ -172,6 +178,7 @@ impl Tokenizer {
             ignore_merges: false,
             spm: None,
             specials: Specials::default(),
+            embed_recipe: &EmbedRecipe::GENERAL,
         }
     }
 
@@ -195,7 +202,8 @@ impl Tokenizer {
                     ids.push(id);
                     continue;
                 }
-                for piece in self.pre.pieces(segment) {
+                // After the special tokens are out: a mark that follows one never joins it.
+                for piece in self.pre.pieces(&self.normalised(segment)) {
                     self.bpe(piece, &mut merger, &mut ids)?;
                 }
             }
@@ -207,6 +215,19 @@ impl Tokenizer {
             }
         }
         Ok(ids)
+    }
+
+    /// `segment` as the vocabulary was trained on it.
+    fn normalised<'a>(&self, segment: &'a str) -> Cow<'a, str> {
+        if !self.embed_recipe.nfc || segment.is_ascii() {
+            return Cow::Borrowed(segment);
+        }
+        Cow::Owned(segment.nfc().map(|(c, _)| c).collect())
+    }
+
+    /// How this model's file is embedded ([`EmbedRecipe::of`] its header).
+    pub fn embed_recipe(&self) -> &'static EmbedRecipe {
+        self.embed_recipe
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
@@ -316,6 +337,8 @@ fn no_byte(b: u8) -> anyhow::Error {
 mod differential_tests;
 #[cfg(test)]
 pub(crate) mod ends_tests;
+#[cfg(test)]
+mod nfc_tests;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]

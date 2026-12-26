@@ -46,6 +46,7 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // architectures = the GGUF general.architecture values that backend's load accepts (more on the CPU):
 // refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
 // s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
+// s.embeddingModels = the same for each model with a recipe of its own, by name: { "qwen3-embedding-0.6b": … }.
 // It names the recipe; it does not say embed() is available: only a model on the CPU embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
@@ -176,7 +177,7 @@ state: the input's tokens plus the model's end token, the LAST token's state aft
 output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the GGUF).
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
-before the first `embed`. Inputs are cut at 1024 tokens (tail first,
+before the first `embed`, and `support().embeddingModels` the recipes of the models with their own. Inputs are cut at 1024 tokens (tail first,
 end token kept). It needs a model on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
