@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use bfi_gguf::{writer::write_gguf, MetaValue};
+use bfi_gguf::writer::write_gguf;
+use bfi_gguf::{MetaValue, TYPE_Q8_0};
 
+use super::embed_weights_tests::matrix;
 use super::*;
 
 const TURN_END: u32 = 1;
@@ -22,13 +24,14 @@ fn last_token() -> (&'static str, MetaValue) {
     key("qwen3.pooling_type", 3)
 }
 
-/// A qwen3 file of three tokens with `keys` in its header.
+/// A qwen3 file of three tokens and one Q8_0 matrix, with `keys` in its header.
 fn tokenizer(keys: &[(&str, MetaValue)]) -> Tokenizer {
     let tokens = ["a", "<|im_end|>", "<|endoftext|>"].map(|t| MetaValue::String(t.into()));
     let mut meta: BTreeMap<String, MetaValue> = keys.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
     meta.insert("tokenizer.ggml.tokens".into(), MetaValue::Array(tokens.into()));
-    Tokenizer::from_header(&ModelHeader::from_bytes(&write_gguf(&meta, &[]).unwrap()).unwrap()).unwrap()
+    let weights = matrix("token_embd.weight", TYPE_Q8_0);
+    Tokenizer::from_header(&ModelHeader::from_bytes(&write_gguf(&meta, &[weights]).unwrap()).unwrap()).unwrap()
 }
 
 fn ids(tok: &Tokenizer) -> Vec<u32> {
