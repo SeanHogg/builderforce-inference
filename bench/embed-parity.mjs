@@ -6,6 +6,10 @@
 //
 // EXE of --bfi is bfi-runtime's embed_texts example; --float has the same weights as F16. Both
 // engines get the text alone, so the end token, the pooling and the norm are each engine's own.
+//
+// llama.cpp does not apply Unicode NFC, which the model's own tokenizer.json does and bfi must do.
+// So llama.cpp is given every text in NFC and bfi the text as it is. The report names the texts for
+// which that is another text; bfi's ids are held to tokenizer.json's on the text as it is.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -63,6 +67,9 @@ export async function bfiVectors({ bfi, threads, out }, gguf, texts) {
   return rows;
 }
 
+/** `text` in NFC, its special tokens apart: a mark after one must not join its ">". */
+export const composed = (text) => text.split(/(<\|[a-z_]+\|>)/).map((part) => part.normalize('NFC')).join('');
+
 const same = (a, b) => a.length === b.length && a.every((id, i) => id === b[i]);
 
 /**
@@ -89,10 +96,12 @@ export function verdict(names, { bfi, llama, float, official }) {
   return { rows, meanCosine, floatRatio, failures };
 }
 
-export function markdown({ rows, meanCosine, floatRatio, failures }, threads) {
+export function markdown({ rows, meanCosine, floatRatio, failures }, threads, changed = []) {
   const cells = (r) => [r.name, r.tokens, r.cosine.toFixed(6), r.bfiFloat.toExponential(2), r.llamaFloat.toExponential(2), r.bfiMs.toFixed(0), r.llamaMs.toFixed(0)];
   return [
     `**${failures.length ? 'FAIL' : 'PASS'}**: ${rows.length} texts, ${threads} threads. Cosine of bfi with llama.cpp: least ${Math.min(...rows.map((r) => r.cosine)).toFixed(6)}, mean ${meanCosine.toFixed(6)}. bfi's distance from the float weights is ${floatRatio.toFixed(2)} times llama.cpp's.`,
+    '',
+    `llama.cpp was given the NFC form, another text than bfi's, of: ${changed.join('; ') || 'none'}.`,
     '',
     ...failures.map((f) => `- ${f}`),
     '',
@@ -105,12 +114,13 @@ export function markdown({ rows, meanCosine, floatRatio, failures }, threads) {
 
 async function run(o) {
   const texts = TEXTS.map((t) => t.text);
-  const llama = await llamaVectors(o, o.gguf, texts);
-  const float = await llamaVectors(o, o.float, texts);
+  const nfc = texts.map(composed);
+  const llama = await llamaVectors(o, o.gguf, nfc);
+  const float = await llamaVectors(o, o.float, nfc);
   const bfi = await bfiVectors(o, o.gguf, texts);
   const official = JSON.parse(readFileSync(join(o.out, 'official-ids.json'), 'utf8'));
   const result = verdict(TEXTS.map((t) => t.name), { bfi, llama, float, official });
-  const text = markdown(result, o.threads);
+  const text = markdown(result, o.threads, TEXTS.filter((t, i) => t.text !== nfc[i]).map((t) => t.name));
   writeFileSync(join(o.out, 'results.md'), text);
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ limits: LIMITS, ...result }));
   console.log(text);
