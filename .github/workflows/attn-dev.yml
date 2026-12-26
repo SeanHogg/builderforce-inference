@@ -1,0 +1,23 @@
+# Throwaway (branch bench/ai15-prefill-attndev* only): lints, tests and unit timings of the attention panels.
+name: Attention dev
+on:
+  push:
+    branches: ["bench/ai15-prefill-attndev*"]
+permissions:
+  contents: read
+jobs:
+  dev:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{ os: ubuntu-24.04, n: 1 }, { os: ubuntu-24.04-arm, n: 1 }]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//')"
+      - run: cargo clippy -p bfi-core --all-targets -- -A clippy::chunks_exact_to_as_chunks 2>&1 | grep -aE '^(warning|error)|-->' | sed 's/^/LINT /' | head -60
+      - run: cargo test --release -p bfi-core 2>&1 | tail -60; exit ${PIPESTATUS[0]}
+      - run: |
+          for i in 1 2; do cargo test -q --release -p bfi-core time_prefill_gmacs -- --skip attention --ignored --nocapture --test-threads=1 | grep '^|' | sed 's/^/RES /'; done
