@@ -41,7 +41,10 @@ fn cpu_and_os() -> bool {
 }
 
 /// Ask Linux for the 8 KB tile data state, which it grants a process on request
-/// (`arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)`), for all its threads.
+/// (`arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)`), for all its threads. A signal then saves
+/// the tiles too, so from the grant on Linux refuses a `sigaltstack` too small for them, and it
+/// refuses the grant while a thread has one. That concerns a program that embeds bfi and sets
+/// signal stacks of its own: size them by `getauxval(AT_MINSIGSTKSZ)`, or set `BFI_AMX=0`.
 #[cfg(target_os = "linux")]
 fn permitted() -> bool {
     const SYS_ARCH_PRCTL: i64 = 158;
