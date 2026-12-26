@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use bfi_gguf::{MetaValue, ModelHeader, TensorInfo};
 
 use super::{base_in_out, LoraAdapter, LoraError, LoraPair};
+use crate::arch::architecture_for;
 
 /// A tensor the converter reorders.
 struct Reordered {
@@ -47,13 +48,6 @@ static REORDERED: &[Reordered] = &[
     Reordered { arch: "qwen35", gguf: "ssm_out", side: Side::Columns, order: V_ROWS },
 ];
 
-/// Tensors that hold the rows of several, in this order. All but the first are equally wide.
-static FUSED: &[(&str, &[&str])] = &[
-    ("attn_qkv_gate", &["attn_qkv", "attn_gate"]),
-    ("ssm_beta_alpha", &["ssm_beta", "ssm_alpha"]),
-    ("attn_qkv", &["attn_q", "attn_k", "attn_v"]),
-];
-
 impl Reordered {
     /// For each of the `len` stored rows (or columns) the one the adapter has there, or
     /// `None` when the order is the same, or the header's heads do not fit `len` (which the
@@ -74,7 +68,8 @@ impl Reordered {
                 [1, k_heads, v_heads / k_heads, width.map_or(Some(1), get)?]
             }
         };
-        if x == 1 || y == 1 {
+        // No `y`: more heads than `len` has rows for.
+        if x == 1 || y <= 1 {
             return None;
         }
         let ordered = [groups, x, y].iter().try_fold(width, |n, d| n.checked_mul(*d))?;
@@ -107,28 +102,41 @@ impl Reordered {
     }
 }
 
-/// `blk.{i}.{stem}.weight` as (`blk.{i}`, stem).
-fn stem(tensor: &str) -> Option<(&str, &str)> {
-    tensor.strip_suffix(".weight")?.rsplit_once('.')
+/// A weight that is some of the rows of a tensor.
+struct Part<'h> {
+    holder: &'h TensorInfo,
+    first: usize,
+    rows: usize,
 }
 
-/// The tensor of `h` that holds `tensor`'s rows among others, and how many tensors of their
-/// width end it, `tensor` the first of those (0: `tensor`'s rows are its first).
-fn holder<'h>(h: &'h ModelHeader, tensor: &str) -> Option<(&'h TensorInfo, usize)> {
-    if h.tensor(tensor).is_ok() {
-        return None;
+/// The weights `h` has only as rows of a tensor its loader cuts, by name
+/// ([`crate::Architecture::fused_tensors`]). A header the loader refuses has none: the load
+/// itself says why.
+fn parts(h: &ModelHeader) -> BTreeMap<String, Part<'_>> {
+    let arch = h.architecture().and_then(architecture_for);
+    let mut found = BTreeMap::new();
+    for fused in arch.and_then(|a| a.fused_tensors(h).ok()).unwrap_or_default() {
+        let Ok(holder) = h.tensor(&format!("blk.{}.{}", fused.layer, fused.name)) else { continue };
+        if fused.parts.iter().map(|(_, rows)| rows).sum::<usize>() != base_in_out(&holder.dims).1 {
+            continue;
+        }
+        let mut first = 0;
+        for (part, rows) in fused.parts {
+            let name = format!("blk.{}.{part}", fused.layer);
+            if h.tensor(&name).is_err() {
+                found.insert(name, Part { holder, first, rows });
+            }
+            first += rows;
+        }
     }
-    let (block, stem) = stem(tensor)?;
-    FUSED.iter().find_map(|(fused, parts)| {
-        let part = parts.iter().position(|p| *p == stem)?;
-        let info = h.tensor(&format!("{block}.{fused}.weight")).ok()?;
-        Some((info, if part == 0 { 0 } else { parts.len() - part }))
-    })
+    found
 }
 
-/// The tensor of `h` that holds `tensor`'s rows, alone or among others.
-pub(super) fn stored_info<'h>(h: &'h ModelHeader, tensor: &str) -> Option<&'h TensorInfo> {
-    h.tensor(tensor).ok().or_else(|| holder(h, tensor).map(|(info, _)| info))
+/// The tensors of `h` that hold `targets`, alone or among others, each once.
+pub(super) fn holders<'h, 't>(h: &'h ModelHeader, targets: impl Iterator<Item = &'t str>) -> Vec<&'h TensorInfo> {
+    let parts = parts(h);
+    let of = |t: &str| h.tensor(t).ok().or_else(|| parts.get(t).map(|part| part.holder));
+    targets.filter_map(of).map(|info| (&info.name, info)).collect::<BTreeMap<_, _>>().into_values().collect()
 }
 
 impl LoraPair {
@@ -155,10 +163,11 @@ impl LoraAdapter {
         self.check_architecture(header)?;
         let arch = header.architecture().unwrap_or("");
         let reordered = |tensor: &str| {
-            let (_, stem) = stem(tensor)?;
+            let (_, stem) = tensor.strip_suffix(".weight")?.rsplit_once('.')?;
             REORDERED.iter().find(|r| r.arch == arch && r.gguf == stem)
         };
-        if self.pairs.keys().all(|t| reordered(t).is_none() && holder(header, t).is_none()) {
+        let parts = parts(header);
+        if self.pairs.keys().all(|t| reordered(t).is_none() && !parts.contains_key(t)) {
             self.check_base(header)?;
             return Ok(Cow::Borrowed(self));
         }
@@ -168,21 +177,24 @@ impl LoraAdapter {
             if let Some(r) = reordered(tensor) {
                 r.apply(header, &mut pair);
             }
-            let Some((info, to_the_end)) = holder(header, tensor) else {
+            let Some(part) = parts.get(tensor) else {
                 pairs.insert(tensor.clone(), (key.clone(), pair));
                 continue;
             };
-            let (n_in, rows) = base_in_out(&info.dims);
-            let first = if to_the_end == 0 { Some(0) } else { pair.n_out.checked_mul(to_the_end).and_then(|n| rows.checked_sub(n)) };
-            let Some(first) = first.filter(|_| pair.n_in == n_in && pair.n_out <= rows) else {
-                return Err(super::shape_mismatch(&info.name, &pair, (n_in, rows)));
-            };
-            let pair = pair.among(rows, first);
-            let joined = match pairs.remove(&info.name) {
+            let whole = &part.holder.name;
+            if let Some((other, _)) = self.pairs.get(whole) {
+                return Err(LoraError::Malformed(format!("{key} and {other} both change {whole}")));
+            }
+            let (n_in, rows) = base_in_out(&part.holder.dims);
+            if (pair.n_in, pair.n_out) != (n_in, part.rows) {
+                return Err(super::shape_mismatch(tensor, &pair, (n_in, part.rows)));
+            }
+            let pair = pair.among(rows, part.first);
+            let joined = match pairs.remove(whole) {
                 Some((first_key, held)) => (first_key, held.plus(pair)),
                 None => (key.clone(), pair),
             };
-            pairs.insert(info.name.clone(), joined);
+            pairs.insert(whole.clone(), joined);
         }
         let stored = Self { config: self.config.clone(), pairs, architecture: self.architecture.clone() };
         stored.check_base(header)?;

@@ -1,6 +1,7 @@
 //! qwen35 (Bonsai hybrid) model tests, moved out of lib_tests.rs unchanged.
 
 use super::*;
+use crate::lora::write_f32_tensors;
 
 #[test]
 fn qwen35_from_gguf_synthetic_header() {
@@ -209,6 +210,50 @@ fn regression_embed_ids_empties_the_recurrent_state_too() {
     assert!(crate::embed_ids(model.as_ref(), &ids, &mut used).is_err());
     assert_eq!(used.n, 0);
     assert_eq!(row_bits(&model.forward(&ids, &pos, &mut used).unwrap()), row_bits(&want));
+}
+
+/// What the file load and the streamed one each say to a rank-1 adapter on `module` of
+/// `layer`, of `rows` rows.
+fn refusals(toy: &Qwen35Toy, layer: usize, module: &str, rows: usize) -> [Option<LoraError>; 2] {
+    let key = |half: &str| format!("model.layers.{layer}.self_attn.{module}.lora_{half}.weight");
+    let (a, b) = (key("A"), key("B"));
+    let config = LoraConfig { r: 1, alpha: 1.0, rslora: false, target_modules: None, base_model: None };
+    let halves = [(a.as_str(), vec![1, 8], vec![0.5; 8]), (b.as_str(), vec![rows, 1], vec![0.5; rows])];
+    let adapter = LoraAdapter::from_parts(config, &write_f32_tensors(&halves)).unwrap();
+    let bytes = toy.write();
+    let (_dir, file) = open_bytes(&bytes);
+    let errors = [
+        load_model_with(&file, Arc::new(CpuBackend), Some(&adapter)).err(),
+        crate::test_fixtures::stream_session(&bytes, Some(&adapter), 8).err(),
+    ];
+    errors.map(|e| e.map(|e| LoraError::in_chain(&e).cloned().unwrap_or_else(|| panic!("not a refusal: {e:#}"))))
+}
+
+#[test]
+fn regression_a_delta_layer_has_no_query_projection() {
+    // regression: its `attn_qkv` was taken for the one a full layer's Q, K and V may be fused in.
+    for fused in [false, true] {
+        let toy = Qwen35Toy { output: None, kernel: 4, v_heads: 2, fused };
+        for module in ["q_proj", "k_proj", "v_proj"] {
+            for error in refusals(&toy, 0, module, 4) {
+                assert!(matches!(&error, Some(LoraError::MissingTensor { .. })), "{module}, fused {fused}: {error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn regression_a_part_of_a_fused_matrix_has_the_bases_rows() {
+    // regression: fewer K rows were added further down, to V's.
+    for fused in [false, true] {
+        let toy = Qwen35Toy { output: None, kernel: 4, v_heads: 2, fused };
+        for (module, rows) in [("q_proj", 16), ("k_proj", 4), ("v_proj", 4)] {
+            assert_eq!(refusals(&toy, 1, module, rows), [None, None], "{module}, fused {fused}");
+            for error in refusals(&toy, 1, module, rows / 2) {
+                assert!(matches!(&error, Some(LoraError::ShapeMismatch { base_out, .. }) if *base_out == rows), "{module}, fused {fused}: {error:?}");
+            }
+        }
+    }
 }
 
 #[test]

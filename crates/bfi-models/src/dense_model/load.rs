@@ -81,7 +81,7 @@ pub(crate) fn assemble(
     };
     let tok_embd = cfg.base.checked_embedding(require("token_embd.weight")?)?;
     let c = &cfg.base;
-    let dims = LayerDims::new(c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim);
+    let dims = c.layer_dims();
 
     let mut layers = Vec::with_capacity(c.n_layer);
     for i in 0..c.n_layer {
@@ -124,7 +124,7 @@ fn fused_weights(
 ) -> anyhow::Result<DenseWeights> {
     let mut w = |name: &str| require(&format!("blk.{i}.{name}.weight"));
     let attn_norm = w("attn_norm")?;
-    let [wq, wk, wv]: [Tensor; 3] = split_rows(b, &w("attn_qkv")?, &[dims.q_out(), dims.kv_out(), dims.kv_out()])
+    let [wq, wk, wv]: [Tensor; 3] = split_rows(b, &w("attn_qkv")?, &dims.qkv_parts(dims.q_out()).1.map(|(_, rows)| rows))
         .map_err(|e| anyhow!("blk.{i}.attn_qkv: {e}"))?
         .try_into()
         .map_err(|_| anyhow!("blk.{i}.attn_qkv: expected 3 parts"))?;

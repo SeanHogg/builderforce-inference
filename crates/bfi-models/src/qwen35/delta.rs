@@ -15,6 +15,7 @@ use bfi_gguf::ModelHeader;
 
 use super::projections::{LayerSource, Projections};
 use super::ARCH_NAME;
+use crate::arch::Parts;
 use crate::hadamard::{fold_owned, Fold, VHeads};
 use crate::state::SeqState;
 use crate::tutil;
@@ -86,6 +87,16 @@ impl DeltaDims {
         2 * self.k_out() + self.v_out()
     }
 
+    /// The one tensor a file may hold `[q | k | v]` and the gate z in.
+    pub(super) fn qkv_z_parts(&self) -> Parts<2> {
+        ("attn_qkv_gate.weight", [("attn_qkv.weight", self.channels()), ("attn_gate.weight", self.v_out())])
+    }
+
+    /// The same for beta and alpha.
+    pub(super) fn beta_alpha_parts(&self) -> Parts<2> {
+        ("ssm_beta_alpha.weight", [("ssm_beta.weight", self.v_heads), ("ssm_alpha.weight", self.v_heads)])
+    }
+
     /// One layer's recurrent state.
     pub(super) fn state_shape(&self) -> [usize; 3] {
         [self.v_heads, self.head_dim, self.head_dim]
@@ -121,18 +132,8 @@ impl DeltaAttn {
         ensure!(conv.shape.len() == 2, "blk.{}.ssm_conv1d.weight {:?} is not [channels, kernel]", at.layer, conv.shape);
         Ok(Self {
             dims,
-            qkv_z: Projections::load(
-                at,
-                "attn_qkv_gate.weight",
-                [("attn_qkv.weight", dims.channels()), ("attn_gate.weight", dims.v_out())],
-                n_embd,
-            )?,
-            beta_alpha: Projections::load(
-                at,
-                "ssm_beta_alpha.weight",
-                [("ssm_beta.weight", heads), ("ssm_alpha.weight", heads)],
-                n_embd,
-            )?,
+            qkv_z: Projections::load(at, dims.qkv_z_parts(), n_embd)?,
+            beta_alpha: Projections::load(at, dims.beta_alpha_parts(), n_embd)?,
             conv: tutil::transposed(&conv)?,
             dt_bias: at.vector("ssm_dt.bias", heads)?,
             a: at.vector("ssm_a", heads)?,
