@@ -31,9 +31,9 @@ on:
         required: true
         default: 'main'
       rounds:
-        description: 'Samples per cell (rounds)'
+        description: 'Samples per cell (7 for the final comparison)'
         required: true
-        default: '5'
+        default: '7'
       llama_tag:
         description: 'llama.cpp release tag (prebuilt asset and source build)'
         required: true
@@ -43,7 +43,7 @@ on:
         required: true
         default: '4b410dc16a0a1a2857d2744f7e29f3e4a2145273'
       engines:
-        description: 'Run the three-engine bench (false skips building bfi A, llama.cpp, ik_llama.cpp and the bench itself)'
+        description: 'Run the three-engine bench (required for the final comparison)'
         type: boolean
         required: false
         default: true
@@ -51,7 +51,7 @@ on:
         description: 'Run the per-op decode profile (decode_profile, bfi B) on the same runner and threads (after the engines bench when both are on)'
         type: boolean
         required: false
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -64,7 +64,7 @@ jobs:
   bench:
     name: bench (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 240
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -78,16 +78,17 @@ jobs:
     env:
       LLAMA_TAG: ${{ inputs.llama_tag }}
       IK_SHA: ${{ inputs.ik_sha }}
-      # Hugging Face revisions of the model repos (the files the 2026-12-24 run measured).
+      # Hugging Face revisions. The 4B digest also matches CPU run 51912023545.
       QWEN3_REV: 50968a4468ef4233ed78cd7c3de230dd1d61a56b
       QWEN3_1B7_REV: d7f544eead698dbd1f15126ef60b45a1e1933222
+      QWEN3_4B_REV: 22c9fc8a8c7700b76a1789366280a6a5a1ad1120
       BONSAI_REV: 210a9e99f79cb184909d49595906526eb2b3dd9a
       CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
     steps:
-      - name: Fail fast when both inputs are off
-        if: ${{ !inputs.engines && !inputs.profile }}
+      - name: Check final benchmark inputs
+        if: ${{ !inputs.engines || inputs.rounds != '7' }}
         run: |
-          echo "::error::engines and profile are both false: nothing to run. Set at least one to true."
+          echo "::error::The final comparison requires engines=true and rounds=7."
           exit 1
 
       - uses: actions/checkout@v4
@@ -99,6 +100,9 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Check benchmark protocol
+        run: node --test repo/scripts/final-benchmark.test.mjs repo/bench/engines-bench.test.mjs
+
       # Pinned to the stable the 2026-12-24 run used, so A and B builds compare across dispatches.
       # dtolnay/rust-toolchain master at d915a31 (2026-12-24).
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -106,15 +110,21 @@ jobs:
           toolchain: 1.100.1
 
       - name: Resolve the two bfi commits
+        env:
+          A_REF: ${{ inputs.bfi_a }}
+          B_REF: ${{ inputs.bfi_b }}
         run: |
           set -euo pipefail
           cd repo
-          A=$(git rev-parse --verify "${{ inputs.bfi_a }}^{commit}")
-          B=$(git rev-parse --verify "${{ inputs.bfi_b }}^{commit}")
+          if [[ "$B_REF" == main ]]; then B_REF=origin/main; fi
+          A=$(git rev-parse --verify --end-of-options "${A_REF}^{commit}")
+          B=$(git rev-parse --verify --end-of-options "${B_REF}^{commit}")
           echo "BFI_A_SHA=$A" >> "$GITHUB_ENV"
           echo "BFI_B_SHA=$B" >> "$GITHUB_ENV"
-          git worktree add ../src-a "$A"
-          git worktree add ../src-b "$B"
+          git clone -q --no-checkout . ../src-a
+          git clone -q --no-checkout . ../src-b
+          git -C ../src-a checkout -q --detach "$A"
+          git -C ../src-b checkout -q --detach "$B"
           echo "A=$A B=$B"
 
       - name: Machine before the build
@@ -220,7 +230,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: bench-models-${{ env.QWEN3_REV }}-${{ env.QWEN3_1B7_REV }}-${{ env.BONSAI_REV }}-v3
+          key: bench-models-${{ env.QWEN3_REV }}-${{ env.QWEN3_1B7_REV }}-${{ env.QWEN3_4B_REV }}-${{ env.BONSAI_REV }}-v3
 
       - name: Download models (same public files the local runs used, pinned by HF revision and SHA256)
         run: |
@@ -230,11 +240,13 @@ jobs:
           get Qwen3-0.6B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q4_K_M.gguf"
           get Qwen3-0.6B-Q8_0.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q8_0.gguf"
           get Qwen3-1.7B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/$QWEN3_1B7_REV/Qwen3-1.7B-Q4_K_M.gguf"
+          get Qwen3-4B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/$QWEN3_4B_REV/Qwen3-4B-Q4_K_M.gguf"
           get Bonsai-1.7B-Q1_0.gguf "https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/$BONSAI_REV/Bonsai-1.7B-Q1_0.gguf"
           printf '%s  %s\n' \
             ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a models/Qwen3-0.6B-Q4_K_M.gguf \
             e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c models/Qwen3-0.6B-Q8_0.gguf \
             b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897 models/Qwen3-1.7B-Q4_K_M.gguf \
+            f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a models/Qwen3-4B-Q4_K_M.gguf \
             3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3 models/Bonsai-1.7B-Q1_0.gguf \
             | sha256sum -c -
           sha256sum models/*.gguf | tee models.sha256
@@ -267,6 +279,7 @@ jobs:
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
             --model "Qwen3-1.7B-Q4_K_M=$PWD/models/Qwen3-1.7B-Q4_K_M.gguf" \
+            --model "Qwen3-4B-Q4_K_M=$PWD/models/Qwen3-4B-Q4_K_M.gguf" \
             --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf" \
             --pair bfi_b:bfi_a \
             --pair bfi_a:llamacpp_prebuilt --pair bfi_a:llamacpp_source --pair bfi_a:ik_llama \
@@ -295,6 +308,24 @@ jobs:
             --engine "llamacpp_source=$PWD/llama-src/build/bin/llama-bench" --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf"
+
+      - name: Record actual candidate token counts separately after timing
+        if: inputs.engines
+        run: |
+          set -euo pipefail
+          export BFI_THREADS="$THREADS"
+          {
+            echo
+            echo '### Candidate prompt tokens for pp512'
+            echo 'bfi repeats a word with a trailing space 512 times. Tokenization can add a token.'
+            echo
+            echo '| Model | Tokens read |'
+            echo '| --- | ---: |'
+            for model in models/*.gguf; do
+              tokens=$(target-b/release/bfi bench "$model" --pp 512 --tg 1 --metrics-json | jq -er '.ppPromptTokens | numbers | select(. > 0)')
+              echo "| ${model##*/} | $tokens |"
+            done
+          } >> bench-out/pp-counts.md
 
       # Why bfi decode (tg128) trails llama.cpp: the per-op table (and GB/s per matmul shape) of
       # the candidate build B on this same runner, thread count and models, 3 interleaved rounds.
@@ -364,6 +395,7 @@ jobs:
         if: always()
         run: |
           if [ -f bench-out/results.md ]; then cat bench-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f bench-out/pp-counts.md ]; then cat bench-out/pp-counts.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f bench-out/lengths.md ]; then cat bench-out/lengths.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f profile-out/index.md ]; then cat profile-out/index.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f profile-out/prefill.md ]; then cat profile-out/prefill.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -375,6 +407,7 @@ jobs:
           path: |
             bench-out/results.json
             bench-out/results.md
+            bench-out/pp-counts.md
             bench-out/lengths.json
             bench-out/lengths.md
             models.sha256
