@@ -80,6 +80,7 @@ jobs:
       IK_SHA: ${{ inputs.ik_sha }}
       # Hugging Face revisions of the model repos (the files the 2026-12-24 run measured).
       QWEN3_REV: 50968a4468ef4233ed78cd7c3de230dd1d61a56b
+      QWEN3_1B7_REV: d7f544eead698dbd1f15126ef60b45a1e1933222
       BONSAI_REV: 210a9e99f79cb184909d49595906526eb2b3dd9a
       CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
     steps:
@@ -219,7 +220,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: models
-          key: bench-models-${{ env.QWEN3_REV }}-${{ env.BONSAI_REV }}-v2
+          key: bench-models-${{ env.QWEN3_REV }}-${{ env.QWEN3_1B7_REV }}-${{ env.BONSAI_REV }}-v3
 
       - name: Download models (same public files the local runs used, pinned by HF revision and SHA256)
         run: |
@@ -228,10 +229,12 @@ jobs:
           get() { [ -s "models/$1" ] || curl -fL --retry 5 -C - -o "models/$1" "$2"; }
           get Qwen3-0.6B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q4_K_M.gguf"
           get Qwen3-0.6B-Q8_0.gguf "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$QWEN3_REV/Qwen3-0.6B-Q8_0.gguf"
+          get Qwen3-1.7B-Q4_K_M.gguf "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/$QWEN3_1B7_REV/Qwen3-1.7B-Q4_K_M.gguf"
           get Bonsai-1.7B-Q1_0.gguf "https://huggingface.co/prism-ml/Bonsai-1.7B-gguf/resolve/$BONSAI_REV/Bonsai-1.7B-Q1_0.gguf"
           printf '%s  %s\n' \
             ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a models/Qwen3-0.6B-Q4_K_M.gguf \
             e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c models/Qwen3-0.6B-Q8_0.gguf \
+            b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897 models/Qwen3-1.7B-Q4_K_M.gguf \
             3d7c6c90dd98717a203adb22d5eacd2581850e40aa5327e144b97766cae5f7e3 models/Bonsai-1.7B-Q1_0.gguf \
             | sha256sum -c -
           sha256sum models/*.gguf | tee models.sha256
@@ -263,12 +266,14 @@ jobs:
             --engine "ik_llama=$PWD/ik-src/build/bin/llama-bench" \
             --model "Qwen3-0.6B-Q4_K_M=$PWD/models/Qwen3-0.6B-Q4_K_M.gguf" \
             --model "Qwen3-0.6B-Q8_0=$PWD/models/Qwen3-0.6B-Q8_0.gguf" \
+            --model "Qwen3-1.7B-Q4_K_M=$PWD/models/Qwen3-1.7B-Q4_K_M.gguf" \
             --model "Bonsai-1.7B-Q1_0=$PWD/models/Bonsai-1.7B-Q1_0.gguf" \
             --pair bfi_b:bfi_a \
             --pair bfi_a:llamacpp_prebuilt --pair bfi_a:llamacpp_source --pair bfi_a:ik_llama \
             --pair bfi_b:llamacpp_prebuilt --pair bfi_b:llamacpp_source --pair bfi_b:ik_llama \
             --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source --pair llamacpp_norepack:llamacpp_source \
             --meta "runner=${{ matrix.runner }} (${{ matrix.arch }})" \
+            --meta "cpuid=$(bash repo/scripts/cpuid-bits.sh)" \
             --meta "image=${ImageOS:-unknown} ${ImageVersion:-unknown}" \
             --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" \
             --meta "llama_tag=$LLAMA_TAG" --meta "ik_sha=$IK_SHA" \
@@ -333,6 +338,7 @@ jobs:
           set -euo pipefail
           mkdir -p profile-out
           { lscpu | grep -E 'Model name|L1d|L2|L3'; lscpu | grep -oE 'avx512_vnni|avx_vnni|amx_int8|i8mm|asimddp' | sort -u | tr '\n' ' '; echo; } | tee profile-out/prefill.md
+          bash repo/scripts/cpuid-bits.sh | tee -a profile-out/prefill.md
           export BFI_THREADS="$THREADS"
           # bfi A is profiled beside B (interleaved) where its decode_profile has the prefill mode.
           builds=b
