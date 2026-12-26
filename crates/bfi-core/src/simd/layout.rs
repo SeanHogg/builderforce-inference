@@ -12,7 +12,6 @@
 //! `block_q8_0x16` in ggml-cpu/repack.h) and ik_llama.cpp (`_r8`, `_r4`). Ours are the packed
 //! 6-bit values ([`put_six`]) and which two rows share a byte.
 //!
-//!
 //! - **`Q4_K`** (2304 B): `d` f16[16]; `dmin` f16[16]; four 48-byte triples of 6-bit values
 //!   ([`put_six`]): the scales of sub-blocks 0..4 and 4..8 (row order), then the mins of
 //!   sub-blocks 0..4 and 4..8 (vector `i` = rows `4i..4i + 4`, four sub-blocks each); 64
