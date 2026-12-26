@@ -99,7 +99,7 @@ static PREFILL_AVX512: Prefill = Prefill {
         softmax: |scores| unsafe { exp512::softmax_lanes(scores) },
         add: |outs, w, v, stride| unsafe { attn_rows::add_panel::<attn512::Avx512Rows>(outs, w, v, stride) },
         step: panel512::STEP,
-        min_rows: 8,
+        min_rows: 12,
     }),
     softmax: Some(|row| unsafe { exp512::softmax(row) }),
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),

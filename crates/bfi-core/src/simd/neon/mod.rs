@@ -94,7 +94,7 @@ pub(super) fn prefill() -> &'static Prefill {
         softmax: |scores| unsafe { expf::softmax_lanes(scores) },
         add: |outs, w, v, stride| unsafe { attn_rows::add_panel::<attn::NeonRows>(outs, w, v, stride) },
         step: attn::STEP,
-        min_rows: 8,
+        min_rows: 15,
     };
     static NEON: Prefill = Prefill {
         attn: Some(AttnRows { min_rows: usize::MAX, ..ATTN }),

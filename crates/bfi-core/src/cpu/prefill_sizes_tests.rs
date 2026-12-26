@@ -91,7 +91,7 @@ fn time_prefill_gmacs_of_attention_units() {
     let Some(a) = prefill::active().attn else { return };
     println!("attention unit, ns per (query, key) of {D} floats\n| rows | keys | per pair | key block 32 | 64 | 128 | 256 | 512 | panels, softmax included | softmax by rows |\n|---|---|---|---|---|---|---|---|---|---|");
     for keys in [128, 512, 2048] {
-        for rows in [1, 2, 4, 8, 16, 32] {
+        for rows in [1, 2, 4, 8, 10, 12, 14, 16, 20, 24, 28, 32] {
             let b = [blocked::<32>(a, rows, keys), blocked::<64>(a, rows, keys), blocked::<128>(a, rows, keys), blocked::<256>(a, rows, keys), blocked::<512>(a, rows, keys)];
             println!("| {rows} | {keys} | {:.1} | {} | {:.1} | {:.1} |", per_pair(rows, keys), b.map(|v| format!("{v:.1}")).join(" | "), panels(rows, keys), softmax(rows, keys));
         }

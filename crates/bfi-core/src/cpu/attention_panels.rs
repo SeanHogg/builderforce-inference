@@ -18,10 +18,11 @@ thread_local! {
     static SCORES: Cell<Vec<Lanes>> = const { Cell::new(Vec::new()) };
 }
 
-/// The level's kernels for a unit of `n_rows` query rows of `d`, if it has them and they
-/// were timed faster for it than `attention_blocks`.
+/// The level's kernels for a unit of `n_rows` query rows of `d`, if it has them and its
+/// panels hold `min_rows` rows each on average. A unit with fewer, such as every decode
+/// step's or one of 17 rows, stays whole on `attention_blocks` or the per-pair loop.
 pub(super) fn kernels(n_rows: usize, d: usize) -> Option<&'static AttnPanels> {
-    prefill::active().panels.as_ref().filter(|p| n_rows >= p.min_rows && d.is_multiple_of(p.step))
+    prefill::active().panels.as_ref().filter(|p| n_rows > 0 && n_rows >= p.min_rows * n_rows.div_ceil(PANEL_ROWS) && d.is_multiple_of(p.step))
 }
 
 /// The unit's output rows. `rows` are `attention::attend_unit`'s `(first query value, keys

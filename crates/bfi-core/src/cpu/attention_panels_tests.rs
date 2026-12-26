@@ -70,6 +70,9 @@ fn a_unit_with_leftover_rows_keeps_every_rows_bits() {
 #[test]
 fn a_unit_comes_here_from_the_levels_min_rows_and_with_whole_heads() {
     let Some(p) = prefill::active().panels.as_ref() else { return assert!(kernels(PANEL_ROWS, 128).is_none()) };
-    assert!(kernels(p.min_rows, 128).is_some() && kernels(p.min_rows - 1, 128).is_none());
+    // One panel, then two: a short last panel costs a full one.
+    for (n_rows, here) in [(0, false), (1, false), (p.min_rows - 1, false), (p.min_rows, true), (16, true), (17, false), (2 * p.min_rows - 1, false), (2 * p.min_rows, true), (32, true)] {
+        assert_eq!(kernels(n_rows, 128).is_some(), here, "{n_rows} rows");
+    }
     assert!(kernels(PANEL_ROWS, p.step + 1).is_none(), "a head with a tail stays on the per-pair kernels");
 }
