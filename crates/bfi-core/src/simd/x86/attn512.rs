@@ -37,7 +37,7 @@ impl RowKernels for Avx512Rows {
     // `n` and `r` index a vector array and offset a raw pointer in the same statement; the
     // counted loops over the const `N` and `R` are the form that was measured.
     #[allow(clippy::needless_range_loop)]
-    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
+    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], (pw, step): ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize) {
         // SAFETY (whole body): the caller's bounds.
         unsafe {
             let mut acc = [[_mm512_setzero_ps(); N]; R];
@@ -53,7 +53,7 @@ impl RowKernels for Avx512Rows {
                     v[n] = _mm512_loadu_ps(row.add(16 * n));
                 }
                 for r in 0..R {
-                    let w = _mm512_set1_ps(*pw[r].add(s));
+                    let w = _mm512_set1_ps(*pw[r].add(s * step));
                     // `w != 0.0`, true for a NaN as in the scalar test.
                     let used = if ZEROS { _mm512_cmp_ps_mask::<_CMP_NEQ_UQ>(w, _mm512_setzero_ps()) } else { !0 };
                     for n in 0..N {

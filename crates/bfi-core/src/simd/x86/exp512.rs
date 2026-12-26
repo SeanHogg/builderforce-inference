@@ -7,6 +7,7 @@
 use core::arch::x86_64::*;
 
 use crate::simd::expf::{C0, C1, C2, EXP2_32, EXP_LO, INV_LN2_32, SHIFT};
+use crate::simd::prefill::Lanes;
 
 /// `exp` of 8 f64 values in `[EXP_LO, 0]` (a NaN stays NaN), before the rounding to f32.
 #[inline]
@@ -40,6 +41,15 @@ pub(super) fn exp_nonpositive(x: __m512) -> __m512 {
     _mm512_castpd_ps(_mm512_insertf64x4::<1>(_mm512_castps_pd(_mm512_castps256_ps512(lo)), _mm256_castps_pd(hi)))
 }
 
+/// `exp(v − max)`, and 0 for a score that is not finite: adding that 0 leaves the running
+/// sum's bits.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+fn weight(v: __m512, max: __m512) -> __m512 {
+    let finite = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(_mm512_abs_ps(v), _mm512_set1_ps(f32::INFINITY));
+    _mm512_maskz_mov_ps(finite, exp_nonpositive(_mm512_sub_ps(v, max)))
+}
+
 /// The lanes of the `n ≤ 16` elements left.
 #[inline(always)]
 fn lanes(n: usize) -> __mmask16 {
@@ -61,17 +71,13 @@ pub(super) fn softmax(row: &mut [f32]) {
     // SAFETY: 16 floats.
     unsafe { _mm512_storeu_ps(m.as_mut_ptr(), max) };
     let max = _mm512_set1_ps(m.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a }));
-    let inf = _mm512_set1_ps(f32::INFINITY);
     let mut sum = 0.0f32;
     for c in row.chunks_mut(16) {
         let on = lanes(c.len());
         // SAFETY: as above.
         unsafe {
             let v = _mm512_maskz_loadu_ps(on, c.as_ptr());
-            // Non-finite scores weigh 0; adding that 0 leaves the running sum's bits.
-            let finite = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(_mm512_abs_ps(v), inf);
-            let e = _mm512_maskz_mov_ps(finite, exp_nonpositive(_mm512_sub_ps(v, max)));
-            _mm512_mask_storeu_ps(c.as_mut_ptr(), on, e);
+            _mm512_mask_storeu_ps(c.as_mut_ptr(), on, weight(v, max));
         }
         for &e in c.iter() {
             sum += e;
@@ -80,6 +86,31 @@ pub(super) fn softmax(row: &mut [f32]) {
     if sum > 0.0 {
         for s in row.iter_mut() {
             *s /= sum;
+        }
+    }
+}
+
+/// `cpu::elementwise::softmax_row_scalar` of each lane: its max, its running sum in order,
+/// its divide.
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn softmax_lanes(scores: &mut [Lanes]) {
+    // SAFETY (every load and store): 16 aligned floats.
+    let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
+    for s in scores.iter() {
+        // A NaN score keeps `max` (the second operand), as `v > max` does.
+        max = _mm512_max_ps(unsafe { _mm512_load_ps(s.0.as_ptr()) }, max);
+    }
+    let mut sum = _mm512_setzero_ps();
+    for s in scores.iter_mut() {
+        let w = weight(unsafe { _mm512_load_ps(s.0.as_ptr()) }, max);
+        sum = _mm512_add_ps(sum, w);
+        unsafe { _mm512_store_ps(s.0.as_mut_ptr(), w) };
+    }
+    let some = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(sum, _mm512_setzero_ps());
+    for s in scores.iter_mut() {
+        unsafe {
+            let w = _mm512_load_ps(s.0.as_ptr());
+            _mm512_store_ps(s.0.as_mut_ptr(), _mm512_mask_div_ps(w, some, w, sum));
         }
     }
 }

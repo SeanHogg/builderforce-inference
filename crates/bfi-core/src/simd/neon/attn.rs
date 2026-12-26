@@ -31,14 +31,14 @@ impl RowKernels for NeonRows {
         unsafe { dots4(key, queries, out) }
     }
     #[target_feature(enable = "neon")]
-    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
+    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], (pw, step): ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize) {
         // SAFETY (whole body): the caller's bounds.
         unsafe {
             let mut acc: [[float32x4_t; N]; R] = core::array::from_fn(|r| core::array::from_fn(|n| vld1q_f32(po[r].add(4 * n))));
             for s in 0..keys {
                 let v: [float32x4_t; N] = core::array::from_fn(|n| vld1q_f32(pv.add(s * stride + 4 * n)));
                 for (acc, pw) in acc.iter_mut().zip(&pw) {
-                    let w = *pw.add(s);
+                    let w = *pw.add(s * step);
                     if ZEROS && w == 0.0 {
                         continue;
                     }

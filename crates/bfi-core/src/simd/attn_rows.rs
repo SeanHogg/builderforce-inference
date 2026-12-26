@@ -29,10 +29,10 @@ pub(super) trait RowKernels {
     /// [`dots`] for exactly `DOT_ROWS` queries of whole `STEP`s.
     unsafe fn dots_block(key: &[f32], queries: &[f32], out: &mut [f32]);
     /// `N · LANES` floats of `R` output rows, held in registers over `keys` keys; with
-    /// `ZEROS` a zero weight's key is skipped. SAFETY (caller): each `po[r]` has the strip's
-    /// floats, each `pw[r]` `keys`, and `pv[s · stride..]` the strip's floats for every
+    /// `ZEROS` a zero weight's key is skipped; row `r`'s weight of key `s` is `pw.0[r][s · pw.1]`.
+    /// SAFETY (caller): each `po[r]` has the strip's floats, each `pw.0[r]` its `keys` weights, and `pv[s · stride..]` the strip's floats for every
     /// `s < keys`.
-    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize);
+    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize);
 }
 
 /// Registers per output row of a wide strip; what is left of a row takes one at a time.
@@ -95,21 +95,30 @@ pub(super) unsafe fn add_rows<K: RowKernels>(outs: &mut [&mut [f32]], weights: &
 /// SAFETY (caller): `K`'s features; every row is `d` floats, every weight row holds `keys`
 /// weights and every key's `d` values are inside `values`.
 unsafe fn common_keys<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize, keys: usize) -> usize {
-    let d = outs[0].len();
     let pw: [*const f32; R] = core::array::from_fn(|r| weights[r].as_ptr());
     // A zero weight skips its key. Only a call that holds one pays for the test.
     let zeros = weights.iter().any(|w| w[..keys].contains(&0.0));
+    // SAFETY: the caller's bounds.
+    unsafe { strips::<K, R>(outs, (pw, 1), (values.as_ptr(), stride), keys, zeros) }
+}
+
+/// The strips of `R` output rows over `keys` keys, for as many elements as whole strips
+/// cover; returns that many.
+/// SAFETY (caller): [`RowKernels::strip`]'s, for every element of the `R` equal rows.
+pub(super) unsafe fn strips<K: RowKernels, const R: usize>(outs: &mut [&mut [f32]], weights: ([*const f32; R], usize), (pv, stride): (*const f32, usize), keys: usize, zeros: bool) -> usize {
+    let d = outs[0].len();
+    let po: [*mut f32; R] = core::array::from_fn(|r| outs[r].as_mut_ptr());
     let mut j = 0;
     // SAFETY (both loops): the caller's bounds; j + the strip's floats <= d.
     while j + WIDE * K::LANES <= d {
         unsafe {
-            let (o, v) = (core::array::from_fn(|r| outs[r].as_mut_ptr().add(j)), values.as_ptr().add(j));
-            if zeros { K::strip::<R, WIDE, true>(o, pw, v, stride, keys) } else { K::strip::<R, WIDE, false>(o, pw, v, stride, keys) }
+            let (o, v) = (po.map(|p| p.add(j)), pv.add(j));
+            if zeros { K::strip::<R, WIDE, true>(o, weights, v, stride, keys) } else { K::strip::<R, WIDE, false>(o, weights, v, stride, keys) }
         }
         j += WIDE * K::LANES;
     }
     while j + K::LANES <= d {
-        unsafe { K::strip::<R, 1, true>(core::array::from_fn(|r| outs[r].as_mut_ptr().add(j)), pw, values.as_ptr().add(j), stride, keys) };
+        unsafe { K::strip::<R, 1, true>(po.map(|p| p.add(j)), weights, pv.add(j), stride, keys) };
         j += K::LANES;
     }
     j
