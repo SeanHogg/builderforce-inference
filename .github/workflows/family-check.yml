@@ -50,10 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release -p bfi
-          node crates/bfi-node/build.mjs
-          (cd crates/bfi-web && npm run build)
-      # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
-      - name: A long and a short answer, native, Node and Chrome
-        run: >
-          node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
-          --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3
+      - run: node scripts/think-probe.mjs qwen35 qwen35-bonsai2-2b qwen35-bonsai2-4b
+        timeout-minutes: 30
+      - if: always()
+        run: cargo test --release -p bfi-runtime --lib

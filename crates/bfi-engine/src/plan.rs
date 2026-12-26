@@ -1,9 +1,9 @@
 //! `BfiEngine.contextFor`: `bfi_models::kv_plan::served_context` (and
-//! `cpu_served_context` for `backend: 'cpu'`) over a caller-supplied shape, so a host can
+//! `SequenceShape::cpu_served_context` for `backend: 'cpu'`) over a caller-supplied shape, so a host can
 //! predict the served context before downloading a model — the same function `load`
 //! plans with.
 
-use bfi_models::kv_plan::{cpu_served_context, kv_buffer_limit, served_context, KvShape, DEFAULT_KV_BUDGET_BYTES};
+use bfi_models::kv_plan::{kv_buffer_limit, served_context, KvShape, SequenceShape, DEFAULT_KV_BUDGET_BYTES};
 use serde_json::Value;
 
 use crate::host::HostProfile;
@@ -12,7 +12,8 @@ fn num(o: &Value, key: &str) -> Option<f64> {
     o.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// Missing / invalid shape fields yield 0.
+/// Missing / invalid shape fields yield 0. Of the `layers`, `recurrentLayers` (0 when not
+/// given) have no K/V and keep `recurrentLayerBytes` each, out of the same budget.
 ///
 /// The per-buffer cap is [`kv_buffer_limit`] — the same `min(binding, buffer)` `load`
 /// applies to the adapter — over:
@@ -33,18 +34,22 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
     ) else {
         return 0;
     };
-    let shape = KvShape {
-        n_layer: layers as usize,
-        n_head_kv: kv_heads as usize,
-        head_dim: head_dim as usize,
-        trained_ctx: trained as usize,
+    let recurrent = num(o, "recurrentLayers").unwrap_or(0.0).min(layers);
+    let shape = SequenceShape {
+        kv: KvShape {
+            n_layer: layers as usize - recurrent as usize,
+            n_head_kv: kv_heads as usize,
+            head_dim: head_dim as usize,
+            trained_ctx: trained as usize,
+        },
+        recurrent_bytes: (recurrent as u64).saturating_mul(num(o, "recurrentLayerBytes").unwrap_or(0.0) as u64),
     };
     let budget = num(o, "kvBudgetBytes").map(|v| v as u64);
     if o.get("backend").and_then(Value::as_str) == Some("cpu") {
         // What a CPU `load` serves: its KV type (`kvDtype`, as `load` parses it), no
         // storage-binding cap.
         let kv = crate::loader::LoadOptions::from_json(Some(o)).cpu_kv_dtype();
-        return cpu_served_context(&shape, budget.unwrap_or(profile.cpu_kv_budget_bytes), kv);
+        return shape.cpu_served_context(budget.unwrap_or(profile.cpu_kv_budget_bytes), kv);
     }
     let budget = budget.unwrap_or(DEFAULT_KV_BUDGET_BYTES);
     let binding = num(o, "maxStorageBufferBindingSizeBytes").map(|v| v as u64);
@@ -53,7 +58,7 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
         .map(|v| v as u64);
     let max_buffer = kv_buffer_limit(binding, buffer);
     let f16 = o.get("f16").and_then(Value::as_bool).unwrap_or(false);
-    served_context(&shape, f16, budget, max_buffer)
+    served_context(&shape.kv, f16, shape.kv_budget(budget), max_buffer)
 }
 
 #[cfg(test)]
@@ -86,6 +91,18 @@ mod tests {
     fn a_native_cpu_plans_on_the_larger_budget() {
         let native = HostProfile::native(16 << 30);
         assert!(context_for(&shape(json!({ "backend": "cpu" })), &native) > 2_304);
+    }
+
+    #[test]
+    fn regression_a_recurrent_layer_is_not_counted_as_kv() {
+        // regression: a hybrid model was predicted a cache for every layer, 4 times too many.
+        let of = |extra: Value| context_for(&shape(extra), &HostProfile::WASM);
+        let hybrid = |bytes: u64| json!({ "backend": "cpu", "recurrentLayers": 21, "recurrentLayerBytes": bytes });
+        assert_eq!(of(hybrid(0)), 9_216, "7 of the 28 layers");
+        // 21 MiB of the 512 MiB budget: 57_344 bytes a token.
+        assert_eq!(of(hybrid(1 << 20)), 8_960);
+        assert_eq!(of(json!({ "recurrentLayers": 21 })), 32_768, "the GPU's rule too: 9_216 with K/V in every layer");
+        assert_eq!(of(json!({ "backend": "cpu", "recurrentLayers": 0 })), 2_304, "every layer has K/V");
     }
 
     #[test]

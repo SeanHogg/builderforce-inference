@@ -24,13 +24,9 @@ pub(crate) fn load(
     backend: Arc<dyn Backend>,
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<DenseModel> {
-    let h = file.header();
-    let cfg = open(family, h)?;
+    let cfg = open(family, file.header())?;
     let src = WeightSource::new(file, adapter);
-    assemble(family, cfg, backend, |b, name| match h.tensor(name) {
-        Ok(_) => src.load(b, name).map(Some),
-        Err(_) => Ok(None),
-    })
+    assemble(family, cfg, backend, |b, name| src.optional(b, name))
 }
 
 /// `h` parsed as `family`, refusing what its forward pass would ignore: how the file load

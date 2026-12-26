@@ -263,12 +263,7 @@ fn the_activation_and_norm_variants_change_the_logits() {
 
 /// `BfiEngine`'s CPU load of a file: a session of 8 tokens.
 fn stream(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> anyhow::Result<crate::Session> {
-    let (stream, tensors) = crate::test_fixtures::streamed_whole(&write_gguf(meta, tensors).unwrap());
-    let mut loader = crate::StreamLoader::new(Arc::new(CpuBackend), stream.header().unwrap())?;
-    for t in tensors {
-        loader.accept(t)?;
-    }
-    loader.finish(8, bfi_core::DType::F32)
+    crate::test_fixtures::stream_session(&write_gguf(meta, tensors).unwrap(), None, 8)
 }
 
 #[test]

@@ -22,7 +22,10 @@ use bfi_gguf::{ModelHeader, TYPES};
 use crate::arch::Model;
 use crate::dense_model::open_streamed;
 use crate::family::registry::{GEMMA3, LLAMA, PHI3};
+use crate::kv_plan::SequenceShape;
+use crate::lora::LoraAdapter;
 use crate::qwen3::{self, Qwen3Config};
+use crate::qwen35;
 
 /// One of `BfiEngine`'s backends, each with its own loader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,17 @@ pub(crate) type Take<'a> = dyn FnMut(&dyn Backend, &str) -> anyhow::Result<Optio
 pub(crate) trait StreamedConfig: Send {
     /// The attention config, whose served context and KV type the load sets.
     fn attention(&mut self) -> &mut Qwen3Config;
+
+    /// What a sequence of the model keeps at its trained context.
+    fn sequence_shape(&mut self) -> SequenceShape {
+        self.attention().kv_shape().into()
+    }
+
+    /// `adapter`, whose deltas are to plain weights, for weights the file stores in another
+    /// form; `None` when it stores them plain.
+    fn stored_adapter(&self, _backend: &dyn Backend, _adapter: &LoraAdapter) -> anyhow::Result<Option<LoraAdapter>> {
+        Ok(None)
+    }
 
     /// Build the model from the tensors `take` gives.
     fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>>;
@@ -61,6 +75,12 @@ static FAMILIES: &[StreamedFamily] = &[
     StreamedFamily { name: LLAMA.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&LLAMA, header) },
     StreamedFamily { name: GEMMA3.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&GEMMA3, header) },
     StreamedFamily { name: PHI3.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&PHI3, header) },
+    // Qwen3.5 and Bonsai 2.
+    StreamedFamily {
+        name: qwen35::ARCH_NAME,
+        backends: &[StreamBackend::Cpu],
+        open: |header| Ok(Box::new(qwen35::parse_config(header)?)),
+    },
 ];
 
 impl StreamedFamily {

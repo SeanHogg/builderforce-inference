@@ -1,7 +1,7 @@
-//! The CPU backend's load: the same qwen3 the native `bfi` runs (`StreamLoader` on
+//! The CPU backend's load: the same models the native `bfi` runs (`StreamLoader` on
 //! bfi-core's `CpuBackend`), every matrix kept PACKED in host memory as the stream
 //! completes it, then a `Session` with a KV cache (`LoadOptions::cpu_kv_dtype`) sized by
-//! `kv_plan::cpu_served_context` — exactly what `contextFor({ backend: "cpu" })`
+//! `SequenceShape::cpu_served_context` — exactly what `contextFor({ backend: "cpu" })`
 //! predicts under the same [`HostProfile`].
 //!
 //! The header alone says how big the weights are, so a model whose weights, planned KV
@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::kv_plan::{cpu_memory_bytes, cpu_served_context};
 use bfi_models::{LoraAdapter, StreamLoader};
 use bfi_runtime::Tokenizer;
 
@@ -76,12 +75,12 @@ impl CpuSink {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
         let loader = StreamLoader::new_adapted(backend, header, self.adapter.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))?;
-        let shape = loader.kv_shape();
-        let planned = cpu_served_context(&shape, self.kv_budget, self.kv_dtype);
+        let shape = loader.sequence_shape();
+        let planned = shape.cpu_served_context(self.kv_budget, self.kv_dtype);
         // Merged adapter targets are held as f32, not packed.
         let merged = self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header));
         let weights = header.weight_bytes().map_err(gguf)? + merged;
-        let need = cpu_memory_bytes(weights, &shape, planned, self.kv_dtype);
+        let need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
         if need > self.memory_cap {
             return Err(error(
                 Kind::CpuMemoryExceeded,
