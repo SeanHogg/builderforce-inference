@@ -5,12 +5,11 @@ use std::any::Any;
 use std::ops::Range;
 
 use anyhow::Context;
-use bfi_core::{Backend, CpuBackend, DType, Tensor};
+use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 
-use super::kept::{tensor_bytes, Kept};
+use super::kept::{copied_memories, tensor_bytes, Kept};
 use super::store::{Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 use super::{SeqState, StateLayout};
-use crate::tutil;
 
 pub struct HostState {
     /// One per layer: `[n_ctx, n_head_kv, head_dim]`, with no rows for a recurrent layer.
@@ -85,9 +84,9 @@ impl SeqStore for HostState {
     }
 
     fn snapshot(&self, n: usize) -> Option<Box<dyn StateRows>> {
-        let kept = |ts: &[Tensor]| ts.iter().map(|t| Kept::from_borrowed(t, n)).collect();
-        let (k, v) = (kept(&self.k), kept(&self.v));
-        Some(Box::new(HostRows { k, v, recurrent: self.recurrent.clone(), exact: self.is_exact(n) }))
+        let kept = |ts: &[Tensor]| ts.iter().map(|t| Kept::from_borrowed(t, n)).collect::<anyhow::Result<Vec<_>>>().ok();
+        let (k, v, recurrent) = (kept(&self.k)?, kept(&self.v)?, copied_memories(&self.recurrent).ok()?);
+        Some(Box::new(HostRows { k, v, recurrent, exact: self.is_exact(n) }))
     }
 
     fn into_snapshot(self: Box<Self>, n: usize) -> Option<Box<dyn StateRows>> {
@@ -110,8 +109,12 @@ impl SeqStore for HostState {
         Some(Box::new(HostRows { k: cut(&self.k)?, v: cut(&self.v)?, recurrent: Vec::new(), exact: self.is_exact(n) }))
     }
 
-    fn checkpoint(&self) -> Option<Saved> {
-        (self.caps().rewind == Rewind::No).then(|| Box::new(self.recurrent.clone()) as Saved)
+    fn checkpoint(&self) -> anyhow::Result<Option<Saved>> {
+        if self.caps().rewind == Rewind::InPlace {
+            return Ok(None);
+        }
+        let recurrent = copied_memories(&self.recurrent).context("no memory for a checkpoint of the sequence")?;
+        Ok(Some(Box::new(recurrent)))
     }
 
     fn roll_back(&mut self, saved: Saved) -> bool {
@@ -124,7 +127,10 @@ impl SeqStore for HostState {
         // The conv histories follow the layers' own entries.
         self.recurrent.truncate(self.k.len());
         for memory in self.recurrent.iter_mut().flatten() {
-            *memory = tutil::zeros_f32(memory.shape.clone());
+            match &mut memory.storage {
+                Storage::F32(values) => values.fill(0.0),
+                Storage::Quant { bytes, .. } => bytes.fill(0),
+            }
         }
     }
 }
@@ -149,7 +155,7 @@ impl StateRows for HostRows {
 
     fn restore(&self, n: usize) -> anyhow::Result<SeqState> {
         let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect::<anyhow::Result<Vec<_>>>();
-        Ok(SeqState::from_host(n, back(&self.k)?, back(&self.v)?, self.recurrent.clone()))
+        Ok(SeqState::from_host(n, back(&self.k)?, back(&self.v)?, copied_memories(&self.recurrent)?))
     }
 
     fn join(&self, pages: &[&dyn StateRows], n: usize) -> anyhow::Result<SeqState> {

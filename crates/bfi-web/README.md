@@ -191,8 +191,10 @@ miss, or with `prefixCacheBudgetBytes: 0`). The same number is reported as
 `usage.prompt_tokens_details.cached_tokens`. With `kvPageTokens` above 0 it is
 always a whole number of pages.
 
-When a cached prefix is found but the memory to restore it cannot be had, the prompt
-is computed whole and the result carries `prefixCacheError`, a text that says why.
+When the memory to restore a cached prefix, or to keep a copy of this conversation, cannot
+be had, the answer is computed without it and the result carries `prefixCacheError`, a text
+that says why. When the turn fails as well, its error's message ends with that text. An
+aborted turn's message stays `aborted`, and the next result carries the text.
 
 ### Speculative decoding
 

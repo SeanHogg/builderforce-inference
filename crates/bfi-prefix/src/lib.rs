@@ -33,6 +33,7 @@
 
 mod lru;
 mod paged;
+mod refusal;
 mod snapshot;
 
 #[cfg(test)]
@@ -159,14 +160,9 @@ impl PrefixCache {
             false => self.snap.restore(hit, self.tick),
         };
         restored.unwrap_or_else(|e| {
-            self.refused = Some(format!("{} cached tokens could not be restored: {e:#}", hit.restore));
+            self.refuse(format!("{} cached tokens could not be restored: {e:#}", hit.restore));
             None
         })
-    }
-
-    /// Why the last [`Self::restore`] that failed did (its memory could not be had), once.
-    pub fn take_refusal(&mut self) -> Option<String> {
-        self.refused.take()
     }
 
     /// Cache a state the caller keeps using (copies its used rows).
@@ -178,8 +174,9 @@ impl PrefixCache {
         if snapshot::borrowed_entry_bytes(tokens.len(), state, n, logits.values.len()) > self.budget_bytes {
             return; // would be refused by insert_whole: skip the copy
         }
-        if let Some(rows) = state.snapshot() {
-            self.insert_whole(Entry::new(tokens.to_vec(), rows, logits.values.clone()));
+        match state.snapshot() {
+            Some(rows) => self.insert_whole(Entry::new(tokens.to_vec(), rows, logits.values.clone())),
+            None => self.refuse_copy(state, n),
         }
     }
 

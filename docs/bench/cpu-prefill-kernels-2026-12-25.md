@@ -276,7 +276,7 @@ same cells, four jobs:
 
 No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
 
-Both runs above timed all their cells in one process, where a reading depends on the cells before it
+Both runs above timed several cells per process, where a reading depends on the cells before it
 (see the F16 and Q8_0 section). With each cell in a process of its own, run 51780654912, commits 78f5592
 and aef785a, 2 threads, 8 K/V heads, 8 rounds, one-token attention in µs:
 

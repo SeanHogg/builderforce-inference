@@ -97,7 +97,7 @@ fn a_state_by_kind_rolls_back_to_a_checkpoint_and_decodes_the_same_bits() {
         let whole = decode(m, &mut state, &TOKENS);
         state.rewind_or_clear(0);
         decode(m, &mut state, &TOKENS[..2]);
-        let from = state.checkpoint();
+        let from = state.checkpoint().unwrap();
         decode(m, &mut state, &[3, 3, 3]); // rejected, but for the first
         let kept = state.roll_back(from, 3).unwrap();
         assert_eq!(kept, if delta == 0 { 3 } else { 2 }, "a delta memory goes back to the checkpoint");

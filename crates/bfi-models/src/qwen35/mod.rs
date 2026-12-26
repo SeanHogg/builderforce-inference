@@ -57,6 +57,8 @@ impl Qwen35Config {
     }
 }
 
+// One a layer, a few dozen in all: a box would save little and cost a jump a layer.
+#[allow(clippy::large_enum_variant)]
 enum Attn {
     Full(FullAttn),
     Delta(DeltaAttn),

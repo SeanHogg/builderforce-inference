@@ -29,7 +29,7 @@ fn bytes(t: &Tensor) -> &[u8] {
 fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
     let n = 5;
     let t = packed(n, DType::Q8_0);
-    for kept in [Kept::from_borrowed(&t, n), Kept::from_owned(t.clone(), n)] {
+    for kept in [Kept::from_borrowed(&t, n).unwrap(), Kept::from_owned(t.clone(), n)] {
         assert!(matches!(kept, Kept::Packed { .. }), "sliced, not kept whole");
         assert_eq!(kept.bytes(), n * ROW, "only the used rows, not all {CTX}");
         let back = kept.restore().unwrap();
@@ -45,7 +45,7 @@ fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
 #[test]
 fn an_f16_cache_is_sliced_by_rows_too() {
     let t = packed(3, DType::F16);
-    let kept = Kept::from_borrowed(&t, 3);
+    let kept = Kept::from_borrowed(&t, 3).unwrap();
     assert_eq!(kept.bytes(), 3 * 32 * 2);
     assert_eq!(bytes(&kept.restore().unwrap()), bytes(&t));
 }

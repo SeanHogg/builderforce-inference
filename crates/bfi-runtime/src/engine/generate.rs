@@ -253,6 +253,7 @@ impl Engine {
             if state.rewind(prompt_len) {
                 all_ids.truncate(prompt_len);
                 self.prefix_cache.insert_owned(all_ids, state, logits);
+                self.report_refusal("");
             }
         }
     }

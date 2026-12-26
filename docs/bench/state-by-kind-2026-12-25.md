@@ -18,6 +18,8 @@ same logits hash.
 - Only families with recurrent layers gain. A model whose layers are all full attention (qwen3, llama) allocates what it did.
 - It matters where an allocation counts before it is written: a system that does not overcommit, and wasm32's 4 GiB of
   linear memory.
-- An allocation the system refuses is now an error that names the size, or, for a cached prefix, a miss the result names.
+- A sequence state the system refuses the memory for is now an error that names the size. For a cached prefix it is a miss,
+  and a copy into the prefix cache is not kept; the result names either. The forward pass's own buffers, the logits and
+  the copies of token lists still end the process when they are refused.
   With overcommit Linux can grant the allocation and end the process later, when the pages are written; no error can
   come from that.

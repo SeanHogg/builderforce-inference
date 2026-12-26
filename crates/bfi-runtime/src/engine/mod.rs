@@ -275,6 +275,7 @@ impl Engine {
         if n > 0 && n <= all_ids.len() {
             all_ids.truncate(n);
             self.prefix_cache.insert_owned(all_ids, state, logits);
+            self.report_refusal("");
         }
         generated
     }

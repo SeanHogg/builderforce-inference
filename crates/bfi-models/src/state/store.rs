@@ -40,7 +40,8 @@ pub type Saved = Box<dyn Any + Send + Sync>;
 /// place changes nothing here. No method has a default, so a new store decides every one.
 pub trait SeqStore: Any + Send + Sync {
     fn caps(&self) -> StateCaps;
-    /// The first `n` tokens, copied; `None` where the store cannot be copied out.
+    /// The first `n` tokens, copied; `None` where the store cannot be copied out
+    /// ([`Snapshot::No`]) or the memory for the copy cannot be had. Then it is not cached.
     fn snapshot(&self, n: usize) -> Option<Box<dyn StateRows>>;
     /// [`Self::snapshot`] of a finished sequence: moves the buffers where it can.
     fn into_snapshot(self: Box<Self>, n: usize) -> Option<Box<dyn StateRows>>;
@@ -48,14 +49,15 @@ pub trait SeqStore: Any + Send + Sync {
     fn snapshot_bytes(&self, n: usize) -> usize;
     /// Whether [`Self::page`] can cut any rows out of this `n`-token sequence.
     fn can_page(&self, n: usize) -> bool;
-    /// Rows `rows` of this `n`-token sequence on their own, copied.
+    /// Rows `rows` of this `n`-token sequence on their own, copied. `None` as for
+    /// [`Self::snapshot`]: after [`Self::can_page`], for want of memory.
     fn page(&self, n: usize, rows: Range<usize>) -> Option<Box<dyn StateRows>>;
     /// What [`Self::roll_back`] needs to undo the tokens forwarded from here on; `None`
-    /// when a rewind in place undoes them.
-    fn checkpoint(&self) -> Option<Saved>;
+    /// when a rewind in place undoes them. An error when the memory for it cannot be had.
+    fn checkpoint(&self) -> anyhow::Result<Option<Saved>>;
     /// Put a [`Self::checkpoint`] back. False, changing nothing, for another store's.
     fn roll_back(&mut self, saved: Saved) -> bool;
-    /// Start over, as newly allocated.
+    /// Start over, as newly allocated, in the memory it has.
     fn clear(&mut self);
 }
 

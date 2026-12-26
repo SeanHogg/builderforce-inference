@@ -29,8 +29,8 @@ impl SeqStore for Uncopyable {
     fn page(&self, _: usize, _: Range<usize>) -> Option<Box<dyn StateRows>> {
         None
     }
-    fn checkpoint(&self) -> Option<Saved> {
-        None
+    fn checkpoint(&self) -> anyhow::Result<Option<Saved>> {
+        Ok(None)
     }
     fn roll_back(&mut self, _: Saved) -> bool {
         false
@@ -49,6 +49,7 @@ fn a_state_that_cannot_be_copied_out_is_not_cached() {
         c.insert_owned(ids.to_vec(), state(), logits());
         assert!(c.is_empty() && c.used_bytes() == 0);
         assert!(c.lookup(&ids).is_none());
+        assert!(c.take_refusal().is_none(), "no memory was refused");
     }
 }
 

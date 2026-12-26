@@ -107,8 +107,9 @@ export interface BfiChatResultExtras {
   /** Prompt tokens served from the prefix cache on this call (0 on a miss). Also
    *  reported as `usage.prompt_tokens_details.cached_tokens`. */
   reusedPrefixTokens: number;
-  /** Present when a cached prefix was found but the memory to restore it could not be had: why. The
-   *  prompt was computed whole, so the answer is the same and `reusedPrefixTokens` is 0. */
+  /** Present when the prefix cache had no memory to restore a cached prefix, or to keep this
+   *  conversation: why. The answer is the same; it, or the next turn, only takes longer. After an
+   *  aborted turn it can be about that one. */
   prefixCacheError?: string;
   /** Present when speculation ran: draft tokens proposed, and how many the target accepted. */
   speculative?: { proposed: number; accepted: number };

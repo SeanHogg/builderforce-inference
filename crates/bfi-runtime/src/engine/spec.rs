@@ -145,7 +145,7 @@ impl Engine {
         tokens.push(t0);
         tokens.extend_from_slice(&drafted);
         let pos: Vec<i32> = (n0 as i32..(n0 + tokens.len()) as i32).collect();
-        let before = slot.state.checkpoint();
+        let before = slot.state.checkpoint()?;
         let clock = Instant::now();
         let mut rows = self.model.forward_each(&tokens, &pos, &mut slot.state)?;
         let verified = clock.elapsed();

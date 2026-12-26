@@ -23,8 +23,27 @@ mod speculative;
 
 /// Run one request. `on_chunk` receives each chunk JSON (when `stream: true`); `stop` is
 /// polled before every step (the host's abort, `unload`, a lost device). Resolves with
-/// the final completion JSON (`usage`, `finish_reason`, `tool_calls`).
+/// the final completion JSON (`usage`, `finish_reason`, `tool_calls`). What the prefix cache
+/// had no memory for is in the result, or in the message of the error.
 pub async fn chat(
+    loaded: &mut Loaded,
+    request_json: &str,
+    host: &impl Host,
+    on_chunk: &mut dyn FnMut(&str) -> Result<(), EngineError>,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, EngineError> {
+    let answered = answer(loaded, request_json, host, on_chunk, stop).await;
+    if answered.as_ref().is_err_and(|e| e.kind == Kind::Aborted) {
+        return answered; // The bare word is contract: the next turn's result says it.
+    }
+    let Some(why) = loaded.prefix.take_refusal() else { return answered };
+    match answered {
+        Ok(completion) => Ok(with_field(&completion, "prefixCacheError", why.into())),
+        Err(e) => Err(e.noting(why)),
+    }
+}
+
+async fn answer(
     loaded: &mut Loaded,
     request_json: &str,
     host: &impl Host,
@@ -57,9 +76,7 @@ pub async fn chat(
         Arc::new(Vec::new())
     };
 
-    let prefilled = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await;
-    let refused = loaded.prefix.take_refusal();
-    let Prefilled { reused, logits } = prefilled?;
+    let Prefilled { reused, logits } = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await?;
     turn.set_cached_tokens(reused);
     // `held`: every token the backend holds, in order — the prompt, then each fed token.
     let Generated { held, logits, speculative } = decode(
@@ -82,10 +99,7 @@ pub async fn chat(
     if loaded.prefix.fits(loaded.model.snapshot_bytes(held.len())) {
         loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await?;
     }
-    let mut completion = with_reuse(&turn.completion_json(), reused);
-    if let Some(why) = refused {
-        completion = with_field(&completion, "prefixCacheError", why.into());
-    }
+    let completion = with_reuse(&turn.completion_json(), reused);
     Ok(match &speculative {
         Some(report) => report.apply(&completion),
         None => completion,

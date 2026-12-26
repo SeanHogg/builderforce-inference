@@ -12,3 +12,6 @@ bfi-models = { path = "../bfi-models" }
 
 [dev-dependencies]
 bfi-core = { path = "../bfi-core" }
+
+[lints]
+workspace = true

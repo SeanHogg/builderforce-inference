@@ -141,9 +141,10 @@ impl SeqState {
     }
 
     /// Where the sequence is now, to [`Self::roll_back`] to after forwarding tokens that
-    /// may be rejected. Copies only what a rewind cannot bring back.
-    pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint { n: self.n, saved: self.store.checkpoint() }
+    /// may be rejected. Copies only what a rewind cannot bring back; an error without the
+    /// memory for that.
+    pub fn checkpoint(&self) -> anyhow::Result<Checkpoint> {
+        Ok(Checkpoint { n: self.n, saved: self.store.checkpoint()? })
     }
 
     /// Drop the tokens past `keep` of those forwarded since `from`. Returns how many
@@ -163,7 +164,8 @@ impl SeqState {
         Ok(self.n)
     }
 
-    /// The sequence so far, copied; `None` where the store cannot be copied out.
+    /// The sequence so far, copied; `None` where the store cannot be copied out
+    /// ([`Snapshot::No`]) or the memory for the copy cannot be had.
     pub fn snapshot(&self) -> Option<Box<dyn StateRows>> {
         self.store.snapshot(self.n)
     }
@@ -183,7 +185,7 @@ impl SeqState {
         self.store.can_page(self.n)
     }
 
-    /// Rows `rows` of this sequence on their own, copied.
+    /// Rows `rows` of this sequence on their own, copied; `None` as for [`Self::snapshot`].
     pub fn page(&self, rows: Range<usize>) -> Option<Box<dyn StateRows>> {
         self.store.page(self.n, rows)
     }

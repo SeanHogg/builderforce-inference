@@ -46,3 +46,6 @@ bfi-prefix = { path = "../bfi-prefix" }
 bfi-runtime = { path = "../bfi-runtime" }
 anyhow.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

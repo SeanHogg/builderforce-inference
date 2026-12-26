@@ -7,6 +7,13 @@ use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
 use crate::sample::SampleParams;
 
 impl Engine {
+    /// Say on stderr what the prefix cache had no memory for, and what follows from it.
+    pub(super) fn report_refusal(&mut self, so: &str) {
+        if let Some(why) = self.prefix_cache.take_refusal() {
+            eprintln!("bfi: {why}{so}");
+        }
+    }
+
     /// Encode and prefill `prompt`; `share` caches the prompt state right away for other
     /// sequences of the same batch.
     pub(super) fn prefill(&mut self, prompt: &str, params: &SampleParams, share: bool) -> Result<GenSlot> {
@@ -39,10 +46,9 @@ impl Engine {
                 (state, logits, h.matched)
             }
             None => {
-                if let Some(why) = self.prefix_cache.take_refusal() {
-                    eprintln!("bfi: {why}; the whole prompt is computed");
-                }
-                let mut state = self.model.new_state(self.model.n_ctx())?;
+                let state = self.model.new_state(self.model.n_ctx());
+                self.report_refusal(if state.is_ok() { "; the whole prompt is computed" } else { "" });
+                let mut state = state?;
                 let pos: Vec<i32> = (0..ids.len() as i32).collect();
                 self.prefix_cache.note_forward(ids.len());
                 let logits = self.model.forward(&ids, &pos, &mut state)?;
@@ -59,6 +65,7 @@ impl Engine {
         let cached_now = cached < ids.len() && (share || !state.is_rewindable());
         if cached_now {
             self.prefix_cache.insert_copy(&ids, &state, &logits);
+            self.report_refusal("");
         }
         // Kept for `finish_after`, which caches the prompt when the decode fails. The copy
         // costs about 40 us for a 151,936-token vocabulary (measured: 40.8-44.0 us per clone

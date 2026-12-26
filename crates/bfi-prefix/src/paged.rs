@@ -176,7 +176,10 @@ impl PrefixCache {
                 Some(_) => break, // hash collision with a different prefix
                 None => {}
             }
-            let Some(rows) = state.page(i * p..(i + 1) * p) else { break };
+            let Some(rows) = state.page(i * p..(i + 1) * p) else {
+                self.refuse_copy(state, p);
+                break;
+            };
             let bytes = p * 4 + rows.bytes();
             if bytes > self.budget_bytes {
                 break;
