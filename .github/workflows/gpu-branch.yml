@@ -1,0 +1,70 @@
+# Branch-only checks beside gpu-kernels.yml.
+name: gpu-branch
+on:
+  push:
+    branches: ['bench/gpu-*']
+permissions:
+  contents: read
+concurrency:
+  group: gpu-branch-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BFI_REQUIRE_GPU: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: 'cargo test -p bfi-core --features webgpu --lib --no-fail-fast -- --nocapture resident:: backend'
+      - if: always()
+        run: cargo test -p bfi-models --features webgpu --lib --no-fail-fast -- qwen3_resident
+      - if: always()
+        run: cargo test -p bfi-core --features test-hooks --test device_lost
+      - if: always()
+        run: cargo test -p bfi-engine --features test-hooks --test device_lost --test lost_beside_cpu --test auto_backend --test state_out_of_memory
+      - if: always()
+        run: |
+          cargo build -p bfi-node --no-default-features
+          mkdir -p target/tmp
+          cp target/debug/libbfi_node.dylib target/tmp/bfi_node_cpu.node
+          cargo build -p bfi-node --features test-hooks
+          cp target/debug/libbfi_node.dylib target/tmp/bfi_node_hooks.node
+          node --test crates/bfi-node/test/*.test.mjs
+        env:
+          BFI_NODE_CPU_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_cpu.node
+          BFI_NODE_ADDON: ${{ github.workspace }}/target/tmp/bfi_node_hooks.node
+          BFI_TOY_GGUF: ${{ github.workspace }}/target/tmp/toy.gguf
+          BFI_TOY_Q4_0_GGUF: ${{ github.workspace }}/target/tmp/toy-q4_0.gguf
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p bfi-web --target wasm32-unknown-unknown
+      - if: always()
+        name: Tests
+        run: env -u CI cargo test -p bfi-models -p bfi-prefix -p bfi-engine -p bfi-runtime -p bfi-server -p bfi --no-fail-fast
+      - if: always()
+        run: cargo test -p bfi-core --lib -- backend cpu::tests::select
+      - if: always()
+        name: Clippy of the crates this branch changes
+        run: cargo clippy -p bfi-models -p bfi-prefix -p bfi-engine -p bfi-node --no-deps --all-targets --keep-going -- -D warnings -A clippy::chunks_exact_to_as_chunks -A clippy::large_enum_variant
+      - if: always()
+        name: Clippy of the engine's crates, nothing allowed
+        run: cargo clippy -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-runtime -p bfi-engine -p bfi-server -p bfi --no-deps --all-targets --keep-going -- -D warnings
+      - if: always()
+        name: Clippy with the GPU, nothing allowed
+        run: cargo clippy -p bfi-core -p bfi-models -p bfi-engine --features bfi-core/webgpu,bfi-models/webgpu,bfi-engine/test-hooks --no-deps --all-targets --keep-going -- -D warnings
+      - if: always()
+        name: BFI_BACKEND naming a missing backend
+        run: |
+          cargo build -p bfi
+          BFI_BACKEND=garbage ./target/debug/bfi bench nothing.gguf || true
