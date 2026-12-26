@@ -13,6 +13,7 @@ use bf_index::{Embedder, Index, IndexStatus, Phase};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -59,6 +60,8 @@ pub struct Registry {
     leftovers: leftovers::Leftovers,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
+    /// How many there are, for those who must not wait for the lock.
+    open: AtomicUsize,
     /// Removed workspaces whose index file is not deleted yet, with the index while it is in
     /// use. Taken after `workspaces`.
     closing: Mutex<Vec<(PathBuf, Weak<Index>)>>,
@@ -93,6 +96,7 @@ impl Registry {
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
+            open: AtomicUsize::new(0),
             closing: Mutex::default(),
             activity: Activity::default(),
             compressor,
@@ -129,6 +133,7 @@ impl Registry {
         }
     }
 
+    /// Never waits: clients take a service that does not answer this for gone.
     pub fn health(&self) -> Health {
         Health {
             version: env!("CARGO_PKG_VERSION"),
@@ -136,7 +141,7 @@ impl Registry {
             embeddings_error: self.embedder.error(),
             compress: self.compressor.state(),
             compress_error: self.compressor.error(),
-            workspaces: self.workspaces.lock().unwrap().len(),
+            workspaces: self.open.load(Ordering::SeqCst),
         }
     }
 
@@ -152,7 +157,7 @@ impl Registry {
         }
         // Before its file is opened: whoever deletes the files of removed workspaces keeps
         // those of the workspaces on the list.
-        let listed = self.saved.add(&root);
+        let listed = self.saved.add_to(ws.keys().cloned().collect(), &root);
         let entry = self.open(&root).inspect_err(|_| {
             if matches!(listed, Ok(true)) {
                 if let Err(e) = self.saved.remove(&root) {
@@ -160,11 +165,14 @@ impl Registry {
                 }
             }
         })?;
-        if let Err(e) = listed {
-            eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
+        match listed {
+            // Its file is in use again, and nobody deletes it any more.
+            Ok(_) => self.leftovers.forget(&root),
+            Err(e) => eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display()),
         }
         let index = entry.index.clone();
         ws.insert(root, entry);
+        self.open.store(ws.len(), Ordering::SeqCst);
         Ok(index)
     }
 

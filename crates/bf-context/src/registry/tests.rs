@@ -2,6 +2,95 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/// A registry with an open workspace for each name, in canonical spelling, and its folder.
+fn opened(names: &[&str]) -> (tempfile::TempDir, Arc<Registry>, Vec<PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Registry::new(dir.path().join("data"));
+    let roots = names.iter().map(|name| folder(&dir, name)).collect::<Vec<_>>();
+    roots.iter().for_each(|root| drop(registry.ensure(root).unwrap()));
+    (dir, registry, roots)
+}
+
+fn folder(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    std::fs::create_dir(dir.path().join(name)).unwrap();
+    paths::canonical_root(&dir.path().join(name)).unwrap()
+}
+
+#[test]
+fn regression_a_workspace_added_again_is_no_longer_to_be_deleted() {
+    // regression: it stayed on that list, and a round after its next removal from the other
+    // list, by whomever, could delete the file under the open index.
+    let (dir, _, roots) = opened(&["a"]);
+    let registry = Registry::new(dir.path().join("data"));
+    registry.leftovers.add(&roots[0]);
+    registry.ensure(&roots[0]).unwrap();
+    assert!(registry.leftovers.roots().is_empty());
+}
+
+#[test]
+fn regression_a_damaged_list_is_kept_aside_and_the_new_one_has_every_open_workspace() {
+    // regression: nothing was saved any more until somebody repaired the list.
+    let (dir, registry, mut roots) = opened(&["a", "b"]);
+    let data = dir.path().join("data");
+    std::fs::write(data.join("workspaces.json"), "[\"/x\", ").unwrap();
+    roots.push(folder(&dir, "c"));
+    registry.ensure(&roots[2]).unwrap();
+    assert_eq!(registry.saved.read().unwrap(), roots);
+    let files = std::fs::read_dir(&data).unwrap().map(|f| f.unwrap().path());
+    let aside: Vec<_> = files.filter(|f| f.to_string_lossy().contains("workspaces.damaged-")).collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "[\"/x\", ");
+}
+
+#[test]
+fn regression_a_failed_opening_takes_off_the_list_only_what_it_put_there() {
+    // regression: a workspace that another process had listed was no longer resumed.
+    let (dir, registry, _) = opened(&[]);
+    let roots = ["listed", "new"].map(|name| folder(&dir, name));
+    registry.saved.add(&roots[0]).unwrap();
+    for root in &roots {
+        std::fs::create_dir_all(paths::index_db(&registry.data_dir, root)).unwrap();
+        assert!(registry.ensure(root).is_err());
+    }
+    assert_eq!(registry.saved.read().unwrap(), roots[..1]);
+}
+
+#[test]
+fn regression_the_health_is_told_while_the_saved_list_is_locked() {
+    // regression: it waited for the workspaces, and they for the process that had the lock.
+    let (dir, registry, _) = opened(&["a"]);
+    let new = folder(&dir, "b");
+    let list = std::fs::File::options().write(true).open(dir.path().join("data/workspaces.lock")).unwrap();
+    list.lock().unwrap();
+    std::thread::scope(|s| {
+        let adding = s.spawn(|| registry.ensure(&new).map(drop));
+        while registry.workspaces.try_lock().is_ok() {
+            assert!(!adding.is_finished(), "it did not wait for the list");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(registry.health().workspaces, 1);
+        assert!(registry.workspaces.try_lock().is_err(), "it was told only after the wait");
+        drop(list);
+        adding.join().unwrap().unwrap();
+    });
+    assert_eq!(registry.health().workspaces, 2);
+}
+
+/// The drive is not there, so nothing but the lists says how it was spelled.
+#[cfg(windows)]
+#[test]
+fn regression_a_drive_letter_in_the_other_case_finds_the_index() {
+    // regression: the workspace went off the list, "removed" was told, and the file stayed.
+    let (dir, registry, _) = opened(&[]);
+    let drive = ('D'..='Z').rev().find(|d| !Path::new(&format!("{d}:\\")).exists()).unwrap();
+    let [upper, lower] = [drive, drive.to_ascii_lowercase()].map(|d| PathBuf::from(format!("{d}:\\gone\\code")));
+    let db = paths::index_db(&registry.data_dir, &upper);
+    drop(Index::open(dir.path(), &db, None).unwrap());
+    registry.saved.add(&upper).unwrap();
+    assert!(registry.remove(&lower).unwrap());
+    assert!(!db.exists() && registry.saved.read().unwrap().is_empty());
+}
+
 /// A model whose file is not there until it is.
 struct Late(Arc<AtomicBool>);
 

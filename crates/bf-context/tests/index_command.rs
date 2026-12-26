@@ -57,15 +57,13 @@ fn regression_indexing_a_folder_keeps_the_other_workspaces_on_the_list() {
 }
 
 #[test]
-fn regression_a_list_that_cannot_be_changed_is_reported_and_left_alone() {
-    // regression: the list was written over, and a failure to write it was not told.
+fn regression_a_list_that_cannot_be_changed_is_reported() {
+    // regression: a failure to write it was not told.
     let home = home();
-    std::fs::create_dir(home.path().join("data")).unwrap();
-    let list = home.path().join("data/workspaces.json");
-    std::fs::write(&list, "no list").unwrap();
+    // A folder in its place, which no process can read or replace.
+    std::fs::create_dir_all(home.path().join("data/workspaces.json")).unwrap();
     let out = run(home.path(), "index", None);
     assert!(String::from_utf8_lossy(&out.stderr).contains("not resumed with the next start"), "{out:?}");
-    assert_eq!(std::fs::read_to_string(&list).unwrap(), "no list");
 }
 
 #[test]

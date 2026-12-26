@@ -1,10 +1,12 @@
 //! Taking a workspace off the list, and its index file with it.
 
-use super::Registry;
+use super::{Entry, Registry};
 use crate::{client, paths};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,9 +41,11 @@ impl Registry {
 
     fn remove_within(&self, root: &Path, wait: Duration) -> Result<bool> {
         let root = paths::canonical_root_or_gone(root);
-        let (entry, saved) = {
+        let (root, entry, saved) = {
             let mut workspaces = self.workspaces.lock().unwrap();
+            let root = self.as_indexed(root, &workspaces);
             let entry = workspaces.remove(&root);
+            self.open.store(workspaces.len(), Ordering::SeqCst);
             if let Some(entry) = &entry {
                 entry.index.close();
                 // Before anyone else can find the workspace gone and its index not in use.
@@ -51,7 +55,8 @@ impl Registry {
             if paths::index_db(&self.data_dir, &root).exists() {
                 self.leftovers.add(&root);
             }
-            (entry, self.saved.remove(&root))
+            let saved = self.saved.remove(&root);
+            (root, entry, saved)
         };
         let open = entry.is_some();
         drop(entry);
@@ -70,6 +75,15 @@ impl Registry {
             }
             std::thread::sleep(CLOSE_POLL);
         }
+    }
+
+    /// `root` in the spelling that named its index file. On Windows `e:\code` and `E:\code` are
+    /// equal paths, and yet the files of two names.
+    fn as_indexed(&self, root: PathBuf, workspaces: &BTreeMap<PathBuf, Entry>) -> PathBuf {
+        // A list that cannot be read is reported when the workspace is taken off it.
+        let saved = self.saved.read().unwrap_or_default();
+        let mut known = workspaces.keys().cloned().chain(saved).chain(self.leftovers.roots());
+        known.find(|known| *known == root).unwrap_or(root)
     }
 
     /// Delete the files that removals had to leave, also those of earlier processes, if nobody
@@ -126,7 +140,6 @@ fn delete(files: &[PathBuf]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{slow_index, write};
-    use super::super::Entry;
     use super::*;
 
     /// A registry with one workspace: its folder, its index file.
