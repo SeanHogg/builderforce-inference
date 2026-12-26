@@ -189,17 +189,33 @@ fn regression_a_failing_template_gives_a_warning_and_no_template_does_not() {
     // regression: it was written to stderr, which a browser does not have.
     let msgs = conversation(&[("user", "hi")]);
     let warning = |source: &str| chat_prompt(source, &msgs).unwrap().warning;
-    let refused = "<|im_start|>{{ raise_exception('roles must alternate') }}";
-    let given = chat_prompt(refused, &msgs).unwrap();
+    let failing = "<|im_start|>{{ messages.nope() }}";
+    let given = chat_prompt(failing, &msgs).unwrap();
     assert_eq!(given.text, chatml_prompt(&msgs));
     let why = given.warning.unwrap();
-    assert!(why.contains("ChatML") && why.contains("roles must alternate"), "{why}");
+    assert!(why.contains("ChatML") && why.contains("nope"), "{why}");
     assert!(warning("{{ broken( }}").unwrap().contains("`role: content` lines"));
     assert_eq!((warning(" \n"), warning("ok")), (None, None));
 
     let request = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
-    let plan = ChatRequest::from_json(request).unwrap().plan(refused).unwrap();
+    let plan = ChatRequest::from_json(request).unwrap().plan(failing).unwrap();
     assert_eq!((plan.prompt, plan.template_warning), (given.text, Some(why)));
+}
+
+#[test]
+fn regression_a_conversation_the_template_refuses_is_a_typed_error_with_its_reason() {
+    // regression: the model got the conversation in another format instead, with a warning.
+    let msgs = conversation(&[("tool", "hi")]);
+    let in_macro = "{% macro m() %}{{ raise_exception('no such role: tool') }}{% endmacro %}{{ m() }}";
+    for source in [TRIMMED, in_macro] {
+        let refused = chat_prompt(source, &msgs).unwrap_err();
+        assert!(matches!(&refused, PromptError::Refused(why) if why == "no such role: tool"), "{source}: {refused}");
+        let request = r#"{"messages":[{"role":"tool","content":"hi"}]}"#;
+        let planned = ChatRequest::from_json(request).unwrap().plan(source).unwrap_err();
+        assert_eq!(planned, refused.to_string());
+        assert!(planned.starts_with("prompt_refused: ") && planned.ends_with(": no such role: tool"), "{planned}");
+    }
+    assert!(chat_prompt(TRIMMED, &conversation(&[("user", "hi")])).is_ok());
 }
 
 #[test]

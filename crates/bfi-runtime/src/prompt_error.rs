@@ -17,6 +17,10 @@ pub enum PromptError {
     /// over any context, or the template does not end.
     #[error("template_limit: the model's chat template needs more than {} instructions or {} bytes for this conversation", .0.instructions, .0.bytes)]
     Template(TemplateLimits),
+    /// The model's chat template refuses the conversation (`raise_exception`), for the reason
+    /// it gives: turns that do not alternate, a role it does not know.
+    #[error("prompt_refused: the model's chat template refuses this conversation: {0}")]
+    Refused(String),
     /// This model cannot tokenize the text: its vocabulary has no token for a part of it, or
     /// it is too long. Of the text, the message has at most the one byte.
     #[error(transparent)]

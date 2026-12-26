@@ -160,7 +160,7 @@ pub fn prompt_error(refused: impl std::borrow::Borrow<PromptError>) -> EngineErr
     let refused = refused.borrow();
     let kind = match refused {
         PromptError::OverContext { .. } => Kind::ContextExceeded,
-        PromptError::Unsatisfiable | PromptError::Template(_) | PromptError::Tokenize(_) => Kind::InvalidRequest,
+        PromptError::Unsatisfiable | PromptError::Template(_) | PromptError::Refused(_) | PromptError::Tokenize(_) => Kind::InvalidRequest,
     };
     error(kind, refused)
 }
