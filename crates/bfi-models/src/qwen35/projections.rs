@@ -5,37 +5,51 @@ use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, Tensor};
 
 use crate::hadamard::{folded, Fold, Folding};
+use crate::streamed::Take;
 use crate::tutil;
-use crate::weights::{check_in_out, WeightSource};
+use crate::weights::check_in_out;
+
+/// Tensor `name` of `take`, which must have it.
+pub(super) fn required(take: &mut Take<'_>, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
+    take(backend, name)?.with_context(|| format!("missing tensor {name}"))
+}
 
 /// The tensors of block `layer`.
-#[derive(Clone, Copy)]
-pub(super) struct LayerSource<'a> {
-    pub(super) src: WeightSource<'a>,
+pub(super) struct LayerSource<'a, 't> {
+    pub(super) take: &'a mut Take<'t>,
     pub(super) backend: &'a dyn Backend,
     pub(super) layer: usize,
     pub(super) folding: Option<&'a Folding>,
 }
 
-impl LayerSource<'_> {
+impl LayerSource<'_, '_> {
     fn full_name(&self, name: &str) -> String {
         format!("blk.{}.{name}", self.layer)
     }
 
-    fn has(&self, name: &str) -> bool {
-        self.src.header().tensor(&self.full_name(name)).is_ok()
+    fn tensor(&mut self, name: &str) -> anyhow::Result<Tensor> {
+        let name = self.full_name(name);
+        required(self.take, self.backend, &name)
     }
 
     /// `blk.{layer}.{name}`, a matrix from `n_in` to `n_out`.
-    pub(super) fn matrix(&self, name: &str, n_in: usize, n_out: usize) -> anyhow::Result<Tensor> {
-        let w = self.src.load(self.backend, &self.full_name(name))?;
+    pub(super) fn matrix(&mut self, name: &str, n_in: usize, n_out: usize) -> anyhow::Result<Tensor> {
+        let w = self.tensor(name)?;
         check_in_out(&w, n_in, n_out, self.layer, name)?;
         Ok(w)
     }
 
+    /// [`Self::matrix`], or `None` when the layer has no such tensor.
+    fn optional_matrix(&mut self, name: &str, n_in: usize, n_out: usize) -> anyhow::Result<Option<Tensor>> {
+        let full_name = self.full_name(name);
+        let w = (self.take)(self.backend, &full_name)?;
+        w.as_ref().map(|w| check_in_out(w, n_in, n_out, self.layer, name)).transpose()?;
+        Ok(w)
+    }
+
     /// `blk.{layer}.{name}`, a vector of `len`.
-    pub(super) fn vector(&self, name: &str, len: usize) -> anyhow::Result<Tensor> {
-        let v = self.src.load(self.backend, &self.full_name(name))?;
+    pub(super) fn vector(&mut self, name: &str, len: usize) -> anyhow::Result<Tensor> {
+        let v = self.tensor(name)?;
         ensure!(v.n_elems() == len, "blk.{}.{name} shape {:?} != [{len}]", self.layer, v.shape);
         Ok(v)
     }
@@ -63,12 +77,13 @@ pub(super) struct Projections<const N: usize> {
 
 impl<const N: usize> Projections<N> {
     /// `fused` when the layer has it, else each of `parts` (name, width), all from `n_in`.
-    pub(super) fn load(at: LayerSource<'_>, fused: &str, parts: [(&str, usize); N], n_in: usize) -> anyhow::Result<Self> {
+    pub(super) fn load(at: &mut LayerSource<'_, '_>, fused: &str, parts: [(&str, usize); N], n_in: usize) -> anyhow::Result<Self> {
         let widths = parts.map(|(_, width)| width);
-        let stored = if at.has(fused) { vec![(fused, widths.iter().sum::<usize>())] } else { parts.to_vec() };
-        let weights = stored.iter().map(|&(name, width)| at.matrix(name, n_in, width)).collect::<anyhow::Result<_>>()?;
-        let names: Vec<&str> = stored.iter().map(|(name, _)| *name).collect();
-        Ok(Self { weights, widths, fold: at.fold(&names, n_in)? })
+        if let Some(w) = at.optional_matrix(fused, n_in, widths.iter().sum())? {
+            return Ok(Self { weights: vec![w], widths, fold: at.fold(&[fused], n_in)? });
+        }
+        let weights = parts.iter().map(|&(name, width)| at.matrix(name, n_in, width)).collect::<anyhow::Result<_>>()?;
+        Ok(Self { weights, widths, fold: at.fold(&parts.map(|(name, _)| name), n_in)? })
     }
 
     /// One tensor per projection, given.

@@ -2,11 +2,10 @@
 //!
 //! Spec: [`SPEC.md`](./SPEC.md). qwen3 stays the dense all-full-attn baseline.
 //! [`full`] and [`delta`] are the two attentions, [`projections`] how a layer's tensors
-//! are read, [`load`] the header and the loader.
+//! are read, [`load`] the header and the assembly, from a file or a stream.
 
 use std::sync::Arc;
 
-use anyhow::ensure;
 use bfi_core::{Backend, RopeParams, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
@@ -18,6 +17,7 @@ use crate::kv_plan::KvShape;
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::state::{Logits, SeqState, StateLayout};
+use crate::streamed::StreamedConfig;
 use crate::weights::WeightSource;
 
 mod delta;
@@ -28,7 +28,8 @@ mod projections;
 use delta::{DeltaAttn, DeltaDims};
 use full::FullAttn;
 pub(crate) use load::default_is_recurrent;
-use load::{load_layer, load_mtp, parse_config};
+pub(crate) use load::parse_config;
+use load::assemble;
 
 pub const ARCH_NAME: &str = "qwen35";
 
@@ -40,7 +41,7 @@ inventory::submit! {
     ArchReg(&QWEN35)
 }
 
-struct Qwen35Config {
+pub(crate) struct Qwen35Config {
     /// What a qwen35 header shares with a qwen3 one; `n_layer` leaves the MTP blocks out.
     base: Qwen3Config,
     /// `true` = gated-delta (linear) layer.
@@ -49,6 +50,8 @@ struct Qwen35Config {
     delta: Option<DeltaDims>,
     /// `Some` when the file's weights are Hadamard-folded (Bonsai 2).
     folding: Option<Folding>,
+    /// The header's MTP tensors, loaded and never run.
+    mtp: Vec<String>,
 }
 
 impl Qwen35Config {
@@ -107,50 +110,10 @@ impl Architecture for Qwen35Arch {
 
 impl Qwen35Model {
     pub(crate) fn load(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&LoraAdapter>) -> anyhow::Result<Self> {
-        let header = file.header();
-        let mut cfg = parse_config(header)?;
-        let folded_adapter = match (&cfg.folding, adapter) {
-            (Some(folding), Some(adapter)) => Some(folding.adapter(backend.as_ref(), adapter)?),
-            _ => None,
-        };
-        let src = WeightSource::new(file, folded_adapter.as_ref().or(adapter));
-
-        let tok_embd = cfg.base.checked_embedding(src.load(backend.as_ref(), "token_embd.weight")?)?;
-
-        let mut layers = Vec::with_capacity(cfg.base.n_layer);
-        for i in 0..cfg.base.n_layer {
-            layers.push(load_layer(src, backend.as_ref(), i, &cfg)?);
-        }
-
-        let n_embd = cfg.base.n_embd;
-        let output_norm = src.load(backend.as_ref(), "output_norm.weight")?;
-        ensure!(output_norm.n_elems() == n_embd, "output_norm.weight shape {:?} != [{n_embd}]", output_norm.shape);
-        let output = match header.tensor("output.weight") {
-            Ok(_) => Some(src.load(backend.as_ref(), "output.weight")?),
-            Err(_) => None,
-        };
-        cfg.base.check_output(output.as_ref())?;
-        let (embd_fold, head_fold) = match &cfg.folding {
-            Some(folding) => (folding.embedding(n_embd)?, folding.head(output.is_none(), n_embd)?),
-            None => (None, None),
-        };
-
-        let mtp = load_mtp(src, backend.as_ref(), cfg.base.n_layer)?;
-        // The sections do not matter for text (`load::check_rope_sections`).
-        let rope = cfg.base.rope();
-
-        Ok(Self {
-            backend,
-            cfg,
-            rope,
-            tok_embd,
-            output_norm,
-            output,
-            embd_fold,
-            head_fold,
-            layers,
-            mtp,
-        })
+        let cfg = parse_config(file.header())?;
+        let stored = adapter.map(|a| cfg.stored_adapter(backend.as_ref(), a)).transpose()?.flatten();
+        let src = WeightSource::new(file, stored.as_ref().or(adapter));
+        assemble(cfg, backend, &mut |b, name| src.optional(b, name))
     }
 }
 

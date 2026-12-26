@@ -135,6 +135,13 @@ export interface BfiContextShape {
   kvHeads: number;
   headDim: number;
   trainedContext: number;
+  /** Of `layers`, those without a K/V cache: a `qwen35` file's delta layers, 3 of every 4.
+   *  Default 0. */
+  recurrentLayers?: number;
+  /** Bytes one of them keeps per conversation, out of the same budget:
+   *  `4 · (V · d² + (conv_kernel - 1) · (2 · K + V) · d)`, from the header's `qwen35.ssm.*`
+   *  (V = time_step_rank, K = group_count, d = state_size). Default 0. */
+  recurrentLayerBytes?: number;
   backend?: BfiBackend;
   kvBudgetBytes?: number;
   f16?: boolean;

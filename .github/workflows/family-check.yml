@@ -35,7 +35,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.ref == 'refs/heads/main' && 45 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-24
@@ -65,10 +65,14 @@ jobs:
         run: cargo test --release -p bfi-runtime --lib
       - run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
+      # Bonsai 2 takes most of an hour in Chrome, too long for every push to main.
       - name: A long and a short answer, native, Node and Chrome
+        env:
+          SLOW: ${{ github.ref != 'refs/heads/main' && 'qwen35-bonsai2-2b qwen35-bonsai2-4b' || '' }}
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
           --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3
+          qwen35 $SLOW
       # Same release and hash as arch-parity.yml. The published files above are older than the
       # padding llama.cpp's writer gives a tensor's dims since b13341.
       - name: A file that llama.cpp b13628 wrote

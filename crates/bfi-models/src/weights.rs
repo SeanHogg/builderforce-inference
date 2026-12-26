@@ -76,6 +76,11 @@ impl<'a> WeightSource<'a> {
             .with_context(|| format!("missing tensor {name}"))?;
         self.tables.place(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter)
     }
+
+    /// [`Self::load`], or `None` for a tensor the file does not carry.
+    pub(crate) fn optional(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Option<Tensor>> {
+        self.header().tensor(name).is_ok().then(|| self.load(backend, name)).transpose()
+    }
 }
 
 /// Tensor `name` of `file` onto `backend`, no adapter ([`WeightSource::load`]).

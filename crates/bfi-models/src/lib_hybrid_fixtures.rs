@@ -113,6 +113,11 @@ impl Hybrid {
         load_model_with(&file, Arc::new(CpuBackend), adapter)
     }
 
+    /// [`Self::load`] as `BfiEngine` does it, for 8 tokens.
+    pub(super) fn stream(&self, adapter: Option<&LoraAdapter>) -> anyhow::Result<crate::Session> {
+        crate::test_fixtures::stream_session(&write_gguf(&self.meta, &self.tensors)?, adapter, 8)
+    }
+
     pub(super) fn tensor(&mut self, name: &str) -> &mut TensorWrite {
         self.tensors.iter_mut().find(|t| t.name == name).unwrap()
     }

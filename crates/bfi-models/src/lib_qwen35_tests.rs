@@ -210,3 +210,17 @@ fn regression_embed_ids_empties_the_recurrent_state_too() {
     assert_eq!(used.n, 0);
     assert_eq!(row_bits(&model.forward(&ids, &pos, &mut used).unwrap()), row_bits(&want));
 }
+
+#[test]
+fn regression_a_streamed_qwen35_takes_fused_projections_and_an_mtp_block() {
+    // regression: BfiEngine refused qwen35, whose projections a file may fuse.
+    for fused in [false, true] {
+        let bytes = Qwen35Toy { output: None, kernel: 4, v_heads: 2, fused }.write();
+        let (_dir, file) = open_bytes(&bytes);
+        let model = load_model(&file, Arc::new(CpuBackend)).unwrap();
+        let want = logits_in_calls(model.as_ref(), &[1, 2, 3], &[3], |_| ());
+        let mut session = crate::test_fixtures::stream_session(&bytes, None, 8).unwrap();
+        let got = [1, 2, 3].map(|t| session.forward(&[t]).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(got.to_vec(), want, "fused {fused}");
+    }
+}

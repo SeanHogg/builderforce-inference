@@ -1,16 +1,24 @@
-//! qwen35 loading: the header (config, layer kinds, rope sections) and the weights.
+//! qwen35 loading: the header (config, layer kinds, rope sections) and the weights, which
+//! the file load and the streamed one ([`crate::streamed`]) give by name.
+
+use std::sync::Arc;
 
 use anyhow::{ensure, Context};
-use bfi_core::{Backend, Tensor};
+use bfi_core::Backend;
 use bfi_gguf::{MetaValue, ModelHeader};
 
 use super::delta::{DeltaAttn, DeltaDims};
 use super::full::FullAttn;
-use super::projections::LayerSource;
-use super::{Attn, Qwen35Config, Qwen35Layer, ARCH_NAME};
+use super::projections::{required, LayerSource};
+use super::{Attn, Qwen35Config, Qwen35Layer, Qwen35Model, ARCH_NAME};
+use crate::arch::Model;
 use crate::dense::{Ffn, LayerDims};
 use crate::hadamard::Folding;
-use crate::weights::{refuse_biases, WeightSource};
+use crate::kv_plan::{KvShape, SequenceShape};
+use crate::lora::LoraAdapter;
+use crate::qwen3::Qwen3Config;
+use crate::streamed::{StreamedConfig, Take};
+use crate::weights::refuse_biases;
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
 pub(crate) fn default_is_recurrent(il: usize) -> bool {
@@ -38,7 +46,7 @@ pub(super) fn check_rope_sections(h: &ModelHeader, n_rot: usize) -> anyhow::Resu
     Ok(())
 }
 
-pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
+pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
     let mut base = crate::qwen3::parse_attention_config(h, ARCH_NAME)?;
     // `block_count` includes the MTP blocks, which are not run.
     base.n_layer = crate::layer_kinds::trunk_layers(h, ARCH_NAME).min(base.n_layer);
@@ -49,19 +57,68 @@ pub(super) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
     let layer_recurrent = crate::layer_kinds::recurrent_layers(h, ARCH_NAME, base.n_layer);
     let delta = layer_recurrent.contains(&true).then(|| DeltaDims::parse(h)).transpose()?;
     let folding = Folding::parse(h, delta.map(|d| d.heads()))?;
-    Ok(Qwen35Config { base, layer_recurrent, delta, folding })
+    let mtp = h.tensors.iter().filter(|t| is_mtp_name(&t.name, base.n_layer)).map(|t| t.name.clone()).collect();
+    Ok(Qwen35Config { base, layer_recurrent, delta, folding, mtp })
 }
 
-pub(super) fn load_layer(
-    src: WeightSource<'_>,
-    backend: &dyn Backend,
-    i: usize,
-    cfg: &Qwen35Config,
-) -> anyhow::Result<Qwen35Layer> {
-    let at = LayerSource { src, backend, layer: i, folding: cfg.folding.as_ref() };
+impl StreamedConfig for Qwen35Config {
+    fn attention(&mut self) -> &mut Qwen3Config {
+        &mut self.base
+    }
+
+    fn sequence_shape(&mut self) -> SequenceShape {
+        let recurrent = self.layer_recurrent.iter().filter(|r| **r).count();
+        SequenceShape {
+            kv: KvShape { n_layer: self.base.n_layer - recurrent, ..self.base.kv_shape() },
+            recurrent_bytes: recurrent as u64 * self.delta.map_or(0, |d| d.layer_bytes()),
+        }
+    }
+
+    fn stored_adapter(&self, backend: &dyn Backend, adapter: &LoraAdapter) -> anyhow::Result<Option<LoraAdapter>> {
+        self.folding.as_ref().map(|folding| folding.adapter(backend, adapter)).transpose()
+    }
+
+    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>> {
+        Ok(Box::new(assemble(*self, backend, take)?))
+    }
+}
+
+/// Build the model from the tensors `take` gives by name; of the ones it reads only
+/// `output.weight` may be absent (tied to `token_embd.weight`).
+pub(super) fn assemble(mut cfg: Qwen35Config, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Qwen35Model> {
+    let b = backend.as_ref();
+    let tok_embd = cfg.base.checked_embedding(required(take, b, "token_embd.weight")?)?;
+
+    let mut layers = Vec::with_capacity(cfg.base.n_layer);
+    for layer in 0..cfg.base.n_layer {
+        let mut at = LayerSource { take: &mut *take, backend: b, layer, folding: cfg.folding.as_ref() };
+        layers.push(load_layer(&mut at, &cfg)?);
+    }
+
+    let n_embd = cfg.base.n_embd;
+    let output_norm = required(take, b, "output_norm.weight")?;
+    ensure!(output_norm.n_elems() == n_embd, "output_norm.weight shape {:?} != [{n_embd}]", output_norm.shape);
+    let output = take(b, "output.weight")?;
+    cfg.base.check_output(output.as_ref())?;
+    let (embd_fold, head_fold) = match &cfg.folding {
+        Some(folding) => (folding.embedding(n_embd)?, folding.head(output.is_none(), n_embd)?),
+        None => (None, None),
+    };
+
+    let mut mtp = Vec::with_capacity(cfg.mtp.len());
+    for name in std::mem::take(&mut cfg.mtp) {
+        let w = required(take, b, &name)?;
+        mtp.push((name, w));
+    }
+    // The sections do not matter for text ([`check_rope_sections`]).
+    let rope = cfg.base.rope();
+    Ok(Qwen35Model { backend, cfg, rope, tok_embd, output_norm, output, embd_fold, head_fold, layers, mtp })
+}
+
+fn load_layer(at: &mut LayerSource<'_, '_>, cfg: &Qwen35Config) -> anyhow::Result<Qwen35Layer> {
     let dims = cfg.layer_dims();
     let LayerDims { n_embd, n_ff, .. } = dims;
-    let attn = match cfg.delta.filter(|_| cfg.layer_recurrent[i]) {
+    let attn = match cfg.delta.filter(|_| cfg.layer_recurrent[at.layer]) {
         Some(delta) => Attn::Delta(DeltaAttn::load(at, delta, n_embd)?),
         None => Attn::Full(FullAttn::load(at, &dims)?),
     };
@@ -90,21 +147,6 @@ fn is_mtp_name(name: &str, n_layer: usize) -> bool {
         }
     }
     false
-}
-
-pub(super) fn load_mtp(
-    src: WeightSource<'_>,
-    backend: &dyn Backend,
-    n_layer: usize,
-) -> anyhow::Result<Vec<(String, Tensor)>> {
-    let mut out = Vec::new();
-    for t in &src.header().tensors {
-        if is_mtp_name(&t.name, n_layer) {
-            let w = src.load(backend, &t.name)?;
-            out.push((t.name.clone(), w));
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

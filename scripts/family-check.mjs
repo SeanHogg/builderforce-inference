@@ -37,12 +37,16 @@ const LONG = { prompt: 'Name three animals that live in the sea and say one thin
 const SHORT = { prompt: 'What is the capital of France? Answer with one word.', max: 32, within: 10 };
 /** An engine that misses a turn's end goes on after it: past the bound, or with its marker as text. */
 const END_MARKER = /<\|\w+\|>|<end_of_turn>|<\/s>/;
+/** For a model that always thinks first (Bonsai 2: some 100 tokens here): long enough to be the only one. */
+const THOUGHT = { ...SHORT, max: 160, within: 140 };
 /** The questions of a model that is not asked those two. */
 const QUESTIONS = {
   // It thinks first, for longer than that, unless told not to.
   qwen3: [LONG, { ...SHORT, prompt: `${SHORT.prompt} /no_think` }],
   // The file has no chat template: nothing tells the model that its turn is over.
   'llama-mistral': [LONG],
+  'qwen35-bonsai2-2b': [THOUGHT],
+  'qwen35-bonsai2-4b': [THOUGHT],
 };
 /**
  * What an engine gets for an answer of `max` tokens: 10 minutes for 32. The slowest here, phi3 in

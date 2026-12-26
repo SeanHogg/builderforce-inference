@@ -90,6 +90,12 @@ impl DeltaDims {
     pub(super) fn state_shape(&self) -> [usize; 3] {
         [self.v_heads, self.head_dim, self.head_dim]
     }
+
+    /// Bytes one layer keeps per sequence, all F32: its state and the conv's history.
+    pub(super) fn layer_bytes(&self) -> u64 {
+        let state = self.state_shape().iter().product::<usize>();
+        4 * (state + (self.kernel - 1) * self.channels()) as u64
+    }
 }
 
 pub(super) struct DeltaAttn {
@@ -107,10 +113,11 @@ pub(super) struct DeltaAttn {
 }
 
 impl DeltaAttn {
-    pub(super) fn load(at: LayerSource<'_>, dims: DeltaDims, n_embd: usize) -> anyhow::Result<Self> {
+    pub(super) fn load(at: &mut LayerSource<'_, '_>, dims: DeltaDims, n_embd: usize) -> anyhow::Result<Self> {
         let heads = dims.v_heads;
         // The conv reads F32; a converter may store the kernel in a smaller type.
-        let conv = at.backend.dequant(&at.matrix("ssm_conv1d.weight", dims.kernel, dims.channels())?)?;
+        let conv = at.matrix("ssm_conv1d.weight", dims.kernel, dims.channels())?;
+        let conv = at.backend.dequant(&conv)?;
         ensure!(conv.shape.len() == 2, "blk.{}.ssm_conv1d.weight {:?} is not [channels, kernel]", at.layer, conv.shape);
         Ok(Self {
             dims,

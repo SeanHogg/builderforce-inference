@@ -46,7 +46,7 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // architectures = the GGUF general.architecture values that backend's load accepts (more on the CPU):
 // refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
 // s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
-// It names the recipe; it does not say embed() is available: only a model on the CPU embeds.
+// It names the recipe; it does not say embed() is available: only a qwen3 model on the CPU embeds.
 
 const engine = await BfiEngine.create();    // { backend?: "webgpu" | "cpu" | "auto" }; auto = WebGPU if an
                                             // adapter exists, else CPU. "webgpu" rejects "webgpu_unavailable: …"
@@ -57,6 +57,7 @@ const ctx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
   trainedContext: 32768, f16: s.f16 });          // 18688 with f16, 9216 without
 const cpuCtx = BfiEngine.contextFor({ layers: 28, kvHeads: 8, headDim: 128,
   trainedContext: 32768, backend: "cpu" });      // 2304 (f32 KV, 512 MiB budget)
+// A qwen35 file (Qwen3.5, Bonsai 2) also needs recurrentLayers and recurrentLayerBytes: BfiContextShape.
 
 const info = await engine.load(res.body!, Number(res.headers.get("content-length")),
   (loaded, total) => console.log(loaded / total),
@@ -177,7 +178,8 @@ output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the 
 `bfi.dimensions`, `bfi.pooling` and `bfi.revision` name the recipe, so a host builds its
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
 before the first `embed`. Inputs are cut at 1024 tokens (tail first,
-end token kept). It needs a model on the CPU — create the engine with `{ backend: 'cpu' }`,
+end token kept). It needs a `qwen3` model (the other families reject with `engine_error:`)
+on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
 claims the engine like `chat` (`busy:` while another command runs) and `bfi-node` has the
@@ -258,6 +260,8 @@ engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about
 
 - `llama` also covers Mistral files. That check ran a small base model whose file has no chat
   template (TinyMistral 248M), so no Mistral chat model has been checked.
+- `qwen35` was checked with Qwen 3.5 0.8B and with Bonsai 2 at 2B and 4B, no larger file. Bonsai 2
+  thinks before every answer, so give it room in `max_tokens`.
 - The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
   text in the first user message.
 - An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,

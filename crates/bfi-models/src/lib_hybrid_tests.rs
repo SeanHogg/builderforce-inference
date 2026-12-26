@@ -186,3 +186,66 @@ fn regression_headers_the_forward_pass_cannot_run_are_refused() {
         assert!(err.contains(want), "{want}: {err}");
     }
 }
+
+/// Every position's logits, one token at a time.
+fn decode(session: &mut Session) -> Vec<f32> {
+    TOKENS.iter().flat_map(|&t| session.forward(&[t]).unwrap()).collect()
+}
+
+#[test]
+fn regression_a_qwen35_streams_to_the_file_loads_bits() {
+    // regression: BfiEngine refused qwen35.
+    let toys = [
+        ("Q8_0", Hybrid::quantized(TYPE_Q8_0)),
+        ("PTQ1_0", Hybrid::quantized(bfi_gguf::TYPE_PTQ1_0)),
+        ("tied", Hybrid::plain(true)),
+        ("folded", folded(false)),
+        ("folded and tied", folded(true)),
+    ];
+    for (what, mut toy) in toys {
+        let want = prefill(toy.load(None).unwrap().as_ref());
+        let mut session = toy.stream(None).unwrap();
+        assert_eq!((session.architecture(), session.n_ctx()), ("qwen35", 8), "{what}");
+        assert_eq!(decode(&mut session), want, "{what}");
+        // A delta layer cannot drop tokens, so the next conversation starts over.
+        session.rewind(1);
+        assert_eq!(session.n_past(), 0, "{what}");
+        let last = session.forward(&TOKENS).unwrap();
+        assert_eq!(last, want[want.len() - last.len()..], "{what}: started over");
+
+        toy.tensors.retain(|t| t.name != "blk.0.ssm_a");
+        for error in [toy.stream(None).err(), toy.load(None).err()] {
+            let error = format!("{:#}", error.expect("refused"));
+            assert!(error.contains("missing tensor blk.0.ssm_a"), "{what}: {error}");
+        }
+    }
+}
+
+#[test]
+fn regression_a_streamed_adapter_is_folded_like_the_weights_it_changes() {
+    // regression: a streamed target was merged as if the file stored plain weights.
+    let key = |half: &str| format!("model.layers.1.self_attn.o_proj.lora_{half}.weight");
+    let (a, b) = (key("A"), key("B"));
+    let halves = [(a.as_str(), vec![2, WIDTH], pattern(2 * WIDTH, 5)), (b.as_str(), vec![WIDTH, 2], pattern(2 * WIDTH, 6))];
+    let config = LoraConfig { r: 2, alpha: 1.0, rslora: false, target_modules: None, base_model: None };
+    let adapter = LoraAdapter::from_parts(config, &write_f32_tensors(&halves)).unwrap();
+    for toy in [Hybrid::plain(false), folded(false)] {
+        let want = prefill(toy.load(Some(&adapter)).unwrap().as_ref());
+        assert_eq!(decode(&mut toy.stream(Some(&adapter)).unwrap()), want);
+        assert_ne!(decode(&mut toy.stream(None).unwrap()), want, "the adapter matters");
+    }
+}
+
+#[test]
+fn regression_a_loaders_sequence_shape_is_what_its_sequence_keeps() {
+    // regression: the plan counted a K/V cache for the delta layer and nothing for its memory.
+    let toy = Hybrid::quantized(TYPE_Q8_0);
+    let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
+    let (stream, _) = crate::test_fixtures::streamed_whole(&bytes);
+    let shape = StreamLoader::new(Arc::new(CpuBackend), stream.header().unwrap()).unwrap().sequence_shape();
+    assert_eq!(shape.kv, KvShape { n_layer: 1, n_head_kv: 1, head_dim: WIDTH / 2, trained_ctx: 16 });
+    let mut session = toy.stream(None).unwrap();
+    decode(&mut session);
+    let kv = TOKENS.len() as u64 * kv_plan::kv_bytes_per_token(&shape.kv, false);
+    assert_eq!(session.state().snapshot_bytes(TOKENS.len()) as u64, kv + shape.recurrent_bytes);
+}

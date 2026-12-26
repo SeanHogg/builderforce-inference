@@ -85,6 +85,11 @@ impl StreamMerge {
         &self.adapter
     }
 
+    /// Merge `adapter` instead: the same targets, as the base stores its weights.
+    pub(crate) fn replace(&mut self, adapter: LoraAdapter) {
+        self.adapter = Arc::new(adapter);
+    }
+
     /// Tensor `name` has been placed.
     pub fn arrived(&mut self, name: &str) {
         self.pending.remove(name);

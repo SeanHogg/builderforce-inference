@@ -54,7 +54,7 @@ pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
 pub use qwen3_resident::{Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
 pub use stream_loader::StreamLoader;
 pub use session::{Session, CONTEXT_EXCEEDED};
-pub use kv_plan::{served_context, KvShape};
+pub use kv_plan::{served_context, KvShape, SequenceShape};
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use streamed::{streamed_architectures, streamed_weight_types, StreamBackend};
 pub use state::{

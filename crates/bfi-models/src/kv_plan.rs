@@ -17,6 +17,9 @@
 //! buffers); `max_buffer_bytes` is the largest single storage binding the
 //! device allows (`min(maxStorageBufferBindingSize, maxBufferSize)`, see
 //! [`kv_buffer_limit`]).
+//!
+//! A model with recurrent layers has no K/V for them: `n_layer` counts its full-attention
+//! layers, and what the others keep comes off the budget first ([`SequenceShape`]).
 
 use bfi_core::DType;
 
@@ -37,6 +40,39 @@ pub struct KvShape {
     pub n_head_kv: usize,
     pub head_dim: usize,
     pub trained_ctx: usize,
+}
+
+/// What a sequence of a model keeps, each layer by its kind ([`crate::layer_kinds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceShape {
+    /// The KV cache: `n_layer` counts the full-attention layers, the only ones with K/V.
+    pub kv: KvShape,
+    /// Bytes the recurrent layers keep between them, the same at every context.
+    pub recurrent_bytes: u64,
+}
+
+impl From<KvShape> for SequenceShape {
+    /// A model whose every layer is full attention.
+    fn from(kv: KvShape) -> Self {
+        Self { kv, recurrent_bytes: 0 }
+    }
+}
+
+impl SequenceShape {
+    /// The part of a budget for sequence state that is left for K/V.
+    pub fn kv_budget(&self, budget_bytes: u64) -> u64 {
+        budget_bytes.saturating_sub(self.recurrent_bytes)
+    }
+
+    /// [`cpu_served_context`] in a budget that also holds the recurrent layers' state.
+    pub fn cpu_served_context(&self, budget_bytes: u64, kv: DType) -> usize {
+        cpu_served_context(&self.kv, self.kv_budget(budget_bytes), kv)
+    }
+
+    /// [`cpu_memory_bytes`], the recurrent layers' state included.
+    pub fn cpu_memory_bytes(&self, weight_bytes: u64, ctx: usize, kv: DType) -> u64 {
+        cpu_memory_bytes(weight_bytes, &self.kv, ctx, kv).saturating_add(self.recurrent_bytes)
+    }
 }
 
 /// The GPU cache type: f16 or f32.
@@ -251,6 +287,22 @@ mod tests {
         assert!(cpu_served_context(&B17, b, DType::Q8_0) > 3 * cpu_served_context(&B17, b, DType::F32));
         let ctx = 1000;
         assert!(cpu_memory_bytes(0, &B17, ctx, DType::Q8_0) < cpu_memory_bytes(0, &B17, ctx, DType::F32));
+    }
+
+    #[test]
+    fn regression_a_recurrent_layer_is_planned_as_its_memory_not_as_kv() {
+        // regression: only a K/V cache for every layer could be planned.
+        // Qwen3.5-0.8B's shape: 6 of 24 layers have K/V, the other 18 a fixed memory.
+        let (kv, memory) = (KvShape { n_layer: 6, n_head_kv: 2, head_dim: 256, trained_ctx: 262_144 }, 20 << 20);
+        let shape = SequenceShape { kv, recurrent_bytes: memory };
+        let budget = DEFAULT_CPU_KV_BUDGET_BYTES;
+        let ctx = shape.cpu_served_context(budget, DType::F32);
+        assert_eq!(ctx, 20_992, "21_760 without the memory");
+        assert_eq!(ctx, cpu_served_context(&kv, budget - memory, DType::F32));
+        assert_eq!(shape.cpu_memory_bytes(7, ctx, DType::F32), cpu_memory_bytes(7, &kv, ctx, DType::F32) + memory);
+        assert_eq!(shape.cpu_served_context(memory / 2, DType::F32), 1, "a budget under the memory alone");
+        // Every layer with K/V: the plan of the shape alone.
+        assert_eq!(SequenceShape::from(B4).cpu_served_context(budget, DType::F32), cpu_served_context(&B4, budget, DType::F32));
     }
 
     #[test]

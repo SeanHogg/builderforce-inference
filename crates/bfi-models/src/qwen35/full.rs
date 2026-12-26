@@ -20,7 +20,7 @@ pub(super) struct FullAttn {
 }
 
 impl FullAttn {
-    pub(super) fn load(at: LayerSource<'_>, dims: &LayerDims) -> anyhow::Result<Self> {
+    pub(super) fn load(at: &mut LayerSource<'_, '_>, dims: &LayerDims) -> anyhow::Result<Self> {
         let (q, kv) = (2 * dims.q_out(), dims.kv_out());
         Ok(Self {
             qkv: Projections::load(
