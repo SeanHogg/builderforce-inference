@@ -18,14 +18,14 @@
 
 use core::arch::x86_64::*;
 
-use super::amx::{configure, hold, plane_products, product, Cells, TILE_ROWS, TILE_ROW_BYTES};
+use super::amx::{configure, plane_products, product, Cells, TILE_ROWS, TILE_ROW_BYTES};
 use super::expand512;
 use super::repack512::{self, each_block, put, Q8_BYTES};
 use super::vnni_wide::{fold_k, fold_q8, load64, store_k, store_q8, wide_ps, Q4_K_EXPAND_MIN_TOKENS, Q6_K_EXPAND_MIN_TOKENS, Q8_EXPAND_MIN_TOKENS};
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::layout::{self as fmt, Layout};
 use crate::simd::repack::{k_a, k_b, k_bytes, k_m, k_q, put_steps, repack_codes_as, RepackFn};
-use crate::simd::wide::{expand_blocks, wide_blocks_upto, Expand, ExpandFn, PanelBlock, PanelShape, WideFn, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
+use crate::simd::wide::{expand_blocks, wide_blocks_upto, Expand, ExpandFn, PanelBlock, PanelShape, TaskState, WideFn, WideGroup, K_HEAD, Q8_HEAD, WIDE_ROWS};
 use bfi_gguf::{
     pq2_0_codes, ptq1_0_codes, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, QK8_0,
     QK_K, QK_PQ2_0, QK_PTQ1_0, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
@@ -47,11 +47,11 @@ const Q8_PANEL: PanelShape = PanelShape { tokens: TILE_ROWS, run: QK8_0 / 4 };
 const K_PANEL: PanelShape = PanelShape { tokens: TILE_ROWS, run: TILE_ROW_BYTES / 4 };
 
 const fn q8_entry(type_id: u32, repack: RepackFn, expand: Option<Expand>) -> WideGroup {
-    WideGroup { type_id, repack, dot: |p, x, o| unsafe { q8(p, x, o) }, panel: Q8_PANEL, hold, group_bytes: Q8_BYTES, expand }
+    WideGroup { type_id, repack, dot: |p, x, o| unsafe { q8(p, x, o) }, panel: Q8_PANEL, hold: TaskState::none, group_bytes: Q8_BYTES, expand }
 }
 
 const fn k_entry(type_id: u32, repack: RepackFn, dot: WideFn, expand: Option<Expand>) -> WideGroup {
-    WideGroup { type_id, repack, dot, panel: K_PANEL, hold, group_bytes: K_BYTES, expand }
+    WideGroup { type_id, repack, dot, panel: K_PANEL, hold: TaskState::none, group_bytes: K_BYTES, expand }
 }
 
 const fn expand(expand: ExpandFn, min_tokens: usize) -> Option<Expand> {
