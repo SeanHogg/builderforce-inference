@@ -58,7 +58,7 @@ const MAX_PACK_BYTES: usize = 256 << 10;
 thread_local! {
     /// One task's repacked groups.
     static PACKED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-    /// A fused call's second weight's products (swiglu's `up`), on the calling thread.
+    /// One task's products of a fused call's second weight (swiglu's `up`).
     static SECOND: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
@@ -164,9 +164,6 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
 
 fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
-    // The second weight's products (swiglu's `up`), consumed by the epilogue: every
-    // entry a task's epilogue reads, that task's tiles wrote first.
-    let n_second = if ops.len() > 1 { s.n_tokens * s.n_out } else { 0 };
     let any_wide = ops.iter().any(|op| op.wide.is_some());
     let all_wide = ops.iter().all(|op| op.wide.is_some() && (op.stored_groups().is_some() || s.n_out.is_multiple_of(WIDE_ROWS)));
     let stored = ops.iter().any(|op| matches!(op.rows, WeightRows::Interleaved(_)));
@@ -176,12 +173,17 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
         (None, g) => g.map(|g| stride * g.group_bytes),
     });
     let rows = packed_task_rows(task_rows(s.n_out, par::current_threads()), packs, any_wide || stored);
-    scratch::with(&SECOND, n_second, 0.0, |second| {
-        let cols = [Columns::new(out, s.n_out), Columns::new(second, s.n_out)];
-        with_activations(x, (s.n_tokens, s.n_in), (!all_wide, any_wide), |xs: &[B], panels| {
-            let task = |c: usize| {
-                let r = c * rows..((c + 1) * rows).min(s.n_out);
-                for (op, col) in ops.iter().zip(&cols) {
+    let out = Columns::new(out, s.n_out);
+    with_activations(x, (s.n_tokens, s.n_in), (!all_wide, any_wide), |xs: &[B], panels| {
+        let task = |c: usize| {
+            let r = c * rows..((c + 1) * rows).min(s.n_out);
+            // The second weight's products of these rows alone: every entry the epilogue
+            // reads, the tiles wrote first.
+            let n_second = if ops.len() > 1 { s.n_tokens * r.len() } else { 0 };
+            scratch::with(&SECOND, n_second, 0.0, |second| {
+                let second = Columns::of_rows(second, r.clone());
+                let cols = [&out, &second];
+                for (op, col) in ops.iter().zip(cols) {
                     if op.group.is_none() && op.rows.run_groups_by_token(r.clone(), xs, stride, col) {
                         continue;
                     }
@@ -219,13 +221,13 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
                 match epilogue {
                     Epilogue::Store => {}
                     Epilogue::Add(residual) => cols[0].update(s.n_tokens, r, |at, y| residual[at] + y),
-                    Epilogue::SwiGlu => cols[0].swiglu(&cols[1], s.n_tokens, r),
+                    Epilogue::SwiGlu => cols[0].swiglu(cols[1], s.n_tokens, r),
                 }
-            };
-            // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
-            // team like the 1-token GEMV and that step's attention; prefill on rayon.
-            par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
-        });
+            });
+        };
+        // Decode-sized calls (spec-decode verify, small chunks) run on the spinning
+        // team like the 1-token GEMV and that step's attention; prefill on rayon.
+        par::for_each_task(par::Pool::for_tokens(s.n_tokens), (0..s.n_out.div_ceil(rows)).collect(), task);
     });
 }
 
@@ -322,12 +324,13 @@ fn run_tiles<'a, B: ActBlock>(
     }
 }
 
-/// The token-major output `[n_tokens][n_out]`, written by row-disjoint tasks: a task
-/// writes only its own rows' columns, so no two threads ever write the same element.
+/// Token-major products `[n_tokens][rows.len()]` of the weight rows `rows`: a call's output,
+/// written by row-disjoint tasks (a task writes only its own rows' columns, so no two
+/// threads ever write the same element), or one task's own.
 pub(super) struct Columns<'a> {
     ptr: *mut f32,
     len: usize,
-    n_out: usize,
+    rows: Range<usize>,
     _out: std::marker::PhantomData<&'a mut [f32]>,
 }
 
@@ -338,19 +341,32 @@ unsafe impl Sync for Columns<'_> {}
 
 impl<'a> Columns<'a> {
     fn new(out: &'a mut [f32], n_out: usize) -> Self {
+        Self::of_rows(out, 0..n_out)
+    }
+
+    fn of_rows(out: &'a mut [f32], rows: Range<usize>) -> Self {
         Self {
             ptr: out.as_mut_ptr(),
             len: out.len(),
-            n_out,
+            rows,
             _out: std::marker::PhantomData,
         }
     }
 
-    /// `out[t][r] = f(t * n_out + r, out[t][r])` for every token and the caller's `rows`.
+    /// Where `rows` of token `t` start; a panic when they are not all held.
+    #[inline]
+    fn at(&self, t: usize, rows: &Range<usize>) -> usize {
+        assert!(self.rows.start <= rows.start && rows.end <= self.rows.end, "column write out of bounds");
+        let at = t * self.rows.len() + rows.start - self.rows.start;
+        assert!(at + rows.len() <= self.len, "column write out of bounds");
+        at
+    }
+
+    /// `out[t][r] = f(at, out[t][r])`, `at` its index, for every token and the caller's `rows`.
     fn update(&self, n_tokens: usize, rows: Range<usize>, f: impl Fn(usize, f32) -> f32) {
-        assert!(rows.end <= self.n_out && n_tokens * self.n_out <= self.len, "column update out of bounds");
         for t in 0..n_tokens {
-            for at in t * self.n_out + rows.start..t * self.n_out + rows.end {
+            let start = self.at(t, &rows);
+            for at in start..start + rows.len() {
                 // SAFETY: in bounds (checked above); the rows are the calling task's own.
                 unsafe { *self.ptr.add(at) = f(at, *self.ptr.add(at)) };
             }
@@ -361,23 +377,19 @@ impl<'a> Columns<'a> {
     /// `rows`, which it wrote in both.
     fn swiglu(&self, up: &Columns<'_>, n_tokens: usize, rows: Range<usize>) {
         let n = rows.len();
-        for c in [self, up] {
-            assert!(c.n_out == self.n_out && rows.end <= c.n_out && n_tokens * c.n_out <= c.len, "column swiglu out of bounds");
-        }
         for t in 0..n_tokens {
-            let at = t * self.n_out + rows.start;
-            // SAFETY: in bounds (checked above) and two buffers; the rows are the calling
+            let (gate, up) = (self.ptr.wrapping_add(self.at(t, &rows)), up.ptr.wrapping_add(up.at(t, &rows)));
+            // SAFETY: in bounds (`at` checks) and two buffers; the rows are the calling
             // task's own in both, so no other thread touches them.
-            unsafe { swiglu_into(std::slice::from_raw_parts_mut(self.ptr.add(at), n), std::slice::from_raw_parts(up.ptr.add(at), n)) };
+            unsafe { swiglu_into(std::slice::from_raw_parts_mut(gate, n), std::slice::from_raw_parts(up, n)) };
         }
     }
 
     /// `out[t][r..r + v.len()] = v`. Callers own rows `r..r + v.len()` for every token.
     #[inline]
     pub(super) fn write(&self, t: usize, r: usize, v: &[f32]) {
-        let at = t * self.n_out + r;
-        assert!(r + v.len() <= self.n_out && at + v.len() <= self.len, "column write out of bounds");
-        // SAFETY: in bounds (checked above); the row range is owned by the calling task
+        let at = self.at(t, &(r..r + v.len()));
+        // SAFETY: in bounds (`at` checks); the row range is owned by the calling task
         // (see the type doc), so this region is written by no other thread.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.ptr.add(at), v.len()) };
     }
