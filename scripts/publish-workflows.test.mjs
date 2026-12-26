@@ -148,6 +148,8 @@ test('regression: the CLI draft explains refused and folded prompts and matches 
   for (const host of ['bfi-node', 'bfi-web']) assert.equal(JSON.parse(read('crates/' + host + '/package.json')).version, version);
   const { jobs } = parse('release.yml');
   assert.match(jobs.tag, /--notes-file docs\/cli-release\.md/);
+  assert.match(jobs.tag, /--json isDraft,name,targetCommitish,body/);
+  assert.ok(jobs.tag.includes('.targetCommitish == $sha and (.body | clean) == ($notes | clean)'));
   const notes = read('docs/cli-release.md');
   assert.ok(notes.startsWith('# bfi CLI ' + version));
   assert.match(notes, /HTTP 400 with `prompt_refused`/);

@@ -4,7 +4,7 @@ This release includes the standalone CPU CLI, the bf-context local code search s
 
 ## Chat template behaviour change
 
-A template can refuse a conversation. If the original render succeeds, bfi keeps its exact output. When the template explicitly raises an exception, bfi retries once within the same resource limits. It combines neighbouring turns and labels system and tool text, including tool call names and arguments. On a successful retry, the answer includes `"prompt_folded": true` alongside usage. For a stream, read the final event.
+A template can refuse a conversation. If the original render succeeds, bfi keeps its exact output. When the template explicitly raises an exception, bfi retries once within the same resource limits. It combines neighbouring turns and labels system and tool text, including tool call names and arguments. On a successful retry, the answer includes `"prompt_folded": true` alongside usage. For streams, read the final OpenAI JSON chunk before `[DONE]`, the Anthropic `message_delta`, or the JSON line with `"done": true`.
 
 If the template refuses again, `bfi serve` returns HTTP 400 with `prompt_refused` and the first reason. Clients should change the conversation before retrying. A template can also silently omit tools. In [the three conversation probes](https://github.com/SeanHogg/builderforce-inference/actions/runs/51971038960), the tested Llama, Llama SentencePiece, Gemma 3 and Phi-3 templates omitted the offered tools. The TinyMistral base file had no template. Qwen3, Qwen3.5 and both Bonsai 2 templates rendered them.
 
