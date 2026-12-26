@@ -20,7 +20,9 @@ enum Units {
     /// Intel, no width, but `AMX-INT8`. A marker for the server Xeons that were measured, not
     /// the cause of their gain: no kernel here uses AMX.
     Amx,
-    /// Neither of these, 512-bit paths, or no AVX-512 VNNI.
+    /// Intel with neither: AVX-512 VNNI is all that is known of it.
+    IntelVnni,
+    /// None of these, 512-bit paths, or no AVX-512 VNNI.
     Other,
 }
 
@@ -31,13 +33,17 @@ enum Units {
 ///   width.
 /// - `Amx`: whole models on the Xeon 6975P-C and, with groups forced, the Xeon Platinum 8573C
 ///   (run 51854093930), and on a Xeon 6973P-C (run 51873562723). Some 8573C machines hide the
-///   bit: those are `Other`.
-/// - `Other`: nothing changed. Two such CPUs were measured. An EPYC 9V45, whose hypervisor
-///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198);
-///   a Xeon Platinum 8370C gained (run 51854093930). No measured CPU reports 512-bit paths.
-const STORED: [(Units, &[u32]); 3] = [
+///   bit: those are `IntelVnni`.
+/// - `IntelVnni`: whole models on one Xeon Platinum 8573C that hides AMX (run 51887485641).
+///   `Q8_0` gained nothing from groups on a Xeon Platinum 8370C and keeps its rows. Assumed, not
+///   measured: that every other Intel CPU with AVX-512 VNNI and no AMX is like it.
+/// - `Other`: nothing changed. One such CPU was measured: an EPYC 9V45, whose hypervisor
+///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198).
+///   No measured CPU reports 512-bit paths.
+const STORED: [(Units, &[u32]); 4] = [
     (Units::Half, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::Amx, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
+    (Units::IntelVnni, &[TYPE_Q4_K, TYPE_Q6_K]),
     (Units::Other, &[]),
 ];
 
@@ -73,6 +79,7 @@ fn units(cpu: Reported) -> Units {
         Some(w) if w & FP256 != 0 => Units::Half,
         // Also a hypervisor that answers the leaf with zeros.
         _ if cpu.intel && cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
+        _ if cpu.intel => Units::IntelVnni,
         _ => Units::Other,
     }
 }
@@ -136,12 +143,21 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_that_reports_no_width_and_no_amx_keeps_its_gguf_rows() {
+    fn a_cpu_that_reports_no_width_and_no_amx_keeps_its_gguf_rows_unless_it_is_intels() {
         for widths in [None, Some(0), Some(0x2)] {
-            for intel in [false, true] {
-                let cpu = Reported { widths, intel, ..PLAIN };
-                assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?} intel {intel}");
-            }
+            let cpu = Reported { widths, ..PLAIN };
+            assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?}");
+        }
+    }
+
+    #[test]
+    fn regression_a_xeon_without_amx_stores_its_k_quants_in_groups() {
+        // regression: a Xeon Platinum 8573C whose hypervisor hides AMX kept every weight in rows
+        // and decoded Qwen3-4B Q4_K_M 23% slower than from groups. Its hypervisor answers the
+        // width leaf with zeros.
+        for widths in [None, Some(0)] {
+            let xeon = Reported { widths, intel: true, ..PLAIN };
+            assert_eq!((units(xeon), stored(xeon)), (Units::IntelVnni, &[TYPE_Q4_K, TYPE_Q6_K][..]), "{widths:?}");
         }
     }
 
