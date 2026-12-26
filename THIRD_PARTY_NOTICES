@@ -62,6 +62,7 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-runtime/src/chat/real_templates.rs  Bonsai's chat template, copied (PrismML); test data, in no binary
 - bfi-runtime/src/tokenize.rs           special-token and byte-token rules (llama.cpp)
 - bfi-runtime/src/tokenize/ends.rs      which pieces end an answer (llama.cpp)
+- bfi-runtime/src/tokenize/meta.rs      the end token of a SentencePiece file that names none (llama.cpp)
 - bfi-runtime/src/tokenize/pretok.rs    BPE pre-tokenizer regex table (llama.cpp)
 - bfi-runtime/src/tokenize/specials.rs  special-token matching (llama.cpp)
 - bfi-runtime/src/tokenize/spm.rs       SentencePiece merge algorithm (llama.cpp)

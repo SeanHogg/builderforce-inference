@@ -272,7 +272,8 @@ impl Engine {
 
     /// One embedding for `text`: the model's hidden state, by the one recipe in
     /// `bfi_models::embed` (the tokens + the end token, the LAST token's state after the
-    /// output norm, L2-normalised — `n_embd` floats). The input is cut to the context.
+    /// output norm, L2-normalised — `n_embd` floats). The input is cut to the context. A file whose
+    /// header asks for something else is an [`crate::EmbedRefusal`].
     pub fn embed(&self, text: &str) -> Result<Vec<f32>> {
         Ok(self.embed_counted(text)?.0)
     }
@@ -285,8 +286,7 @@ impl Engine {
 
     /// The token ids that [`Self::embed`] reads for `text`, the end token included.
     pub fn embed_input(&self, text: &str) -> Result<Vec<u32>> {
-        let ids = self.tokenizer.encode(text, false)?;
-        Ok(bfi_models::embed_input_ids(&ids, self.tokenizer.eos(), self.model.n_ctx()))
+        Ok(self.tokenizer.embed_input(text, self.model.n_ctx())?.ids)
     }
 
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to

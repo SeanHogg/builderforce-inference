@@ -15,6 +15,7 @@ use crate::prompt_error::PromptError;
 
 mod bpe;
 mod chat_tokens;
+mod embed;
 mod ends;
 mod merge;
 mod meta;
@@ -23,9 +24,10 @@ mod specials;
 mod spm;
 
 use bpe::Merges;
+pub use embed::{EmbedInput, EmbedRefusal};
 pub(crate) use ends::EndTokens;
 use merge::Merger;
-use meta::{meta_bool, meta_u32, parse_byte_token, token_types, CONTROL_TOKEN_TYPE, USER_DEFINED_TOKEN_TYPE};
+use meta::{eos_id, meta_bool, meta_u32, parse_byte_token, token_types, CONTROL_TOKEN_TYPE, USER_DEFINED_TOKEN_TYPE};
 use pretok::PreTok;
 use specials::{Special, Specials};
 use spm::Spm;
@@ -66,6 +68,8 @@ pub struct Tokenizer {
     ends: EndTokens,
     /// How the model's text is embedded; its `nfc` holds for every text.
     embed_recipe: &'static EmbedRecipe,
+    /// Why the file is not embedded with, if it is not.
+    embed_refusal: Option<EmbedRefusal>,
 }
 
 impl Tokenizer {
@@ -93,7 +97,7 @@ impl Tokenizer {
         };
         let spm_id = |id: u32| spm.as_ref().map(|_| id);
         let bos_id = meta_u32(h, "tokenizer.ggml.bos_token_id").or(spm_id(1));
-        let eos_id = meta_u32(h, "tokenizer.ggml.eos_token_id").or(spm_id(2));
+        let eos_id = eos_id(h);
         let pad_id = meta_u32(h, "tokenizer.ggml.padding_token_id");
         let unk_id = meta_u32(h, "tokenizer.ggml.unknown_token_id").or(spm_id(0));
         let add_bos = meta_bool(h, "tokenizer.ggml.add_bos_token")
@@ -133,6 +137,7 @@ impl Tokenizer {
             spm,
             specials: Specials::new(specials),
             embed_recipe: EmbedRecipe::of(h),
+            embed_refusal: EmbedRefusal::of(h),
             ..built
         })
     }
@@ -179,6 +184,7 @@ impl Tokenizer {
             spm: None,
             specials: Specials::default(),
             embed_recipe: &EmbedRecipe::GENERAL,
+            embed_refusal: None,
         }
     }
 
@@ -223,11 +229,6 @@ impl Tokenizer {
             return Cow::Borrowed(segment);
         }
         Cow::Owned(segment.nfc().map(|(c, _)| c).collect())
-    }
-
-    /// How this model's file is embedded ([`EmbedRecipe::of`] its header).
-    pub fn embed_recipe(&self) -> &'static EmbedRecipe {
-        self.embed_recipe
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
@@ -335,6 +336,8 @@ fn no_byte(b: u8) -> anyhow::Error {
 
 #[cfg(test)]
 mod differential_tests;
+#[cfg(test)]
+mod embed_tests;
 #[cfg(test)]
 pub(crate) mod ends_tests;
 #[cfg(test)]
