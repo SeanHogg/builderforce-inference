@@ -22,7 +22,7 @@ fn lane(scores: &[Lanes], r: usize) -> Vec<u32> {
 fn panel_scores_equal_the_levels_dot_per_pair() {
     let Some(p) = panels() else { return };
     for d in [1, 2, 3, 4, 5].map(|n| n * p.step) {
-        for n in [1, 2, 7, 15, 16] {
+        for n in 1..=PANEL_ROWS {
             for n_keys in 0..=9 {
                 let stride = 3 * d;
                 let (keys, q) = (floats(n_keys * stride + d, 5), floats(n * d, 6 + n as u32));

@@ -4,6 +4,7 @@ use super::super::attention::{attend_window, attention_rows, Values, MAX_UNIT_TO
 use super::super::gemv::Kernel;
 use super::*;
 use crate::backend::KeyWindow;
+use crate::skip_test;
 use bfi_gguf::synthetic_floats;
 
 /// One query row alone over the keys it sees: the per-pair loop at any thread count.
@@ -40,6 +41,28 @@ fn regression_a_prefill_by_panels_equals_one_token_at_a_time_bit_for_bit() {
             let sees = window.map_or(0, |w: usize| (t + 1).saturating_sub(w)) * d..(t + 1) * d;
             let got: Vec<u32> = row.iter().map(|x| x.to_bits()).collect();
             assert_eq!(got, alone(query, &k[sees.clone()], &v[sees], d), "tq={tq} d={d} window={window:?}: token {t}, head {}", i % hq);
+        }
+    }
+}
+
+#[test]
+fn a_unit_with_leftover_rows_keeps_every_rows_bits() {
+    // A unit's last panel holds 1 to 16 rows; its other lanes are masked and never written out.
+    let Some(p) = prefill::active().panels.as_ref() else { return skip_test("no attention panels at this level") };
+    let (hkv, h, d, most) = (2, 1, 2 * p.step, 2 * PANEL_ROWS + 1);
+    let n_keys = most + 40;
+    let (q, k, v) = (synthetic_floats(most * d, 51), synthetic_floats(n_keys * hkv * d, 52), synthetic_floats(n_keys * hkv * d, 53));
+    let of_head = |x: &[f32]| x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect::<Vec<f32>>();
+    let (k1, v1) = (of_head(&k), of_head(&v));
+    for n in 1..=most {
+        // Row r sees keys r / 3 .. 40 + r: its own window and its own end.
+        let rows: Vec<(usize, usize, usize)> = (0..n).map(|r| (r * d, 40 + r, r / 3)).collect();
+        let mut out = vec![0.0f32; n * d];
+        attend(p, &mut [Piece { unit: (h, 0, 0), t: 0, r0: 0, out: &mut out }], &q, &rows, (&k, &v), (h, hkv, d), 1.0 / (d as f32).sqrt());
+        for (r, row) in out.chunks_exact(d).enumerate() {
+            let sees = rows[r].2 * d..rows[r].1 * d;
+            let got: Vec<u32> = row.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(got, alone(&q[r * d..(r + 1) * d], &k1[sees.clone()], &v1[sees], d), "row {r} of {n}");
         }
     }
 }
