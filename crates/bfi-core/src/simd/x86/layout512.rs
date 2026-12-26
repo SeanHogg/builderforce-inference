@@ -17,39 +17,34 @@ use core::arch::x86_64::*;
 use super::layout512_write;
 use super::load32;
 use super::q8::hsum_i32;
-use super::vnni::avx512_vnni;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::ahead::{Near, Off, StreamHint};
 use crate::simd::layout::{
     self as fmt, LayoutDot, LayoutKernel, LAYOUT_ROWS, Q4_K_CODES, Q4_K_MINS, Q4_K_SCALES, Q6_K_CODES, Q6_K_SCALES, Q6_K_STEP, Q8_0_CODES,
 };
 
-/// The interleaved layouts this CPU has kernels for (`simd::layout`).
-pub(crate) fn layouts() -> &'static [LayoutKernel] {
-    // SAFETY (all): the table is returned only after `avx512_vnni()` detected every
-    // feature the kernels enable.
-    static LAYOUTS: [LayoutKernel; 3] = [
-        LayoutKernel {
-            layout: &fmt::Q4_K,
-            write: |rows, b, out| unsafe { layout512_write::q4_k(rows, b, out) },
-            dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Off>(g, x, out) }),
-            dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Near>(g, x, out) }),
-        },
-        LayoutKernel {
-            layout: &fmt::Q6_K,
-            write: |rows, b, out| unsafe { layout512_write::q6_k(rows, b, out) },
-            dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Off>(g, x, out) }),
-            dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Near>(g, x, out) }),
-        },
-        LayoutKernel {
-            layout: &fmt::Q8_0,
-            write: fmt::Q8_0.write,
-            dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Off>(g, x, out) }),
-            dot_ahead: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Near>(g, x, out) }),
-        },
-    ];
-    if avx512_vnni() { &LAYOUTS } else { &[] }
-}
+// SAFETY (all): `super::layouts` returns the table only after `avx512_vnni()` detected every
+// feature the kernels enable.
+pub(super) static LAYOUTS: [LayoutKernel; 3] = [
+    LayoutKernel {
+        layout: &fmt::Q4_K,
+        write: |rows, b, out| unsafe { layout512_write::q4_k(rows, b, out) },
+        dot: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q4_k::<Near>(g, x, out) }),
+    },
+    LayoutKernel {
+        layout: &fmt::Q6_K,
+        write: |rows, b, out| unsafe { layout512_write::q6_k(rows, b, out) },
+        dot: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8K(|g, x, out| unsafe { q6_k::<Near>(g, x, out) }),
+    },
+    LayoutKernel {
+        layout: &fmt::Q8_0,
+        write: fmt::Q8_0.write,
+        dot: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Off>(g, x, out) }),
+        dot_ahead: LayoutDot::Q8_0(|g, x, out| unsafe { q8_0::<Near>(g, x, out) }),
+    },
+];
 
 /// `vpermd` indices of two steps: words `2k` in the low and `2k + 1` in the high half.
 static TWO_STEPS: [[i32; 16]; 4] = {
