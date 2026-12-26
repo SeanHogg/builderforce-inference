@@ -22,11 +22,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// [`Self::try_new`] of a model whose state is known to be small.
-    pub fn new(model: Box<dyn Model>, params: u64) -> Self {
-        Self::try_new(model, params).unwrap_or_else(|e| panic!("{e:#}"))
-    }
-
     /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows); an
     /// error when that memory cannot be had.
     pub fn try_new(model: Box<dyn Model>, params: u64) -> Result<Self> {

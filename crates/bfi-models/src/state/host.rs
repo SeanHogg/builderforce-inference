@@ -147,20 +147,21 @@ impl StateRows for HostRows {
         self.k.iter().chain(&self.v).map(Kept::bytes).sum::<usize>() + recurrent_bytes(&self.recurrent)
     }
 
-    fn restore(&self, n: usize) -> SeqState {
-        let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect();
-        SeqState::from_host(n, back(&self.k), back(&self.v), self.recurrent.clone())
+    fn restore(&self, n: usize) -> anyhow::Result<SeqState> {
+        let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect::<anyhow::Result<Vec<_>>>();
+        Ok(SeqState::from_host(n, back(&self.k)?, back(&self.v)?, self.recurrent.clone()))
     }
 
-    fn join(&self, pages: &[&dyn StateRows], n: usize) -> Option<SeqState> {
-        let pages = pages.iter().map(|&p| (p as &dyn Any).downcast_ref::<Self>()).collect::<Option<Vec<_>>>()?;
+    fn join(&self, pages: &[&dyn StateRows], n: usize) -> anyhow::Result<SeqState> {
+        const FOREIGN: &str = "pages of different kinds of state";
+        let pages = pages.iter().map(|&p| (p as &dyn Any).downcast_ref::<Self>()).collect::<Option<Vec<_>>>().context(FOREIGN)?;
         let lay = |pick: fn(&Self) -> &Vec<Kept>, l: usize| {
-            let layer = pages.iter().map(|page| pick(page).get(l)).collect::<Option<Vec<_>>>()?;
+            let layer = pages.iter().map(|page| pick(page).get(l)).collect::<Option<Vec<_>>>().context(FOREIGN)?;
             Kept::join(&layer, self.exact.then_some(n))
         };
         let layers = self.k.len();
-        let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<Option<Vec<_>>>()?;
-        let v = (0..layers).map(|l| lay(|page| &page.v, l)).collect::<Option<Vec<_>>>()?;
-        Some(SeqState::from_host(n, k, v, vec![None; layers]))
+        let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<anyhow::Result<Vec<_>>>()?;
+        let v = (0..layers).map(|l| lay(|page| &page.v, l)).collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(SeqState::from_host(n, k, v, vec![None; layers]))
     }
 }

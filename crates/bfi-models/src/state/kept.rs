@@ -1,6 +1,7 @@
 //! [`Kept`]: the used rows of one K or V tensor, sliced out of its full-context capacity.
 
-use bfi_core::{DType, Storage, Tensor};
+use anyhow::{bail, Context};
+use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 
 use crate::kv_cache;
 
@@ -55,7 +56,7 @@ impl Kept {
     }
 
     /// `[n_ctx, n_head_kv, head_dim]` of a packed KV cache whose rows can be sliced: a
-    /// format [`kv_cache::zeroed`] allocates, a whole number of bytes per position.
+    /// format [`kv_cache::try_zeroed`] allocates, a whole number of bytes per position.
     fn packed_shape(t: &Tensor) -> Option<[usize; 3]> {
         let Storage::Quant { bytes, .. } = &t.storage else { return None };
         let shape: [usize; 3] = t.shape.as_slice().try_into().ok()?;
@@ -95,39 +96,45 @@ impl Kept {
     }
 
     /// Pages of plain f32 rows laid end to end, in a tensor of `lead` rows (the pages'
-    /// own capacity when `None`). `None` for anything else.
-    pub(super) fn join(pages: &[&Self], lead: Option<usize>) -> Option<Tensor> {
-        let Kept::Rows { shape, .. } = pages.last()? else { return None };
-        let mut shape = shape.clone();
+    /// own capacity when `None`). An error for anything else, or without the memory.
+    pub(super) fn join(pages: &[&Self], lead: Option<usize>) -> anyhow::Result<Tensor> {
+        let rows = pages.iter().map(|page| match page {
+            Kept::Rows { shape, used } => Ok((shape, used.as_slice())),
+            _ => bail!("a page that is not plain rows"),
+        });
+        let rows = rows.collect::<anyhow::Result<Vec<_>>>()?;
+        let mut shape = rows.last().context("no pages")?.0.clone();
         shape[0] = lead.unwrap_or(shape[0]);
-        let mut data = vec![0.0f32; shape.iter().product()];
-        let mut at = 0;
-        for page in pages {
-            let Kept::Rows { used, .. } = page else { return None };
-            data.get_mut(at..at + used.len())?.copy_from_slice(used);
-            at += used.len();
-        }
-        Some(Tensor::f32(shape, data))
+        laid_back(&shape, rows.into_iter().map(|(_, used)| used))
     }
 
-    pub(super) fn restore(&self) -> Tensor {
+    /// The tensor these rows came from, zeros past them: the allocation a fresh sequence
+    /// gets, so an error when that memory cannot be had.
+    pub(super) fn restore(&self) -> anyhow::Result<Tensor> {
         match self {
-            Kept::Rows { shape, used } => {
-                let mut data = vec![0.0f32; shape.iter().product()];
-                data[..used.len()].copy_from_slice(used);
-                Tensor::f32(shape.clone(), data)
-            }
+            Kept::Rows { shape, used } => laid_back(shape, [used.as_slice()]),
             Kept::Packed { shape, dtype, used } => {
-                // The same allocation a fresh sequence gets, with the kept rows laid back.
-                let mut t = kv_cache::zeroed(*shape, *dtype);
+                let mut t = kv_cache::try_zeroed(*shape, *dtype)?;
                 if let Storage::Quant { bytes, .. } = &mut t.storage {
                     bytes[..used.len()].copy_from_slice(used);
                 }
-                t
+                Ok(t)
             }
-            Kept::Whole(t) => t.clone(),
+            Kept::Whole(t) => Ok(t.clone()),
         }
     }
+}
+
+/// An f32 tensor of `shape` that starts with `rows` end to end and is zeros past them.
+fn laid_back<'a>(shape: &[usize], rows: impl IntoIterator<Item = &'a [f32]>) -> anyhow::Result<Tensor> {
+    let mut t = CpuBackend.alloc(shape, DType::F32)?;
+    let mut left = t.as_f32_mut()?;
+    for row in rows {
+        let (to, rest) = left.split_at_mut_checked(row.len()).context("more rows than the tensor holds")?;
+        to.copy_from_slice(row);
+        left = rest;
+    }
+    Ok(t)
 }
 
 pub(super) fn tensor_bytes(t: &Tensor) -> usize {

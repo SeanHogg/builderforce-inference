@@ -66,11 +66,12 @@ pub trait StateRows: Any + Send + Sync {
     fn caps(&self) -> StateCaps;
     /// Bytes held.
     fn bytes(&self) -> usize;
-    /// A state of the first `n` tokens, with the capacity of the one snapshotted.
-    fn restore(&self, n: usize) -> SeqState;
-    /// The `n`-token state `pages` hold end to end, the last of them being `self`. `None`
-    /// when they are not pages of one kind of store.
-    fn join(&self, pages: &[&dyn StateRows], n: usize) -> Option<SeqState>;
+    /// A state of the first `n` tokens, with the capacity of the one snapshotted. An error,
+    /// and no state, when that memory cannot be had.
+    fn restore(&self, n: usize) -> anyhow::Result<SeqState>;
+    /// The `n`-token state `pages` hold end to end, the last of them being `self`. An error
+    /// as for [`Self::restore`], or when they are not pages of one kind of store.
+    fn join(&self, pages: &[&dyn StateRows], n: usize) -> anyhow::Result<SeqState>;
 }
 
 /// A point of a sequence that [`SeqState::roll_back`] returns to.

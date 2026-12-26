@@ -19,6 +19,8 @@ pub(crate) fn zeroed_vec<T: Zeroed>(n: usize) -> anyhow::Result<Vec<T>> {
     }
     // SAFETY: the size is not zero.
     let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
+    // Only a refused allocation is an error. A Linux that overcommits can grant one it has no
+    // memory for, and end the process when the pages are written.
     ensure!(!ptr.is_null(), "{} bytes could not be allocated", layout.size());
     // SAFETY: the global allocator gave `ptr` for `n` values of `T`, all zero bytes.
     Ok(unsafe { Vec::from_raw_parts(ptr, n, n) })

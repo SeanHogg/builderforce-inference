@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use bfi_core::{DType, Storage, Tensor};
 use bfi_models::{Logits, Rewind, Saved, SeqState, SeqStore, Snapshot, StateCaps, StateRows};
 
 use crate::PrefixCache;
@@ -48,5 +49,25 @@ fn a_state_that_cannot_be_copied_out_is_not_cached() {
         c.insert_owned(ids.to_vec(), state(), logits());
         assert!(c.is_empty() && c.used_bytes() == 0);
         assert!(c.lookup(&ids).is_none());
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn regression_a_prefix_that_no_memory_can_hold_is_a_miss_that_says_why() {
+    // regression: allocating the restored context ended the process.
+    let ids = [1, 2, 3, 4, 5];
+    let rows = || Tensor { shape: vec![1 << 50, 1, 2], dtype: DType::F32, storage: Storage::F32(vec![1.0; 2 * ids.len()]) };
+    for (page_tokens, restore) in [(0, 5), (2, 4)] {
+        let mut c = PrefixCache::with_page_tokens(1 << 20, page_tokens);
+        let state = SeqState::from_host(ids.len(), vec![rows()], vec![rows()], vec![None]);
+        c.insert_owned(ids.to_vec(), state, Logits { values: vec![0.5] });
+        let hit = c.lookup(&ids).expect("cached");
+        assert_eq!(hit.restore, restore);
+        assert!(c.restore(hit).is_none());
+        let why = c.take_refusal().expect("reported");
+        assert!(why.starts_with(&format!("{restore} cached tokens could not be restored: ")), "{why}");
+        assert!(c.take_refusal().is_none(), "once");
+        assert_eq!(c.lookup(&ids), Some(hit), "still cached, for when there is memory");
     }
 }

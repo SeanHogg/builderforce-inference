@@ -39,6 +39,9 @@ impl Engine {
                 (state, logits, h.matched)
             }
             None => {
+                if let Some(why) = self.prefix_cache.take_refusal() {
+                    eprintln!("bfi: {why}; the whole prompt is computed");
+                }
                 let mut state = self.model.new_state(self.model.n_ctx())?;
                 let pos: Vec<i32> = (0..ids.len() as i32).collect();
                 self.prefix_cache.note_forward(ids.len());
