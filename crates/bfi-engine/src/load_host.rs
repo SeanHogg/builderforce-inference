@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::{LoraAdapter, StreamLoader};
+use bfi_models::{LoraAdapter, SequenceShape, StreamLoader};
 use bfi_runtime::Tokenizer;
 
 use crate::errors::{classify, error, gguf, EngineError, Kind};
@@ -85,14 +85,22 @@ impl CpuSink {
             return Err(error(
                 Kind::CpuMemoryExceeded,
                 format!(
-                    "{weights} bytes of weights + a {planned}-token KV cache need {need} bytes, over this host's {} for the CPU backend; lower kvBudgetBytes ({})",
-                    self.memory_cap, self.kv_budget
+                    "{weights} bytes of weights + {} need {need} bytes, over this host's {} for the CPU backend; lower kvBudgetBytes ({})",
+                    kept(&shape, planned), self.memory_cap, self.kv_budget
                 ),
             ));
         }
         self.planned = planned;
         self.pending = Some((loader, tokenizer_for(header)?));
         Ok(())
+    }
+}
+
+/// What a sequence of `ctx` tokens keeps, in words.
+fn kept(shape: &SequenceShape, ctx: usize) -> String {
+    match shape.recurrent_bytes {
+        0 => format!("a {ctx}-token KV cache"),
+        bytes => format!("a {ctx}-token KV cache + {bytes} bytes of recurrent state"),
     }
 }
 
@@ -131,4 +139,19 @@ pub(crate) async fn load_into(
 ) -> Result<Loaded, EngineError> {
     let read = pump(source, total_bytes, on_progress, &mut sink).await;
     read.and_then(|()| sink.finish(opts)).map_err(EngineError::on_cpu)
+}
+
+#[cfg(test)]
+mod tests {
+    use bfi_models::KvShape;
+
+    use super::*;
+
+    #[test]
+    fn regression_a_memory_refusal_names_the_recurrent_state_too() {
+        // regression: qwen35's refusal gave the KV cache alone for what both parts need.
+        let kv = KvShape { n_layer: 1, n_head_kv: 1, head_dim: 8, trained_ctx: 512 };
+        assert_eq!(kept(&kv.into(), 512), "a 512-token KV cache");
+        assert_eq!(kept(&SequenceShape { kv, recurrent_bytes: 37_376 }, 512), "a 512-token KV cache + 37376 bytes of recurrent state");
+    }
 }

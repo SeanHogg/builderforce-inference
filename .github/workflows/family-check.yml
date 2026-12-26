@@ -8,17 +8,23 @@ on:
   push:
     branches: [main, 'bench/families-*']
     paths:
+      - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'crates/bf-home/**'
+      - 'crates/bfi/**'
       - 'crates/bfi-core/**'
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-prefix/**'
       - 'crates/bfi-runtime/**'
       - 'crates/bfi-engine/**'
       - 'crates/bfi-node/**'
       - 'crates/bfi-server/**'
       - 'crates/bfi-web/**'
       - 'scripts/family-check.mjs'
+      - 'bench/engines-bench.mjs'
       - 'bench/gguf-head.mjs'
+      - 'bench/local-server.mjs'
       - 'bench/models.mjs'
       - 'bench/probe-*.mjs'
       - 'bench/release-probe*.mjs'

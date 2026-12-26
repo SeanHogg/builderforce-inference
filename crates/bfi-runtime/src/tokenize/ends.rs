@@ -8,7 +8,9 @@ use super::meta::CONTROL_TOKEN_TYPE;
 /// `<|endoftext|>` and Gemma's `<eos>`, but their turns end with `<|end|>` and
 /// `<end_of_turn>`), each with the token type it must have, if any. One token spelled as a
 /// marker is one whatever a file types it as: llama.cpp takes a wrong type for a bug of the
-/// file and overrides it (src/llama-vocab.cpp of b13628, "control-looking token").
+/// file and overrides it (src/llama-vocab.cpp of b13628, "control-looking token"). It does not
+/// count `<|end|>` where the vocabulary also has `<|call|>` or `<|calls|>`, and `<|return|>` or
+/// `<|flush|>` (gpt-oss, Solar Open). bfi loads neither family.
 const END_PIECES: &[(&str, Option<i64>)] = &[
     ("<|im_end|>", None),
     ("<|endoftext|>", None),
