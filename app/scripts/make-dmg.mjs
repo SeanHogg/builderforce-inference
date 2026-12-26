@@ -3,9 +3,25 @@
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-export function makeDmg(appDir, dmg) {
-  const r = spawnSync('hdiutil', ['create', '-volname', 'Synapse', '-srcfolder', appDir, '-ov', '-format', 'UDZO', dmg], { stdio: 'inherit' });
-  if (r.status !== 0) throw new Error(`hdiutil failed (exit ${r.status ?? r.error?.message})`);
+const ATTEMPTS = 3;
+const WAIT_MS = 10_000;
+/** What hdiutil prints while Spotlight or XProtect still holds the volume. Only this is worth another attempt. */
+const BUSY = /^hdiutil: create failed - Resource busy\s*$/m;
+
+const hdiutil = (args) => spawnSync('hdiutil', args, { stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** `run`, `wait` and `log` are replaced in tests. */
+export function makeDmg(appDir, dmg, { run = hdiutil, wait = sleep, log = console.error } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    const r = run(['create', '-volname', 'Synapse', '-srcfolder', appDir, '-ov', '-format', 'UDZO', dmg]);
+    const stderr = (r.stderr ?? '').trim();
+    if (stderr) log(stderr);
+    log(`hdiutil create, attempt ${attempt} of ${ATTEMPTS}: ${r.status === 0 ? 'ok' : `failed (exit ${r.status ?? r.error?.message})`}`);
+    if (r.status === 0) return;
+    if (attempt === ATTEMPTS || !BUSY.test(stderr)) throw new Error(`hdiutil failed (exit ${r.status ?? r.error?.message})${stderr ? `: ${stderr}` : ''}`);
+    wait(WAIT_MS);
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

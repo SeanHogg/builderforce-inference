@@ -15,7 +15,7 @@
 //! A draft model's proposal is a point mass (greedy), so the sampling rule above is the
 //! standard speculative rejection rule for it too.
 //!
-//! A rejected suffix is rolled back: KV-only state rewinds ([`bfi_models::SeqState::rewind`]);
+//! A rejected suffix is rolled back ([`bfi_models::SeqState::roll_back`]): KV-only state rewinds;
 //! recurrent state is restored from a snapshot taken before the verify pass and the
 //! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
 //! The draft model rolls itself back on its next proposal.
@@ -145,12 +145,7 @@ impl Engine {
         tokens.push(t0);
         tokens.extend_from_slice(&drafted);
         let pos: Vec<i32> = (n0 as i32..(n0 + tokens.len()) as i32).collect();
-        let recurrent_snapshot = slot
-            .state
-            .recurrent
-            .iter()
-            .any(Option::is_some)
-            .then(|| slot.state.recurrent.clone());
+        let before = slot.state.checkpoint();
         let clock = Instant::now();
         let mut rows = self.model.forward_each(&tokens, &pos, &mut slot.state)?;
         let verified = clock.elapsed();
@@ -189,15 +184,10 @@ impl Engine {
 
         let clock = Instant::now();
         let keep = n0 + 1 + accepted;
-        if keep < slot.state.n {
-            match recurrent_snapshot {
-                Some(snapshot) => {
-                    slot.state.recurrent = snapshot;
-                    slot.state.n = n0;
-                    let _ = self.model.forward(&tokens[..1 + accepted], &pos[..1 + accepted], &mut slot.state)?;
-                }
-                None => anyhow::ensure!(slot.state.rewind(keep), "speculative rollback to {keep} tokens failed"),
-            }
+        let held = slot.state.roll_back(before, keep)?;
+        if held < keep {
+            let again = held - n0..keep - n0;
+            let _ = self.model.forward(&tokens[again.clone()], &pos[again], &mut slot.state)?;
         }
         slot.logits = rows.swap_remove(accepted);
         let st = &mut self.spec_stats;

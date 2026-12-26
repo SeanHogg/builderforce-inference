@@ -15,10 +15,22 @@ function addonFileName(platform = process.platform, arch = process.arch) {
   return `bfi_node.${platform}-${arch}.node`;
 }
 
-/** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). */
+/** The addon interface this file calls: the `INTERFACE` of `src/lib.rs`. Both change together,
+ *  with every change to what the addon exports. */
+const INTERFACE = 2;
+
+/** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). Throws an
+ *  Error with `code` 'addon_mismatch' when that addon is from another build and has another
+ *  interface. */
 function loadBfiNode(addonPath) {
+  const file = addonPath ?? path.join(__dirname, addonFileName());
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const native = require(addonPath ?? path.join(__dirname, addonFileName()));
+  const native = require(file);
+  const found = native.INTERFACE ?? 1;
+  if (found !== INTERFACE) {
+    const why = `${file} has addon interface ${found}, but index.js needs ${INTERFACE}: they are from different builds of @seanhogg/bfi-node. Install both from the same build.`;
+    throw Object.assign(new Error(`engine_error: ${why}`), { code: 'addon_mismatch' });
+  }
   return { BfiEngine: engineClass(native) };
 }
 
@@ -32,9 +44,9 @@ function failure(kind, payload) {
 }
 
 function engineClass(native) {
-  /** The probe every `support()` call made meanwhile shares: it can wait seconds for a
-   *  driver, on one of the few threads Node has for files, DNS and the like. So a call may
-   *  get an answer from just before it was made, such as "supported" for a GPU lost since. */
+  /** The probe every `support()` call made meanwhile shares, as the addon does between
+   *  workers: it can wait seconds for a driver. So a call may get an answer from just before
+   *  it was made, such as "supported" for a GPU lost since. */
   let probing;
   class BfiEngine {
     #engine;
@@ -50,7 +62,8 @@ function engineClass(native) {
     }
 
     /** `{ backend?: 'webgpu' | 'cpu' | 'auto' }`; `auto` = the GPU when an adapter exists;
-     *  a file the GPU refuses by its header then loads on the CPU (`info.fallback`). */
+     *  a file the GPU refuses by its header then loads on the CPU. `info.fallback` says why a
+     *  model of an `auto` engine is on the CPU, also when there is no GPU. */
     static create(options) {
       return new Promise((resolve, reject) => {
         let engine;
@@ -67,7 +80,9 @@ function engineClass(native) {
 
     /** The capability record (`BfiSupport`): a wgpu adapter probe — never a device. */
     static async support() {
-      probing ??= native.support().finally(() => {
+      probing ??= new Promise((resolve, reject) => {
+        native.support((kind, payload) => (kind === 'done' ? resolve(payload) : reject(failure(kind, payload))));
+      }).finally(() => {
         probing = undefined;
       });
       return JSON.parse(await probing);
@@ -201,8 +216,8 @@ function engineClass(native) {
 
     /** One OpenAI `embeddings` request (`{ input: string | string[] }`) → the embeddings JSON:
      *  the model's last-token hidden state, L2-normalised, with `bfi.dimensions` / `bfi.pooling`
-     *  / `bfi.revision` naming the recipe. Needs an engine created with `backend: 'cpu'`;
-     *  rejects `aborted` on `signal`. */
+     *  / `bfi.revision` naming the recipe. Needs a model on the CPU (`engine.backend`
+     *  after the load); rejects `aborted` on `signal`. */
     embed(requestJson, signal) {
       const engine = this.#engine;
       return new Promise((resolve, reject) => {

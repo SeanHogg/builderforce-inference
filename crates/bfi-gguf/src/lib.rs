@@ -23,7 +23,9 @@ mod types;
 pub mod writer;
 
 pub use error::{GgufError, Result};
-pub use f16::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+#[cfg(target_arch = "aarch64")]
+pub use f16::f16x4;
+pub use f16::{bf16_to_f32, f16_le_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_f16_le};
 pub use file::GgufFile;
 pub use le::{f32s_from_le, le_bytes_of, LeWord};
 pub use mlock::{

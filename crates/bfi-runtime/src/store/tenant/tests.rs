@@ -1,11 +1,14 @@
 use std::fs;
 
-use bfi_models::lora::ADAPTER_BASE_MISSING;
+use bfi_models::lora::{ADAPTER_BASE_MISSING, ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
 use serde_json::json;
 
 use super::super::scan_store;
 use super::*;
 use crate::manifest::tests::adapter_manifest;
+use crate::manifest::MANIFEST_FILE;
+
+mod adapter_files;
 
 fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -84,7 +87,7 @@ fn a_tenant_gguf_and_an_adapter_over_it_are_listed_with_provenance() {
     let adapter = &scan.models[2];
     assert_eq!(adapter.path, base.path, "an adapter loads its base GGUF");
     assert_eq!(adapter.size, 4 + 4096, "base + adapter weights");
-    assert_eq!(adapter.adapter, Some(LoraDir { dir: lora, architecture: Some("qwen3".into()) }));
+    assert_eq!(adapter.adapter, Some(LoraDir { architecture: Some("qwen3".into()), ..LoraDir::new(lora) }));
     assert_eq!(adapter.provenance.as_ref().unwrap().to_json()["adapterOf"], "art_base1");
     let opts = adapter.engine_options(&crate::EngineOptions::default());
     assert_eq!(opts.lora_adapter, adapter.adapter);

@@ -25,6 +25,10 @@ pub(crate) type DotsFn = fn(key: &[f32], queries: &[f32], out: &mut [f32]);
 /// `outs[r] += Σ_s weights[r][s] · values[s · stride..][..d]` in key order `s`, a zero
 /// weight's row skipped; at most [`ADD_ROWS`] rows, each with its own number of keys.
 pub(crate) type AddRowsFn = fn(outs: &mut [&mut [f32]], weights: &[&[f32]], values: &[f32], stride: usize);
+/// `gate[i] = silu(gate[i]) · up[i]`.
+pub(crate) type SwigluFn = fn(gate: &mut [f32], up: &[f32]);
+/// `act::quantize_into`: the scale, the codes written.
+pub(crate) type QuantizeFn = fn(row: &[f32], codes: &mut [i8]) -> f32;
 
 /// Attention over F32 K/V, several query rows per pass.
 #[derive(Clone, Copy)]
@@ -41,10 +45,8 @@ pub(crate) struct Prefill {
     pub attn: Option<AttnRows>,
     /// `row = softmax(row)` (`cpu::elementwise::softmax_row`'s contract).
     pub softmax: Option<fn(&mut [f32])>,
-    /// `gate[i] = silu(gate[i]) · up[i]`.
-    pub swiglu: Option<fn(&mut [f32], &[f32])>,
-    /// `act::quantize_into`: the scale, the codes written.
-    pub quantize: Option<fn(&[f32], &mut [i8]) -> f32>,
+    pub swiglu: Option<SwigluFn>,
+    pub quantize: Option<QuantizeFn>,
     /// 16-row group kernels by GGML weight type.
     pub wide: &'static [WideGroup],
 }

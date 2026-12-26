@@ -26,7 +26,7 @@ fn regression_import_kv_takes_only_export_kv_shaped_layers() {
 #[test]
 fn regression_both_streaming_loaders_accept_and_refuse_the_same_adapters() {
     // regression: Qwen3ResidentLoader::new_adapted and StreamLoader::new_adapted each
-    // opened their config and adapter merge inline; both now call qwen3::streamed_base.
+    // opened their config and adapter merge inline; both now go through `StreamMerge::new`.
     // Every adapter is still accepted by both or refused by both with the same typed error
     // (a wrong-shape adapter is a ShapeMismatch from either).
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
@@ -58,6 +58,25 @@ fn regression_the_gpu_takes_exactly_the_types_it_lists() {
         assert_eq!(placed.is_ok(), listed.contains(&ty.name), "{}: {:?}", ty.name, placed.as_ref().err());
         let Err(e) = placed else { continue };
         assert!(matches!(e.downcast_ref(), Some(ResidentError::UnsupportedType { .. })), "{}: {e:#}", ty.name);
+    }
+}
+
+#[test]
+fn regression_a_matrix_over_the_devices_buffer_limit_is_refused_at_the_header_by_name() {
+    // regression: only a merged adapter target was compared with the limit, so a file with a
+    // larger matrix was refused by its upload, too late for another backend to take it.
+    let file = GgufFile::from_bytes("toy.gguf", bonsai_toy(false)).unwrap();
+    let header = file.header();
+    let bytes = |t: &bfi_gguf::TensorInfo| bfi_gguf::lookup_type(t.ggml_type).unwrap().bytes_for_elems(t.n_elems()).unwrap();
+    let matrices = header.tensors.iter().filter(|t| t.dims.len() > 1);
+    let largest = matrices.map(|t| bytes(t).next_multiple_of(4)).max().unwrap();
+    Qwen3ResidentLoader::check_buffers(header, None, largest).unwrap();
+    match Qwen3ResidentLoader::check_buffers(header, None, largest - 1) {
+        Err(ResidentError::BufferLimit { tensor, bytes: needs, limit }) => {
+            assert_eq!((needs, limit), (largest, largest - 1));
+            assert_eq!(bytes(header.tensor(&tensor).unwrap()).next_multiple_of(4), largest, "{tensor}");
+        }
+        other => panic!("{other:?}"),
     }
 }
 

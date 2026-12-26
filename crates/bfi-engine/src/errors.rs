@@ -13,8 +13,14 @@ use bfi_gguf::GgufError;
 pub enum Kind {
     /// No WebGPU adapter / device, or the device was lost (create a new engine).
     WebgpuUnavailable,
+    /// The GPU's memory was full when a load or a turn needed more: what was asked for may
+    /// fit later, or on the CPU now. A load that ends so has freed what it had placed.
+    GpuOutOfMemory,
     /// A tensor type the WebGPU engine cannot run (names the tensor).
     UnsupportedType,
+    /// A matrix of the file is over the device's largest buffer (names the tensor): this
+    /// device cannot hold it, however much memory is free.
+    GpuBufferLimit,
     /// Prompt (+ generation) does not fit the loaded context.
     ContextExceeded,
     /// The request's `AbortSignal` fired (or `unload()` was called mid-chat).
@@ -45,7 +51,9 @@ impl Kind {
     pub fn prefix(self) -> &'static str {
         match self {
             Kind::WebgpuUnavailable => "webgpu_unavailable",
+            Kind::GpuOutOfMemory => "gpu_out_of_memory",
             Kind::UnsupportedType => "unsupported_type",
+            Kind::GpuBufferLimit => "gpu_buffer_limit",
             Kind::ContextExceeded => "context_exceeded",
             Kind::Aborted => "aborted",
             Kind::InvalidRequest => "invalid_request",
@@ -117,8 +125,8 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
     for cause in e.chain() {
         #[cfg(feature = "webgpu")]
         if let Some(r) = cause.downcast_ref::<ResidentError>() {
-            if matches!(r, ResidentError::UnsupportedType { .. } | ResidentError::DeviceLost(_)) {
-                return gpu_error(default, r);
+            if let Some(kind) = gpu_kind(r) {
+                return error(kind, r);
             }
         }
         if let Some(GgufError::UnknownGgmlType { .. }) = cause.downcast_ref::<GgufError>() {
@@ -133,15 +141,21 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
 }
 
 #[cfg(feature = "webgpu")]
-/// A resident-GPU error: a lost device is `webgpu_unavailable:`, an
-/// unsupported tensor type `unsupported_type:`, anything else `default`.
+/// The kind a resident-GPU error has wherever it happens; `None`: the caller's.
+fn gpu_kind(e: &ResidentError) -> Option<Kind> {
+    match e {
+        ResidentError::DeviceLost(_) => Some(Kind::WebgpuUnavailable),
+        ResidentError::OutOfMemory(_) => Some(Kind::GpuOutOfMemory),
+        ResidentError::UnsupportedType { .. } => Some(Kind::UnsupportedType),
+        ResidentError::BufferLimit { .. } => Some(Kind::GpuBufferLimit),
+        ResidentError::BadShape { .. } | ResidentError::Readback(_) | ResidentError::Allocation(_) => None,
+    }
+}
+
+#[cfg(feature = "webgpu")]
+/// A resident-GPU error under its own kind ([`gpu_kind`]), else `default`.
 pub fn gpu_error(default: Kind, e: &ResidentError) -> EngineError {
-    let kind = match e {
-        ResidentError::DeviceLost(_) => Kind::WebgpuUnavailable,
-        ResidentError::UnsupportedType { .. } => Kind::UnsupportedType,
-        _ => default,
-    };
-    error(kind, e)
+    error(gpu_kind(e).unwrap_or(default), e)
 }
 
 pub fn gguf(e: GgufError) -> EngineError {
@@ -165,6 +179,21 @@ mod tests {
             error(Kind::ContextExceeded, "context_exceeded: 10 > 8").to_string(),
             "context_exceeded: 10 > 8"
         );
+    }
+
+    #[cfg(feature = "webgpu")]
+    #[test]
+    fn regression_a_full_gpu_has_its_own_prefix_and_a_refused_buffer_does_not() {
+        // regression: both were `load_failed`.
+        let gpu = |e: ResidentError| {
+            let direct = gpu_error(Kind::LoadFailed, &e);
+            assert_eq!(classify(Kind::LoadFailed, &anyhow::Error::from(e).context("load")).kind, direct.kind);
+            direct.to_string()
+        };
+        let full = gpu(ResidentError::OutOfMemory("weight upload: Out of Memory".into()));
+        assert_eq!(full, "gpu_out_of_memory: the GPU ran out of memory: weight upload: Out of Memory");
+        assert!(gpu(ResidentError::Allocation("weight upload: too large".into())).starts_with("load_failed: "));
+        assert!(gpu(ResidentError::DeviceLost("reset".into())).starts_with("webgpu_unavailable: "));
     }
 
     #[test]

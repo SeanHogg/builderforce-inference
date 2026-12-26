@@ -1,145 +1,29 @@
 //! Whole-snapshot storage: each entry is a token sequence plus the model state after it,
 //! found by a rolling prefix hash probed at every [`BLOCK`]-token boundary and at the
 //! entry's end (then an exact token comparison, so a hash collision can never restore the
-//! wrong state). Also owns [`Kept`], the K/V row container the paged store slices.
+//! wrong state). The rows themselves are the state's own [`StateRows`].
 
 use std::collections::HashMap;
 
-use bfi_core::{DType, Storage, Tensor};
+use bfi_models::{Logits, Rewind, SeqState, StateRows};
 
 use crate::lru::Lru;
 use crate::{common_prefix, mix, Hit, BLOCK, HASH_SEED};
 
-/// One K or V layer, kept as its used rows when the storage allows it.
-pub(crate) enum Kept {
-    Rows { shape: Vec<usize>, used: Vec<f32> },
-    /// The used rows of a packed KV cache (f16, q8_0: `BFI_KV_TYPE`). Each (position,
-    /// head) row is packed on its own, so the first `n` positions are a prefix of bytes.
-    Packed { shape: [usize; 3], dtype: DType, used: Vec<u8> },
-    Whole(Tensor),
-}
-
-impl Kept {
-    pub(crate) fn bytes(&self) -> usize {
-        match self {
-            Kept::Rows { used, .. } => used.len() * 4,
-            Kept::Packed { used, .. } => used.len(),
-            Kept::Whole(t) => tensor_bytes(t),
-        }
-    }
-
-    /// Elements per token row (everything but the leading dimension).
-    pub(crate) fn row_len(shape: &[usize]) -> usize {
-        shape.iter().skip(1).product::<usize>().max(1)
-    }
-
-    pub(crate) fn from_owned(t: Tensor, n: usize) -> Self {
-        let packed = Self::packed_shape(&t);
-        match (t.storage, packed) {
-            (Storage::F32(mut data), _) if !t.shape.is_empty() => {
-                data.truncate(n * Self::row_len(&t.shape));
-                data.shrink_to_fit();
-                Kept::Rows { shape: t.shape, used: data }
-            }
-            (Storage::Quant { mut bytes, .. }, Some(shape)) => {
-                bytes.truncate(n * (bytes.len() / shape[0]));
-                bytes.shrink_to_fit();
-                Kept::Packed { shape, dtype: t.dtype, used: bytes }
-            }
-            (storage, _) => Kept::Whole(Tensor { shape: t.shape, dtype: t.dtype, storage }),
-        }
-    }
-
-    pub(crate) fn from_borrowed(t: &Tensor, n: usize) -> Self {
-        match (&t.storage, Self::packed_shape(t), Self::kept_bytes(t, n)) {
-            (Storage::F32(data), _, Some(b)) => Kept::Rows { shape: t.shape.clone(), used: data[..b / 4].to_vec() },
-            (Storage::Quant { bytes, .. }, Some(shape), Some(b)) => {
-                Kept::Packed { shape, dtype: t.dtype, used: bytes[..b].to_vec() }
-            }
-            _ => Kept::Whole(t.clone()),
-        }
-    }
-
-    /// `[n_ctx, n_head_kv, head_dim]` of a packed KV cache whose rows can be sliced: a
-    /// format `bfi_models::kv_cache::zeroed` allocates, a whole number of bytes per position.
-    fn packed_shape(t: &Tensor) -> Option<[usize; 3]> {
-        let Storage::Quant { bytes, .. } = &t.storage else { return None };
-        let shape: [usize; 3] = t.shape.as_slice().try_into().ok()?;
-        let packs = matches!(t.dtype, DType::F16 | DType::Q8_0) && shape[0] > 0 && bytes.len() % shape[0] == 0;
-        packs.then_some(shape)
-    }
-
-    /// Bytes `from_borrowed(t, n)` keeps as rows, or `None` when it keeps `t` whole.
-    fn kept_bytes(t: &Tensor, n: usize) -> Option<usize> {
-        match &t.storage {
-            Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len()) * 4),
-            Storage::Quant { bytes, .. } => Self::packed_shape(t).map(|s| (n * (bytes.len() / s[0])).min(bytes.len())),
-            Storage::F32(_) | Storage::Interleaved(_) => None,
-        }
-    }
-
-    /// [`Self::bytes`] of `Self::from_borrowed(t, n)`, without the copy.
-    pub(crate) fn borrowed_bytes(t: &Tensor, n: usize) -> usize {
-        Self::kept_bytes(t, n).unwrap_or_else(|| tensor_bytes(t))
-    }
-
-    /// Whether `t` holds `n` plain f32 rows that [`Self::rows_of`] can slice.
-    pub(crate) fn sliceable(t: &Tensor, n: usize) -> bool {
-        matches!(&t.storage, Storage::F32(d) if !t.shape.is_empty() && d.len() >= n * Self::row_len(&t.shape))
-    }
-
-    /// Rows `from..to` of `t` (a page of a longer sequence), keeping `t`'s shape so the
-    /// pages can be laid back end to end.
-    pub(crate) fn rows_of(t: &Tensor, from: usize, to: usize) -> Option<Self> {
-        match &t.storage {
-            Storage::F32(d) if !t.shape.is_empty() => {
-                let r = Self::row_len(&t.shape);
-                (to * r <= d.len()).then(|| Kept::Rows { shape: t.shape.clone(), used: d[from * r..to * r].to_vec() })
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn restore(&self) -> Tensor {
-        match self {
-            Kept::Rows { shape, used } => {
-                let mut data = vec![0.0f32; shape.iter().product()];
-                data[..used.len()].copy_from_slice(used);
-                Tensor::f32(shape.clone(), data)
-            }
-            Kept::Packed { shape, dtype, used } => {
-                // The same allocation a fresh sequence gets, with the kept rows laid back.
-                let mut t = bfi_models::kv_cache::zeroed(*shape, *dtype);
-                if let Storage::Quant { bytes, .. } = &mut t.storage {
-                    bytes[..used.len()].copy_from_slice(used);
-                }
-                t
-            }
-            Kept::Whole(t) => t.clone(),
-        }
-    }
-}
 /// What [`Entry::new`] would count for an entry copied from `state`'s first `n` rows,
 /// computed without copying (so an entry that cannot fit costs nothing).
-pub(crate) fn borrowed_entry_bytes(tokens: usize, state: &bfi_models::SeqState, n: usize, logits: usize) -> usize {
-    let kv = state.k.iter().chain(&state.v).map(|t| Kept::borrowed_bytes(t, n));
-    entry_bytes(tokens, logits, kv, &state.recurrent)
+pub(crate) fn borrowed_entry_bytes(tokens: usize, state: &SeqState, n: usize, logits: usize) -> usize {
+    entry_bytes(tokens, logits, state.snapshot_bytes(n))
 }
 
-/// The one byte count of an entry: its tokens, logits, kept K/V bytes and recurrent state.
-fn entry_bytes(tokens: usize, logits: usize, kv: impl Iterator<Item = usize>, recurrent: &[Option<Tensor>]) -> usize {
-    tokens * 4 + logits * 4 + kv.sum::<usize>() + recurrent.iter().flatten().map(tensor_bytes).sum::<usize>()
-}
-
-pub(crate) fn tensor_bytes(t: &Tensor) -> usize {
-    t.stored_bytes()
+/// The one byte count of an entry: its tokens, logits and kept state.
+fn entry_bytes(tokens: usize, logits: usize, rows: usize) -> usize {
+    tokens * 4 + logits * 4 + rows
 }
 
 pub(crate) struct Entry {
     pub(crate) tokens: Vec<u32>,
-    k: Vec<Kept>,
-    v: Vec<Kept>,
-    recurrent: Vec<Option<Tensor>>,
+    rows: Box<dyn StateRows>,
     logits: Vec<f32>,
     pub(crate) rewindable: bool,
     pub(crate) bytes: usize,
@@ -149,16 +33,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn new(
-        tokens: Vec<u32>,
-        k: Vec<Kept>,
-        v: Vec<Kept>,
-        recurrent: Vec<Option<Tensor>>,
-        logits: Vec<f32>,
-    ) -> Self {
-        let rewindable = recurrent.iter().all(Option::is_none);
-        let bytes = entry_bytes(tokens.len(), logits.len(), k.iter().chain(&v).map(Kept::bytes), &recurrent);
-        Self { tokens, k, v, recurrent, logits, rewindable, bytes, last_used: 0, marks: Vec::new() }
+    pub(crate) fn new(tokens: Vec<u32>, rows: Box<dyn StateRows>, logits: Vec<f32>) -> Self {
+        let rewindable = rows.caps().rewind == Rewind::InPlace;
+        let bytes = entry_bytes(tokens.len(), logits.len(), rows.bytes());
+        Self { tokens, rows, logits, rewindable, bytes, last_used: 0, marks: Vec::new() }
     }
 }
 
@@ -234,22 +112,13 @@ impl SnapshotStore {
         (restore > 0).then_some(Hit { id, matched, restore, paged: false })
     }
 
-    pub(crate) fn restore(
-        &mut self,
-        hit: Hit,
-        tick: u64,
-    ) -> Option<(bfi_models::SeqState, Option<bfi_models::Logits>)> {
+    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> Option<(SeqState, Option<Logits>)> {
         let e = self.entries.get_mut(&hit.id)?;
         self.lru.remove(e.last_used, hit.id);
         self.lru.insert(tick, hit.id);
         e.last_used = tick;
-        let state = bfi_models::SeqState {
-            n: hit.restore,
-            k: e.k.iter().map(Kept::restore).collect(),
-            v: e.v.iter().map(Kept::restore).collect(),
-            recurrent: e.recurrent.clone(),
-        };
-        let logits = (hit.restore == e.tokens.len()).then(|| bfi_models::Logits { values: e.logits.clone() });
+        let state = e.rows.restore(hit.restore);
+        let logits = (hit.restore == e.tokens.len()).then(|| Logits { values: e.logits.clone() });
         Some((state, logits))
     }
 

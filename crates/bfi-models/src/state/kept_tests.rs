@@ -1,0 +1,51 @@
+//! A packed KV cache (f16 / q8_0, `BFI_KV_TYPE`) keeps only the rows its sequence used, and
+//! restores to the cache a fresh sequence would allocate.
+
+use super::*;
+use crate::kv_cache::zeroed;
+
+const CTX: usize = 64;
+/// One head of 32: one `block_q8_0` (34 bytes) per position.
+const ROW: usize = 34;
+
+fn packed(n: usize, dtype: DType) -> Tensor {
+    let mut t = zeroed([CTX, 1, 32], dtype);
+    let Storage::Quant { bytes, .. } = &mut t.storage else { panic!("{dtype:?} cache is packed") };
+    let row = bytes.len() / CTX;
+    for (i, b) in bytes.iter_mut().enumerate().take(n * row) {
+        *b = (i % 251 + 1) as u8;
+    }
+    t
+}
+
+fn bytes(t: &Tensor) -> &[u8] {
+    match &t.storage {
+        Storage::Quant { bytes, .. } => bytes,
+        Storage::F32(_) | Storage::Interleaved(_) => panic!("expected a packed tensor"),
+    }
+}
+
+#[test]
+fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
+    let n = 5;
+    let t = packed(n, DType::Q8_0);
+    for kept in [Kept::from_borrowed(&t, n), Kept::from_owned(t.clone(), n)] {
+        assert!(matches!(kept, Kept::Packed { .. }), "sliced, not kept whole");
+        assert_eq!(kept.bytes(), n * ROW, "only the used rows, not all {CTX}");
+        let back = kept.restore();
+        assert_eq!(back.shape, t.shape);
+        assert_eq!(back.dtype, DType::Q8_0);
+        assert_eq!(bytes(&back)[..n * ROW], bytes(&t)[..n * ROW], "the used rows come back exactly");
+        assert!(bytes(&back)[n * ROW..].iter().all(|&b| b == 0), "the rest is a fresh cache's");
+        assert_eq!(bytes(&back).len(), bytes(&t).len());
+    }
+    assert_eq!(Kept::borrowed_bytes(&t, n), n * ROW);
+}
+
+#[test]
+fn an_f16_cache_is_sliced_by_rows_too() {
+    let t = packed(3, DType::F16);
+    let kept = Kept::from_borrowed(&t, 3);
+    assert_eq!(kept.bytes(), 3 * 32 * 2);
+    assert_eq!(bytes(&kept.restore()), bytes(&t));
+}

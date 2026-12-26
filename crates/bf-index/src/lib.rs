@@ -18,5 +18,5 @@ pub mod walk;
 pub mod watcher;
 
 pub use embed::Embedder;
-pub use index::{Hit, Index, IndexStatus, Phase, RefReport};
+pub use index::{CleanUp, Hit, Index, IndexStatus, Phase, RefReport};
 pub use repo_map::RepoMapOptions;

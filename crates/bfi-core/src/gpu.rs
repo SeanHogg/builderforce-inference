@@ -1,7 +1,7 @@
 //! CubeCL GPU backends wrapping the `Backend` trait.
 //!
 //! Default `cargo test` does not enable any GPU feature, so `try_open` is
-//! always `None` and `select_backend` still falls through to CPU. When a
+//! always `None` and the automatic choice still falls through to CPU. When a
 //! feature is compiled *and* the device is present, `open_backend` returns
 //! a [`GpuBackend`] whose fused PQ2_0 / PTQ1_0 GEMV runs on CubeCL.
 
@@ -62,7 +62,7 @@ pub struct GpuBackend {
 
 impl GpuBackend {
     /// `Some` when this build compiled the matching CubeCL runtime *and* the
-    /// device enumerates. Otherwise `None` so [`crate::select_backend`] lands on CPU.
+    /// device enumerates. Otherwise `None` so the automatic choice lands on CPU.
     pub fn try_open(kind: DeviceKind) -> Option<Self> {
         if !probe(kind) {
             return None;

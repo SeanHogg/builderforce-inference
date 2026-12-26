@@ -54,14 +54,14 @@ impl Model for Toy {
         self.forwarded.fetch_add(tokens.len(), Ordering::SeqCst);
         for &t in tokens {
             let n = state.n;
-            state.k[0].as_f32_mut()?[n] = t as f32;
-            if let Some(r) = state.recurrent[0].as_mut() {
+            state.host_mut()?.k[0].as_f32_mut()?[n] = t as f32;
+            if let Some(r) = state.host_mut()?.recurrent[0].as_mut() {
                 r.as_f32_mut()?[0] += t as f32;
             }
             state.n += 1;
         }
-        let history = &state.k[0].as_f32()?[..state.n];
-        let acc = state.recurrent[0].as_ref().map_or(0.0, |r| r.as_f32().unwrap()[0]);
+        let history = &state.host()?.k[0].as_f32()?[..state.n];
+        let acc = state.host()?.recurrent[0].as_ref().map_or(0.0, |r| r.as_f32().unwrap()[0]);
         let hash = history.iter().fold(acc as usize, |h, &x| (h * 31 + x as usize + 1) % 9973);
         let wrong = self.skew.is_some_and(|n| hash % n == 0);
         let mut values = vec![0.0; self.vocab];

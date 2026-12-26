@@ -4,8 +4,8 @@ Every number here was measured on GitHub-hosted runners by `cpu-kernels.yml`, on
 figure, so small differences between two CPUs or two runs mean nothing. Synthetic weights and
 activations. The CI logs expire; this page keeps their figures, with run or job id and commit.
 
-**These are kernel timings. The effect on whole-prompt tok/s is not measured yet**; it will be
-added here from `bench-engines.yml` when it is.
+The kernel timings are not prompt speeds; those are in the next section, for the first part of this
+work only.
 
 What the columns mean (`crates/bfi-core/src/simd/gmacs_tests.rs`), all on one thread:
 
@@ -14,6 +14,37 @@ What the columns mean (`crates/bfi-core/src/simd/gmacs_tests.rs`), all on one th
   group is what a prefill ran before; the 16-row group is new. Compare these two with each other.
 - **matmul**: a whole `matmul_q`, 1024×1024 weights × 512 tokens, with quantizing, repacking,
   cache misses and stores. Compare it only with another matmul.
+
+## Whole prompts, 16-row groups (commit 1324441)
+
+`bench-engines.yml` run 51758481025: before (5a078bb) and after in one job per CPU, 5 rounds, tok/s,
+median (min-max). llama.cpp is b13628, the faster of its prebuilt and source builds; ik_llama.cpp is
+4b410dc. 1324441 has the 16-row groups, the vector repack and quantizer, and, on AVX-512 only, the
+multi-row attention, softmax and SwiGLU. The later changes on this page are not in it.
+
+| CPU | model, 512 tokens | before | after | llama.cpp | ik_llama.cpp |
+|---|---|---|---|---|---|
+| EPYC 9V74, 2 threads | Qwen3-0.6B Q4_K_M | 238 (236-239) | 380 (370-383) | 282 (278-283) | 423 (420-424) |
+| | Qwen3-0.6B Q8_0 | 222 (222-223) | 431 (428-433) | 216 (213-216) | 455 (453-456) |
+| | Bonsai-1.7B Q1_0 (before the rope-scaling fix) | 75.1 (74.9-75.3) | 193 (192-193) | 45.4 (45.4-45.4) | 76.2 (76.0-76.3) |
+| Neoverse V3, 4 threads | Qwen3-0.6B Q4_K_M | 218 (216-218) | 370 (368-373) | 151 (151-152) | 319 (318-320) |
+| | Qwen3-0.6B Q8_0 | 327 (324-327) | 374 (372-375) | 186 (179-186) | 337 (335-339) |
+| | Bonsai-1.7B Q1_0 (before the rope-scaling fix) | 148 (143-149) | 180 (177-181) | 105 (105-106) | 77.8 (77.5-78.0) |
+
+At 2048 tokens, where attention weighs more:
+
+| CPU | model | before | after | llama.cpp (source build) | ik_llama.cpp |
+|---|---|---|---|---|---|
+| EPYC 9V74 | Q4_K_M | 113 (112-113) | 215 (213-216) | 183 (182-183) | 298 (297-298) |
+| | Q8_0 | 109 (109-109) | 230 (230-231) | 156 (155-157) | 315 (314-316) |
+| Neoverse V3 | Q4_K_M | 128 (127-129) | 167 (166-169) | 61.3 (61.1-61.4) | 241 (239-241) |
+| | Q8_0 | 158 (157-159) | 166 (164-167) | 65.8 (65.5-66.0) | 250 (248-251) |
+
+On these two CPUs bfi leads llama.cpp at 512 tokens on all three models. (On the 9V74 with
+Q4_K_M, a llama.cpp built without its load-time repack, which is not how it ships, reached 377
+(371-378): level with bfi.) ik_llama.cpp still leads on
+the EPYC 9V74 for Q4_K_M and Q8_0, and on both CPUs at 2048 tokens for those two. No Xeon (AMX) and
+no Neoverse N2 were in this run. 128 generated tokens were no slower than before in any case.
 
 ## GMAC/s
 
@@ -164,7 +195,24 @@ slower at every size timed. **None of them, slower or faster, is an effect of th
 kernels**: by the source, a step of at most 16 tokens reads F16 and Q8_0 rows as they are stored,
 and such a unit runs the per-pair loop in every build. The build whose minimum is 1 row took 12703
 (12665-12719) in the first cell, less than the per-pair one. What does differ between the builds
-there is not known; they are being timed again.
+there is not known.
+
+Timed again in run 51780654912 (Xeon 8573C and Xeon 6975P-C, 8 rounds, builds alternated; "per
+pair" is the same source with the several-rows kernels never taken). µs on the 6975P-C:
+
+| cell | process | per pair | from 2 rows |
+|---|---|---|---|
+| F16, 2 threads, 1 token, 4096 keys, 8 K/V heads | its own | 13223 (13173-13308) | 13225 (13148-13304) |
+| F16, 2 threads, 1 token, 512 keys, 8 K/V heads | its own | 1669 (1662-1677) | 1668 (1652-1673) |
+| Q8_0, 4 threads, 2 tokens, 512 keys, 16 K/V heads | its own | 736 (717-790) | 733 (715-782) |
+| the same | after F32 and F16 cells | 611 (602-625) | 713 (672-724) |
+| Q8_0, 4 threads, 2 tokens, 512 keys, 8 K/V heads | its own | 531 (522-556) | 524 (511-537) |
+| the same | after F32 and F16 cells | 523 (517-527) | 462 (452-529) |
+
+**A reading depends on which cells ran earlier in the same process.** In a process of its own, each
+cell takes the same time in both builds, on both Xeons. The cause of the dependence is unknown, and so
+is whether it explains the F16 cells of the first table, which were not timed again after other cells
+at 2 threads. Timings after this run use one process per cell.
 
 ## KV store tasks (`kv::STORE_TOKENS`)
 
@@ -180,9 +228,68 @@ run 51753927464:
 | | F16 | 70.3 | 68.8 | 67.1 | 66.3 | 65.0 | 226.7 |
 | | Q8_0 | 45.3 | 44.5 | 43.0 | 43.2 | 41.7 | 134.9 |
 
-A task copies F32 rows one at a time. Run 51760037397 timed the former single copy of a task's
-rows in two builds of the same source on EPYC 7763: 25 µs in one, 208 µs in the other, while the
-one-task store took 28 µs in both.
-
 For 512 tokens the size hardly matters once the work is split; 128 is the fastest by up to 7 % (F32
 on N2: 13 %). 32 is kept because it also splits a prompt of 64 tokens; such a prompt was not timed.
+
+Unexplained: two runs on EPYC 7763 timed the F32 store at 207-210 µs at every task size, while the
+one-task store took 28 µs: 51754450269 (commit c2ea758) and 51760037397 (commit b6816c8). Both
+builds held AVX2 kernels that are not on this branch; the other build in the second run, without
+them, took 25 µs for the same store loop. A third run (51762387542) with those kernels and an F32
+copy one row at a time took 25 µs. The cause is not known. The row-at-a-time copy was slower on a Xeon
+Platinum 8573C (28.4 to 32.1 and 29.3 to 33.6 µs in two runs) and no faster on a Xeon 6975P-C or a
+Neoverse N2, so F32 rows are stored with one copy a task.
+
+### F16 rows, converted with vector instructions
+
+F16 rows were converted one value per call. They now take `fcvtl` / `fcvtn` on aarch64 (base NEON, so
+cores without `FEAT_FP16` too) and F16C on x86. Medians (min-max) of 7 rounds (the store) and 5 (the
+attention), run 51762912210, commits c3c11f1 and 71fe81d, 4 threads. At 71fe81d both architectures
+converted through the `half` crate, whose vector path on arm64 needs `FEAT_FP16`; the N2 has it.
+
+| CPU | what, F16 cache | one value per call | vectors |
+|---|---|---|---|
+| EPYC 9V45 | one-token attention, 32 heads / 8 K/V heads, 512 keys, µs | 1336 (1266-1383) | 175 (174-178) |
+| | the same, 4096 keys | 10062 (10021-10927) | 1498 (1476-1515) |
+| | store 512 tokens, 32 a task, µs | 142.2 (139.8-178.9) | 32.9 (31.6-37.8) |
+| Neoverse N2 | one-token attention, 512 keys, µs | 1043 (1040-1046) | 280 (276-284) |
+| | the same, 4096 keys | 8292 (8272-8304) | 2149 (2138-2205) |
+| | store 512 tokens, 32 a task, µs | 64.6 (64.2-65.3) | 32.2 (31.3-32.7) |
+
+The code as it is now (`fcvtl` / `fcvtn` on arm64), run 51771713990, commits 9891cc1 and aef785a, the
+same cells, four jobs:
+
+| CPU | what, F16 cache | one value per call | vectors |
+|---|---|---|---|
+| Xeon 6975P-C | attention, 512 keys, µs | 1559 (1555-1575) | 322 (312-331) |
+| | 4096 keys | 12593 (12525-13215) | 2468 (2445-3198) |
+| | store, µs | 117.2 (116.9-117.9) | 34.7 (34.2-35.3) |
+| EPYC 7763 (AVX2) | attention, 512 keys, µs | 2524 (2520-2526) | 393 (392-395) |
+| | 4096 keys | 20348 (20333-20400) | 3169 (3161-3182) |
+| | store, µs | 211.4 (210.2-212.8) | 51.6 (51.2-51.8) |
+| Neoverse N2 | attention, 512 keys, µs | 1074 (1072-1077) | 281 (273-284) |
+| | 4096 keys | 8505 (8478-8527) | 2184 (2135-2212) |
+| | store, µs | 75.0 (73.7-76.7) | 31.8 (30.1-32.8) |
+| Neoverse N2, another job | attention, 512 keys, µs | 1069 (1062-1092) | 250 (249-268) |
+| | 4096 keys | 8493 (8484-8523) | 1868 (1835-1893) |
+| | store, µs | 72.3 (71.7-73.8) | 27.6 (27.0-36.8) |
+
+No core without `FEAT_FP16` was timed: GitHub's arm64 runners all have it.
+
+Whole model: Qwen3-0.6B, `bfi bench`, main da0ee0b against 2e19884, 8 rounds, builds alternated,
+median tok/s (min-max), one thread per core. Decode of 128 tokens:
+
+| CPU, run | cache | Q4_K_M main | Q4_K_M vectors | Q8_0 main | Q8_0 vectors |
+|---|---|---|---|---|---|
+| Xeon 6973P-C, 51837552899 | F16 | 40.2 (39.2-40.8) | 47.9 (43.9-47.9) | 28.9 (28.1-29.6) | 32.9 (32.2-33.9) |
+| | F32 | 51.2 (50.5-51.4) | 51.0 (46.7-51.4) | 33.9 (33.2-34.2) | 33.9 (33.3-34.6) |
+| EPYC 9V74, 51791113181 | F16 | 43.0 (41.7-44.2) | 59.6 (59.3-60.0) | 37.5 (36.9-38.6) | 49.8 (48.6-49.9) |
+| | F32 | 62.1 (59.6-62.7) | 62.0 (61.0-62.6) | 52.1 (51.7-52.4) | 52.0 (51.1-52.5) |
+| EPYC 9V74, another VM, same run | F16 | 34.4 (32.9-35.0) | 47.7 (46.2-48.2) | 32.4 (32.0-33.4) | 45.3 (44.5-45.9) |
+| | F32 | 49.7 (49.5-50.1) | 49.3 (48.3-49.9) | 47.4 (47.0-47.6) | 47.3 (46.6-47.7) |
+| Neoverse V3, 51793016390 | F16 | 66.9 (63.0-67.3) | 80.3 (76.5-81.4) | 81.0 (77.6-83.6) | 100.9 (98.5-103.3) |
+| | F32 | 79.3 (78.4-81.0) | 79.5 (77.4-80.4) | 99.9 (96.7-101.7) | 100.0 (96.9-103.6) |
+
+With an F16 cache decode is 14 to 39 % faster, ranges separate on every host. With the F32
+cache, the default, all ranges overlap. On the Xeon, whose ranges are wide, a 512-token prompt overlaps for both caches:
+F16 462 (409-466) to 479 (388-485) for Q4_K_M and 515 (434-521) to 541 (456-546) for Q8_0. The second
+9V74 VM ran prompts at half the speed of the first; its CPU flags were not recorded.

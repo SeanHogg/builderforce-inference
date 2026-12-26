@@ -2,17 +2,12 @@
 //!
 //! wasm32: the browser cannot block, so CubeCL's synchronous device init
 //! (`DeviceService::init` → `future::block_on`) would panic. [`open_webgpu`]
-//! instead awaits `cubecl::wgpu::init_setup_async::<WebGpu>`, which requests the
-//! adapter (high performance) and the device with the adapter's own limits and
-//! features (so `shader-f16` is enabled when offered), and registers the server
-//! for `WgpuDevice::DefaultDevice`. `WgpuRuntime::client` then *loads* that
-//! registered server instead of initialising one. CubeCL takes one server per device id,
-//! so a later engine, the one that replaces a lost device say, gets a wgpu device and an id
-//! of its own (`another_device`).
-//!
-//! CubeCL panics (it `expect`s) when no adapter exists, and a wasm panic aborts
-//! the module — so callers must confirm `navigator.gpu.requestAdapter()` first
-//! (`bfi-web` does, and rejects with `webgpu_unavailable:` otherwise).
+//! instead awaits the adapter (high performance) and the device with the adapter's own
+//! limits and features (so `shader-f16` is enabled when offered), and registers a CubeCL
+//! server for them. `WgpuRuntime::client` then *loads* that registered server instead of
+//! initialising one. Every engine of a page shares the device while it lives. CubeCL takes
+//! one server per device id and never lets go of it, so every device gets an id of its own
+//! (`request_device`). A browser that refuses the adapter or the device is an error.
 //!
 //! Native: the same setup, synchronously (`init_setup`), on the graphics API CubeCL
 //! picks ([`native_backend`]: Vulkan, Metal on macOS) — opened ONCE per process and
@@ -36,32 +31,96 @@ use super::busy::DeviceEpoch;
 use super::opening::{Opening, Stage, ADAPTER_LIMIT, DEVICE_LIMIT, RESTART};
 use super::Gpu;
 
-/// `Err` with the reason when no device opens.
+/// An open device: what every engine on it shares.
+#[derive(Clone)]
+struct OpenDevice {
+    client: super::ResidentClient,
+    /// CubeCL's own, kept for error-scoped allocations and `device.lost` (health.rs):
+    /// CubeCL exposes neither.
+    device: wgpu::Device,
+    health: super::health::DeviceHealth,
+    epoch: DeviceEpoch,
+}
+
+impl OpenDevice {
+    /// One engine's view of it.
+    fn gpu(&self) -> Gpu {
+        Gpu::new(self.client.clone(), self.device.clone(), self.health.clone(), self.epoch)
+    }
+}
+
 #[cfg(target_family = "wasm")]
-pub async fn open_webgpu() -> Result<Gpu, String> {
-    thread_local! {
-        static DEFAULT_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+thread_local! {
+    /// The page's device: the one its engines share.
+    static PAGE: std::cell::RefCell<Option<OpenDevice>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The page's device while it lives. A lost one is destroyed: if it only stopped answering,
+/// it still holds the old model's memory.
+#[cfg(target_family = "wasm")]
+fn page_device() -> Option<OpenDevice> {
+    let open = PAGE.with_borrow(Clone::clone)?;
+    if open.health.is_lost() {
+        open.device.destroy();
+        return None;
+    }
+    Some(open)
+}
+
+/// What [`open_webgpu`] found. A device that nobody takes, because its opening was given up
+/// meanwhile, is destroyed when this drops.
+#[cfg(target_family = "wasm")]
+pub struct FoundGpu {
+    open: OpenDevice,
+    /// Opened for this caller, and not the page's yet.
+    new: bool,
+}
+
+#[cfg(target_family = "wasm")]
+impl FoundGpu {
+    /// Take the device, which becomes the page's unless the page got one meanwhile.
+    pub fn take(mut self) -> Gpu {
+        if self.new {
+            if let Some(page) = page_device() {
+                return page.gpu();
+            }
+            self.new = false;
+            PAGE.set(Some(self.open.clone()));
+        }
+        self.open.gpu()
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for FoundGpu {
+    fn drop(&mut self) {
+        if self.new {
+            self.open.device.destroy();
+        }
+    }
+}
+
+/// The page's device, or a new one if there is none or it was lost. `Err` with the reason
+/// when none opens; a later call tries again.
+#[cfg(target_family = "wasm")]
+pub async fn open_webgpu() -> Result<FoundGpu, String> {
+    if let Some(open) = page_device() {
+        return Ok(FoundGpu { open, new: false });
     }
     let options = cubecl::wgpu::RuntimeOptions::default();
     let epoch = DeviceEpoch::now(&options);
-    let (id, device) = if DEFAULT_TAKEN.replace(true) {
-        another_device(options).await?
-    } else {
-        let id = WgpuDevice::DefaultDevice;
-        let setup = cubecl::wgpu::init_setup_async::<cubecl::wgpu::WebGpu>(&id, options).await;
-        (id, setup.device)
-    };
-    // Keep the raw device for error-scoped allocations and `device.lost`
-    // (health.rs); CubeCL exposes neither.
+    let (id, device) = request_device(options).await?;
     let health = super::health::DeviceHealth::default();
     health.watch(&device);
-    Ok(Gpu::new(WgpuRuntime::client(&id), device, health, epoch))
+    let open = OpenDevice { client: WgpuRuntime::client(&id), device, health, epoch };
+    Ok(FoundGpu { open, new: true })
 }
 
-/// A device beside the default one, asked for as CubeCL asks for that: the adapter's own
-/// limits and features.
+/// A device with an id of its own, asked for as CubeCL asks for its default one: the
+/// adapter's own limits and features. Not through CubeCL, which panics when the browser
+/// refuses it, and a wasm panic ends the module.
 #[cfg(target_family = "wasm")]
-async fn another_device(options: cubecl::wgpu::RuntimeOptions) -> Result<(WgpuDevice, wgpu::Device), String> {
+async fn request_device(options: cubecl::wgpu::RuntimeOptions) -> Result<(WgpuDevice, wgpu::Device), String> {
     let backend = wgpu::Backend::BrowserWebGpu;
     let (instance, adapter) = request_adapter(backend).await?;
     let wanted = wgpu::DeviceDescriptor {
@@ -115,15 +174,12 @@ impl NativeLimits {
 
 /// The process's ONE native device. CubeCL registers a single server for
 /// `WgpuDevice::DefaultDevice` per process, so every engine (every editor worker) shares
-/// it: opened once, its raw `wgpu::Device` kept for error scopes and `device.lost`.
+/// it: opened once.
 #[cfg(not(target_family = "wasm"))]
 struct NativeDevice {
-    client: super::ResidentClient,
-    device: wgpu::Device,
+    open: OpenDevice,
     limits: NativeLimits,
     adapter: AdapterIdentity,
-    health: super::health::DeviceHealth,
-    epoch: DeviceEpoch,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -168,12 +224,9 @@ fn open_default() -> Result<Arc<NativeDevice>, String> {
     // thread; record it for `Gpu::checked` / `drain` instead.
     health.capture(&setup.device);
     Ok(Arc::new(NativeDevice {
-        client: WgpuRuntime::client(&WgpuDevice::DefaultDevice),
         limits: NativeLimits::of(&setup.device.limits(), setup.device.features()),
         adapter: setup.adapter.get_info().into(),
-        device: setup.device,
-        health,
-        epoch,
+        open: OpenDevice { client: WgpuRuntime::client(&WgpuDevice::DefaultDevice), device: setup.device, health, epoch },
     }))
 }
 
@@ -184,10 +237,10 @@ fn open_default() -> Result<Arc<NativeDevice>, String> {
 #[cfg(not(target_family = "wasm"))]
 pub fn open_native() -> Option<Gpu> {
     let native = native_device()?;
-    if native.health.lost().is_some() {
+    if native.open.health.is_lost() {
         return None;
     }
-    Some(Gpu::new(native.client.clone(), native.device.clone(), native.health.clone(), native.epoch))
+    Some(native.open.gpu())
 }
 
 /// The opened native device's limits (opening it if needed).
@@ -219,7 +272,7 @@ type Facts = (NativeLimits, AdapterIdentity);
 
 #[cfg(not(target_family = "wasm"))]
 fn probed() -> Result<Facts, String> {
-    let live = |native: Arc<NativeDevice>| match native.health.lost() {
+    let live = |native: Arc<NativeDevice>| match native.open.health.lost() {
         Some(why) => Err(format!("the GPU device was lost ({why}); {RESTART}")),
         None => Ok((native.limits, native.adapter.clone())),
     };
@@ -246,9 +299,21 @@ fn probed_from<D: Clone + Send + 'static, F: Clone + Send + 'static>(
     }
 }
 
+/// Set when wgpu answers that there is no adapter.
+#[cfg(not(target_family = "wasm"))]
+static ADAPTER_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process looked for a GPU and wgpu found none on [`native_backend`]. A
+/// driver that panics, hangs or fails to open a device is a GPU that does not work: false.
+#[cfg(not(target_family = "wasm"))]
+pub fn native_adapter_missing() -> bool {
+    ADAPTER_MISSING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn probe_adapter() -> Result<Facts, String> {
-    let (_, adapter) = super::block_on(request_adapter(native_backend()))?;
+    let (_, adapter) = super::block_on(request_adapter(native_backend()))
+        .inspect_err(|_| ADAPTER_MISSING.store(true, std::sync::atomic::Ordering::SeqCst))?;
     Ok((NativeLimits::of(&adapter.limits(), adapter.features()), adapter.get_info().into()))
 }
 

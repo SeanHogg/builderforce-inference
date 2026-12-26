@@ -84,6 +84,40 @@ fn a_family_neither_backend_has_is_the_cpus_error() {
 }
 
 #[test]
+fn regression_a_matrix_over_the_devices_buffer_limit_goes_to_the_cpu_under_auto() {
+    // regression: only merged adapter targets were compared with the limit, so the load
+    // failed at that matrix's upload, too late for the CPU to take the file.
+    let Some((gpu, facts)) = gpu() else { return };
+    let file = toy::gguf();
+    // The toy's largest matrices are 128 x 256 f32.
+    let largest = 128.0 * 256.0 * 4.0;
+    let limited = |bytes| (gpu.clone(), AdapterInfo { max_buffer_bytes: bytes, max_binding_bytes: bytes, ..facts.clone() });
+
+    let info = load(&mut engine(BackendChoice::Auto, limited(largest)), &PROFILE, &[&file], json!({})).0.unwrap().to_json();
+    assert_eq!((&info["backend"], info.get("fallback")), (&json!("webgpu"), None), "at the limit");
+
+    let info = load(&mut engine(BackendChoice::Auto, limited(largest - 1.0)), &PROFILE, &[&file], json!({})).0.unwrap().to_json();
+    assert_eq!((&info["backend"], &info["fallback"]["code"]), (&json!("cpu"), &json!("gpu_buffer_limit")));
+    let detail = info["fallback"]["detail"].as_str().unwrap();
+    assert!(detail.contains("131072-byte") && !detail.contains("backend"), "no advice for another engine: {detail}");
+
+    let mut explicit = engine(BackendChoice::Webgpu, limited(largest - 1.0));
+    let (refused, read) = load(&mut explicit, &PROFILE, &[&file], json!({}));
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.starts_with("gpu_buffer_limit: ") && refused.contains("backend 'cpu' or 'auto'"), "{refused}");
+    assert!(read * 2 < file.len(), "refused after {read} of {} bytes", file.len());
+}
+
+#[test]
+fn regression_a_cpu_that_has_no_room_does_not_advise_the_gpu_that_refused_the_file() {
+    let Some(gpu) = gpu() else { return };
+    let small = HostProfile { cpu_kv_budget_bytes: 1 << 20, cpu_memory_cap: 1 << 20 };
+    let file = toy::gguf_of("qwen3", TYPE_Q4_0);
+    let refused = load(&mut engine(BackendChoice::Auto, gpu), &small, &[&file], json!({})).0.unwrap_err().to_string();
+    assert!(refused.contains("lower kvBudgetBytes") && !refused.contains("use the GPU"), "{refused}");
+}
+
+#[test]
 fn a_draft_runs_beside_its_target() {
     let Some(gpu) = gpu() else { return };
     let (gpu_file, cpu_file) = (toy::gguf(), toy::gguf_of("qwen3", TYPE_Q4_0));

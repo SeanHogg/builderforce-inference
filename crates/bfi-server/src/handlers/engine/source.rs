@@ -144,6 +144,15 @@ mod tests {
     }
 
     #[test]
+    fn regression_two_weights_files_of_one_adapter_folder_are_two_adapters() {
+        let mut served = Served::new();
+        served.adapter = Some(LoraDir::new("lora"));
+        served.ask("q");
+        served.adapter = Some(LoraDir { weights_file: "adapter.safetensors".into(), ..LoraDir::new("lora") });
+        assert_eq!(served.ask("Q4"), (2, 2, "Q4".into()), "the other file is loaded");
+    }
+
+    #[test]
     fn a_tenant_model_never_shares_an_engine() {
         // A tenant GGUF and a store link to that very file: one identity, were it asked.
         let file = tempfile::NamedTempFile::new().unwrap();

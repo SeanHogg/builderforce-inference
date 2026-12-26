@@ -108,7 +108,6 @@ trait Model {
 
 - **The length stays outside the store.** An in-place rewind only changes `n`, so a store has nothing to do for it.
 - **A state given to the wrong kind of model is a typed error.** The CPU decoders ask for `state.host_mut()?`.
-- **Transition:** `SeqState` dereferences to the CPU's tensors, so bfi-runtime and the existing tests keep compiling while they still read `state.k` and `state.recurrent`. A device state would panic there. No device state exists before step 3, and the dereference must be removed first.
 
 A recurrent snapshot covers the whole state at one point, not a range of rows. Such a state cannot be paged, so the paged cache keeps refusing it, as it does now.
 
@@ -318,7 +317,7 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 ## 5. No silent fallback
 
-`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()`; bfi-runtime still calls the older `select_backend()`, which prints the error and then chooses automatically. Automatic choice logs the device and the reason.
+`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built** in bfi-core as `backend_from_env()` and used by bfi-runtime. Automatic choice logs the device and the reason.
 
 ## 6. Failure
 
@@ -348,13 +347,12 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 A lost device ends every wait with `webgpu_unavailable:`, and a wait that is never answered ends after 10 minutes. These cases are not covered:
 
-- **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered natively: it runs on a thread of its own, with a limit.
+- **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered: natively it runs on a thread of its own with a limit, and in a browser it ends after about 25 s (`auto` then takes the CPU).
   - A fix needs a watchdog beside the engine thread that answers the request and refuses later ones. The blocked thread, the model and its memory stay until the process exits.
   - **Decided:** not built. Such a call looks the same as a long shader compile, whose length on users' drivers is **unmeasured**, and a false alarm that turns off a working GPU is worse than a rare hang.
-- **Opening in a browser has no limit in the engine.** The host's 30 s for `BfiEngine.create` covers it.
 - **The host's 30 s count sleep.** The engine's own limits on opening leave out the time a laptop sleeps, but the host app has a plain 30 s timer around `BfiEngine.create`. A sleep longer than that while the GPU opens can still turn the GPU off there.
-- **Browser devices add up.** Every new engine that replaces a lost one gets a wgpu device of its own, and CubeCL never removes one. A page reload does.
-- **A loss reported late.** After a panic the engine waits about 200 ms for wgpu to report the loss. If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker.
+- **Lost browser devices add up.** The engines of a page share one device while it lives, and a lost one is destroyed when the next opens, so its GPU memory is free again. CubeCL never removes its server for it, though: one stays per lost device until the page reloads. Its size in the page's memory is **unmeasured**.
+- **A loss reported late.** After a panic the engine waits about 3 s for wgpu to report the loss (other errors wait 200 ms). If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker. A real bug is reported 3 s late.
 
 ## 7. Packaging
 
@@ -382,8 +380,8 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 
 ## Order of work
 
-1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**, except the one-line change in bfi-runtime.
-2. Opaque sequence state with capabilities, CPU only. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
+1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**.
+2. Opaque sequence state with capabilities, CPU only. **Done**. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
 3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`.
 4. Readback timing on real GPUs; then the device sampler if it pays.
 5. Q4_K_M and llama.

@@ -4,7 +4,7 @@
 use bfi_core::{DType, Storage, Tensor};
 use bfi_models::kv_cache::zeroed;
 
-use super::{borrowed_entry_bytes, Kept};
+use super::borrowed_entry_bytes;
 use crate::PrefixCache;
 
 const CTX: usize = 64;
@@ -29,32 +29,7 @@ fn bytes(t: &Tensor) -> &[u8] {
 }
 
 fn q8_state(n: usize) -> bfi_models::SeqState {
-    bfi_models::SeqState { n, k: vec![packed(n, DType::Q8_0)], v: vec![packed(n, DType::Q8_0)], recurrent: vec![None] }
-}
-
-#[test]
-fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
-    let n = 5;
-    let t = packed(n, DType::Q8_0);
-    for kept in [Kept::from_borrowed(&t, n), Kept::from_owned(t.clone(), n)] {
-        assert!(matches!(kept, Kept::Packed { .. }), "sliced, not kept whole");
-        assert_eq!(kept.bytes(), n * ROW, "only the used rows, not all {CTX}");
-        let back = kept.restore();
-        assert_eq!(back.shape, t.shape);
-        assert_eq!(back.dtype, DType::Q8_0);
-        assert_eq!(bytes(&back)[..n * ROW], bytes(&t)[..n * ROW], "the used rows come back exactly");
-        assert!(bytes(&back)[n * ROW..].iter().all(|&b| b == 0), "the rest is a fresh cache's");
-        assert_eq!(bytes(&back).len(), bytes(&t).len());
-    }
-    assert_eq!(Kept::borrowed_bytes(&t, n), n * ROW);
-}
-
-#[test]
-fn an_f16_cache_is_sliced_by_rows_too() {
-    let t = packed(3, DType::F16);
-    let kept = Kept::from_borrowed(&t, 3);
-    assert_eq!(kept.bytes(), 3 * 32 * 2);
-    assert_eq!(bytes(&kept.restore()), bytes(&t));
+    bfi_models::SeqState::from_host(n, vec![packed(n, DType::Q8_0)], vec![packed(n, DType::Q8_0)], vec![None])
 }
 
 #[test]
@@ -72,6 +47,6 @@ fn regression_a_q8_0_entry_is_counted_by_its_used_rows() {
     let (restored, back) = c.restore(hit).expect("restores");
     assert_eq!(back.map(|l| l.values), Some(logits.values));
     assert_eq!(restored.n, n);
-    assert_eq!(bytes(&restored.k[0]), bytes(&state.k[0]));
-    assert_eq!(bytes(&restored.v[0]), bytes(&state.v[0]));
+    assert_eq!(bytes(&restored.host().unwrap().k[0]), bytes(&state.host().unwrap().k[0]));
+    assert_eq!(bytes(&restored.host().unwrap().v[0]), bytes(&state.host().unwrap().v[0]));
 }

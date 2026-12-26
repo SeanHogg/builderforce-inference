@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    select_backend, select_backend_from, Backend, DType, RopeParams, Storage, Tensor,
+    select_backend_from, Backend, DType, RopeParams, Storage, Tensor,
 };
 
 fn cpu() -> CpuBackend {
@@ -176,7 +176,7 @@ fn select_backend_is_cpu() {
     .into_iter()
     .any(crate::backend::device_available);
     if !gpu_present {
-        assert_eq!(select_backend().name(), "cpu");
+        assert_eq!(select_backend_from(None).unwrap().name(), "cpu");
         assert!(select_backend_from(Some("cuda")).is_err(), "a GPU that is not there is refused");
     }
 }

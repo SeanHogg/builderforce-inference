@@ -217,7 +217,7 @@ fn regression_qwen3_prefill_rows_equal_single_token_decodes_bit_for_bit() {
             let layout = StateLayout { kv_dtype, ..model.state_layout() };
             let run = || {
                 let mut batched = SeqState::allocate(&layout);
-                assert_eq!(batched.k[0].dtype, kv_dtype, "the state is allocated in the requested type");
+                assert_eq!(batched.host().unwrap().k[0].dtype, kv_dtype, "the state is allocated in the requested type");
                 let rows = model.forward_each(&tokens, &pos, &mut batched).unwrap();
                 let mut inc = SeqState::allocate(&layout);
                 let one: Vec<Logits> = tokens.iter().zip(&pos).map(|(&t, &p)| model.forward(&[t], &[p], &mut inc).unwrap()).collect();
@@ -243,8 +243,8 @@ fn qwen3_two_layer_forward_prompt_then_decode() {
     assert_eq!(model.state_layout().n_layer, 2);
     assert_eq!(model.state_layout().n_recurrent, 0);
     let mut state = SeqState::allocate(&model.state_layout());
-    assert_eq!(state.k.len(), 2);
-    assert!(state.recurrent.iter().all(|r| r.is_none()));
+    assert_eq!(state.host().unwrap().k.len(), 2);
+    assert!(state.host().unwrap().recurrent.iter().all(|r| r.is_none()));
 
     let logits1 = model
         .forward(&[1, 2], &[0, 1], &mut state)

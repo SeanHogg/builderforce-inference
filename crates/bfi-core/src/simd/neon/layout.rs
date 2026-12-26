@@ -12,7 +12,8 @@
 
 use core::arch::aarch64::*;
 
-use super::decode_rows::f16x4;
+use bfi_gguf::f16x4;
+
 use super::q8::ld;
 use crate::simd::act::{BlockQ8K, BlockQ8_0};
 use crate::simd::ahead::{Far, Near, Off, StreamHint};

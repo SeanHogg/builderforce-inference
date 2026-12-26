@@ -1,18 +1,24 @@
-//! Why an `auto` engine loaded a file on the CPU although it has a GPU.
+//! Why an `auto` engine loaded a file on the CPU.
 
 use serde_json::{json, Value};
 
 use crate::errors::EngineError;
 
-/// `BfiModelInfo.fallback`: what the GPU loader refused in the file's header, as a code a
-/// host can translate and the detail behind it.
+/// `BfiModelInfo.fallback`: that there is no GPU to use, or what the GPU loader refused in
+/// the file's header, as a code a host can translate and the detail behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fallback {
-    /// `unsupported_architecture`, else the prefix the refusal has under `webgpu`
+    /// [`NO_GPU`], [`GPU_UNAVAILABLE`], `unsupported_architecture`, else the prefix the refusal has under `webgpu`
     /// (`unsupported_type`, `adapter_refused`, …).
     pub code: &'static str,
     pub detail: String,
 }
+
+/// The machine, the browser or this build offers no GPU. Nothing is wrong.
+pub const NO_GPU: &str = "no_gpu";
+
+/// There is a GPU, and it did not open: the detail is its error.
+pub const GPU_UNAVAILABLE: &str = "gpu_unavailable";
 
 /// The code of a file whose family the GPU loader does not list.
 #[cfg(feature = "webgpu")]

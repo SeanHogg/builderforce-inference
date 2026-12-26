@@ -21,6 +21,8 @@ pub(super) const K_BYTES: usize = k_bytes(WIDE_ROWS);
 
 /// The 16 rows' block `b`, each checked to lie inside its row.
 type Blocks = [*const u8; WIDE_ROWS];
+/// Each row's 8 scales and 8 mins, unpacked from its 12 bytes.
+type ScalesMins = [([u8; 8], [u8; 8]); WIDE_ROWS];
 
 /// `f(blocks, group block)` for every block of 16 equal rows; `out` is `out_bytes` a block.
 #[inline(always)]
@@ -186,7 +188,7 @@ pub(super) fn put_d_dmin(g: &mut [u8], d: __m512, dmin: __m512) {
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn head_q45(blk: &Blocks, g: &mut [u8]) {
     // SAFETY: both f16 and the 12 scale bytes are inside the block's first 16.
-    let (d, m, packed): (__m512, __m512, [([u8; 8], [u8; 8]); WIDE_ROWS]) =
+    let (d, m, packed): (__m512, __m512, ScalesMins) =
         unsafe { (f16s(blk, 0), f16s(blk, 2), core::array::from_fn(|r| unpack_scale_min_k4(core::slice::from_raw_parts(blk[r].add(4), 12)))) };
     put_d_dmin(g, d, m);
     let sc: Blocks = core::array::from_fn(|r| packed[r].0.as_ptr());

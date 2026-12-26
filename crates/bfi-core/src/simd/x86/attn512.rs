@@ -34,6 +34,9 @@ impl RowKernels for Avx512Rows {
         unsafe { dots8(key, queries, out) }
     }
     #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+    // `n` and `r` index a vector array and offset a raw pointer in the same statement; the
+    // counted loops over the const `N` and `R` are the form that was measured.
+    #[allow(clippy::needless_range_loop)]
     unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: [*const f32; R], pv: *const f32, stride: usize, keys: usize) {
         // SAFETY (whole body): the caller's bounds.
         unsafe {

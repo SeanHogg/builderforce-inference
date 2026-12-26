@@ -81,6 +81,7 @@ pub struct GgmlType {
     pub name: &'static str,
     pub block_elems: usize,
     pub block_bytes: usize,
+    /// One block's weights; any number of them for a type of one weight a block.
     pub dequant_row: fn(&[u8], &mut [f32]),
     pub vec_dot: Option<VecDot>,
 }
@@ -246,9 +247,11 @@ pub fn dequant_tensor(ty: &GgmlType, data: &[u8], out: &mut [f32]) -> Result<()>
     if out.len() < need {
         return Err(GgufError::Truncated);
     }
-    for i in 0..n_blocks {
-        let src = &data[i * ty.block_bytes..(i + 1) * ty.block_bytes];
-        let dst = &mut out[i * ty.block_elems..(i + 1) * ty.block_elems];
+    if ty.block_elems == 1 {
+        (ty.dequant_row)(data, &mut out[..need]);
+        return Ok(());
+    }
+    for (src, dst) in data.chunks_exact(ty.block_bytes).zip(out.chunks_exact_mut(ty.block_elems)) {
         (ty.dequant_row)(src, dst);
     }
     Ok(())
@@ -268,6 +271,22 @@ mod tests {
                 "Q1_0"
             ]
         );
+    }
+
+    #[test]
+    fn a_whole_tensor_of_a_float_type_equals_its_weights_one_at_a_time() {
+        for id in [TYPE_F32, TYPE_F16, TYPE_BF16] {
+            let ty = lookup_type(id).unwrap();
+            let data: Vec<u8> = (0..200 * ty.block_bytes).map(|i| (i * 37 % 251) as u8).collect();
+            let mut out = vec![7.0f32; 203];
+            dequant_tensor(ty, &data, &mut out).unwrap();
+            for (i, b) in data.chunks_exact(ty.block_bytes).enumerate() {
+                let mut one = [0.0f32];
+                (ty.dequant_row)(b, &mut one);
+                assert_eq!(out[i].to_bits(), one[0].to_bits(), "{} weight {i}", ty.name);
+            }
+            assert_eq!(out[200..], [7.0; 3], "{}: only the weights given are written", ty.name);
+        }
     }
 
     #[test]

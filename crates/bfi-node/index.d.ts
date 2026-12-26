@@ -22,9 +22,13 @@ export interface BfiModelInfo {
   draftModel?: BfiDraftModelInfo;
   /** Present when `load` merged a `loraAdapter`: how many tensors it changed, its rank and scale. */
   loraAdapter?: BfiLoraAdapterInfo;
-  /** Present when an `auto` engine with a GPU loaded this file on the CPU, because the GPU
-   *  loader refuses it by its header. `code`: `unsupported_architecture`, `unsupported_type`,
-   *  `adapter_refused` (a merged target over the GPU's buffer limit), or another error prefix. */
+  /** Present whenever an `auto` engine loaded this file on the CPU, so also with every model of
+   *  one that has no GPU. `code` is why. About the machine: `no_gpu` (the machine, the browser or
+   *  this build offers none: nothing is wrong) or `gpu_unavailable` (there is one, and it did not
+   *  open; `detail` is the error). About the file, which the GPU loader refuses by its header:
+   *  `unsupported_architecture`, `unsupported_type`, `gpu_buffer_limit` (a matrix over the
+   *  device's largest buffer), `adapter_refused` (a merged target over it), or another error
+   *  prefix. A GPU that runs out of memory during the load is not a fallback: see `load`. */
   fallback?: { code: string; detail: string };
 }
 
@@ -48,7 +52,8 @@ export interface BfiLoraAdapter {
 }
 
 /** A `draftModel`'s outcome: loaded, or refused (`refused` starts `draft_vocab_mismatch:` when its
- *  vocabulary is not the target's, `load_failed:` when its stream was bad). Never a failed load. */
+ *  vocabulary is not the target's, `gpu_out_of_memory:` when the GPU had no room left for it,
+ *  `load_failed:` when its stream was bad). Never a failed load. */
 export type BfiDraftModelInfo =
   | { loaded: true; arch: string; params: number }
   | { loaded: false; refused: string };
@@ -161,7 +166,7 @@ export interface BfiSupport {
   /** The recipe of this engine's `embed()`, before any model is loaded: the same values as `bfi`
    *  in its response. Fixed when the engine was built; it needs no adapter, but this promise also
    *  waits for the adapter probe. It names the recipe and does not say `embed()` is available: a
-   *  WebGPU engine rejects it. Absent in engines older than the field. */
+   *  model on the GPU rejects it. Absent in engines older than the field. */
   embedding?: BfiEmbeddingRecipe;
 }
 
@@ -173,6 +178,10 @@ export declare class BfiEngine {
    *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read
    *  it after the load, not once. */
   readonly backend: BfiBackend;
+  /** Rejects with `gpu_out_of_memory:` when the GPU has no memory left for the weights or
+   *  the smallest KV cache: the file may load on the GPU later, and on the CPU now (an `auto`
+   *  engine does not do that itself). What the load had placed is freed. A file the GPU cannot
+   *  run at all has another prefix or, under `auto`, a `fallback`. */
   load(
     chunks: ReadableStream<Uint8Array>,
     totalBytes: number,
@@ -181,14 +190,17 @@ export declare class BfiEngine {
   ): Promise<BfiModelInfo>;
   chat(requestJson: string, onChunk: (chunkJson: string) => void, signal?: AbortSignal): Promise<string>;
   /** One OpenAI `embeddings` request (`{ input: string | string[] }`) → the embeddings JSON
-   *  (`BfiEmbeddingsResult`). The model's last-token hidden state, L2-normalised. Needs an engine
-   *  created with `backend: 'cpu'` (a GPU engine rejects `engine_error:`). */
+   *  (`BfiEmbeddingsResult`). The model's last-token hidden state, L2-normalised. Needs a model on
+   *  the CPU: an engine created with `backend: 'cpu'`, or an `auto` engine whose `backend` is `cpu`
+   *  after the load (a model on the GPU rejects `engine_error:`). */
   embed(requestJson: string, signal?: AbortSignal): Promise<string>;
   unload(): void;
   dispose(): void;
 }
 
-/** `{ BfiEngine }` over the addon at `addonPath` (default: the prebuilt one beside this file). */
+/** `{ BfiEngine }` over the addon at `addonPath` (default: the prebuilt one beside this file).
+ *  Throws an Error with `code` 'addon_mismatch' when that addon is from another build than this
+ *  file; any other error means it cannot load on this machine. */
 export declare function loadBfiNode(addonPath?: string): { BfiEngine: typeof BfiEngine };
 
 /** `bfi_node.<platform>-<arch>.node`. */
