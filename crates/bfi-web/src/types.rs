@@ -101,7 +101,10 @@ export interface BfiChatResultExtras {
    *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
   speculativeDisabled?: "no_draft_model" | "recurrent_state"
 }
-/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one `revision`. */
+/** The recipe `embed()` makes its vectors by. A store of vectors is valid for one host and
+ *  `revision`: never mix hosts or revisions in one index. Qwen3-Embedding 0.6B is `r3-web` in this
+ *  engine and `r3` in `bfi-node`; Bonsai is `r2` in both, which does not establish
+ *  browser/native parity. */
 export interface BfiEmbeddingRecipe { revision: string; pooling: "last-token"; normalised: boolean }
 /** `embed()`'s response: the OpenAI `list` of `embedding` objects, plus the recipe that made them. */
 export interface BfiEmbeddingsResult {

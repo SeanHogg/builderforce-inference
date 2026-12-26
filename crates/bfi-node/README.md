@@ -42,6 +42,12 @@ engine.unload();
 engine.dispose();                               // stop the engine thread
 ```
 
+**Do not mix hosts or revisions in one index**: keep one index per host and `revision` of
+`embed()`'s response, and embed queries with the same host and revision its vectors have.
+Qwen3-Embedding 0.6B is `r3` here and `r3-web` in `bfi-web`, whose vectors for the same text and
+file differ slightly. Bonsai is `r2` in both; the shared label does not establish browser/native
+parity.
+
 `info.fallback` is present whenever an `auto` engine loaded the file on the CPU, so also with every
 model on a machine without a GPU. Its `code`:
 

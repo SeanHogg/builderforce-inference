@@ -9,7 +9,7 @@ test('every embed response reports the revision of the recipe', options, async (
   const engine = await BfiEngine.create({ backend: 'cpu' });
   try {
     await load(engine);
-    for (const input of INPUTS) checkEmbedResponse(support, input, await engine.embed(JSON.stringify({ input })));
+    for (const input of INPUTS) checkEmbedResponse('bfi-node', support, input, await engine.embed(JSON.stringify({ input })));
   } finally {
     engine.dispose();
   }

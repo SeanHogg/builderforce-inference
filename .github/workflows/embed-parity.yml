@@ -21,6 +21,7 @@ on:
       - 'crates/bfi-engine/src/embed.rs'
       - 'bench/embed-parity*'
       - 'bench/embed-hosts*'
+      - 'scripts/embed-recipe.mjs'
       - 'bench/parity-llama.mjs'
       - 'bench/parity-prompts.mjs'
       - 'bench/models.mjs'
