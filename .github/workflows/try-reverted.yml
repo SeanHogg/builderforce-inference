@@ -1,7 +1,7 @@
 name: Index fixes taken out one at a time
 on:
   push:
-    branches: ['try/index-fixes-reverted']
+    branches: ['try/index-followup-reverted']
 permissions:
   contents: read
 jobs:
