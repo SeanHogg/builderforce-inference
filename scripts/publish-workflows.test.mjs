@@ -141,3 +141,15 @@ for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASE
     }
   });
 }
+
+test('regression: the CLI draft explains refused and folded prompts and matches the package versions', () => {
+  const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+  const version = read('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
+  for (const host of ['bfi-node', 'bfi-web']) assert.equal(JSON.parse(read('crates/' + host + '/package.json')).version, version);
+  const { jobs } = parse('release.yml');
+  assert.match(jobs.tag, /--notes-file docs\/cli-release\.md/);
+  const notes = read('docs/cli-release.md');
+  assert.ok(notes.startsWith('# bfi CLI ' + version));
+  assert.match(notes, /HTTP 400 with `prompt_refused`/);
+  assert.match(notes, /"prompt_folded": true/);
+});

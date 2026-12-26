@@ -135,6 +135,12 @@ yet validated on a GPU device (its tests check the merged bytes handed to the up
 | Anthropic (`/v1/messages`) | `http://127.0.0.1:<port>/v1` |
 | Ollama (`/api/chat`, `/api/generate`, `/api/tags`, ...) | `http://127.0.0.1:<port>` |
 
+If the model's chat template refuses the conversation, bfi tries once more with adjacent
+turns combined and system and tool text labelled. A successful retry adds
+`"prompt_folded": true` beside usage in the answer or final stream event. A second refusal
+returns HTTP 400 with `prompt_refused` and the original reason. See the
+[CLI release notes](docs/cli-release.md) for client compatibility.
+
 Every generating response reports its serve timings, from the same clock as
 `bfi run --metrics-json`:
 
