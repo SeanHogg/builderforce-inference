@@ -23,6 +23,7 @@ on:
       - 'crates/bfi-web/**'
       - 'bench/embed-parity*'
       - 'bench/embed-hosts*'
+      - 'bench/bonsai-compat*'
       - 'scripts/embed-recipe.mjs'
       - 'bench/parity-llama.mjs'
       - 'bench/parity-prompts.mjs'
@@ -56,7 +57,7 @@ jobs:
           node-version: '22'
 
       - name: Unit tests of the comparison
-        run: node --test bench/embed-parity.test.mjs bench/embed-hosts.test.mjs bench/models.test.mjs
+        run: node --test bench/embed-parity.test.mjs bench/embed-hosts.test.mjs bench/models.test.mjs bench/bonsai-compat.test.mjs
 
       # Same pin as arch-parity.yml.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -70,6 +71,9 @@ jobs:
 
       - name: Build bfi's embed_texts (release)
         run: cargo build --release -p bfi-runtime --example embed_texts
+
+      - name: Unit tests of embed_texts
+        run: cargo test --release -p bfi-runtime --example embed_texts
 
       - name: Official prebuilt llama.cpp (CPU)
         run: |
