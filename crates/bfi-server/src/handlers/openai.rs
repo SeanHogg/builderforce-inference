@@ -79,7 +79,7 @@ fn openai_embeddings(model: &str, vectors: &[Vec<f32>], tokens: usize) -> Value 
 
 fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
     let (id, created) = chat_id_created();
-    usage.with_timings(match tool_calls(text, tools_on) {
+    usage.with_extras(match tool_calls(text, tools_on) {
         Some(calls) => completion_value(id, created, model, None, Some(&calls), "tool_calls", usage.openai()),
         None => completion_value(id, created, model, Some(text), None, usage.finish.as_str(), usage.openai()),
     })
@@ -91,7 +91,7 @@ fn sse_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
     let body = match tool_calls(text, tools_on) {
         Some(calls) => {
             let delta = json!({ "role": "assistant", "content": null, "tool_calls": tool_calls_value(&calls) });
-            format!("{}{}", sse(&usage.with_timings(chat_chunk(model, delta, Some("tool_calls")))), sse_done())
+            format!("{}{}", sse(&usage.with_extras(chat_chunk(model, delta, Some("tool_calls")))), sse_done())
         }
         None => Wire::OpenAiChat.whole(model, text, usage),
     };

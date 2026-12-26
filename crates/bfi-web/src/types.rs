@@ -99,7 +99,12 @@ export interface BfiChatResultExtras {
   speculative?: { proposed: number; accepted: number };
   /** Present when the request asked for speculation but it did not run: `no_draft_model`
    *  (none loaded, or it was refused) or `recurrent_state` (the model cannot roll back). */
-  speculativeDisabled?: "no_draft_model" | "recurrent_state"
+  speculativeDisabled?: "no_draft_model" | "recurrent_state";
+  /** `true` when the model's chat template refused the conversation and the prompt was made
+   *  from it folded: `system` and `tool` turns as labeled user text, no role twice in a row.
+   *  A top-level field beside `usage`, on the final completion JSON and, when streaming, on the
+   *  final (`finish_reason`) chunk and the `include_usage` chunk. Absent otherwise. */
+  prompt_folded?: true
 }
 /** The recipe `embed()` makes its vectors by. A store of vectors is valid for one host and
  *  `revision`: never mix hosts or revisions in one index. Qwen3-Embedding 0.6B is `r3-web` in this

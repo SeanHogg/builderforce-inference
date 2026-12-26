@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::holdback::Holdback;
 use super::stream_text::StreamText;
 use super::{
-    chunk_value, completion_value, tool_calls_value, usage_value, usage_value_cached, ChatPlan, Finish,
+    chunk_value, completion_value, mark_folded, tool_calls_value, usage_value, usage_value_cached,
+    ChatPlan, Finish,
 };
 use crate::engine::{judge, Verdict};
 use crate::prompt_error::PromptError;
@@ -35,6 +36,8 @@ pub struct ChatTurn {
     tools_on: bool,
     stream: bool,
     include_usage: bool,
+    /// [`ChatPlan::folded`].
+    folded: bool,
     prompt_tokens: usize,
     /// Prompt tokens a prefix cache served (`None` = the host does not report it).
     cached_tokens: Option<usize>,
@@ -74,6 +77,7 @@ impl ChatTurn {
             tools_on: plan.tools_on,
             stream: plan.stream,
             include_usage: plan.include_usage,
+            folded: plan.folded,
             prompt_tokens: prompt_ids.len(),
             cached_tokens: None,
             max_tokens,
@@ -214,7 +218,7 @@ impl ChatTurn {
     pub fn completion_json(&self) -> String {
         let finish = self.finish.unwrap_or(Finish::Stop);
         let content = if self.tool_calls.is_some() { None } else { Some(self.text()) };
-        completion_value(
+        let mut completion = completion_value(
             &self.id,
             self.created,
             &self.model,
@@ -222,8 +226,9 @@ impl ChatTurn {
             self.tool_calls.as_deref(),
             finish.as_str(),
             self.usage(),
-        )
-        .to_string()
+        );
+        mark_folded(&mut completion, self.folded);
+        completion.to_string()
     }
 
     /// Earliest stop-string match. Only text from `changed_from` (where this
@@ -264,19 +269,20 @@ impl ChatTurn {
                     let rest = self.text()[self.emitted..].to_string();
                     out.push(self.content_chunk(&rest));
                 }
-                out.push(chunk_value(&self.id, self.created, &self.model, json!({}), Some(finish.as_str())).to_string());
+                let mut last = chunk_value(&self.id, self.created, &self.model, json!({}), Some(finish.as_str()));
+                mark_folded(&mut last, self.folded);
+                out.push(last.to_string());
                 if self.include_usage {
-                    out.push(
-                        json!({
-                            "id": self.id,
-                            "object": "chat.completion.chunk",
-                            "created": self.created,
-                            "model": self.model,
-                            "choices": [],
-                            "usage": self.usage()
-                        })
-                        .to_string(),
-                    );
+                    let mut usage = json!({
+                        "id": self.id,
+                        "object": "chat.completion.chunk",
+                        "created": self.created,
+                        "model": self.model,
+                        "choices": [],
+                        "usage": self.usage()
+                    });
+                    mark_folded(&mut usage, self.folded);
+                    out.push(usage.to_string());
                 }
             }
             self.emitted = self.text().len();

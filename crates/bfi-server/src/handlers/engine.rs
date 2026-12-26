@@ -182,7 +182,7 @@ pub(super) async fn generate(
     params: SampleParams,
 ) -> Result<Generated, ApiError> {
     run_loaded(state, model, move |loaded, gone| {
-        let prompt = loaded.render(&prompt)?;
+        let (prompt, prompt_folded) = loaded.render(&prompt)?;
         let (text, usage) = loaded.timed(|engine, clock| {
             engine.generate_events(&prompt, params, &mut |ev| {
                 if matches!(ev, TokenEvent::Token(_)) {
@@ -191,7 +191,7 @@ pub(super) async fn generate(
                 gone.flow()
             })
         })?;
-        Ok(Generated { name: loaded.name.clone(), text, usage })
+        Ok(Generated { name: loaded.name.clone(), text, usage: Usage { prompt_folded, ..usage } })
     })
     .await
 }

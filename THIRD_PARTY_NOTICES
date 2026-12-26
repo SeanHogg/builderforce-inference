@@ -9719,7 +9719,8 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------------
-MIT: unicode-normalization-alignments 0.1.12, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+MIT: unicode-normalization 0.1.26, unicode-normalization-alignments 0.1.12, unicode-segmentation 1.13.3, unicode-width 0.2.2, unicode-xid 0.2.6
+unicode-normalization 0.1.26: its COPYRIGHT
 unicode-normalization-alignments 0.1.12: its COPYRIGHT
 unicode-segmentation 1.13.3: its COPYRIGHT
 unicode-width 0.2.2: its COPYRIGHT
