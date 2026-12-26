@@ -17,8 +17,13 @@ fn home() -> tempfile::TempDir {
 
 /// Run `bf-context <what> <the code>` with the embedding model `model`, and no service.
 fn run(home: &Path, what: &str, model: Option<&Path>) -> Output {
+    run_with(home, what, &[], model)
+}
+
+/// The same, with more arguments after the folder.
+fn run_with(home: &Path, what: &str, more: &[&str], model: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bf-context"));
-    command.arg(what).arg(home.join("code"));
+    command.arg(what).arg(home.join("code")).args(more);
     command.env("BUILDERFORCE_DESKTOP_HOME", home.join("data")).env("BUILDERFORCE_DESKTOP_DISCOVERY", home.join("none.json"));
     command.env_remove("BF_CONTEXT_EMBED_GGUF").env("BF_CONTEXT_EMBED_MODEL", "a-model");
     if let Some(model) = model {
@@ -137,6 +142,28 @@ fn regression_a_model_that_cannot_be_read_ends_it_with_an_error() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("indexed without embeddings"), "{out:?}");
     let status = json(&out);
     assert_eq!((&status["chunks"], &status["embedded"]), (&1.into(), &0.into()));
+}
+
+#[cfg(feature = "embeddings")]
+#[test]
+fn regression_a_search_without_its_model_finds_by_keywords_and_says_so() {
+    // regression: the answer looked like any other; only the service's health named the model.
+    let home = home();
+    assert!(run(home.path(), "index", None).status.success());
+    let search = |model| {
+        let out = run_with(home.path(), "search", &["alpha"], model);
+        assert!(out.status.success(), "{out:?}");
+        let answer = json(&out);
+        assert_eq!(answer["results"][0]["path"], "a.ts");
+        answer["notice"].clone()
+    };
+    let missing = search(Some(Path::new("no-such-model.gguf")));
+    assert!(missing.as_str().is_some_and(|n| n.starts_with("searched by keywords only: ")), "{missing}");
+
+    let model = home.path().join("toy.gguf");
+    std::fs::write(&model, toy::gguf()).unwrap();
+    assert!(search(Some(&model)).is_null(), "a model that is there");
+    assert!(search(None).is_null(), "no model is wanted");
 }
 
 #[cfg(feature = "embeddings")]

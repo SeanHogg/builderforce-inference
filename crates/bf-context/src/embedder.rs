@@ -115,6 +115,19 @@ impl LazyEmbedder {
         }
     }
 
+    /// What a search without the model says of itself: a model is named and cannot be used. Its
+    /// file is looked at again, so the notice goes when the file is there.
+    pub fn notice(&self) -> Option<String> {
+        if !self.configured() {
+            return None;
+        }
+        let error = match self.cell.get() {
+            Some(loaded) => loaded.as_ref().err().cloned(),
+            None => self.header().err(),
+        }?;
+        Some(format!("searched by keywords only: the embedding model cannot be used: {error}"))
+    }
+
     /// The model, loaded on first use. Loading is tried once, and not before the header can
     /// be read: a file that is missing or half written now may be there the next time.
     fn resolve(&self) -> Result<&Loaded, String> {
