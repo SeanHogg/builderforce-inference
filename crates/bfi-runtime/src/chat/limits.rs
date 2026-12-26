@@ -8,8 +8,12 @@ use minijinja::{Error, ErrorKind, Template, Value};
 
 use crate::prompt_error::PromptError;
 
-/// The template instructions a render may run, and the bytes it may write. A string a
-/// template builds without writing it is bounded by the instructions alone.
+/// The template instructions a render may run, and the bytes it may write.
+///
+/// Neither bounds a string the template builds without writing it. `~`, `+`, a `{% set %}`
+/// block and the like make a whole string in one instruction, and minijinja calls nothing of
+/// ours there, so a template that doubles one some 40 times asks for terabytes, which ends the
+/// process. Only a hostile model file does that.
 #[derive(Debug, Clone, Copy)]
 pub struct TemplateLimits {
     pub instructions: u64,
