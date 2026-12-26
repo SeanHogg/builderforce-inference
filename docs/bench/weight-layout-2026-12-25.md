@@ -311,6 +311,20 @@ It gains on Q4_K_M and not on Q8_0. The shipped build keeps rows here.
 | 1.7B Q4_K_M | 124.81 (122.86–125.21) | 123.72 (123.16–124.14) | −0.9%, overlap | 79.23 (78.57–79.51) | 136.81 (136.01–137.26) |
 | 4B Q4_K_M | 49.10 (48.97–49.16) | 49.33 (48.93–49.47) | +0.5%, overlap | 30.62 (30.60–30.64) | 54.08 (53.83–54.17) |
 
+### Xeon Platinum 8370C, Q4_K and Q6_K alone in groups: run 51874971451
+
+Supporting evidence only: not one of the draws that decide whether such CPUs store K-quants as groups. It ran before that
+rule was fixed, with two more bfi variants in its rounds, and its log has the AMX bit (0) but not the AVX-512 VNNI bit.
+
+| | Rows | K-quant groups | Change | llama.cpp | ik_llama |
+|---|---|---|---|---|---|
+| 0.6B Q4_K_M tg128 | 43.50 (41.49–43.83) | 51.45 (49.68–52.15) | +18.3% | 44.22 (42.35–44.96) | 38.08 (36.99–38.54) |
+| 1.7B Q4_K_M tg128 | 16.59 (16.21–16.84) | 20.01 (19.36–20.23) | +20.6% | 17.55 (16.50–17.67) | 15.07 (14.77–15.22) |
+| 4B Q4_K_M tg128 | 7.11 (6.84–7.24) | 9.35 (9.24–9.47) | +31.5% | 7.83 (7.71–7.91) | 6.98 (6.87–7.01) |
+| 0.6B Q4_K_M pp512 | 276.33 (273.70–279.15) | 275.14 (269.73–279.32) | −0.4%, overlap | 215.72 (211.49–216.08) | 326.32 (322.95–327.78) |
+| 1.7B Q4_K_M pp512 | 124.89 (124.29–125.51) | 125.06 (122.39–125.70) | +0.1%, overlap | 79.38 (79.13–79.68) | 137.16 (136.78–137.55) |
+| 4B Q4_K_M pp512 | 49.23 (48.95–49.35) | 49.11 (48.90–49.42) | −0.2%, overlap | 30.66 (30.59–30.85) | 54.00 (53.62–54.14) |
+
 ## The 8573C reads long prompts more slowly from groups
 
 Rows → groups, pp512, medians. "Loss" is the extra time for 512 prompt tokens.
