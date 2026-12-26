@@ -8,8 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { inChrome } from '../crates/bfi-web/in-chrome.mjs';
 
 const [dir, gguf, prompt, maxTokens = 32] = process.argv.slice(2);
+const limit = process.env.PROBE_LIMIT_MS ?? '900000';
+if (!/^[1-9]\d{0,8}$/.test(limit)) {
+  console.error(`error: PROBE_LIMIT_MS is "${limit}", not a number of milliseconds`);
+  process.exit(1);
+}
 /** Less than the limit run-probe.mjs gives this process, so that a stall in the browser is reported as one. */
-const WAIT_MS = 0.9 * Number(process.env.PROBE_LIMIT_MS ?? 900_000);
+const WAIT_MS = 0.9 * Number(limit);
 
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
 const report = (body) => fetch('/result', { method: 'POST', body: JSON.stringify(body) });
