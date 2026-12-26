@@ -83,6 +83,15 @@ fn regression_reasons_that_nobody_takes_do_not_pile_up() {
         c.note_refusal("another".into());
     }
     assert_eq!(c.take_refusal().unwrap(), "the same; another", "each once");
+    // regression: a reason that came again kept its old place, and went first.
+    c.note_refusal("again".into());
+    for turn in 1..MOST_REASONS {
+        c.note_refusal(format!("turn {turn}"));
+    }
+    c.note_refusal("again".into());
+    c.note_refusal("last".into());
+    let kept = c.take_refusal().unwrap();
+    assert!(kept.ends_with("again; last") && !kept.contains("turn 1"), "{kept}");
     for turn in 0..100 {
         c.note_refusal(format!("turn {turn}"));
     }

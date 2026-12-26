@@ -86,6 +86,7 @@ impl Engine {
             prompt_logits,
             tool_stop: ToolStop::new(params),
             lookup: LookupIndex::default(),
+            undrafted: false,
             rng: Rng(params.seed),
         })
     }

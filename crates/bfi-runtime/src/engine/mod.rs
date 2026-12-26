@@ -207,8 +207,8 @@ impl Engine {
 
     fn step_as(&mut self, slot: &mut GenSlot, params: &SampleParams, how: Option<Proposer>) -> Result<()> {
         match how {
-            Some(how) => self.take_token_spec(slot, params, how),
-            None => self.take_token(slot, params),
+            Some(how) if !slot.undrafted => self.take_token_spec(slot, params, how),
+            _ => self.take_token(slot, params),
         }
     }
 

@@ -18,6 +18,13 @@ impl Engine {
             self.last_batch_decode_steps = 0;
             return Ok(Vec::new());
         }
+        let batch = self.mix_batch(prompts, params);
+        // A batch that fails finishes no sequence, which is where a refusal is reported.
+        self.report_refusal("");
+        batch
+    }
+
+    fn mix_batch(&mut self, prompts: &[&str], params: SampleParams) -> Result<Vec<String>> {
         let mut slots = Vec::with_capacity(prompts.len());
         // A generator for each sequence, or two of the same prompt would be the same text.
         let mut seeds = Rng(params.seed);
