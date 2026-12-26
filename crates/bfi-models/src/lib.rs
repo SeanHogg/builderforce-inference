@@ -21,6 +21,7 @@ mod decoder;
 mod dense;
 mod dense_model;
 mod embed;
+mod embed_recipes;
 mod family;
 mod hadamard;
 mod header_shape;
@@ -48,6 +49,7 @@ mod weights;
 pub use arch::{architecture_for, check_header, load_model, load_model_with, ArchReg, Architecture, Model};
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use decoder::Decoder;
+pub use embed_recipes::{EmbedRecipe, EMBED_RECIPES};
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
 pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
 #[cfg(feature = "webgpu")]
