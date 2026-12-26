@@ -7,7 +7,7 @@ use super::{spec, Engine, GenSlot, LookupIndex, ToolStop};
 use crate::sample::SampleParams;
 
 impl Engine {
-    /// Say on stderr what the prefix cache had no memory for, and what follows from it.
+    /// Say on stderr what had no memory where the request goes on, and what follows from it.
     pub(super) fn report_refusal(&mut self, so: &str) {
         if let Some(why) = self.prefix_cache.take_refusal() {
             eprintln!("bfi: {why}{so}");

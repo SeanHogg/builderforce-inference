@@ -18,11 +18,13 @@
 //! A rejected suffix is rolled back ([`bfi_models::SeqState::roll_back`]): KV-only state rewinds;
 //! recurrent state is restored from a snapshot taken before the verify pass and the
 //! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
+//! Without the memory for that snapshot the step decodes its one token plainly.
 //! The draft model rolls itself back on its next proposal.
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use bfi_models::Checkpoint;
 
 use super::options::SpecLookup;
 use super::{Engine, GenSlot, LookupIndex, Pushed};
@@ -135,17 +137,17 @@ impl Engine {
         let drafted = self.propose(&slot.all_ids, &mut slot.lookup, k, how)?;
         // A proposal that found nothing still cost its time (a draft model's resync).
         self.spec_stats.note_proposal(clock.elapsed());
-        if drafted.is_empty() {
+        let before = if drafted.is_empty() { None } else { self.checkpoint(slot) };
+        let Some(before) = before else {
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);
             return Ok(());
-        }
+        };
 
         let mut tokens = Vec::with_capacity(drafted.len() + 1);
         tokens.push(t0);
         tokens.extend_from_slice(&drafted);
         let pos: Vec<i32> = (n0 as i32..(n0 + tokens.len()) as i32).collect();
-        let before = slot.state.checkpoint()?;
         let clock = Instant::now();
         let mut rows = self.model.forward_each(&tokens, &pos, &mut slot.state)?;
         let verified = clock.elapsed();
@@ -198,6 +200,13 @@ impl Engine {
             slot.pending = correction;
         }
         Ok(())
+    }
+
+    /// Where to roll a rejected draft back to. `None` without the memory for it, which is
+    /// reported with what the prefix cache had none for.
+    fn checkpoint(&mut self, slot: &GenSlot) -> Option<Checkpoint> {
+        let refused = |e: anyhow::Error| self.prefix_cache.note_refusal(format!("{e:#}; decoding without drafts"));
+        slot.state.checkpoint().map_err(refused).ok()
     }
 
     /// Up to `k` drafted tokens to follow `ctx`, whose prompt-lookup index is `lookup`.

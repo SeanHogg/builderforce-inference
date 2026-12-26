@@ -5,6 +5,7 @@ use std::ops::Range;
 use bfi_core::{DType, Storage, Tensor};
 use bfi_models::{Logits, Rewind, Saved, SeqState, SeqStore, Snapshot, StateCaps, StateRows};
 
+use crate::refusal::MOST_REASONS;
 use crate::PrefixCache;
 
 /// Memory that rewinds and cannot be copied out.
@@ -71,4 +72,22 @@ fn regression_a_prefix_that_no_memory_can_hold_is_a_miss_that_says_why() {
         assert!(c.take_refusal().is_none(), "once");
         assert_eq!(c.lookup(&ids), Some(hit), "still cached, for when there is memory");
     }
+}
+
+#[test]
+fn regression_reasons_that_nobody_takes_do_not_pile_up() {
+    // regression: every aborted turn added its own, for as long as turns were aborted.
+    let mut c = PrefixCache::new(1 << 20);
+    for _ in 0..3 {
+        c.note_refusal("the same".into());
+        c.note_refusal("another".into());
+    }
+    assert_eq!(c.take_refusal().unwrap(), "the same; another", "each once");
+    for turn in 0..100 {
+        c.note_refusal(format!("turn {turn}"));
+    }
+    let kept = c.take_refusal().unwrap();
+    assert_eq!(kept.split("; ").count(), MOST_REASONS);
+    assert!(kept.ends_with("turn 99"), "the newest: {kept}");
+    assert!(c.take_refusal().is_none());
 }

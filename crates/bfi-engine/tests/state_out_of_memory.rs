@@ -17,7 +17,7 @@ use bfi_engine::{error, BackendChoice, EngineState, HostProfile, Kind};
 use bfi_models::{Logits, SeqState};
 use bfi_prefix::PrefixCache;
 use bfi_runtime::{Engine, SampleParams};
-use common::{ask, chat, load};
+use common::{ask, chat, load, saying};
 use serde_json::{json, Value};
 
 /// One K or V tensor of the toy: 4,096 tokens of 64 f32. Nothing else here is as large.
@@ -73,9 +73,9 @@ fn cpu_engine() -> EngineState {
     EngineState::new(BackendChoice::Cpu.open(|| unreachable!("no GPU is asked for")).unwrap())
 }
 
-/// A message of over 1,024 tokens, one a byte.
-fn long() -> String {
-    "a long message ".repeat(80)
+/// A request of over 1,024 tokens, one a byte.
+fn long() -> Value {
+    saying(&"a long message ".repeat(80))
 }
 
 fn reused(answer: &Value) -> u64 {
@@ -154,13 +154,18 @@ fn regression_a_refusal_is_not_lost_when_the_turn_fails_too() {
     chat(&mut engine).unwrap();
     const WHY: &str = "cached tokens could not be restored: 1048576 bytes could not be allocated";
 
-    let failed = starved(|| ask(&mut engine, "hi", &mut |_| Err(error(Kind::Engine, "the host's sink is closed")), false));
-    let failed = failed.unwrap_err().to_string();
+    let mut streamed = saying("hi");
+    streamed["stream"] = json!(true);
+    let mut closed = |_: &str| Err(error(Kind::Engine, "the host's sink is closed"));
+    let failed = starved(|| ask(&mut engine, &streamed, &mut closed, false)).unwrap_err().to_string();
     assert!(failed.starts_with("engine_error: the host's sink is closed (") && failed.contains(WHY), "{failed}");
 
-    // An aborted turn's message is one word, so its refusal is in the next result.
-    let aborted = starved(|| ask(&mut engine, "hi", &mut |_| Ok(()), true)).unwrap_err().to_string();
+    // An aborted turn's message is one word, so its refusal is in the next result: not in the
+    // error of a request that never came to the cache.
+    let aborted = starved(|| ask(&mut engine, &saying("hi"), &mut |_| Ok(()), true)).unwrap_err().to_string();
     assert_eq!(aborted, "aborted");
+    let invalid = ask(&mut engine, &json!({ "messages": 1 }), &mut |_| Ok(()), false).unwrap_err();
+    assert!(invalid.kind == Kind::InvalidRequest && !invalid.to_string().contains("cached"), "{invalid}");
     let next = chat(&mut engine).unwrap();
     assert!(next["prefixCacheError"].as_str().is_some_and(|why| why.contains(WHY)), "{next}");
     assert!(chat(&mut engine).unwrap()["prefixCacheError"].is_null(), "once");
@@ -189,4 +194,17 @@ fn regression_the_copies_of_a_recurrent_memory_are_refused_and_not_fatal() {
     let why = cache.take_refusal().unwrap();
     assert!(why.starts_with(&format!("3 cached tokens could not be restored: {COPY} bytes could not be allocated")), "{why}");
     assert!(cache.restore(hit).is_some() && state.checkpoint().is_ok(), "with memory again");
+}
+
+#[test]
+fn regression_a_page_without_memory_says_that_the_rest_is_not_cached_either() {
+    let _alone = alone();
+    // Pages of two tokens, each a copy of COPY bytes of K and of V.
+    let rows = || vec![Tensor::f32(vec![7, 1, COPY / 8], vec![1.0; 7 * COPY / 8])];
+    let state = SeqState::from_host(7, rows(), rows(), vec![None]);
+    let mut cache = PrefixCache::with_page_tokens(1 << 24, 2);
+    refusing(COPY, || cache.insert_copy(&[1, 2, 3, 4, 5, 6, 7], &state, &Logits { values: vec![0.5] }));
+    let bytes = 2 * COPY;
+    let want = format!("6 tokens could not be cached: no memory for the first page of them, a copy of {bytes} bytes");
+    assert_eq!((cache.page_count(), cache.take_refusal()), (0, Some(want)));
 }

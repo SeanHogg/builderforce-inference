@@ -177,7 +177,8 @@ impl PrefixCache {
                 None => {}
             }
             let Some(rows) = state.page(i * p..(i + 1) * p) else {
-                self.refuse_copy(state, p);
+                // Nor are the pages after it: a page is found through the one before.
+                self.refuse_copy(state, (tokens.len() / p - i) * p, p);
                 break;
             };
             let bytes = p * 4 + rows.bytes();
