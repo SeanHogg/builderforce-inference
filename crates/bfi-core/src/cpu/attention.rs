@@ -117,7 +117,11 @@ pub(super) fn attend_window(
         let values = un.v.as_deref().map_or(values, Values::F32);
         return attend_window(q, keys, values, (tq, hq, d), (tk, hkv), causal, window);
     }
+    use super::attention_prof as prof;
+    let t_wall = prof::now();
     let mut out = vec![0.0f32; tq * hq * d];
+    prof::add(6, t_wall);
+    let t_build = prof::now();
     if d == 0 || tq * hq == 0 {
         return out;
     }
@@ -151,7 +155,13 @@ pub(super) fn attend_window(
     // A causal prefill's units grow with their tokens' positions, so each is a task of its own.
     let per_task = if tq > MAX_UNIT_TOKENS { 1 } else { par::task_len(units.len(), 1) };
     let tasks: Vec<_> = units.chunks_mut(per_task).collect();
-    par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
+    prof::add(8, t_build);
+    let t_loop = prof::now();
+    par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| { let t = prof::now(); run(unit); prof::add(1, t) }));
+    prof::add(9, t_loop);
+    drop(units);
+    drop(pieces);
+    prof::done(tq, par::current_threads(), t_wall);
     out
 }
 

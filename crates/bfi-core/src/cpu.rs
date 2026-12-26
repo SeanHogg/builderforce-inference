@@ -13,6 +13,7 @@ mod attention_dequant;
 mod attention_panels;
 mod attention_plan;
 mod attention_prefetch;
+mod attention_prof;
 mod elementwise;
 mod decode_pick;
 mod gemv;

@@ -59,11 +59,16 @@ pub(super) fn attend(
     scratch::with(&SCORES, rows.len().div_ceil(PANEL_ROWS) * n_keys, Lanes::ZERO, |scores| {
         scratch::with(&PANEL, d, Lanes::ZERO, |panel| {
             for (rows, scores) in rows.chunks(PANEL_ROWS).zip(scores.chunks_exact_mut(n_keys)) {
+                use super::attention_prof as prof;
+                let t = prof::now();
+                prof::T[7].fetch_add(rows.iter().map(|r| (r.1 - r.2) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
                 let mut queries: [&[f32]; PANEL_ROWS] = [&[]; PANEL_ROWS];
                 for (query, row) in queries.iter_mut().zip(rows) {
                     *query = &q[row.0..row.0 + d];
                 }
                 (p.pack)(&queries[..rows.len()], panel);
+                prof::add(2, t);
+                let t = prof::now();
                 // Every key some row of this panel sees, then those a row of it does not.
                 let seen = panel_keys(rows, from);
                 if seen.is_empty() {
@@ -76,9 +81,13 @@ pub(super) fn attend(
                         scores[s].0[r] = f32::NEG_INFINITY;
                     }
                 }
+                prof::add(3, t);
+                let t = prof::now();
                 (p.softmax)(&mut scores[seen]);
+                prof::add(4, t);
             }
         });
+        let t = super::attention_prof::now();
         for s0 in (0..n_keys).step_by(KEY_BLOCK) {
             let mut outs = pieces.iter_mut().flat_map(|p| p.out.chunks_mut(d));
             for (rows, scores) in rows.chunks(PANEL_ROWS).zip(scores.chunks_exact(n_keys)) {
@@ -90,6 +99,7 @@ pub(super) fn attend(
                 }
             }
         }
+        super::attention_prof::add(5, t);
     });
 }
 
