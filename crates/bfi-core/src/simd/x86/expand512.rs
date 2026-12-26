@@ -23,9 +23,10 @@ fn each_block(layout: &Layout, group: &[u8], out_block: usize, out: &mut [u8], f
     }
 }
 
+/// `Q8_0` as [`super::repack512::q8_0_from`] writes it.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-pub(super) fn q8_0(group: &[u8], out: &mut [u8]) {
-    let top = _mm512_set1_epi8(i8::MIN);
+pub(super) fn q8_0<const ZERO: u8>(group: &[u8], out: &mut [u8]) {
+    let top = _mm512_set1_epi8(ZERO as i8);
     each_block(&fmt::Q8_0, group, Q8_BYTES, out, |g, o| {
         // SAFETY (whole block): `g` is a whole stored block, and every offset is inside it.
         unsafe {

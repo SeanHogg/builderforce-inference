@@ -100,7 +100,7 @@ pub(super) fn prefill() -> &'static Prefill {
         quantize: Some(quantize::quantize),
         ..prefill::NONE
     };
-    static I8MM: Prefill = Prefill { attn: Some(ATTN), wide: &mm_wide::WIDE, ..NEON };
+    static I8MM: Prefill = Prefill { attn: Some(ATTN), groups: "i8mm", wide: &mm_wide::WIDE, ..NEON };
     if has_i8mm() { &I8MM } else { &NEON }
 }
 

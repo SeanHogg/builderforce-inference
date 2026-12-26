@@ -141,7 +141,7 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
     ws.iter()
         .map(|w| {
             let (tile, group) = pick(&w.q.tile)?;
-            let wide = prefill::wide(w.q.type_id);
+            let wide = prefill::wide_for(w.q.type_id, n_tokens);
             // Until then a stored weight runs its one-token kernel token by token.
             let expand = match (w.rows, wide) {
                 (WeightRows::Gguf(..), _) => None,
@@ -164,7 +164,9 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
 
 fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
     let stride = s.n_in / B::ELEMS;
-    let any_wide = ops.iter().any(|op| op.wide.is_some());
+    // A level's kernels for one activation format read one shape of panel.
+    let shape = ops.iter().find_map(|op| op.wide).map(|g| g.panel);
+    debug_assert!(ops.iter().filter_map(|op| op.wide).all(|g| Some(g.panel) == shape));
     let all_wide = ops.iter().all(|op| op.wide.is_some() && (op.stored_groups().is_some() || s.n_out.is_multiple_of(WIDE_ROWS)));
     let stored = ops.iter().any(|op| matches!(op.rows, WeightRows::Interleaved(_)));
     // What 8 rows of each repacking weight take in a task's scratch.
@@ -172,9 +174,9 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
         (Some(g), _) => Some(stride * g.group_bytes / (WIDE_ROWS / GROUP_ROWS)),
         (None, g) => g.map(|g| stride * g.group_bytes),
     });
-    let rows = packed_task_rows(task_rows(s.n_out, par::current_threads()), packs, any_wide || stored);
+    let rows = packed_task_rows(task_rows(s.n_out, par::current_threads()), packs, shape.is_some() || stored);
     let out = Columns::new(out, s.n_out);
-    with_activations(x, (s.n_tokens, s.n_in), (!all_wide, any_wide), |xs: &[B], panels| {
+    with_activations(x, (s.n_tokens, s.n_in), (!all_wide, shape), |xs: &[B], panels| {
         let task = |c: usize| {
             let r = c * rows..((c + 1) * rows).min(s.n_out);
             // The second weight's products of these rows alone: every entry the epilogue

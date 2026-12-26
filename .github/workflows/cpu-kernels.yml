@@ -107,7 +107,8 @@ jobs:
       - name: Weights stored in groups, read back on the AVX2 group kernels
         env:
           BFI_WEIGHT_LAYOUT: groups
-        run: bash scripts/retry-emulator-abort.sh bash scripts/cargo-test-at-least.sh 5 --release -p bfi-core --lib -- interleaved::tests::
+        run: |
+          bash scripts/retry-emulator-abort.sh bash scripts/cargo-test-at-least.sh 6 --release -p bfi-core --lib -- interleaved::tests::
 
   # Most users run Windows, and macOS has a libm of its own: the same tests there (no timings).
   test-desktop:

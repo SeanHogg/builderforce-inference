@@ -137,6 +137,34 @@ fn regression_an_interleaved_weight_gives_the_gguf_rows_bits_at_every_batch_and_
 }
 
 #[test]
+fn regression_fused_groups_match_decode_across_the_amx_boundary() {
+    // The long and short kernels need different token panels on AMX hosts. A partial
+    // last group must write only its own rows into the task's second-product buffer.
+    note_without_groups();
+    let n = 65;
+    let gate = upload(DType::Q4_K, n, &gguf(DType::Q4_K, n, 21));
+    let bytes = gguf(DType::Q6_K, n, 22);
+    let up = upload(DType::Q6_K, n, &bytes);
+    let table = CpuBackend.upload_table(&[n, N_IN], DType::Q6_K, &bytes).unwrap();
+    let xs = synthetic_floats(129 * N_IN, 23);
+    let fused = |up: &Tensor, values: &[f32]| {
+        let x = Tensor::f32(vec![values.len() / N_IN, N_IN], values.to_vec());
+        bits(CpuBackend.matmul_swiglu(&gate, up, &x).unwrap().as_f32().unwrap())
+    };
+    let decoded: Vec<_> = xs.chunks_exact(N_IN).flat_map(|x| fused(&up, x)).collect();
+    for threads in [1, 4] {
+        par::on_threads(threads, || {
+            for t in [127, 128, 129] {
+                for second in [&up, &table] {
+                    let got = fused(second, &xs[..t * N_IN]);
+                    assert_eq!(got, decoded[..t * n], "{t} tokens, {threads} threads");
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn regression_a_table_keeps_its_gguf_rows_and_pairs_with_an_interleaved_weight() {
     note_without_groups();
     // A gate in groups and an up in GGUF rows share one region: the same bits as the pair

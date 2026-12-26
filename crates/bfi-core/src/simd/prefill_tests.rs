@@ -3,9 +3,9 @@
 //! without an entry has nothing to check.
 
 use super::act::{quantize_into, quantize_rows, ActBlock, BlockQ8K, BlockQ8_0, QK8_0, QK_K};
-use super::prefill::{active, ADD_ROWS};
+use super::prefill::{active, wide_tables, ADD_ROWS};
 use crate::skip_test;
-use super::wide::{panel, PanelBlock, WideGroup, WIDE_ROWS, WIDE_TOKENS};
+use super::wide::{PanelBlock, WideGroup, WIDE_ROWS};
 use super::{axpy, dot_f32, quant_dot, QuantTile, TileFn};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats as floats};
 
@@ -127,15 +127,21 @@ fn check_wide<B: PanelBlock>(g: &WideGroup, tile: TileFn<B>) {
                 blk[192..208].fill(0x80);
             }
         }
-        for (w, name) in [(&random, "synthetic"), (&ones, "saturated")] {
+        let mut cases = vec![(random, "synthetic"), (ones.clone(), "saturated")];
+        if g.type_id == bfi_gguf::TYPE_Q6_K {
+            // Codes of 0 under scales of −128: `a · (u − 32)` at its most, 4096.
+            ones.chunks_exact_mut(ty.block_bytes).for_each(|blk| blk[..192].fill(0));
+            cases.push((ones, "code 0 at scale -128"));
+        }
+        for (w, name) in &cases {
             let rows: Vec<&[u8]> = w.chunks_exact(nb * ty.block_bytes).collect();
             let mut packed = vec![0u8; stride * g.group_bytes];
             (g.repack)(&rows, &mut packed);
-            for n_tok in 1..=WIDE_TOKENS {
+            for n_tok in 1..=g.panel.tokens {
                 for pattern in 0..4 {
                     let xs = acts::<B>(n_tok, n_in, pattern);
                     let mut words = vec![0u32; xs.len() * B::WORDS];
-                    panel(&xs, stride, &mut words);
+                    g.panel.write(&xs, stride, &mut words);
                     let mut got = vec![[f32::NAN; WIDE_ROWS]; n_tok];
                     (g.dot)(&packed, &words, &mut got);
                     for (t, lanes) in got.iter().enumerate() {
@@ -153,10 +159,11 @@ fn check_wide<B: PanelBlock>(g: &WideGroup, tile: TileFn<B>) {
 
 #[test]
 fn every_wide_group_equals_the_one_row_tile_bit_for_bit() {
-    if active().wide.is_empty() {
+    let tables = wide_tables();
+    if tables.is_empty() {
         return skip_test("no 16-row groups at this level");
     }
-    for g in active().wide {
+    for g in tables.into_iter().flatten() {
         match quant_dot(g.type_id).expect("a wide type is a tiled type").tile {
             QuantTile::Q8K(tile, _) => check_wide::<BlockQ8K>(g, tile),
             QuantTile::Q8_0(tile, _) => check_wide::<BlockQ8_0>(g, tile),
