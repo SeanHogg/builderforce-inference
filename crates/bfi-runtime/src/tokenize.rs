@@ -24,7 +24,7 @@ mod specials;
 mod spm;
 
 use bpe::Merges;
-pub use embed::{EmbedInput, EmbedRefusal};
+pub use embed::{mark_cut, EmbedInput, EmbedRefusal};
 pub(crate) use ends::EndTokens;
 use merge::Merger;
 use meta::{eos_id, meta_bool, meta_u32, parse_byte_token, token_types, CONTROL_TOKEN_TYPE, USER_DEFINED_TOKEN_TYPE};

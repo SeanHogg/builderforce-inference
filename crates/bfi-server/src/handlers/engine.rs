@@ -194,25 +194,27 @@ pub(super) async fn generate(
     .await
 }
 
-/// One vector per text, the model's name, and the tokens read. Stops between texts once
-/// the request is dropped.
+/// One vector per text, the model's name, the tokens read, and per text how many of its tokens
+/// were cut. Stops between texts once the request is dropped.
 pub(super) async fn embed_texts(
     state: &AppState,
     model: String,
     texts: Vec<String>,
-) -> Result<(String, Vec<Vec<f32>>, usize), ApiError> {
+) -> Result<(String, Vec<Vec<f32>>, usize, Vec<usize>), ApiError> {
     run_loaded(state, &model, move |loaded, gone| {
         let mut vectors = Vec::with_capacity(texts.len());
+        let mut cut = Vec::with_capacity(texts.len());
         let mut tokens = 0;
         for t in &texts {
             if gone.is_set() {
                 return Err(ApiError::ClientGone);
             }
-            let (v, n) = loaded.engine.embed_counted(t)?;
+            let (v, read) = loaded.engine.embed_counted_cut(t)?;
             vectors.push(v);
-            tokens += n;
+            cut.push(read.cut);
+            tokens += read.ids.len();
         }
-        Ok((loaded.name.clone(), vectors, tokens))
+        Ok((loaded.name.clone(), vectors, tokens, cut))
     })
     .await
 }
