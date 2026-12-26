@@ -3,14 +3,14 @@
 //!
 //! A PEFT key names one layer's projection, e.g.
 //! `base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight`; its tensor is
-//! `blk.3.attn_q.weight`. llama.cpp's converter permutes Q/K rows only for LLaMA-style
-//! RoPE; qwen3 and qwen35 are written unpermuted, so the HF `[out, in]` matrix is the GGUF
-//! matrix row for row, a qwen35 query+gate `q_proj` included.
+//! `blk.3.attn_q.weight`. The HF `[out, in]` matrix is the GGUF matrix row for row, a qwen35
+//! query+gate `q_proj` included, but for what llama.cpp's converter reorders or fuses
+//! (`super::layout`).
 
 use super::LoraError;
 
 /// Architectures whose loaders apply adapters (`general.architecture`).
-pub const LORA_ARCHITECTURES: &[&str] = &["qwen3", "qwen35"];
+pub const LORA_ARCHITECTURES: &[&str] = &["qwen3", "qwen35", "llama", "gemma3", "phi3"];
 
 /// One PEFT projection and the bfi tensor it adapts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,15 @@ pub const MODULE_TABLE: &[ModuleRow] = &[
     ModuleRow { peft: "mlp.gate_proj", gguf: "ffn_gate" },
     ModuleRow { peft: "mlp.up_proj", gguf: "ffn_up" },
     ModuleRow { peft: "mlp.down_proj", gguf: "ffn_down" },
+    // phi3's matrices, fused in the checkpoint already.
+    ModuleRow { peft: "self_attn.qkv_proj", gguf: "attn_qkv" },
+    ModuleRow { peft: "mlp.gate_up_proj", gguf: "ffn_up" },
+    // qwen35's delta layers.
+    ModuleRow { peft: "linear_attn.in_proj_qkv", gguf: "attn_qkv" },
+    ModuleRow { peft: "linear_attn.in_proj_z", gguf: "attn_gate" },
+    ModuleRow { peft: "linear_attn.in_proj_b", gguf: "ssm_beta" },
+    ModuleRow { peft: "linear_attn.in_proj_a", gguf: "ssm_alpha" },
+    ModuleRow { peft: "linear_attn.out_proj", gguf: "ssm_out" },
 ];
 
 /// Which half of the low-rank pair a key holds.
@@ -47,12 +56,13 @@ pub struct TargetKey {
     pub half: Half,
 }
 
-/// The row whose `peft` path is `module`, or whose last segment is (`target_modules`
-/// lists short names like `q_proj`).
+/// The row whose `peft` path is `module`, ends it, or has it as last segment
+/// (`target_modules` lists `q_proj`, or `model.layers.0.self_attn.q_proj`).
 pub fn module_row(module: &str) -> Option<&'static ModuleRow> {
-    MODULE_TABLE
-        .iter()
-        .find(|row| row.peft == module || row.peft.rsplit('.').next() == Some(module))
+    MODULE_TABLE.iter().find(|row| {
+        let in_layer = module.strip_suffix(row.peft).is_some_and(|before| before.is_empty() || before.ends_with('.'));
+        in_layer || row.peft.rsplit('.').next() == Some(module)
+    })
 }
 
 /// `…layers.{i}.{module}.lora_{A|B}[.default].weight` → its bfi tensor.
@@ -63,6 +73,10 @@ pub fn parse_key(key: &str) -> Result<TargetKey, LoraError> {
         // lm_head / embed_tokens adapters sit outside the decoder layers.
         return Err(unsupported(body.rsplit('.').next().unwrap_or(body)));
     };
+    // Another tower of the checkpoint has layers of its own, with modules of the same names.
+    if body[..at].contains("vision") || body[..at].contains("audio") {
+        return Err(unsupported(body));
+    }
     let rest = &body[at + "layers.".len()..];
     let (index, module) = rest.split_once('.').ok_or_else(|| unsupported(rest))?;
     let layer: usize = index
