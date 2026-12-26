@@ -1,5 +1,6 @@
 //! A chat template cannot run or write without end, and a real one is nowhere near the limits.
 
+use minijinja::Environment;
 use serde_json::json;
 
 use super::real_templates::BONSAI;
