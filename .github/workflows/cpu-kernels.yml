@@ -37,7 +37,7 @@ jobs:
           echo THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) >> $GITHUB_ENV
           for x in base:$BASE second:$SECOND zero:$REUSE cap:$CAP; do
             n=${x%%:*}; git worktree add --detach ../$n ${x#*:}
-            sed -i 's#resident_bytes: engine.weight_bytes() + engine.prefix_cache_bytes() as u64#resident_bytes: std::fs::read_to_string("/proc/self/statm").unwrap().split(\x27 \x27).nth(1).unwrap().parse::<u64>().unwrap() * 4096#' ../$n/crates/bfi-runtime/src/serve_metrics.rs
+            node bench/mem-patch.mjs ../$n
             grep -q statm ../$n/crates/bfi-runtime/src/serve_metrics.rs
           done
           sed -i 's#    spare.resize(len, 0.0);#    spare.clear();\n    spare.resize(len, 0.0);#' ../zero/crates/bfi-core/src/scratch.rs
@@ -82,8 +82,8 @@ jobs:
           W="$PWD/.."
           f() { # label env variant prompt
             for i in 1 2 3; do
-              env $2 BFI_THREADS=$THREADS /usr/bin/time -f 'faults %R peak %M' "$W/t-$3/release/bfi" bench "$W/m/Qwen3-4B-Q4_K_M.gguf" --pp $4 --tg 1 --metrics-json > o.txt 2> e.txt || tail -3 e.txt
-              echo "AB FAULTS | $1 | $3 | $4 | $(grep faults e.txt) | $(grep -o '"ppTokensPerSec":[0-9.]*' o.txt) | $(grep -o '"residentBytes":[0-9]*' o.txt)"
+              env $2 BFI_THREADS=$THREADS /usr/bin/time -f 'faults %R' "$W/t-$3/release/bfi" bench "$W/m/Qwen3-4B-Q4_K_M.gguf" --pp $4 --tg 1 --metrics-json > o.txt 2> e.txt || tail -3 e.txt
+              echo "AB FAULTS | $1 | $3 | $4 | $(grep -hE 'faults|prompt_peak' e.txt | tr '\n' ' ') | $(grep -o '"ppTokensPerSec":[0-9.]*' o.txt) | $(grep -o '"residentBytes":[0-9]*' o.txt)"
             done
           }
           for p in 512 2048; do

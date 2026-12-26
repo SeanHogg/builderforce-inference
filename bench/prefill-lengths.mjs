@@ -39,7 +39,7 @@ export function lengthCommand(name, exe, gguf, n, threads) {
 
 /// `{ pp, peak_mb, load_ms, resident_mb }` of a run's output; a figure the engine does not print is null.
 export function parseLengthRun(out, err, n) {
-  const peak = err.match(/^peak_kb (\d+)$/m);
+  const peak = err.match(/^prompt_peak_kb (\d+)$/m);
   const row = out.match(new RegExp(`\\|\\s*pp${n}\\s*\\|\\s*([\\d.]+)`));
   const line = out.split('\n').find((l) => l.startsWith('{'));
   const json = line ? JSON.parse(line) : {};
