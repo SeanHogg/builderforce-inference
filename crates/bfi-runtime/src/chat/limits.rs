@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use minijinja::{escape_formatter, AutoEscape, Environment, Error, ErrorKind, Output, Template, Value};
 
+use crate::jinja_compat::Raised;
 use crate::prompt_error::PromptError;
 
 /// The template instructions a render may run, and the bytes it may write. As many bytes again
@@ -80,21 +81,30 @@ pub(super) fn bound(env: &mut Environment, limits: TemplateLimits) -> Room {
     room
 }
 
-/// Render `template`, whose environment [`bound`] holds to `limits`.
+/// Render `template`, whose environment [`bound`] holds to `limits`. Past them, and where the
+/// template itself refuses the conversation, the error is a [`PromptError`].
 pub(super) fn render(template: &Template, context: Value, limits: TemplateLimits) -> Result<String> {
     let mut out = Capped { bytes: Vec::new(), room: limits.bytes, full: false };
     let rendered = template.render_captured_to(context, &mut out).map(drop);
     match rendered {
         Ok(()) => Ok(String::from_utf8(out.bytes)?),
         Err(e) if out.full || out_of_fuel(&e) => Err(PromptError::Template(limits).into()),
-        Err(e) => Err(e.into()),
+        Err(e) => {
+            let refused = causes::<Raised>(&e).next().map(|raised| PromptError::Refused(raised.0.clone()));
+            Err(refused.map_or_else(|| e.into(), Into::into))
+        }
     }
 }
 
-/// Whether `e`, or an error of a macro or block under it, is the end of the fuel.
+/// Every `T` among `e` and the errors under it: one of a macro or block is a cause of its own.
+fn causes<T: std::error::Error + 'static>(e: &Error) -> impl Iterator<Item = &T> {
+    let all = std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |e| e.source());
+    all.filter_map(|e| e.downcast_ref())
+}
+
+/// Whether the end of the fuel is behind `e`.
 fn out_of_fuel(e: &Error) -> bool {
-    let causes = std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source());
-    causes.filter_map(|e| e.downcast_ref::<Error>()).any(|e| e.kind() == ErrorKind::OutOfFuel)
+    causes::<Error>(e).any(|e| e.kind() == ErrorKind::OutOfFuel)
 }
 
 /// Keeps what is written while there is room for it.
