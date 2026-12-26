@@ -30,7 +30,9 @@ jobs:
       - name: What this CPU is for
         run: |
           cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1); echo "AB CPU $cpu"
-          case "$cpu" in *8370C*) k=full;; *) k=none;; esac
+          bits=$(bash scripts/cpuid-bits.sh); echo "AB CPUID $bits"
+          # Intel with AVX-512 VNNI and no AMX: the row to be decided
+          case "$bits" in *GenuineIntel*"(amx_int8 0)"*"(avx512_vnni 1)"*) k=full;; *) k=none;; esac
           echo "KIND=$k" >> $GITHUB_ENV; echo "AB KIND $k"
       - name: Build
         if: env.KIND != 'none'
@@ -83,19 +85,19 @@ jobs:
         run: |
           set -euo pipefail
           W="$PWD/.."
-          E="--engine bfi_main=$W/main.sh --engine bfi_gguf=$W/gguf.sh --engine bfi_q4=$W/q4.sh --engine bfi_q46=$W/q46.sh --engine bfi_groups=$W/groups.sh --engine llamacpp_source=$W/llama.sh --engine ik_llama=$W/ik.sh"
+          E="--engine bfi_main=$W/main.sh --engine bfi_gguf=$W/gguf.sh --engine bfi_q46=$W/q46.sh --engine llamacpp_source=$W/llama.sh --engine ik_llama=$W/ik.sh"
           node bench/engines-bench.mjs --out "$W/out" --threads "$THREADS" --rounds 7 $E \
             --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" \
-            --pair bfi_q4:bfi_main --pair bfi_q4:llamacpp_source --pair bfi_q4:ik_llama > /dev/null
+            --pair bfi_q46:bfi_main --pair bfi_q46:llamacpp_source --pair bfi_q46:ik_llama > /dev/null
           node bench/engines-bench.mjs --out "$W/out4" --threads "$THREADS" --rounds 7 $E --model "Qwen3-1.7B-Q4_K_M=$W/m/Qwen3-1.7B-Q4_K_M.gguf" --model "Qwen3-4B-Q4_K_M=$W/m/Qwen3-4B-Q4_K_M.gguf" \
-            --pair bfi_q4:bfi_main --pair bfi_q4:llamacpp_source --pair bfi_q4:ik_llama > /dev/null
+            --pair bfi_q46:bfi_main --pair bfi_q46:llamacpp_source --pair bfi_q46:ik_llama > /dev/null
           grep -hE '^#|^\|' "$W/out/results.md" "$W/out4/results.md" | sed 's/^/AB /'
       - name: Prompt lengths, load time, memory
         if: env.KIND != 'none'
         run: |
           set -euo pipefail
           W="$PWD/.."
-          E="--engine bfi_main=$W/main.sh --engine bfi_gguf=$W/gguf.sh --engine bfi_q4=$W/q4.sh --engine bfi_q46=$W/q46.sh --engine bfi_groups=$W/groups.sh"
+          E="--engine bfi_main=$W/main.sh --engine bfi_gguf=$W/gguf.sh --engine bfi_q46=$W/q46.sh"
           L=8,128,512
           node bench/prefill-lengths.mjs --out "$W/len" --threads "$THREADS" --rounds 7 --lengths $L $E --model "Qwen3-0.6B-Q4_K_M=$W/m/Qwen3-0.6B-Q4_K_M.gguf" --model "Qwen3-0.6B-Q8_0=$W/m/Qwen3-0.6B-Q8_0.gguf" > /dev/null
           cat "$W/len/lengths.md" | sed 's/^/AB /'
@@ -111,9 +113,9 @@ jobs:
             x=$W/$2.sh
             BFI_THREADS=$THREADS /usr/bin/time -f 'peak %M kB' $x bench "$W/m/$1.gguf" --pp 32 --tg 128 > $W/o.txt 2> $W/e.txt || { echo "AB PICK failed $1 $2 $3"; tail -3 $W/e.txt; }
             echo "AB PICK | $cpu | $1 | $3 | $2 | $(grep -E '^\|.*tg' $W/o.txt | head -1 | tr '|' ' ') | $(grep peak $W/e.txt)"
-            [ $2 = q4 ] && grep '^decode step' $W/o.txt | sed "s/^/AB STEP | $1 | $3 | /"
+            [ $2 = q46 ] && grep '^decode step' $W/o.txt | sed "s/^/AB STEP | $1 | $3 | /"
             return 0
           }
           for m in Qwen3-0.6B-Q4_K_M Qwen3-0.6B-Q8_0 Qwen3-4B-Q4_K_M; do
-            for i in $(seq 20); do one $m q4 quiet$i; done
+            for i in $(seq 20); do one $m q46 quiet$i; done
           done
