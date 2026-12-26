@@ -44,8 +44,9 @@ pub enum Kind {
     /// over the WebGPU device's buffer limit): the load fails rather than serve the base
     /// without it.
     AdapterRefused,
-    /// `embed` with a file whose header asks for another end token or pooling than bfi's
-    /// ([`EmbedRefusal`]). The same model still chats.
+    /// `embed` with a file whose header asks for another end token or pooling than bfi's, or
+    /// whose matrices are of the wrong type for its model ([`EmbedRefusal`]). The same model
+    /// still chats.
     EmbeddingRefused,
     /// Anything else (GPU readback, tokenizer).
     Engine,

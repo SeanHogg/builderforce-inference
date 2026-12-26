@@ -103,6 +103,25 @@ async fn regression_a_file_not_for_embedding_is_a_422_there_and_still_chats() {
 }
 
 #[tokio::test]
+async fn regression_a_model_in_other_weights_than_its_recipes_is_a_422_there_and_still_chats() {
+    // regression: an F32 file of Qwen3-Embedding 0.6B answered with vectors. The toy is all F32.
+    let text = |v: &str| MetaValue::String(v.into());
+    let file = [
+        gpt2(),
+        ("tokens", strings(byte_level_letters())),
+        ("eos_token_id", MetaValue::U32(151_643)),
+        ("general.basename", text("qwen3-embedding")),
+        ("general.size_label", text("0.6B")),
+    ];
+    let (state, _dir) = serve(&file);
+    let (got, body) = post(&state, "/v1/embeddings", r#"{"input":"hi"}"#).await;
+    assert_eq!(got, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("embedding_refused: ") && body.contains("Q8_0"), "{body}");
+    let (got, body) = post(&state, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).await;
+    assert_eq!(got, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn regression_a_broken_tokenizer_in_the_model_file_is_not_a_400() {
     // An unknown token past the vocabulary, which was a panic.
     let unk = ("unknown_token_id", MetaValue::U32(9_999));

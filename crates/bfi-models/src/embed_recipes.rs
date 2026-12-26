@@ -7,7 +7,7 @@
 //! Revisions belong to the entry: a change to one model's recipe raises that entry's and no
 //! other, so the vectors stored for the other models stay valid.
 
-use bfi_gguf::ModelHeader;
+use bfi_gguf::{ModelHeader, TYPE_Q8_0};
 
 use crate::embed::EMBED_RECIPE_REVISION;
 
@@ -28,6 +28,10 @@ pub struct EmbedRecipe {
     /// The end token the model was trained with, where a file that names another is not embedded
     /// with (`bfi_runtime::EmbedRefusal`). `None`: whichever the file names.
     pub end_token: Option<u32>,
+    /// The GGML type every matrix of the file must have, by its tensor table, where a file of
+    /// other weights is not embedded with (`bfi_runtime::EmbedRefusal`). Tensors of one
+    /// dimension, the norms, do not count. `None`: any.
+    pub matrix_type: Option<u32>,
     /// How far the vector list counts beside the keyword list when an index fuses them
     /// (`bf_index::search::Fusion`): the damping, and the weight over the keyword list's.
     pub rank_damping: f32,
@@ -44,6 +48,7 @@ impl EmbedRecipe {
         revision: EMBED_RECIPE_REVISION,
         nfc: false,
         end_token: None,
+        matrix_type: None,
         rank_damping: 60.0,
         vector_weight: 1.0,
         min_vector_share: 0.0,
@@ -75,6 +80,7 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
         // <|endoftext|>, as in the model's config.json. Its tokenizer_config.json names the chat's
         // <|im_end|>, so a conversion may too.
         end_token: Some(151_643),
+        matrix_type: Some(TYPE_Q8_0),
         rank_damping: 10.0,
         vector_weight: 3.0,
         min_vector_share: 0.75,
