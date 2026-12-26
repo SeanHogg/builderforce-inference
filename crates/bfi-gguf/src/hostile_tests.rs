@@ -3,7 +3,7 @@
 //! read or a wrong tensor.
 
 use crate::error::length;
-use crate::{GgufError, GgufFile, MetaValue, ModelHeader, TensorStream, TYPE_F32};
+use crate::{GgufError, GgufFile, MetaValue, ModelHeader, TensorInfo, TensorStream, TYPE_F32};
 
 /// A GGUF of F32 tensors `(name, dims, offset)`, then `data` zero bytes.
 pub(crate) fn file(tensors: &[(&str, &[u64], u64)], data: usize) -> Vec<u8> {
@@ -121,6 +121,22 @@ fn regression_values_that_take_far_more_memory_than_file_are_refused() {
 }
 
 #[test]
+fn a_text_is_read_as_its_lossy_utf8_and_charged_for_that() {
+    let cases: [&[u8]; 8] =
+        [b"", b"plain", "h\u{e9}\u{4e16}".as_bytes(), b"\xFF", b"\xFF\xFFa", b"a\xC3", b"\xE4\xB8(\xE4\xB8\x96", b"\xF0\x9F\x98"];
+    for raw in cases {
+        let mut bytes = one_value(MetaValue::String("x".repeat(raw.len())));
+        let at = 24 + 8 + 1 + 4 + 8; // the head, the key and its length, the type, the text's length
+        bytes[at..at + raw.len()].copy_from_slice(raw);
+        let text = String::from_utf8_lossy(raw).into_owned();
+        let all = PAIR + text.len();
+        let header = ModelHeader::from_bytes_within(&bytes, all).unwrap();
+        assert_eq!(header.metadata["k"], MetaValue::String(text), "{raw:?}");
+        assert!(matches!(ModelHeader::from_bytes_within(&bytes, all - 1), Err(GgufError::HeaderTooLarge { .. })), "{raw:?}");
+    }
+}
+
+#[test]
 fn the_largest_vocabulary_stays_far_below_the_limit() {
     const TOKENS: usize = 262_144;
     let texts = |n: usize| MetaValue::Array((0..n).map(|i| MetaValue::String(format!("tok{i:06} en{i:06}"))).collect());
@@ -140,6 +156,56 @@ fn a_huge_count_reserves_nothing_and_is_truncated() {
     bytes.extend(3u32.to_le_bytes());
     bytes.extend([u64::MAX >> 1, 0].map(u64::to_le_bytes).concat());
     assert!(matches!(ModelHeader::from_bytes(&bytes), Err(GgufError::Truncated)));
+}
+
+/// A header with one list, that says it has `count` items, and `bytes` zero bytes for them:
+/// of values of type `ty` under the key `k`, or of tensors.
+fn list_of(ty: Option<u32>, count: usize, bytes: usize) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    match ty {
+        Some(ty) => {
+            out.extend([0u64, 1, 1].map(u64::to_le_bytes).concat());
+            out.push(b'k');
+            out.extend([9, ty].map(u32::to_le_bytes).concat());
+            out.extend((count as u64).to_le_bytes());
+        }
+        None => out.extend([count as u64, 0].map(u64::to_le_bytes).concat()),
+    }
+    out.resize(out.len() + bytes, 0);
+    out
+}
+
+/// What the pair of a value and its key `k` is charged.
+const PAIR: usize = size_of::<(String, MetaValue)>() + 1;
+
+#[test]
+fn a_list_has_room_for_the_items_its_bytes_could_be_and_no_more() {
+    // Every type of value with the fewest bytes one takes, and a tensor's.
+    let values = [(0, 1), (1, 1), (2, 2), (3, 2), (4, 4), (5, 4), (6, 4), (7, 1), (8, 8), (9, 12), (10, 8), (11, 8), (12, 8)];
+    let values = values.map(|(ty, least)| (Some(ty), least, size_of::<MetaValue>(), PAIR));
+    for (ty, least, size, pair) in values.into_iter().chain([(None, 24, size_of::<TensorInfo>(), 0)]) {
+        for n in [1, 2, 1_000, 1_025] {
+            let header = ModelHeader::from_bytes(&list_of(ty, n, n * least)).unwrap();
+            let room = match header.metadata.get("k") {
+                Some(MetaValue::Array(items)) => (items.len(), items.capacity()),
+                _ => (header.tensors.len(), header.tensors.capacity()),
+            };
+            assert_eq!(room, (n, n), "{ty:?}");
+            // The room is charged before it is made. A count of one more gets no more.
+            let within = |count, limit| ModelHeader::from_bytes_within(&list_of(ty, count, n * least), limit);
+            let all = pair + n * size;
+            assert!(within(n, all).is_ok(), "{ty:?}");
+            assert!(matches!(within(n + 1, all), Err(GgufError::Truncated)), "{ty:?}");
+            assert!(matches!(within(n, all - 1), Err(GgufError::HeaderTooLarge { .. })), "{ty:?}");
+        }
+    }
+}
+
+#[test]
+fn a_list_of_an_unknown_type_is_refused_before_it_has_room() {
+    let err = ModelHeader::from_bytes_within(&list_of(Some(13), 1_000, 1_000), PAIR).unwrap_err();
+    assert!(matches!(err, GgufError::UnknownValueType(13)), "{err}");
 }
 
 #[test]
