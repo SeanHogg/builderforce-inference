@@ -74,8 +74,10 @@ fn header_of_type(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_
     // A `:` cannot be part of a file's name on Windows.
     let gguf = dir.join(format!("{}.gguf", model_id.replace(':', "_")));
     let ty = bfi_gguf::lookup_type(type_id).unwrap();
-    let data = vec![0; ty.bytes_for_elems(32).unwrap() as usize];
-    let matrix = bfi_gguf::writer::TensorWrite { name: "token_embd.weight".into(), dims: vec![32, 1], ty, data };
+    // The reader removes trailing dimensions of one. Keep two rows so it sees a matrix.
+    let dims = vec![32, 2];
+    let data = vec![0; ty.bytes_for_elems(dims.iter().product()).unwrap() as usize];
+    let matrix = bfi_gguf::writer::TensorWrite { name: "token_embd.weight".into(), dims, ty, data };
     std::fs::write(&gguf, bfi_gguf::writer::write_gguf(&meta, &[matrix]).unwrap()).unwrap();
     LazyEmbedder::new(Some(EmbedModel { gguf, model_id: model_id.into() }))
 }
