@@ -23,6 +23,9 @@ mod hybrid_tests;
 #[path = "lib_family_tests.rs"]
 mod family_tests;
 
+#[path = "lib_family_bias_tests.rs"]
+mod family_bias_tests;
+
 #[path = "lib_padded_dims_tests.rs"]
 mod padded_dims_tests;
 

@@ -20,7 +20,7 @@ use crate::lora::StreamMerge;
 use crate::streamed::{Assemble, StreamedConfig, Take};
 use crate::rope_scaling::RopeScaling;
 use crate::tutil;
-use crate::weights::{check_in_out, WeightSource};
+use crate::weights::{check_in_out, refuse_biases, WeightSource};
 
 mod config;
 pub(crate) use config::{parse_attention_config, MAX_CONTEXT};
@@ -98,9 +98,11 @@ impl Architecture for Qwen3Arch {
     }
 }
 
-/// The qwen3 config, refusing the MoE variant (dense qwen3 only). Every qwen3 load — the
-/// file one above, the streaming CPU one and the GPU-resident one — starts here.
+/// The qwen3 config, refusing any bias (no layer here adds one) and the MoE variant (dense
+/// qwen3 only). Every qwen3 load — the file one above, the streaming CPU one and the
+/// GPU-resident one — starts here.
 pub(crate) fn dense_config(header: &ModelHeader) -> anyhow::Result<Qwen3Config> {
+    refuse_biases(header, ARCH_NAME, |_| false)?;
     let cfg = parse_attention_config(header, ARCH_NAME)?;
     if let Some(n) = header.arch_u64("expert_count") {
         ensure!(
