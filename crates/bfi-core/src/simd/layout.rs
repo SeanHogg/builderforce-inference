@@ -137,30 +137,58 @@ fn best() -> &'static [LayoutKernel] {
     &[]
 }
 
-/// Whether a `BFI_WEIGHT_LAYOUT` value keeps every weight in GGUF rows; `Err` for a value it
-/// does not take.
-fn keeps_gguf(value: Option<&str>) -> Result<bool, &str> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(false),
-        Some(v) if v.eq_ignore_ascii_case("auto") => Ok(false),
-        Some(v) if v.eq_ignore_ascii_case("gguf") => Ok(true),
-        Some(v) => Err(v),
-    }
+/// What `BFI_WEIGHT_LAYOUT` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// Groups for the types this CPU is known to decode no slower with ([`auto_types`]).
+    Auto,
+    /// Every weight in its GGUF rows.
+    Gguf,
+    /// Groups for every type with a kernel, to measure a CPU [`auto_types`] leaves out.
+    Groups,
+}
+
+/// A `BFI_WEIGHT_LAYOUT` value; `Err` for one it does not take.
+fn ask(value: Option<&str>) -> Result<Ask, &str> {
+    let names = [("", Ask::Auto), ("auto", Ask::Auto), ("gguf", Ask::Gguf), ("groups", Ask::Groups)];
+    let value = value.map_or("", str::trim);
+    names.iter().find(|(n, _)| value.eq_ignore_ascii_case(n)).map(|&(_, a)| a).ok_or(value)
+}
+
+/// The types stored in groups when nothing else is asked for.
+#[cfg(target_arch = "x86_64")]
+fn auto_types() -> &'static [u32] {
+    super::x86::grouped::types()
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn auto_types() -> &'static [u32] {
+    &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]
+}
+
+/// The layout of GGML type `type_id` this CPU has a kernel for, stored that way or not.
+pub(crate) fn kernel_of(type_id: u32) -> Option<&'static LayoutKernel> {
+    let kernels = if super::level() == super::SimdLevel::Scalar { &[] } else { best() };
+    kernels.iter().find(|k| k.layout.type_id == type_id)
 }
 
 /// The layout a weight of GGML type `type_id` is stored in, `None` for GGUF rows: no kernel
-/// on this CPU, `BFI_SIMD=scalar` or `BFI_WEIGHT_LAYOUT=gguf` (read once per process).
+/// on this CPU, one it is not known to gain from, `BFI_SIMD=scalar` or
+/// `BFI_WEIGHT_LAYOUT=gguf` (read once per process).
 pub(crate) fn of_type(type_id: u32) -> Option<&'static LayoutKernel> {
-    static ACTIVE: OnceLock<&'static [LayoutKernel]> = OnceLock::new();
-    let active = ACTIVE.get_or_init(|| {
+    static TYPES: OnceLock<&'static [u32]> = OnceLock::new();
+    let types = TYPES.get_or_init(|| {
         let value = std::env::var_os("BFI_WEIGHT_LAYOUT").map(|v| v.to_string_lossy().into_owned());
-        let gguf = keeps_gguf(value.as_deref()).unwrap_or_else(|bad| {
-            eprintln!("bfi: BFI_WEIGHT_LAYOUT={bad:?} is not one of auto, gguf; ignored");
-            false
+        let asked = ask(value.as_deref()).unwrap_or_else(|bad| {
+            eprintln!("bfi: BFI_WEIGHT_LAYOUT={bad:?} is not one of auto, gguf, groups; ignored");
+            Ask::Auto
         });
-        if gguf || super::level() == super::SimdLevel::Scalar { &[] } else { best() }
+        match asked {
+            Ask::Auto => auto_types(),
+            Ask::Gguf => &[],
+            Ask::Groups => &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0],
+        }
     });
-    active.iter().find(|k| k.layout.type_id == type_id)
+    if types.contains(&type_id) { kernel_of(type_id) } else { None }
 }
 
 pub(crate) static Q4_K: Layout =

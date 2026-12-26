@@ -1,7 +1,7 @@
 //! A stored group (`super::layout`) packed for the wide kernels by `WideGroup::expand`
 //! against the repack of the GGUF rows it holds.
 
-use super::layout::{of_type, Layout, LAYOUT_ROWS};
+use super::layout::{kernel_of, Layout, LAYOUT_ROWS};
 use super::prefill::active;
 use super::prefill_tests::assert_refused;
 use super::wide::{ExpandFn, WideGroup};
@@ -10,7 +10,7 @@ use bfi_gguf::synthetic_blocks;
 
 /// The active wide kernels a stored group feeds, with the layout and the `expand`.
 fn expands() -> Vec<(&'static WideGroup, &'static Layout, ExpandFn)> {
-    active().wide.iter().filter_map(|g| Some((g, of_type(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
+    active().wide.iter().filter_map(|g| Some((g, kernel_of(g.type_id)?.layout, g.expand.as_ref()?.expand))).collect()
 }
 
 /// `bytes` (16 rows) as a stored group, and packed by the level's repack over a fill of

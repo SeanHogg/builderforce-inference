@@ -77,11 +77,18 @@ fn the_steps_hold_the_columns_where_the_kernels_read_them() {
 }
 
 #[test]
-fn only_the_word_gguf_keeps_gguf_rows() {
-    for (value, want) in [("gguf", Ok(true)), (" GGUF ", Ok(true)), ("auto", Ok(false)), ("", Ok(false)), ("ggfu", Err("ggfu"))] {
-        assert_eq!(keeps_gguf(Some(value)), want, "{value:?}");
+fn a_layout_is_asked_for_by_name() {
+    for (value, want) in [("", Ok(Ask::Auto)), ("auto", Ok(Ask::Auto)), (" GGUF ", Ok(Ask::Gguf)), ("Groups", Ok(Ask::Groups)), ("rows", Err("rows"))] {
+        assert_eq!(ask(Some(value)), want, "{value:?}");
     }
-    assert_eq!(keeps_gguf(None), Ok(false));
+    assert_eq!(ask(None), Ok(Ask::Auto));
+}
+
+#[test]
+fn a_type_is_stored_in_groups_only_where_it_has_a_kernel() {
+    for id in [TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0, bfi_gguf::TYPE_Q1_0] {
+        assert!(of_type(id).is_none() || kernel_of(id).is_some(), "type {id}");
+    }
 }
 
 /// Row by row on the type's 1-row tile against both group kernels, whole rows of `blocks`.

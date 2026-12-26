@@ -15,7 +15,8 @@
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
 //!   several query rows, [`exp512`] softmax / SwiGLU / activation quantizer, [`vnni_wide`]
-//!   16-row groups. [`layout512`]: one-token kernels over interleaved weights.
+//!   16-row groups. [`layout512`]: one-token kernels over interleaved weights; [`grouped`]:
+//!   which types a CPU stores that way.
 //!
 //! Block scales convert with F16C (f16 → f32 is exact: the scalar conversion's value).
 
@@ -37,6 +38,7 @@ mod float;
 mod group;
 mod k_row;
 mod kquant;
+pub(super) mod grouped;
 pub(super) mod layout512;
 mod layout512_write;
 mod q8;
