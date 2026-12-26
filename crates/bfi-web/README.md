@@ -263,7 +263,7 @@ engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about
   template (TinyMistral 248M), so no Mistral chat model has been checked.
 - `qwen35` was checked with Qwen 3.5 0.8B and with Bonsai 2 at 2B and 4B, no larger file. Bonsai 2
   thinks before every answer and no request option turns that off, so give it room in `max_tokens`.
-  Its check takes most of an hour and runs on branches, not on every push to main.
+  The check of those two takes about half an hour and runs on branches, not on every push to main.
 - The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
   text in the first user message.
 - An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,

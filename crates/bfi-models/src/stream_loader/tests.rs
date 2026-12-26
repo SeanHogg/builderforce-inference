@@ -7,6 +7,7 @@ use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{GgufFile, TensorStream};
 
 use super::*;
+use crate::kv_plan::KvShape;
 use crate::session::CONTEXT_EXCEEDED;
 use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn, bonsai_toy_yarn_from};
 use crate::{load_model, SeqState};
@@ -58,7 +59,7 @@ fn streamed_cpu_load_matches_the_file_load_exactly() {
         for chunk in [7, 4096, bytes.len()] {
             let loader = streamed(&bytes, chunk);
             assert_eq!(
-                loader.kv_shape(),
+                loader.sequence_shape().kv,
                 KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, trained_ctx: 32 }
             );
             let mut s = loader.finish(32, DType::F32).unwrap();

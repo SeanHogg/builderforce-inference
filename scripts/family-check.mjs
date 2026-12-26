@@ -32,13 +32,20 @@ const { values, positionals } = parseArgs({
 });
 // A lookup that found no tool must not pass as a check of the files themselves.
 if (values.quantize !== undefined && !existsSync(values.quantize)) throw new Error(`--quantize: no file "${values.quantize}"`);
+/**
+ * `limitMs` is what an engine gets for one answer. The slowest to the first two questions, phi3 in
+ * Chrome, takes 3.5 minutes, and to THOUGHT, Bonsai 2 4B there, about 12. The check itself takes
+ * about 14 minutes of the job's 45 on main, and half an hour more of 120 on a branch: either way two
+ * questions may hang and the job still ends with its report.
+ */
+const MINUTE = 60_000;
 /** The first answer is cut at `max` tokens. The second must end by itself `within` so many. */
-const LONG = { prompt: 'Name three animals that live in the sea and say one thing about each.', max: 32 };
-const SHORT = { prompt: 'What is the capital of France? Answer with one word.', max: 32, within: 10 };
+const LONG = { prompt: 'Name three animals that live in the sea and say one thing about each.', max: 32, limitMs: 10 * MINUTE };
+const SHORT = { prompt: 'What is the capital of France? Answer with one word.', max: 32, within: 10, limitMs: 10 * MINUTE };
 /** An engine that misses a turn's end goes on after it: past the bound, or with its marker as text. */
 const END_MARKER = /<\|\w+\|>|<end_of_turn>|<\/s>/;
 /** For a model that always thinks first (Bonsai 2: some 100 tokens here): long enough to be the only one. */
-const THOUGHT = { ...SHORT, max: 160, within: 140 };
+const THOUGHT = { ...SHORT, max: 160, within: 140, limitMs: 25 * MINUTE };
 /** The questions of a model that is not asked those two. */
 const QUESTIONS = {
   // It thinks first, for longer than that, unless told not to.
@@ -48,17 +55,11 @@ const QUESTIONS = {
   'qwen35-bonsai2-2b': [THOUGHT],
   'qwen35-bonsai2-4b': [THOUGHT],
 };
-/**
- * What an engine gets for an answer of `max` tokens: 10 minutes for 32. The slowest here, phi3 in
- * Chrome, takes 3.5, and the whole check about 14 of the job's 45: two questions may hang and the
- * job still ends with its report.
- */
-const limitMs = (max) => (600_000 * max) / 32;
 /** The probes that did not end by themselves. */
 let killed = 0;
 
 /** `bfi serve`'s answer, `{ text, tokens, finish }`, the request being the one of bench/probe-engine.mjs. */
-async function native(file, env, { prompt, max }) {
+async function native(file, env, { prompt, max, limitMs }) {
   const args = ['serve', '--port', values.port, '--models-dir', dirname(file)];
   const server = spawn(resolve(values.bfi), args, { stdio: 'inherit', env: { ...process.env, ...env } });
   const ended = new Promise((settle) => server.once('close', settle));
@@ -69,8 +70,8 @@ async function native(file, env, { prompt, max }) {
   const late = new Promise((_, reject) => {
     timer = setTimeout(() => {
       server.kill('SIGKILL');
-      reject(new Error(`bfi serve: no answer after ${limitMs(max) / 1000} s`));
-    }, limitMs(max));
+      reject(new Error(`bfi serve: no answer after ${limitMs / 1000} s`));
+    }, limitMs);
   });
   const ask = async () => {
     let models;
@@ -99,10 +100,10 @@ async function native(file, env, { prompt, max }) {
 }
 
 /** The answer of bench/probe-<kind>.mjs, `{ text, tokens, finish }`. */
-async function probe(kind, file, { prompt, max }) {
+async function probe(kind, file, { prompt, max, limitMs }) {
   const script = fileURLToPath(new URL(`../bench/probe-${kind}.mjs`, import.meta.url));
   const name = `${basename(dirname(file))}, ${kind}`;
-  const run = await runProbe(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, limitMs(max), { name });
+  const run = await runProbe(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, limitMs, { name });
   killed += run.killed ? 1 : 0;
   if (run.code !== 0) throw new Error(`probe-${kind} exited ${run.code}: ${run.err}`);
   const [, finish, tokens] = run.err.match(/^ended: (\w+) after (\d+) tokens$/m);
