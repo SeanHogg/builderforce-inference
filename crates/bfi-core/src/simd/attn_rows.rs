@@ -31,10 +31,10 @@ pub(super) trait RowKernels {
     /// Whether any weight is 0.
     unsafe fn any_zero(weights: &[Lanes]) -> bool;
     /// `N · LANES` floats of `R` output rows, held in registers over `keys` keys; with
-    /// `ZEROS` a zero weight's key is skipped; row `r`'s weight of key `s` is `pw[r][s · step]`.
-    /// SAFETY (caller): each `po[r]` has the strip's floats, each `pw[r]` its `keys` weights, and `pv[s · stride..]` the strip's floats for every
+    /// `ZEROS` a zero weight's key is skipped; row `r`'s weight of key `s` is `pw.0[r][s · pw.1]`.
+    /// SAFETY (caller): each `po[r]` has the strip's floats, each `pw.0[r]` its `keys` weights, and `pv[s · stride..]` the strip's floats for every
     /// `s < keys`.
-    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], (pw, step): ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize);
+    unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize);
 }
 
 /// Registers per output row of a wide strip; what is left of a row takes one at a time.
