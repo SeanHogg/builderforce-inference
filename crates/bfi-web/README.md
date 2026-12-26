@@ -258,8 +258,6 @@ engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about
 
 - `llama` also covers Mistral files. That check ran a small base model whose file has no chat
   template (TinyMistral 248M), so no Mistral chat model has been checked.
-- A `llama` or Mistral chat template that writes `eos_token` is rendered without it for now: the
-  `</s>` after each earlier answer is missing from the prompt.
 - The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
   text in the first user message.
 - An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,

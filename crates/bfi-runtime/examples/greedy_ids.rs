@@ -213,7 +213,7 @@ fn main() -> anyhow::Result<()> {
         }));
         Ok(args.force[step])
     })?;
-    let rendered = (!args.messages.is_empty()).then(|| render_prompt(tokenizer.chat_template(), &args.messages));
+    let rendered = (!args.messages.is_empty()).then(|| render_prompt(tokenizer.model_chat_template(), &args.messages));
     let out = serde_json::json!({
         "rendered": rendered,
         "architecture": model.architecture(),

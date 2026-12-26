@@ -336,12 +336,12 @@ test('the chat rendering names which of llama.cpp\'s it equals', () => {
 
 test('regression: a known template gap warns while it is there, and fails once the renderings match', () => {
   const llama = { ...base(0.02), messages: [{ role: 'user', content: 'hi' }], renderings: { 'thinking on': 'a', 'thinking off': 'a' } };
-  const known = '\n\n<|user|>\nhi\n\n\n<|assistant|>\n\n';
-  const row = (rendered) => compareRun('llama-spm/chat', llama, { ...sameIds(0.05), rendered }, [], reference(llama, 0.05));
+  const known = 'user: hi\nassistant:\n';
+  const row = (rendered) => compareRun('llama-mistral/chat', llama, { ...sameIds(0.05), rendered }, [], reference(llama, 0.05));
   assert.deepEqual([failed(row(known)), failed(row('a'))], [false, true]);
   // regression: any other text passed too, an empty one included
   assert.deepEqual(['', null, `${known}x`].map((r) => [failed(row(r)), row(r).template.label, warningsOf(row(r))]), Array(3).fill([true, 'DIFFERENT', []]));
-  assert.match(warningsOf(row(known)).join(), /llama-spm\/chat: bfi renders the chat unlike llama\.cpp \(bug: .*eos_token/);
+  assert.match(warningsOf(row(known)).join(), /llama-mistral\/chat: bfi renders the chat unlike llama\.cpp \(policy: .*no chat template/);
   assert.match(md(row('a')), /identical, but listed in TEMPLATE_GAPS/);
   for (const { why } of Object.values(TEMPLATE_GAPS)) assert.match(why, /^(bug|policy): /);
 });

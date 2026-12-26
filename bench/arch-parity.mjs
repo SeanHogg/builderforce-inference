@@ -44,10 +44,6 @@ const BFI_LIMIT_MS = 60 * 60_000;
  * renderings match, so that a fixed gap leaves this list.
  */
 export const TEMPLATE_GAPS = {
-  'llama-spm': {
-    why: 'bug: bfi-runtime chat.rs gives the template an empty eos_token and does not trim block lines',
-    renders: (content) => `\n\n<|user|>\n${content}\n\n\n<|assistant|>\n\n`,
-  },
   'llama-mistral': {
     why: 'policy: the GGUF has no chat template, for which llama.cpp uses ChatML and bfi plain "role: content" lines',
     renders: (content) => `user: ${content}\nassistant:\n`,
