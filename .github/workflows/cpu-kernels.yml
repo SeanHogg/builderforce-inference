@@ -59,9 +59,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SDE: sde-external-10.17.0-2026-12-02-lin
-      # The SHA-512 Intel's download page gives for the archive.
-      SDE_SHA512: 9c6d0d012648cb50eadb63d9fcb5813ae0d5dd253ac86201618e88742dfe5a30d6d184c8255243cb8a2047d6c36c772f40aa6fca5676c2858c30ef6b667cda43
+      # Not 10.17.0: it aborts in some runs on "Non-fixed application mmap request overlapping
+      # with existing Pin mapping". Reported to Intel, without an answer by 2026-12-25:
+      # https://community.intel.com/t/sde-10-17-0-linux-intermittent-pin-assertion-non-fixed-application-mmap-request-overlapping-with-existing-pin-mapping-exit-127/147113
+      SDE: sde-external-10.13.1-2026-07-28-lin
+      # The SHA-256 Intel's download page gives for the archive.
+      SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,8 +73,8 @@ jobs:
           key: cpu-kernels-avx-vnni
       - name: Fetch the emulator
         run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/934942/$SDE.tar.xz"
-          echo "$SDE_SHA512  $RUNNER_TEMP/sde.tar.xz" | sha512sum -c -
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/sde.tar.xz" "https://downloadmirror.intel.com/924984/$SDE.tar.xz"
+          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$RUNNER_TEMP"
           # The emulator attaches to its child process. Address randomization stays on: with it
           # off an abort (see retry-emulator-abort.sh) comes back on every retry.
@@ -115,7 +118,7 @@ jobs:
       - run: bash scripts/cargo-test-at-least.sh 305 -p bfi-core -p bfi-gguf
         shell: bash
       # The models on those kernels, and the embedding recipe's readers.
-      - run: cargo test -p bfi-models -p bfi-engine
+      - run: cargo test -p bfi-models -p bfi-prefix -p bfi-engine
       - run: cargo test -p bf-context
       - run: cargo test -p bf-index
 

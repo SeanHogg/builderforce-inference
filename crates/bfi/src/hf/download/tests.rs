@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use bfi_runtime::digest::digest_reader;
 
 use super::super::test_server::{Reply, TestServer};

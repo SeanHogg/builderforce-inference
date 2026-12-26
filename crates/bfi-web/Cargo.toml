@@ -43,3 +43,6 @@ console_error_panic_hook = "0.1.7"
 [package.metadata.wasm-pack.profile.release]
 # wasm-opt runs separately in CI if wanted; keep the build reproducible offline.
 wasm-opt = false
+
+[lints]
+workspace = true

@@ -92,16 +92,14 @@ impl PageStore {
         Some(out)
     }
 
-    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> Option<bfi_models::SeqState> {
-        let chain = self.chain(hit.id)?;
-        if chain.len() * self.page_tokens != hit.restore {
-            return None;
-        }
+    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> anyhow::Result<Option<bfi_models::SeqState>> {
+        let whole = |chain: &Vec<u64>| chain.len() * self.page_tokens == hit.restore;
+        let Some(chain) = self.chain(hit.id).filter(whole) else { return Ok(None) };
         for h in &chain {
             self.touch(*h, tick);
         }
         let rows: Vec<&dyn StateRows> = chain.iter().map(|h| &*self.pages[h].rows).collect();
-        rows.last()?.join(&rows, hit.restore)
+        rows.last().map(|tip| tip.join(&rows, hit.restore)).transpose()
     }
 
     /// The least recently used LEAF page except `protect`: (last_used, hash).
@@ -178,7 +176,10 @@ impl PrefixCache {
                 Some(_) => break, // hash collision with a different prefix
                 None => {}
             }
-            let Some(rows) = state.page(i * p..(i + 1) * p) else { break };
+            let Some(rows) = state.page(i * p..(i + 1) * p) else {
+                self.refuse_copy(state, p);
+                break;
+            };
             let bytes = p * 4 + rows.bytes();
             if bytes > self.budget_bytes {
                 break;

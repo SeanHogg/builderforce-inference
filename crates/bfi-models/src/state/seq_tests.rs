@@ -69,8 +69,8 @@ impl SeqStore for Elsewhere {
     fn page(&self, _: usize, _: Range<usize>) -> Option<Box<dyn StateRows>> {
         None
     }
-    fn checkpoint(&self) -> Option<Saved> {
-        Some(Box::new(()))
+    fn checkpoint(&self) -> anyhow::Result<Option<Saved>> {
+        Ok(Some(Box::new(())))
     }
     fn roll_back(&mut self, saved: Saved) -> bool {
         saved.is::<()>()
@@ -91,7 +91,7 @@ fn a_layout_declares_what_its_state_can_do_before_one_is_allocated() {
 #[test]
 fn a_kv_state_rolls_back_in_place_and_saves_nothing_for_it() {
     let mut s = filled(3, 0);
-    let from = s.checkpoint();
+    let from = s.checkpoint().unwrap();
     assert!(from.saved.is_none(), "no copy");
     s.n = 7;
     assert_eq!(s.roll_back(from, 5).unwrap(), 5);
@@ -102,7 +102,7 @@ fn a_kv_state_rolls_back_in_place_and_saves_nothing_for_it() {
 fn a_recurrent_state_rolls_back_to_the_checkpoint_and_says_so() {
     let mut s = filled(3, 1);
     remember(&mut s, 1.0);
-    let from = s.checkpoint();
+    let from = s.checkpoint().unwrap();
     remember(&mut s, 2.0);
     s.n = 7;
     assert_eq!(s.roll_back(from, 5).unwrap(), 3, "tokens 3..5 have to be forwarded again");
@@ -110,9 +110,22 @@ fn a_recurrent_state_rolls_back_to_the_checkpoint_and_says_so() {
 }
 
 #[test]
+fn regression_starting_over_zeroes_the_memory_in_place() {
+    // regression: it allocated the memory anew, which ends the process when that is refused.
+    let mut s = filled(3, 1);
+    remember(&mut s, 2.0);
+    let at = |s: &SeqState| tutil::as_f32(s.host().unwrap().recurrent[0].as_ref().unwrap()).unwrap().as_ptr();
+    let before = at(&s);
+    s.rewind_or_clear(0);
+    assert_eq!(at(&s), before, "the same allocation");
+    let host = s.host().unwrap();
+    assert!(host.recurrent.iter().flatten().all(|t| tutil::as_f32(t).unwrap() == [0.0; 4]));
+}
+
+#[test]
 fn rolling_back_nothing_keeps_what_was_forwarded() {
     let mut s = filled(3, 1);
-    let from = s.checkpoint();
+    let from = s.checkpoint().unwrap();
     remember(&mut s, 2.0);
     s.n = 7;
     assert_eq!(s.roll_back(from, 7).unwrap(), 7);
@@ -123,12 +136,12 @@ fn rolling_back_nothing_keeps_what_was_forwarded() {
 fn a_roll_back_outside_the_forwarded_tokens_or_to_a_foreign_checkpoint_is_an_error() {
     for keep in [2, 8] {
         let mut s = filled(3, 0);
-        let from = s.checkpoint();
+        let from = s.checkpoint().unwrap();
         s.n = 7;
         assert!(s.roll_back(from, keep).is_err(), "{keep}");
         assert_eq!(s.n, 7, "unchanged");
     }
-    let foreign = SeqState::new(3, Box::new(Elsewhere)).checkpoint();
+    let foreign = SeqState::new(3, Box::new(Elsewhere)).checkpoint().unwrap();
     let mut s = filled(7, 1);
     remember(&mut s, 2.0);
     assert!(s.roll_back(foreign, 5).is_err());
@@ -144,7 +157,7 @@ fn a_snapshot_copied_or_moved_restores_the_used_rows_at_full_capacity() {
         assert_eq!(s.snapshot_bytes(3), bytes, "4 tensors of 3 rows of 2, and 2 layers' memories");
         for rows in [s.snapshot().unwrap(), filled(3, n_recurrent).into_snapshot().unwrap()] {
             assert_eq!(rows.bytes(), bytes);
-            let back = rows.restore(3);
+            let back = rows.restore(3).unwrap();
             assert_eq!(back.n, 3);
             assert_eq!(kv(&back), want);
             assert_eq!(back.host().unwrap().recurrent.iter().flatten().count(), 2 * n_recurrent);

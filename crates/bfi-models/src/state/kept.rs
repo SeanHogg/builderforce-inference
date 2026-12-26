@@ -1,6 +1,7 @@
 //! [`Kept`]: the used rows of one K or V tensor, sliced out of its full-context capacity.
 
-use bfi_core::{DType, Storage, Tensor};
+use anyhow::{bail, Context};
+use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 
 use crate::kv_cache;
 
@@ -44,18 +45,19 @@ impl Kept {
         }
     }
 
-    pub(super) fn from_borrowed(t: &Tensor, n: usize) -> Self {
-        match (&t.storage, Self::packed_shape(t), Self::kept_bytes(t, n)) {
-            (Storage::F32(data), _, Some(b)) => Kept::Rows { shape: t.shape.clone(), used: data[..b / 4].to_vec() },
+    /// The first `n` rows of `t`, copied: an error without the memory for them.
+    pub(super) fn from_borrowed(t: &Tensor, n: usize) -> anyhow::Result<Self> {
+        Ok(match (&t.storage, Self::packed_shape(t), Self::kept_bytes(t, n)) {
+            (Storage::F32(data), _, Some(b)) => Kept::Rows { shape: t.shape.clone(), used: copied(&data[..b / 4])? },
             (Storage::Quant { bytes, .. }, Some(shape), Some(b)) => {
-                Kept::Packed { shape, dtype: t.dtype, used: bytes[..b].to_vec() }
+                Kept::Packed { shape, dtype: t.dtype, used: copied(&bytes[..b])? }
             }
-            _ => Kept::Whole(t.clone()),
-        }
+            _ => Kept::Whole(copied_tensor(t)?),
+        })
     }
 
     /// `[n_ctx, n_head_kv, head_dim]` of a packed KV cache whose rows can be sliced: a
-    /// format [`kv_cache::zeroed`] allocates, a whole number of bytes per position.
+    /// format [`kv_cache::try_zeroed`] allocates, a whole number of bytes per position.
     fn packed_shape(t: &Tensor) -> Option<[usize; 3]> {
         let Storage::Quant { bytes, .. } = &t.storage else { return None };
         let shape: [usize; 3] = t.shape.as_slice().try_into().ok()?;
@@ -83,51 +85,85 @@ impl Kept {
     }
 
     /// Rows `from..to` of `t` (a page of a longer sequence), keeping `t`'s shape so the
-    /// pages can be laid back end to end.
+    /// pages can be laid back end to end. `None` where there are no such rows, or no memory
+    /// for the copy.
     pub(super) fn rows_of(t: &Tensor, from: usize, to: usize) -> Option<Self> {
         match &t.storage {
             Storage::F32(d) if !t.shape.is_empty() => {
                 let r = Self::row_len(&t.shape);
-                (to * r <= d.len()).then(|| Kept::Rows { shape: t.shape.clone(), used: d[from * r..to * r].to_vec() })
+                let used = copied(d.get(from * r..to * r)?).ok()?;
+                Some(Kept::Rows { shape: t.shape.clone(), used })
             }
             _ => None,
         }
     }
 
     /// Pages of plain f32 rows laid end to end, in a tensor of `lead` rows (the pages'
-    /// own capacity when `None`). `None` for anything else.
-    pub(super) fn join(pages: &[&Self], lead: Option<usize>) -> Option<Tensor> {
-        let Kept::Rows { shape, .. } = pages.last()? else { return None };
-        let mut shape = shape.clone();
+    /// own capacity when `None`). An error for anything else, or without the memory.
+    pub(super) fn join(pages: &[&Self], lead: Option<usize>) -> anyhow::Result<Tensor> {
+        let rows = pages.iter().map(|page| match page {
+            Kept::Rows { shape, used } => Ok((shape, used.as_slice())),
+            _ => bail!("a page that is not plain rows"),
+        });
+        let rows = rows.collect::<anyhow::Result<Vec<_>>>()?;
+        let mut shape = rows.last().context("no pages")?.0.clone();
         shape[0] = lead.unwrap_or(shape[0]);
-        let mut data = vec![0.0f32; shape.iter().product()];
-        let mut at = 0;
-        for page in pages {
-            let Kept::Rows { used, .. } = page else { return None };
-            data.get_mut(at..at + used.len())?.copy_from_slice(used);
-            at += used.len();
-        }
-        Some(Tensor::f32(shape, data))
+        laid_back(&shape, rows.into_iter().map(|(_, used)| used))
     }
 
-    pub(super) fn restore(&self) -> Tensor {
+    /// The tensor these rows came from, zeros past them: the allocation a fresh sequence
+    /// gets, so an error when that memory cannot be had.
+    pub(super) fn restore(&self) -> anyhow::Result<Tensor> {
         match self {
-            Kept::Rows { shape, used } => {
-                let mut data = vec![0.0f32; shape.iter().product()];
-                data[..used.len()].copy_from_slice(used);
-                Tensor::f32(shape.clone(), data)
-            }
+            Kept::Rows { shape, used } => laid_back(shape, [used.as_slice()]),
             Kept::Packed { shape, dtype, used } => {
-                // The same allocation a fresh sequence gets, with the kept rows laid back.
-                let mut t = kv_cache::zeroed(*shape, *dtype);
+                let mut t = kv_cache::try_zeroed(*shape, *dtype)?;
                 if let Storage::Quant { bytes, .. } = &mut t.storage {
                     bytes[..used.len()].copy_from_slice(used);
                 }
-                t
+                Ok(t)
             }
-            Kept::Whole(t) => t.clone(),
+            Kept::Whole(t) => copied_tensor(t),
         }
     }
+}
+
+/// A copy of `values`, or an error when its memory cannot be had (`to_vec` ends the process).
+fn copied<T: Copy>(values: &[T]) -> anyhow::Result<Vec<T>> {
+    let mut copy = Vec::new();
+    let refused = || format!("{} bytes could not be allocated", std::mem::size_of_val(values));
+    copy.try_reserve_exact(values.len()).with_context(refused)?;
+    copy.extend_from_slice(values);
+    Ok(copy)
+}
+
+/// [`copied`] for a whole tensor.
+fn copied_tensor(t: &Tensor) -> anyhow::Result<Tensor> {
+    let storage = match &t.storage {
+        Storage::F32(values) => Storage::F32(copied(values)?),
+        Storage::Quant { ggml_id, pin, bytes } => {
+            Storage::Quant { ggml_id: *ggml_id, pin: pin.clone(), bytes: copied(bytes)? }
+        }
+        Storage::Interleaved(_) => bail!("an interleaved weight is not part of a state"),
+    };
+    Ok(Tensor { shape: t.shape.clone(), dtype: t.dtype, storage })
+}
+
+/// [`copied`] for the recurrent tensors of a state.
+pub(super) fn copied_memories(recurrent: &[Option<Tensor>]) -> anyhow::Result<Vec<Option<Tensor>>> {
+    recurrent.iter().map(|memory| memory.as_ref().map(copied_tensor).transpose()).collect()
+}
+
+/// An f32 tensor of `shape` that starts with `rows` end to end and is zeros past them.
+fn laid_back<'a>(shape: &[usize], rows: impl IntoIterator<Item = &'a [f32]>) -> anyhow::Result<Tensor> {
+    let mut t = CpuBackend.alloc(shape, DType::F32)?;
+    let mut left = t.as_f32_mut()?;
+    for row in rows {
+        let (to, rest) = left.split_at_mut_checked(row.len()).context("more rows than the tensor holds")?;
+        to.copy_from_slice(row);
+        left = rest;
+    }
+    Ok(t)
 }
 
 pub(super) fn tensor_bytes(t: &Tensor) -> usize {

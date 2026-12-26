@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { BfiEngine, load, options } from './addon.mjs';
+import { BfiEngine, load, need, options } from './addon.mjs';
 
-// The Vulkan loader finds no driver. This process has not asked it for one yet.
+// The Vulkan loader finds no driver. This process has not asked it for one yet. Metal and
+// DirectX 12 have no such switch: there only the build without GPU support is tested.
 process.env.VK_DRIVER_FILES = process.env.VK_ICD_FILENAMES = '/nonexistent/no-driver.json';
 
-const cpuOnly = process.env.BFI_NODE_CPU_ADDON;
+const hidden = process.platform === 'linux' ? false : 'a GPU can be hidden from this process only on Vulkan';
 const builds = {
-  'a machine without a GPU': () => BfiEngine,
-  'a build without GPU support': () => createRequire(import.meta.url)('../index.js').loadBfiNode(cpuOnly).BfiEngine,
+  'a machine without a GPU': { skip: hidden, engineOf: () => BfiEngine },
+  'a build without GPU support': {
+    skip: false,
+    engineOf: () => createRequire(import.meta.url)('../index.js').loadBfiNode(need('BFI_NODE_CPU_ADDON')).BfiEngine,
+  },
 };
 
-for (const [where, engineOf] of Object.entries(builds)) {
-  test(`regression: ${where} is no_gpu with every model, not a failure`, options, async () => {
+for (const [where, { skip, engineOf }] of Object.entries(builds)) {
+  test(`regression: ${where} is no_gpu with every model, not a failure`, { ...options, skip }, async () => {
     const Engine = engineOf();
     assert.equal((await Engine.support()).backends.webgpu.supported, false);
     const auto = await Engine.create({ backend: 'auto' });

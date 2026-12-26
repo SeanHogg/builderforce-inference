@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 
 const require = createRequire(import.meta.url);
-const need = (name) => process.env[name] ?? assertMissing(name);
+export const need = (name) => process.env[name] ?? assertMissing(name);
 const assertMissing = (name) => {
   throw new Error(`${name} is not set (see .github/workflows/gpu-kernels.yml)`);
 };

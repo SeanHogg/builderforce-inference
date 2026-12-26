@@ -24,11 +24,12 @@ export interface BfiModelInfo {
   loraAdapter?: BfiLoraAdapterInfo;
   /** Present whenever an `auto` engine loaded this file on the CPU, so also with every model of
    *  one that has no GPU. `code` is why. About the machine: `no_gpu` (the machine, the browser or
-   *  this build offers none: nothing is wrong) or `gpu_unavailable` (there is one, and it did not
-   *  open; `detail` is the error). About the file, which the GPU loader refuses by its header:
-   *  `unsupported_architecture`, `unsupported_type`, `gpu_buffer_limit` (a matrix over the
-   *  device's largest buffer), `adapter_refused` (a merged target over it), or another error
-   *  prefix. A GPU that runs out of memory during the load is not a fallback: see `load`. */
+   *  this build offers none, or a driver is missing or cannot be loaded: wgpu does not tell them
+   *  apart) or `gpu_unavailable` (there is one, and it did not open; `detail` is the error).
+   *  About the file, which the GPU loader refuses by its header: `unsupported_architecture`,
+   *  `unsupported_type`, `gpu_buffer_limit` (a matrix over the device's largest buffer),
+   *  `adapter_refused` (a merged target over it), or another error prefix. A GPU that runs out
+   *  of memory during the load is not a fallback: see `load`. */
   fallback?: { code: string; detail: string };
 }
 
@@ -106,6 +107,10 @@ export interface BfiChatResultExtras {
   /** Prompt tokens served from the prefix cache on this call (0 on a miss). Also
    *  reported as `usage.prompt_tokens_details.cached_tokens`. */
   reusedPrefixTokens: number;
+  /** Present when the prefix cache had no memory to restore a cached prefix, or to keep this
+   *  conversation: why. The answer is the same; it, or the next turn, only takes longer. After an
+   *  aborted turn it can be about that one. */
+  prefixCacheError?: string;
   /** Present when speculation ran: draft tokens proposed, and how many the target accepted. */
   speculative?: { proposed: number; accepted: number };
   /** Present when the request asked for speculation but it did not run: `no_draft_model`

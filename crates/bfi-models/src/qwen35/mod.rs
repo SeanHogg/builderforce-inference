@@ -57,6 +57,8 @@ impl Qwen35Config {
     }
 }
 
+// One a layer, a few dozen in all: a box would save little and cost a jump a layer.
+#[allow(clippy::large_enum_variant)]
 enum Attn {
     Full(FullAttn),
     Delta(DeltaAttn),
@@ -218,6 +220,9 @@ impl Model for Qwen35Model {
         Some(self)
     }
 
+    fn recurrent_layers(&self) -> Option<&[bool]> {
+        Some(&self.cfg.layer_recurrent)
+    }
     fn state_layout(&self) -> StateLayout {
         StateLayout {
             n_recurrent: self.cfg.layer_recurrent.iter().filter(|r| **r).count(),

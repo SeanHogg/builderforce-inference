@@ -1,6 +1,7 @@
 //! The service operations shared by the loopback HTTP server and the CLI.
 
 use crate::activity::{now_ms, Entry};
+use crate::paths;
 use crate::registry::Registry;
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
@@ -158,7 +159,8 @@ pub fn dispatch(reg: &Arc<Registry>, op: &str, body: Value) -> Result<Value> {
         }
         ops::REMOVE => {
             let r: RootReq = serde_json::from_value(body)?;
-            Ok(json!({ "removed": reg.remove(&r.root)? }))
+            // The path that was looked for, since a folder that is gone is found by nothing else.
+            Ok(json!({ "removed": reg.remove(&r.root)?, "root": paths::canonical_root_or_gone(&r.root) }))
         }
         ops::RESCAN => {
             let r: RootReq = serde_json::from_value(body)?;

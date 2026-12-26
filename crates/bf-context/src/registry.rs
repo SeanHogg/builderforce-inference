@@ -6,15 +6,18 @@ use crate::activity::Activity;
 use crate::compressor::{CompressorState, LazyCompressor};
 use crate::embedder::{EmbedModel, EmbedderState, LazyEmbedder};
 use crate::paths;
+use crate::saved_list::SavedList;
 use anyhow::{anyhow, Result};
 use bf_index::watcher::{self, Watch};
 use bf_index::{Embedder, Index, IndexStatus, Phase};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+mod leftovers;
 mod removal;
 
 /// The first round after the one on opening: soon, since a clean-up gives space back only
@@ -51,9 +54,18 @@ struct Entry {
 
 pub struct Registry {
     data_dir: PathBuf,
+    /// Changed under the lock of `workspaces`, so that the two agree.
+    saved: SavedList,
+    /// The same as `closing`, for the time after this process.
+    leftovers: leftovers::Leftovers,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
-    /// Indexes of removed workspaces that something in this process still uses.
+    /// Those that could not be put on the saved list. Taken after `workspaces`.
+    unlisted: Mutex<Vec<PathBuf>>,
+    /// How many there are, for those who must not wait for the lock.
+    open: AtomicUsize,
+    /// Removed workspaces whose index file is not deleted yet, with the index while it is in
+    /// use. Taken after `workspaces`.
     closing: Mutex<Vec<(PathBuf, Weak<Index>)>>,
     /// What outside clients asked of this service — see `api::dispatch_from`.
     pub activity: Activity,
@@ -81,9 +93,13 @@ impl Registry {
         let embedder = LazyEmbedder::new(EmbedModel::from_env());
         let compressor = LazyCompressor::new(paths::model_cache(&data_dir));
         Arc::new(Self {
+            saved: SavedList::new(paths::workspaces_file(&data_dir)),
+            leftovers: leftovers::Leftovers::new(paths::leftovers_file(&data_dir)),
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
+            unlisted: Mutex::default(),
+            open: AtomicUsize::new(0),
             closing: Mutex::default(),
             activity: Activity::default(),
             compressor,
@@ -93,6 +109,8 @@ impl Registry {
     /// Warm the embedder and resume every persisted workspace, off the caller's thread; then
     /// keep the stored vectors of the open workspaces in use for as long as this registry is.
     pub fn start_background(self: &Arc<Self>) {
+        // The first look at what an earlier process left: the first round can delete it then.
+        self.delete_closed();
         let registry = Arc::downgrade(self);
         let mut pause = CLEAN_UP_AGAIN;
         in_background("bf-index-clean-up", move || loop {
@@ -101,18 +119,25 @@ impl Registry {
             // A round can take hours, and holds only the index that it is at.
             let open: Vec<Weak<Index>> = registry.workspaces.lock().unwrap().values().map(|e| Arc::downgrade(&e.index)).collect();
             open.iter().filter_map(Weak::upgrade).for_each(|index| round(&index));
+            registry.list_again();
+            registry.delete_closed();
         });
         if self.embedder.configured() {
             let e = self.embedder.clone();
             in_background("bf-embedder-load", move || e.warm());
         }
-        for root in self.persisted_roots() {
+        let saved = self.saved.read().unwrap_or_else(|e| {
+            eprintln!("bf-context: no workspace is resumed: {e:#}");
+            Vec::new()
+        });
+        for root in saved.into_iter().filter(|root| root.is_dir()) {
             if let Err(e) = self.ensure(&root) {
                 eprintln!("bf-context: could not resume {}: {e:#}", root.display());
             }
         }
     }
 
+    /// Never waits: clients take a service that does not answer this for gone.
     pub fn health(&self) -> Health {
         Health {
             version: env!("CARGO_PKG_VERSION"),
@@ -120,7 +145,7 @@ impl Registry {
             embeddings_error: self.embedder.error(),
             compress: self.compressor.state(),
             compress_error: self.compressor.error(),
-            workspaces: self.workspaces.lock().unwrap().len(),
+            workspaces: self.open.load(Ordering::SeqCst),
         }
     }
 
@@ -134,9 +159,54 @@ impl Registry {
         if let Some(e) = ws.get(&root) {
             return Ok(e.index.clone());
         }
+        // Before its file is opened: whoever deletes the files of removed workspaces keeps
+        // those of the workspaces on the list.
+        let listed = self.saved.add_to(ws.keys().cloned().collect(), &root);
+        let entry = self.open(&root).inspect_err(|_| {
+            if matches!(listed, Ok(true)) {
+                if let Err(e) = self.saved.remove(&root) {
+                    eprintln!("bf-context: {} could not be opened, and stays on the saved list: {e:#}", root.display());
+                }
+            }
+        })?;
+        // An older note would undo a removal by another process.
+        self.unlisted.lock().unwrap().retain(|r| *r != root);
+        match listed {
+            // Its file is in use again, and nobody deletes it any more.
+            Ok(_) => self.leftovers.forget(&root),
+            Err(e) => {
+                eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
+                self.unlisted.lock().unwrap().push(root.clone());
+            }
+        }
+        let index = entry.index.clone();
+        ws.insert(root, entry);
+        self.open.store(ws.len(), Ordering::SeqCst);
+        Ok(index)
+    }
+
+    /// Try once more to put the open workspaces on the saved list that are not there because
+    /// it could not be written when they were opened.
+    fn list_again(&self) {
+        let ws = self.workspaces.lock().unwrap();
+        let mut unlisted = self.unlisted.lock().unwrap();
+        while let Some(root) = unlisted.last() {
+            if ws.contains_key(root) {
+                if let Err(e) = self.saved.add_to(ws.keys().cloned().collect(), root) {
+                    eprintln!("bf-context: {} is still not on the saved list: {e:#}", root.display());
+                    return;
+                }
+                self.leftovers.forget(root);
+            }
+            unlisted.pop();
+        }
+    }
+
+    /// Open the index of `root`, watch the folder, and scan and embed it in the background.
+    fn open(&self, root: &Path) -> Result<Entry> {
         let embedder: Option<Arc<dyn Embedder>> =
             if self.embedder.configured() { Some(self.embedder.clone() as Arc<dyn Embedder>) } else { None };
-        let index = Arc::new(Index::open(&root, &paths::index_db(&self.data_dir, &root), embedder)?);
+        let index = Arc::new(Index::open(root, &paths::index_db(&self.data_dir, root), embedder)?);
         let watch = match watcher::watch(index.clone()) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -153,10 +223,7 @@ impl Registry {
             bg.embed_or_report();
             clean_up(&bg);
         })?;
-        ws.insert(root.clone(), Entry { index: index.clone(), _watch: watch });
-        drop(ws);
-        self.persist();
-        Ok(index)
+        Ok(Entry { index, _watch: watch })
     }
 
     /// Force a full rescan (the watcher normally makes this unnecessary).
@@ -174,163 +241,7 @@ impl Registry {
     pub fn statuses(&self) -> Vec<IndexStatus> {
         self.workspaces.lock().unwrap().values().map(|e| e.index.status()).collect()
     }
-
-    fn persisted_roots(&self) -> Vec<PathBuf> {
-        std::fs::read_to_string(paths::workspaces_file(&self.data_dir))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<PathBuf>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .collect()
-    }
-
-    fn persist(&self) {
-        let roots: Vec<PathBuf> = self.workspaces.lock().unwrap().keys().cloned().collect();
-        let file = paths::workspaces_file(&self.data_dir);
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&roots) {
-            let _ = std::fs::write(file, json);
-        }
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{channel, Receiver, Sender};
-
-    /// A model whose file is not there until it is.
-    struct Late(Arc<AtomicBool>);
-
-    impl Embedder for Late {
-        fn fingerprint(&self) -> String {
-            "late".into()
-        }
-        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            if !self.0.load(Ordering::SeqCst) {
-                return Err(anyhow!("no model file"));
-            }
-            Ok(vec![vec![1.0; 4]; texts.len()])
-        }
-    }
-
-    #[test]
-    fn regression_a_round_tries_again_to_embed() {
-        // regression: after a failure the next try waited for the next change of a file.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.ts"), "export function alpha() {}\n").unwrap();
-        let there = Arc::new(AtomicBool::new(false));
-        let db = dir.path().join("index.db");
-        let index = Index::open(dir.path(), &db, Some(Arc::new(Late(there.clone())))).unwrap();
-        round(&index);
-        assert!(matches!(index.status().phase, Phase::Scanning { .. }), "the scan is left alone");
-
-        index.scan().unwrap();
-        index.embed_or_report();
-        assert_eq!((index.status().embedded, index.status().phase), (0, Phase::Ready));
-        there.store(true, Ordering::SeqCst);
-        round(&index);
-        assert_eq!(index.status().embedded, 1);
-    }
-
-    /// A model that says when its first call starts, ends that call when told to, and keeps
-    /// the texts of every call.
-    struct Slow {
-        started: Sender<()>,
-        go_on: Mutex<Receiver<()>>,
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Embedder for Slow {
-        fn fingerprint(&self) -> String {
-            "slow".into()
-        }
-        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            let first = {
-                let mut seen = self.seen.lock().unwrap();
-                seen.extend_from_slice(texts);
-                seen.len() == texts.len()
-            };
-            if first {
-                self.started.send(())?;
-                self.go_on.lock().unwrap().recv()?;
-            }
-            Ok(vec![vec![1.0; 4]; texts.len()])
-        }
-    }
-
-    /// An index of two files, not embedded yet, whose model is [`Slow`]; the texts it was
-    /// given, and what says that it has started and tells it to go on.
-    fn slow_index(dir: &Path) -> (Index, Arc<Mutex<Vec<String>>>, Receiver<()>, Sender<()>) {
-        ["alpha", "beta"].into_iter().for_each(|name| write(dir, name));
-        let (started, has_started) = channel();
-        let (go, go_on) = channel();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let slow = Slow { started, go_on: Mutex::new(go_on), seen: seen.clone() };
-        let index = Index::open(dir, &dir.join("index.db"), Some(Arc::new(slow))).unwrap();
-        index.scan().unwrap();
-        (index, seen, has_started, go)
-    }
-
-    fn write(dir: &Path, name: &str) {
-        std::fs::write(dir.join(format!("{name}.ts")), format!("export function {name}() {{}}\n")).unwrap();
-    }
-
-    #[test]
-    fn regression_a_call_that_waits_returns_when_everything_is_embedded() {
-        // regression: `bf-context index` was over, with exit code 0, while the thread that
-        // embeds had only begun.
-        let dir = tempfile::tempdir().unwrap();
-        let (index, seen, has_started, go) = slow_index(dir.path());
-        let status = std::thread::scope(|s| {
-            s.spawn(|| index.embed_or_report());
-            has_started.recv().unwrap();
-            let command = s.spawn(|| index.embed_and_wait().map(|_| index.status()));
-            // Time to come back too early, if it does.
-            std::thread::sleep(Duration::from_millis(100));
-            go.send(()).unwrap();
-            command.join().unwrap().unwrap()
-        });
-        assert_eq!((status.embedded, status.chunks, status.phase), (2, 2, Phase::Ready));
-        assert_eq!(seen.lock().unwrap().len(), 2, "each text once");
-    }
-
-    #[test]
-    fn a_call_that_waits_gives_the_error_to_its_caller() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "alpha");
-        let late = Late(Arc::new(AtomicBool::new(false)));
-        let index = Index::open(dir.path(), &dir.path().join("index.db"), Some(Arc::new(late))).unwrap();
-        index.scan().unwrap();
-        assert!(index.embed_and_wait().unwrap_err().to_string().contains("no model file"));
-        assert_eq!(index.status().phase, Phase::Ready, "it is searched by keywords");
-    }
-
-    #[test]
-    fn regression_a_round_and_a_change_beside_a_first_embedding_embed_nothing_twice() {
-        // regression: each of them embedded the batch that was not stored yet once more.
-        let dir = tempfile::tempdir().unwrap();
-        let (index, seen, has_started, go) = slow_index(dir.path());
-        let meanwhile = std::thread::scope(|s| {
-            s.spawn(|| index.embed_or_report());
-            has_started.recv().unwrap();
-            round(&index);
-            write(dir.path(), "gamma");
-            index.follow(&[dir.path().join("gamma.ts")]);
-            let status = index.status();
-            go.send(()).unwrap();
-            status
-        });
-        let mut texts = seen.lock().unwrap().clone();
-        let calls = texts.len();
-        texts.sort();
-        texts.dedup();
-        assert_eq!((calls, texts.len()), (3, 3), "each text once: {texts:?}");
-        assert_eq!((meanwhile.embedded, meanwhile.phase), (0, Phase::Embedding));
-        assert_eq!((index.status().embedded, index.status().phase), (3, Phase::Ready));
-    }
-}
+mod tests;

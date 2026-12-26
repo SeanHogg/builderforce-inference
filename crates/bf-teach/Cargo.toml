@@ -41,3 +41,6 @@ objc = "0.2"
 [[test]]
 name = "mac_layout"
 harness = false
+
+[lints]
+workspace = true

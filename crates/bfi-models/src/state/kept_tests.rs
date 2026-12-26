@@ -29,10 +29,10 @@ fn bytes(t: &Tensor) -> &[u8] {
 fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
     let n = 5;
     let t = packed(n, DType::Q8_0);
-    for kept in [Kept::from_borrowed(&t, n), Kept::from_owned(t.clone(), n)] {
+    for kept in [Kept::from_borrowed(&t, n).unwrap(), Kept::from_owned(t.clone(), n)] {
         assert!(matches!(kept, Kept::Packed { .. }), "sliced, not kept whole");
         assert_eq!(kept.bytes(), n * ROW, "only the used rows, not all {CTX}");
-        let back = kept.restore();
+        let back = kept.restore().unwrap();
         assert_eq!(back.shape, t.shape);
         assert_eq!(back.dtype, DType::Q8_0);
         assert_eq!(bytes(&back)[..n * ROW], bytes(&t)[..n * ROW], "the used rows come back exactly");
@@ -45,7 +45,34 @@ fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
 #[test]
 fn an_f16_cache_is_sliced_by_rows_too() {
     let t = packed(3, DType::F16);
-    let kept = Kept::from_borrowed(&t, 3);
+    let kept = Kept::from_borrowed(&t, 3).unwrap();
     assert_eq!(kept.bytes(), 3 * 32 * 2);
-    assert_eq!(bytes(&kept.restore()), bytes(&t));
+    assert_eq!(bytes(&kept.restore().unwrap()), bytes(&t));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn regression_a_capacity_that_cannot_be_allocated_is_an_error() {
+    // regression: laying the rows back ended the process.
+    const HUGE: usize = 1 << 50;
+    let rows = Kept::Rows { shape: vec![HUGE, 1, 32], used: vec![1.0; 32] };
+    assert!(rows.restore().is_err());
+    assert!(Kept::join(&[&rows, &rows], None).is_err());
+    assert_eq!(Kept::join(&[&rows, &rows], Some(2)).unwrap().shape, [2, 1, 32], "the rows alone fit");
+    assert!(Kept::join(&[&rows, &rows], Some(1)).is_err(), "two rows in a tensor of one");
+    for dtype in [DType::F16, DType::Q8_0] {
+        let packed = Kept::Packed { shape: [HUGE, 1, 32], dtype, used: vec![1; ROW] };
+        assert!(packed.restore().is_err(), "{dtype:?}");
+        assert!(Kept::join(&[&packed], Some(1)).is_err(), "packed rows are not paged");
+    }
+}
+
+#[test]
+fn a_weight_stored_in_groups_is_not_copied_into_a_state() {
+    let (rows, n_in) = (16, 256);
+    let bytes = bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, rows, 3).unwrap();
+    let weight = CpuBackend.upload_quant(&[rows, n_in], DType::Q4_K, &bytes).unwrap();
+    // GGUF rows, on a CPU without the layout, are any other packed tensor: kept whole.
+    let in_groups = matches!(weight.storage, Storage::Interleaved(_));
+    assert_eq!(Kept::from_borrowed(&weight, 1).is_err(), in_groups);
 }

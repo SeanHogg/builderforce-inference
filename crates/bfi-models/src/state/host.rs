@@ -4,15 +4,15 @@
 use std::any::Any;
 use std::ops::Range;
 
-use bfi_core::Tensor;
+use anyhow::Context;
+use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 
-use super::kept::{tensor_bytes, Kept};
+use super::kept::{copied_memories, tensor_bytes, Kept};
 use super::store::{Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 use super::{SeqState, StateLayout};
-use crate::tutil;
 
 pub struct HostState {
-    /// Per full-attention layer: `[n_ctx, n_head_kv, head_dim]`.
+    /// One per layer: `[n_ctx, n_head_kv, head_dim]`, with no rows for a recurrent layer.
     pub k: Vec<Tensor>,
     pub v: Vec<Tensor>,
     /// Per-layer recurrent state; `None` for full-attention layers. A gated-delta layer
@@ -32,22 +32,33 @@ fn recurrent_bytes(recurrent: &[Option<Tensor>]) -> usize {
 }
 
 impl HostState {
-    pub(super) fn allocate(layout: &StateLayout) -> Self {
-        let kv_shape = [layout.n_ctx, layout.n_head_kv, layout.head_dim];
-        let kv = layout.kv_dtype;
-        let k = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let v = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let rec_shape = layout.recurrent_shape;
-        let recurrent = (0..layout.n_layer)
-            .map(|_| {
-                if layout.n_recurrent > 0 && rec_shape.iter().all(|&d| d > 0) {
-                    Some(tutil::zeros_f32(rec_shape.to_vec()))
-                } else {
-                    None
-                }
+    /// `recurrent` as in [`SeqState::allocate_by_kind`].
+    pub(super) fn allocate(layout: &StateLayout, recurrent: Option<&[bool]>) -> anyhow::Result<Self> {
+        let is = |layer: usize, kind: bool| recurrent.is_none_or(|kinds| kinds[layer] == kind);
+        let cache = |layer: usize| {
+            let rows = if is(layer, false) { layout.n_ctx } else { 0 };
+            crate::kv_cache::try_zeroed([rows, layout.n_head_kv, layout.head_dim], layout.kv_dtype)
+        };
+        let shape = layout.recurrent_shape;
+        let has_memory = layout.n_recurrent > 0 && shape.iter().all(|&d| d > 0);
+        let memory = |layer: usize| (has_memory && is(layer, true)).then(|| CpuBackend.alloc(&shape, DType::F32)).transpose();
+        let layers = || 0..layout.n_layer;
+        let allocate = || -> anyhow::Result<Self> {
+            Ok(Self {
+                k: layers().map(cache).collect::<anyhow::Result<_>>()?,
+                v: layers().map(cache).collect::<anyhow::Result<_>>()?,
+                recurrent: layers().map(memory).collect::<anyhow::Result<_>>()?,
             })
-            .collect();
-        Self { k, v, recurrent }
+        };
+        allocate().with_context(|| {
+            let caches = layers().filter(|&l| is(l, false)).count();
+            let memories = if has_memory { layers().filter(|&l| is(l, true)).count() } else { 0 };
+            let bytes = layout.bytes(caches, memories).map_or("over 2^64".into(), |b| b.to_string());
+            format!(
+                "a context of {} tokens needs {bytes} bytes of sequence state, which cannot be allocated: use a smaller context",
+                layout.n_ctx
+            )
+        })
     }
 
     /// `layer`'s causal-conv history: its last `min(n, kernel - 1)` input rows, `None`
@@ -73,9 +84,9 @@ impl SeqStore for HostState {
     }
 
     fn snapshot(&self, n: usize) -> Option<Box<dyn StateRows>> {
-        let kept = |ts: &[Tensor]| ts.iter().map(|t| Kept::from_borrowed(t, n)).collect();
-        let (k, v) = (kept(&self.k), kept(&self.v));
-        Some(Box::new(HostRows { k, v, recurrent: self.recurrent.clone(), exact: self.is_exact(n) }))
+        let kept = |ts: &[Tensor]| ts.iter().map(|t| Kept::from_borrowed(t, n)).collect::<anyhow::Result<Vec<_>>>().ok();
+        let (k, v, recurrent) = (kept(&self.k)?, kept(&self.v)?, copied_memories(&self.recurrent).ok()?);
+        Some(Box::new(HostRows { k, v, recurrent, exact: self.is_exact(n) }))
     }
 
     fn into_snapshot(self: Box<Self>, n: usize) -> Option<Box<dyn StateRows>> {
@@ -98,8 +109,12 @@ impl SeqStore for HostState {
         Some(Box::new(HostRows { k: cut(&self.k)?, v: cut(&self.v)?, recurrent: Vec::new(), exact: self.is_exact(n) }))
     }
 
-    fn checkpoint(&self) -> Option<Saved> {
-        (self.caps().rewind == Rewind::No).then(|| Box::new(self.recurrent.clone()) as Saved)
+    fn checkpoint(&self) -> anyhow::Result<Option<Saved>> {
+        if self.caps().rewind == Rewind::InPlace {
+            return Ok(None);
+        }
+        let recurrent = copied_memories(&self.recurrent).context("no memory for a checkpoint of the sequence")?;
+        Ok(Some(Box::new(recurrent)))
     }
 
     fn roll_back(&mut self, saved: Saved) -> bool {
@@ -112,7 +127,10 @@ impl SeqStore for HostState {
         // The conv histories follow the layers' own entries.
         self.recurrent.truncate(self.k.len());
         for memory in self.recurrent.iter_mut().flatten() {
-            *memory = tutil::zeros_f32(memory.shape.clone());
+            match &mut memory.storage {
+                Storage::F32(values) => values.fill(0.0),
+                Storage::Quant { bytes, .. } => bytes.fill(0),
+            }
         }
     }
 }
@@ -135,20 +153,21 @@ impl StateRows for HostRows {
         self.k.iter().chain(&self.v).map(Kept::bytes).sum::<usize>() + recurrent_bytes(&self.recurrent)
     }
 
-    fn restore(&self, n: usize) -> SeqState {
-        let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect();
-        SeqState::from_host(n, back(&self.k), back(&self.v), self.recurrent.clone())
+    fn restore(&self, n: usize) -> anyhow::Result<SeqState> {
+        let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect::<anyhow::Result<Vec<_>>>();
+        Ok(SeqState::from_host(n, back(&self.k)?, back(&self.v)?, copied_memories(&self.recurrent)?))
     }
 
-    fn join(&self, pages: &[&dyn StateRows], n: usize) -> Option<SeqState> {
-        let pages = pages.iter().map(|&p| (p as &dyn Any).downcast_ref::<Self>()).collect::<Option<Vec<_>>>()?;
+    fn join(&self, pages: &[&dyn StateRows], n: usize) -> anyhow::Result<SeqState> {
+        const FOREIGN: &str = "pages of different kinds of state";
+        let pages = pages.iter().map(|&p| (p as &dyn Any).downcast_ref::<Self>()).collect::<Option<Vec<_>>>().context(FOREIGN)?;
         let lay = |pick: fn(&Self) -> &Vec<Kept>, l: usize| {
-            let layer = pages.iter().map(|page| pick(page).get(l)).collect::<Option<Vec<_>>>()?;
+            let layer = pages.iter().map(|page| pick(page).get(l)).collect::<Option<Vec<_>>>().context(FOREIGN)?;
             Kept::join(&layer, self.exact.then_some(n))
         };
         let layers = self.k.len();
-        let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<Option<Vec<_>>>()?;
-        let v = (0..layers).map(|l| lay(|page| &page.v, l)).collect::<Option<Vec<_>>>()?;
-        Some(SeqState::from_host(n, k, v, vec![None; layers]))
+        let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<anyhow::Result<Vec<_>>>()?;
+        let v = (0..layers).map(|l| lay(|page| &page.v, l)).collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(SeqState::from_host(n, k, v, vec![None; layers]))
     }
 }

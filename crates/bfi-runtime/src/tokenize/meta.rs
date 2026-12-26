@@ -4,6 +4,10 @@ use bfi_gguf::{MetaValue, ModelHeader};
 
 /// GGUF `tokenizer.ggml.token_type` default (`LLAMA_TOKEN_TYPE_NORMAL`).
 pub(super) const NORMAL_TOKEN_TYPE: i64 = 1;
+/// `LLAMA_TOKEN_TYPE_CONTROL`: a marker, decoded to nothing in a SentencePiece vocabulary.
+pub(super) const CONTROL_TOKEN_TYPE: i64 = 3;
+/// `LLAMA_TOKEN_TYPE_USER_DEFINED`: matched whole in text, decoded to its text.
+pub(super) const USER_DEFINED_TOKEN_TYPE: i64 = 4;
 
 pub(super) fn meta_u32(h: &ModelHeader, key: &str) -> Option<u32> {
     h.get(key).and_then(|v| v.as_u64()).map(|x| x as u32)

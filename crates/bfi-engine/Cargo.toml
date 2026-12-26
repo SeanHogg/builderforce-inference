@@ -29,6 +29,11 @@ required-features = ["test-hooks"]
 name = "gpu_out_of_memory"
 required-features = ["test-hooks"]
 
+# Its own process too: its allocator refuses large allocations.
+[[test]]
+name = "state_out_of_memory"
+required-features = ["webgpu"]
+
 [[test]]
 name = "auto_backend"
 required-features = ["webgpu"]
@@ -41,3 +46,6 @@ bfi-prefix = { path = "../bfi-prefix" }
 bfi-runtime = { path = "../bfi-runtime" }
 anyhow.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -29,7 +29,7 @@ const { BfiEngine } = loadBfiNode();            // or loadBfiNode('/path/to/bfi_
                                                 // of another build throws with code 'addon_mismatch'
 
 const support = await BfiEngine.support();      // wgpu adapter probe, never a device
-support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3']
+support.backends.cpu.architectures;             // the GGUF general.architecture values load accepts: ['qwen3', 'llama', …]
 support.backends.cpu.weightTypes;               // the GGML types its weight matrices may have: ['F32', …, 'Q4_K', …]
 support.embedding;                              // embed()'s recipe: { revision, pooling, normalised }, before any load.
                                                 // It does not say embed() is available: only a model on the CPU embeds
@@ -46,7 +46,7 @@ model on a machine without a GPU. Its `code`:
 
 | Code | Why the model is on the CPU |
 |---|---|
-| `no_gpu` | the machine, the browser or this build offers no GPU. Nothing is wrong |
+| `no_gpu` | no GPU was found: the machine, the browser or this build offers none. That may be normal, but a GPU whose driver is missing or cannot be loaded looks the same (wgpu does not tell them apart) |
 | `gpu_unavailable` | there is a GPU, and it did not open (`detail` is the error) |
 | `unsupported_architecture`, `unsupported_type` | the GPU loader does not run this family, or a matrix of this type |
 | `gpu_buffer_limit`, `adapter_refused` | a matrix, or a merged adapter target, is over the device's largest buffer |
@@ -55,7 +55,12 @@ The choice is made from the file's header. A GPU that runs out of memory after t
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
 
-Differences from `bfi-web`, all in the device record: the GPU is native wgpu (its real
+A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
+two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights
+round activations to 8 bits, the browser's do not. What was checked per model family, and what its
+chat template leaves out, is in `bfi-web`'s README ("The model families on the CPU").
+
+Other differences from `bfi-web`, all in the device record: the GPU is native wgpu (its real
 limits and `shader-f16`); the CPU runs on rayon's pool, plans against half the machine's
 RAM, and its default KV budget is a quarter of that share (512 MiB–2 GiB) rather than
 wasm's 512 MiB. A panic inside the engine is the native twin of a wasm trap: the call
@@ -63,9 +68,12 @@ rejects with a `RuntimeError` and the engine is poisoned — create a new one.
 
 A GPU with no memory left for the weights or the smallest KV cache rejects `load` with
 `gpu_out_of_memory:`, and what the load had placed is freed: load the file on a `cpu` engine now
-and try the GPU again later. Any other refusal is about the file. When the driver ends the device
-instead, the error is `webgpu_unavailable:` and the engine must be created anew. The other
-prefixes are in `bfi-web`'s README.
+and try the GPU again later. Any other refusal is about the file. The other prefixes are in
+`bfi-web`'s README.
+
+When the driver ends the device instead, the error is `webgpu_unavailable:`. The process has one
+native device and does not open another: until the app restarts, a new `webgpu` engine is refused
+with the same error, and a new `auto` engine runs on the CPU (`gpu_unavailable`).
 
 ## License
 

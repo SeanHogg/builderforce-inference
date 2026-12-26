@@ -213,7 +213,7 @@ impl Engine {
         if !slot.done {
             let first = self.pick(&slot.logits.values, slot, params);
             slot.pending = Some(first);
-            if self.tokenizer.eos() != Some(first) {
+            if !self.tokenizer.is_end(first) {
                 reported = 1;
                 if on_token(Progress::Token(&self.tokenizer, first)).is_break() {
                     slot.done = true;
@@ -253,6 +253,7 @@ impl Engine {
             if state.rewind(prompt_len) {
                 all_ids.truncate(prompt_len);
                 self.prefix_cache.insert_owned(all_ids, state, logits);
+                self.report_refusal("");
             }
         }
     }

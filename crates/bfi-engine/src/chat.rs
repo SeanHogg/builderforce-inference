@@ -23,8 +23,27 @@ mod speculative;
 
 /// Run one request. `on_chunk` receives each chunk JSON (when `stream: true`); `stop` is
 /// polled before every step (the host's abort, `unload`, a lost device). Resolves with
-/// the final completion JSON (`usage`, `finish_reason`, `tool_calls`).
+/// the final completion JSON (`usage`, `finish_reason`, `tool_calls`). What the prefix cache
+/// had no memory for is in the result, or in the message of the error.
 pub async fn chat(
+    loaded: &mut Loaded,
+    request_json: &str,
+    host: &impl Host,
+    on_chunk: &mut dyn FnMut(&str) -> Result<(), EngineError>,
+    stop: &dyn Fn() -> bool,
+) -> Result<String, EngineError> {
+    let answered = answer(loaded, request_json, host, on_chunk, stop).await;
+    if answered.as_ref().is_err_and(|e| e.kind == Kind::Aborted) {
+        return answered; // The bare word is contract: the next turn's result says it.
+    }
+    let Some(why) = loaded.prefix.take_refusal() else { return answered };
+    match answered {
+        Ok(completion) => Ok(with_field(&completion, "prefixCacheError", why.into())),
+        Err(e) => Err(e.noting(why)),
+    }
+}
+
+async fn answer(
     loaded: &mut Loaded,
     request_json: &str,
     host: &impl Host,
@@ -166,9 +185,14 @@ async fn prefill(
 /// The completion JSON plus a top-level `reusedPrefixTokens`: the prompt tokens this call
 /// served from the prefix cache (0 on a miss).
 fn with_reuse(completion_json: &str, reused: usize) -> String {
+    with_field(completion_json, "reusedPrefixTokens", reused.into())
+}
+
+/// The completion JSON plus the top-level field `name`.
+fn with_field(completion_json: &str, name: &str, value: serde_json::Value) -> String {
     match serde_json::from_str::<serde_json::Value>(completion_json) {
         Ok(mut v) => {
-            v["reusedPrefixTokens"] = reused.into();
+            v[name] = value;
             v.to_string()
         }
         Err(_) => completion_json.to_string(),

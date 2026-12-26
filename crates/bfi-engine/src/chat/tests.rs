@@ -96,7 +96,7 @@ fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {
 fn toy_runner(recurrent: bool, vocab: usize, skew: Option<usize>) -> (Runner, Arc<AtomicUsize>) {
     let forwarded = Arc::new(AtomicUsize::new(0));
     let model = Toy { recurrent, forwarded: forwarded.clone(), vocab, skew };
-    (Runner::Cpu(Session::new(Box::new(model), 0)), forwarded)
+    (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap()), forwarded)
 }
 
 /// A prompt of `n` tokens from `salt` (distinct salts share no prefix).

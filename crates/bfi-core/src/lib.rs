@@ -24,6 +24,7 @@ mod simd;
 pub mod resident;
 mod resident_types;
 mod tensor;
+mod zeroed;
 
 pub use backend::{
     backend_from_env, device_available, open_backend, select_backend_from, Backend, DeviceKind,

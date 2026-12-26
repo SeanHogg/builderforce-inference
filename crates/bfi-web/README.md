@@ -43,7 +43,7 @@ const s = await BfiEngine.support();        // adapter probe, no device
 // Top level = the WebGPU adapter (contract v2, unchanged). Per backend:
 // s.backends.webgpu = { supported, reason?, maxBufferBytes, maxStorageBufferBindingSizeBytes, f16, architectures, weightTypes }
 // s.backends.cpu    = { supported: true, simd, threads, kvBudgetBytes, maxMemoryBytes, deviceMemoryBytes?, architectures, weightTypes }
-// architectures = the GGUF general.architecture values that backend's load accepts (["qwen3"] today):
+// architectures = the GGUF general.architecture values that backend's load accepts (more on the CPU):
 // refuse any other file before downloading it. weightTypes = the same for its matrices' GGML types ("Q4_K", …).
 // s.embedding       = { revision, pooling, normalised }: embed()'s recipe, known before any model is loaded.
 // It names the recipe; it does not say embed() is available: only a model on the CPU embeds.
@@ -191,6 +191,11 @@ miss, or with `prefixCacheBudgetBytes: 0`). The same number is reported as
 `usage.prompt_tokens_details.cached_tokens`. With `kvPageTokens` above 0 it is
 always a whole number of pages.
 
+When the memory to restore a cached prefix, or to keep a copy of this conversation, cannot
+be had, the answer is computed without it and the result carries `prefixCacheError`, a text
+that says why. When the turn fails as well, its error's message ends with that text. An
+aborted turn's message stays `aborted`, and the next result carries the text.
+
 ### Speculative decoding
 
 Load a small **draft model** beside the target, then ask for it per request:
@@ -236,7 +241,7 @@ model on a machine without a GPU. Its `code`:
 
 | Code | Why the model is on the CPU |
 |---|---|
-| `no_gpu` | the machine, the browser or this build offers no GPU. Nothing is wrong |
+| `no_gpu` | no GPU was found: the machine, the browser or this build offers none. That may be normal, but a GPU whose driver is missing or cannot be loaded looks the same (wgpu does not tell them apart) |
 | `gpu_unavailable` | there is a GPU, and it did not open (`detail` is the error) |
 | `unsupported_architecture`, `unsupported_type` | the GPU loader does not run this family, or a matrix of this type |
 | `gpu_buffer_limit`, `adapter_refused` | a matrix, or a merged adapter target, is over the device's largest buffer |
@@ -244,6 +249,27 @@ model on a machine without a GPU. Its `code`:
 The choice is made from the file's header. A GPU that runs out of memory after that, during the
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
+
+### The model families on the CPU
+
+`s.backends.cpu.architectures` lists the families a load accepts. For each, real files were run
+here and in the native engine with the same answers (`scripts/family-check.mjs`), and the native
+engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about them:
+
+- `llama` also covers Mistral files. That check ran a small base model whose file has no chat
+  template (TinyMistral 248M), so no Mistral chat model has been checked.
+- A `llama` or Mistral chat template that writes `eos_token` is rendered without it for now: the
+  `</s>` after each earlier answer is missing from the prompt.
+- The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
+  text in the first user message.
+- An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,
+  `<end_of_turn>`, …), not only at the EOS token.
+
+### The same model on a desktop
+
+A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
+two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights
+round activations to 8 bits, the browser's do not.
 
 ### Errors
 
@@ -260,7 +286,7 @@ bytes are read once, so the host loads the file again on a `cpu` engine.
 | `draft_vocab_mismatch:` | reported in `info.draftModel.refused` (not thrown): the `draftModel`'s vocabulary is not the target's |
 | `adapter_refused:` | the `loraAdapter` does not fit the base (architecture, missing target, rank or shape mismatch), uses an unsupported PEFT option, has no `chunks`, or (WebGPU) has a merged target over the device's buffer limit |
 | `aborted` | `signal` fired, or `unload()` during `chat` |
-| `invalid_request:` / `not_loaded:` / `busy:` / `load_failed:` / `engine_error:` | malformed request, chat before load, concurrent call, bad/truncated GGUF or architecture other than `qwen3`, other engine failures |
+| `invalid_request:` / `not_loaded:` / `busy:` / `load_failed:` / `engine_error:` | malformed request, chat before load, concurrent call, bad/truncated GGUF or an architecture this backend does not list in `support()`, other engine failures |
 
 ### Memory (WebGPU)
 

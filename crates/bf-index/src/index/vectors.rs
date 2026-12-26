@@ -43,9 +43,14 @@ impl Index {
         self.embedding.wait_and_run(|| self.embed_all()).inspect_err(|_| self.embedding_unavailable())
     }
 
-    /// Embed no more than the batch that is running: whoever holds this index lets go soon.
+    /// End a scan, and embed no more than the batch that is running: whoever holds this index
+    /// lets go soon.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// [`Index::embed_pending`]; `None` when another thread embeds.
@@ -80,7 +85,7 @@ impl Index {
     fn embed_once(&self, embedder: &dyn embed::Embedder, recipe: &str) -> Result<Option<usize>> {
         let (mut after, mut total) = (i64::MIN, None);
         loop {
-            if self.closed.load(Ordering::SeqCst) {
+            if self.is_closed() {
                 return Ok(total);
             }
             let batch = self.store.lock().unwrap().unembedded(recipe, after, EMBED_BATCH)?;

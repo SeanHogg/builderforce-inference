@@ -55,6 +55,16 @@ impl StateLayout {
         let rewind = if self.n_recurrent == 0 { Rewind::InPlace } else { Rewind::No };
         StateCaps { rewind, snapshot: Snapshot::Host }
     }
+
+    /// Bytes of `caches` layers' K/V and `memories` layers' recurrent memory; `None` past
+    /// 64 bits.
+    fn bytes(&self, caches: usize, memories: usize) -> Option<u64> {
+        let row = crate::kv_cache::row_bytes(self.kv_dtype, self.n_head_kv, self.head_dim);
+        let product = |factors: &[u64]| factors.iter().try_fold(1u64, |n, &f| n.checked_mul(f));
+        let kv = product(&[2, caches as u64, self.n_ctx as u64, row])?;
+        let [heads, a, b] = self.recurrent_shape.map(|d| d as u64);
+        kv.checked_add(product(&[4, memories as u64, heads, a, b])?)
+    }
 }
 
 /// One sequence: its length and its memory. Who needs the CPU's tensors asks for
@@ -76,9 +86,17 @@ impl SeqState {
         Self::new(n, Box::new(HostState { k, v, recurrent }))
     }
 
-    /// An empty host state.
+    /// An empty host state where every layer has all that `layout` names, for a layout known
+    /// to be small: it panics when the memory cannot be had. A model's own states
+    /// ([`crate::Model::new_state`]) are an error then, and hold only what each layer uses.
     pub fn allocate(layout: &StateLayout) -> Self {
-        Self::new(0, Box::new(HostState::allocate(layout)))
+        Self::allocate_by_kind(layout, None).unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    /// An empty host state with K/V for the full-attention layers and a memory for the
+    /// recurrent ones ([`crate::Model::recurrent_layers`]).
+    pub fn allocate_by_kind(layout: &StateLayout, recurrent: Option<&[bool]>) -> anyhow::Result<Self> {
+        Ok(Self::new(0, Box::new(HostState::allocate(layout, recurrent)?)))
     }
 
     /// The CPU's tensors; an error for a state that lives elsewhere (another model's).
@@ -123,9 +141,10 @@ impl SeqState {
     }
 
     /// Where the sequence is now, to [`Self::roll_back`] to after forwarding tokens that
-    /// may be rejected. Copies only what a rewind cannot bring back.
-    pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint { n: self.n, saved: self.store.checkpoint() }
+    /// may be rejected. Copies only what a rewind cannot bring back; an error without the
+    /// memory for that.
+    pub fn checkpoint(&self) -> anyhow::Result<Checkpoint> {
+        Ok(Checkpoint { n: self.n, saved: self.store.checkpoint()? })
     }
 
     /// Drop the tokens past `keep` of those forwarded since `from`. Returns how many
@@ -145,7 +164,8 @@ impl SeqState {
         Ok(self.n)
     }
 
-    /// The sequence so far, copied; `None` where the store cannot be copied out.
+    /// The sequence so far, copied; `None` where the store cannot be copied out
+    /// ([`Snapshot::No`]) or the memory for the copy cannot be had.
     pub fn snapshot(&self) -> Option<Box<dyn StateRows>> {
         self.store.snapshot(self.n)
     }
@@ -165,7 +185,7 @@ impl SeqState {
         self.store.can_page(self.n)
     }
 
-    /// Rows `rows` of this sequence on their own, copied.
+    /// Rows `rows` of this sequence on their own, copied; `None` as for [`Self::snapshot`].
     pub fn page(&self, rows: Range<usize>) -> Option<Box<dyn StateRows>> {
         self.store.page(self.n, rows)
     }

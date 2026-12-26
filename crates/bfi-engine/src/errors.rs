@@ -74,12 +74,23 @@ impl Kind {
 pub struct EngineError {
     pub kind: Kind,
     text: String,
+    /// A load onto the CPU ended so.
+    on_cpu: bool,
 }
 
 impl EngineError {
     /// The message without its prefix.
     pub(crate) fn detail(&self) -> &str {
         strip_prefix(self.kind, &self.text)
+    }
+
+    /// The error of a load onto the CPU: a GPU the engine also has no part in it.
+    pub(crate) fn on_cpu(self) -> Self {
+        Self { on_cpu: true, ..self }
+    }
+
+    pub(crate) fn is_on_cpu(&self) -> bool {
+        self.on_cpu
     }
 
     /// The same error with `note` in parentheses after its message.
@@ -104,7 +115,7 @@ pub fn error(kind: Kind, msg: impl Display) -> EngineError {
     } else {
         format!("{}: {}", kind.prefix(), strip_prefix(kind, &msg))
     };
-    EngineError { kind, text }
+    EngineError { kind, text, on_cpu: false }
 }
 
 /// Inner messages already carrying the prefix (e.g. `context_exceeded: …` from

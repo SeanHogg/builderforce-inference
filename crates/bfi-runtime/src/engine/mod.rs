@@ -251,10 +251,10 @@ impl Engine {
         sample(&self.masked(logits, slot, params), &slot.all_ids, params)
     }
 
-    /// Append a chosen token under the stop rules. EOS is never appended; a completed
+    /// Append a chosen token under the stop rules. An end token is never appended; a completed
     /// tool call is appended and ends the sequence without forwarding the token.
     fn push_token(&self, slot: &mut GenSlot, tok: u32) -> Pushed {
-        if self.tokenizer.eos() == Some(tok) {
+        if self.tokenizer.is_end(tok) {
             slot.done = true;
             return Pushed::Eos;
         }
@@ -275,6 +275,7 @@ impl Engine {
         if n > 0 && n <= all_ids.len() {
             all_ids.truncate(n);
             self.prefix_cache.insert_owned(all_ids, state, logits);
+            self.report_refusal("");
         }
         generated
     }
@@ -361,7 +362,7 @@ struct GenSlot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pushed {
-    /// End of sequence: not appended, slot done.
+    /// An end token ([`Tokenizer::is_end`]): not appended, slot done.
     Eos,
     /// Appended and the sequence is complete (tool call closed): not forwarded.
     Stopped,
@@ -372,6 +373,8 @@ enum Pushed {
 mod decode_tests;
 #[cfg(test)]
 mod draft_tests;
+#[cfg(test)]
+mod end_tests;
 #[cfg(test)]
 mod event_tests;
 #[cfg(test)]

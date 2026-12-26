@@ -10,6 +10,8 @@ on:
       - 'crates/bfi-core/**'
       - 'crates/bfi-gguf/**'
       - 'crates/bfi-models/**'
+      - 'crates/bfi-prefix/**'
+      - 'crates/bfi-runtime/**'
       - 'crates/bfi-engine/**'
       - 'crates/bfi-node/**'
       - 'crates/bfi-web/**'
@@ -96,7 +98,11 @@ jobs:
       # Also writes the Q4_0 toy the addon's test loads.
       - name: The backend of an auto engine, file by file
         if: always()
-        run: bash scripts/cargo-test-at-least.sh 8 -p bfi-engine --features webgpu --test auto_backend
+        run: bash scripts/cargo-test-at-least.sh 10 -p bfi-engine --features webgpu --test auto_backend
+      # Host allocations refused, on the CPU backend.
+      - name: Memory refused to a sequence state, engine
+        if: always()
+        run: bash scripts/cargo-test-at-least.sh 5 -p bfi-engine --features webgpu --test state_out_of_memory
       - name: Lost device, no GPU and embeddings, Node addon
         if: always()
         run: |

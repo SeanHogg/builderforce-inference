@@ -183,3 +183,13 @@ fn rejects_out_of_vocab_tokens_and_other_architectures() {
     let err = StreamLoader::new(cpu(), stream.header().unwrap()).err().unwrap().to_string();
     assert!(err.contains("llama"), "{err}");
 }
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn regression_a_context_that_cannot_be_allocated_ends_the_load_in_an_error() {
+    // No header may name such a context; a real one is refused by a machine with less memory.
+    let mut loader = streamed(&bonsai_toy(false), 4096);
+    loader.cfg.attention().n_ctx = 1 << 48;
+    let err = loader.finish(usize::MAX, DType::F32).err().expect("refused").to_string();
+    assert!(err.contains("bytes of sequence state, which cannot be allocated"), "{err}");
+}

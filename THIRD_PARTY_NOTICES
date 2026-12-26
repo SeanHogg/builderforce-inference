@@ -51,6 +51,7 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-models/src/qwen35/full.rs         gated full-attention layer (llama.cpp)
 - bfi-models/src/qwen35/load.rs         which position rotates a RoPE pair (llama.cpp)
 - bfi-runtime/src/tokenize.rs           special-token and byte-token rules (llama.cpp)
+- bfi-runtime/src/tokenize/ends.rs      which pieces end an answer (llama.cpp)
 - bfi-runtime/src/tokenize/pretok.rs    BPE pre-tokenizer regex table (llama.cpp)
 - bfi-runtime/src/tokenize/specials.rs  special-token matching (llama.cpp)
 - bfi-runtime/src/tokenize/spm.rs       SentencePiece merge algorithm (llama.cpp)

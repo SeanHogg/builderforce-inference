@@ -157,8 +157,8 @@ fn regression_a_family_entry_need_not_be_static() {
     assert_eq!(run(&load_as(&local, &file)), run(&load_as(&UNFUSED_PHI3, &file)));
 }
 
-#[test]
-fn every_family_loads_its_toy_and_decodes_finite_logits() {
+/// The two-layer toy as each family stores it.
+fn family_toys() -> [(&'static str, Vec<TensorWrite>); 3] {
     let gemma = {
         let mut t = toy_tensors(2);
         for i in 0..2 {
@@ -167,7 +167,12 @@ fn every_family_loads_its_toy_and_decodes_finite_logits() {
         }
         t
     };
-    for (arch, tensors) in [("llama", toy_tensors(2)), ("gemma3", gemma), ("phi3", fused(toy_tensors(2), 2))] {
+    [("llama", toy_tensors(2)), ("gemma3", gemma), ("phi3", fused(toy_tensors(2), 2))]
+}
+
+#[test]
+fn every_family_loads_its_toy_and_decodes_finite_logits() {
+    for (arch, tensors) in family_toys() {
         let (_d, file) = open(&toy_meta(arch, 2), &tensors);
         let model = load_model(&file, Arc::new(CpuBackend)).unwrap_or_else(|e| panic!("{arch}: {e:#}"));
         assert_eq!(model.architecture(), arch);
@@ -278,4 +283,61 @@ fn regression_a_matrix_read_only_by_row_is_not_reordered_for_matmuls() {
     let (split, one) = (Fused::QkvAndGateUp, Fused::None);
     assert!(split.splits("blk.3.attn_qkv.weight") && split.splits("blk.3.ffn_up.weight"));
     assert!(!split.splits("blk.3.ffn_down.weight") && !one.splits("blk.3.ffn_up.weight"));
+}
+
+/// `BfiEngine`'s CPU load of a file: a session of 8 tokens.
+fn stream(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> anyhow::Result<crate::Session> {
+    let (stream, tensors) = crate::test_fixtures::streamed_whole(&write_gguf(meta, tensors).unwrap());
+    let mut loader = crate::StreamLoader::new(Arc::new(CpuBackend), stream.header().unwrap())?;
+    for t in tensors {
+        loader.accept(t)?;
+    }
+    loader.finish(8, bfi_core::DType::F32)
+}
+
+#[test]
+fn regression_each_family_streams_to_the_file_loads_logits() {
+    // regression: BfiEngine refused every family but qwen3.
+    for (arch, tensors) in family_toys() {
+        let mut meta = toy_meta(arch, 2);
+        // gemma3: the first layer sees the last two tokens, the second the whole context.
+        meta.insert(format!("{arch}.attention.sliding_window"), MetaValue::U32(2));
+        meta.insert(format!("{arch}.attention.sliding_window_pattern"), MetaValue::U32(2));
+        let (_d, file) = open(&meta, &tensors);
+        let want = run(load_model(&file, Arc::new(CpuBackend)).unwrap().as_ref());
+        let mut session = stream(&meta, &tensors).unwrap_or_else(|e| panic!("{arch}: {e:#}"));
+        assert_eq!(session.architecture(), arch);
+        let got = (session.forward(&[1, 2, 0]).unwrap(), session.forward(&[3]).unwrap());
+        assert_eq!(got, want, "{arch}");
+        // One token at a time gives the prompt's logits.
+        session.rewind(0);
+        let steps: Vec<Vec<f32>> = [1, 2, 0, 3].iter().map(|&id| session.forward(&[id]).unwrap()).collect();
+        assert_eq!((&steps[2], &steps[3]), (&want.0, &want.1), "{arch}");
+    }
+}
+
+#[test]
+fn a_streamed_family_refuses_what_its_file_load_refuses() {
+    for (arch, tensors) in family_toys() {
+        let refused = |meta: &BTreeMap<String, MetaValue>, t: &[TensorWrite], what: &str| {
+            let error = stream(meta, t).err().unwrap_or_else(|| panic!("{arch} ran with {what}")).to_string();
+            assert!(error.contains(what), "{arch}: {error}");
+            let file = load_err(meta, t);
+            assert!(file.contains(&error), "{arch}: streamed: {error}; from a file: {file}");
+        };
+        let meta = toy_meta(arch, 2);
+        let with = |name: &str| {
+            let mut t = toy_tensors(0);
+            t.push(ones_write(name, vec![2]));
+            t
+        };
+        refused(&meta, &with("blk.0.attn_q.bias"), "blk.0.attn_q.bias");
+        if arch == "llama" {
+            refused(&meta, &with("rope_freqs.weight"), "rope_freqs.weight");
+        }
+        let mut experts = meta.clone();
+        experts.insert(format!("{arch}.expert_count"), MetaValue::U32(8));
+        refused(&experts, &tensors, "expert_count=8");
+        refused(&meta, &toy_tensors(0), "missing tensor blk.0.");
+    }
 }

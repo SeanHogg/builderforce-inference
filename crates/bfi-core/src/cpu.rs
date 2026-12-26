@@ -5,6 +5,7 @@ use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
+use crate::zeroed::zeroed_vec;
 use crate::{compose, par};
 use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_into, unary};
 
@@ -44,9 +45,10 @@ impl Backend for CpuBackend {
     }
 
     fn alloc(&self, shape: &[usize], dtype: DType) -> anyhow::Result<Tensor> {
+        let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        let n = n.ok_or_else(|| shape_err("alloc", format!("{shape:?} does not fit the address space")))?;
         if dtype == DType::F32 {
-            let n = n_elems_of(shape);
-            return Ok(Tensor::f32(shape.to_vec(), vec![0.0; n]));
+            return Ok(Tensor::f32(shape.to_vec(), zeroed_vec(n)?));
         }
         let n = nbytes(shape, dtype)?;
         Ok(Tensor {
@@ -55,7 +57,7 @@ impl Backend for CpuBackend {
             storage: Storage::Quant {
                 ggml_id: dtype.ggml_id(),
                 pin: Pin::NONE,
-                bytes: vec![0u8; n],
+                bytes: zeroed_vec(n)?,
             },
         })
     }
@@ -336,9 +338,10 @@ pub(super) fn ggml_ty(id: u32) -> anyhow::Result<&'static GgmlType> {
 fn nbytes(shape: &[usize], dtype: DType) -> anyhow::Result<usize> {
     let n = n_elems_of(shape) as u64;
     let ty = ggml_ty(dtype.ggml_id())?;
-    ty.bytes_for_elems(n)
-        .map(|b| b as usize)
-        .ok_or_else(|| anyhow!("n_elems {n} is not a multiple of {} block {}", ty.name, ty.block_elems))
+    let bytes = ty
+        .bytes_for_elems(n)
+        .ok_or_else(|| anyhow!("n_elems {n} is not a multiple of {} block {}", ty.name, ty.block_elems))?;
+    usize::try_from(bytes).with_context(|| format!("{bytes} bytes do not fit the address space"))
 }
 
 /// The tokens an activation covers: its leading dim (`[t, ...]`), 1 for a vector. Picks

@@ -5,7 +5,7 @@ mod common;
 mod toy;
 
 use bfi_engine::{BackendChoice, HostProfile};
-use bfi_gguf::TYPE_Q4_0;
+use bfi_gguf::{TYPE_F32, TYPE_Q4_0};
 use common::{chat, engine, gpu, load, load_unsettled};
 use serde_json::json;
 
@@ -16,13 +16,24 @@ fn regression_a_lost_gpu_does_not_end_a_model_on_the_cpu() {
     let Some((device, facts)) = gpu() else { return };
     let mut auto = engine(BackendChoice::Auto, (device.clone(), facts.clone()));
     load(&mut auto, &HostProfile::WASM, &[&toy::gguf_of("qwen3", TYPE_Q4_0)], json!({})).0.unwrap();
-    // Two more engines, for after the loss: one with a model, one whose load just failed.
+    // Two more engines, for after the loss: one with a model, some whose load just failed.
     let packed = toy::gguf_of("qwen3", TYPE_Q4_0);
     let mut unloaded = engine(BackendChoice::Auto, (device.clone(), facts.clone()));
     load(&mut unloaded, &HostProfile::WASM, &[&packed], json!({})).0.unwrap();
-    let mut failing = engine(BackendChoice::Auto, (device.clone(), facts));
     let small = HostProfile { cpu_kv_budget_bytes: 1 << 20, cpu_memory_cap: 1 << 20 };
-    let failed = load_unsettled(&mut failing, &small, &[&packed], json!({})).0;
+    let half = |file: &[u8]| file[..file.len() / 2].to_vec();
+    // Only the last one was going to the GPU.
+    let failures = [
+        ("cpu_memory_exceeded: ", &small, packed.clone()),
+        ("load_failed: ", &HostProfile::WASM, half(&packed)),
+        ("load_failed: ", &HostProfile::WASM, toy::gguf_of("nosuch", TYPE_F32)),
+        ("webgpu_unavailable: ", &HostProfile::WASM, half(&toy::gguf())),
+    ]
+    .map(|(prefix, profile, file)| {
+        let mut failing = engine(BackendChoice::Auto, (device.clone(), facts.clone()));
+        let failed = load_unsettled(&mut failing, profile, &[&file], json!({})).0;
+        (prefix, failing, failed)
+    });
     device.destroy_device();
     assert!(bfi_core::resident::block_on(device.drain()).is_err() && device.lost().is_some());
     for _ in 0..2 {
@@ -35,11 +46,13 @@ fn regression_a_lost_gpu_does_not_end_a_model_on_the_cpu() {
     // A load replaces the model, also one that is refused.
     assert!(auto.begin_chat().err().unwrap().to_string().starts_with("webgpu_unavailable: "));
 
-    // regression: a file the CPU had no room for was reported as the loss of a GPU that had
-    // no part in it.
-    let own = failing.finish_load(failed).unwrap_err().to_string();
-    assert!(own.starts_with("cpu_memory_exceeded: "), "{own}");
-    assert!(failing.begin_load().err().unwrap().to_string().starts_with("webgpu_unavailable: "));
+    // regression: a file the CPU had no room for, later any other file it refused, was
+    // reported as the loss of a GPU that had no part in it.
+    for (prefix, mut failing, failed) in failures {
+        let own = failing.finish_load(failed).unwrap_err().to_string();
+        assert!(own.starts_with(prefix), "{prefix}{own}");
+        assert!(failing.begin_load().err().unwrap().to_string().starts_with("webgpu_unavailable: "));
+    }
 
     // Unloading touches nothing on the dead device.
     for engine in [&mut unloaded, &mut auto] {
