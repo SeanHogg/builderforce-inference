@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use bfi_runtime::{Engine, SampleParams, TextEvent, TokenEvent};
+use bfi_runtime::{EmbedInput, Engine, SampleParams, TextEvent, TokenEvent};
 
 use crate::streaming::Usage;
 
@@ -24,8 +24,8 @@ pub(crate) trait ServeEngine: Send {
         on_token: &mut dyn FnMut(),
         on: &mut dyn FnMut(TextEvent<'_>) -> ControlFlow<()>,
     ) -> Result<String>;
-    /// [`Engine::embed_counted`].
-    fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)>;
+    /// [`Engine::embed_counted_cut`].
+    fn embed_counted_cut(&self, text: &str) -> Result<(Vec<f32>, EmbedInput)>;
     /// The token counts of the last generation and how it ended (no timings:
     /// [`crate::Loaded::timed`] adds them).
     fn usage(&self) -> Usage;
@@ -78,8 +78,8 @@ impl ServeEngine for Engine {
         Engine::generate_text_events_marked(self, prompt, params, on_token, on)
     }
 
-    fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
-        Engine::embed_counted(self, text)
+    fn embed_counted_cut(&self, text: &str) -> Result<(Vec<f32>, EmbedInput)> {
+        Engine::embed_counted_cut(self, text)
     }
 
     fn usage(&self) -> Usage {
@@ -236,11 +236,11 @@ pub(crate) mod scripted {
         }
 
         /// One token per word.
-        fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
+        fn embed_counted_cut(&self, text: &str) -> Result<(Vec<f32>, EmbedInput)> {
             self.accept()?;
             let done = self.embedded.fetch_add(1, Ordering::SeqCst) + 1;
             self.pause_at(done);
-            Ok((vec![0.6, 0.8], text.split_whitespace().count()))
+            Ok((vec![0.6, 0.8], EmbedInput { ids: vec![0; text.split_whitespace().count()], cut: 0 }))
         }
 
         fn usage(&self) -> Usage {

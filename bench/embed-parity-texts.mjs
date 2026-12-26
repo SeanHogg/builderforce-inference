@@ -24,7 +24,7 @@ const PLAIN = {
   // 2,000 characters of a chunk, the most the index embeds of one, with a token for each digit.
   digits: `src/table.ts\nTABLE\n${Array.from({ length: 2000 }, (_, i) => (i * i * 7 + i) % 10).join('')}`,
   prose: prompt('long'),
-  // Above the 1,024 tokens at which the servers of bfi cut an input; about 5,000.
+  // Above the 1,024 tokens at which bfi cuts an input of this model; about 5,000.
   long: prompt('past-8k').slice(0, 16_000),
 };
 

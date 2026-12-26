@@ -183,6 +183,13 @@ fn read_header(_: &EmbedModel) -> Result<Header, String> {
     Err("built without the embeddings feature".into())
 }
 
+/// What is said of input `input` of an [`Embedder::embed`] call when `cut` tokens of it are not
+/// in its vector.
+#[cfg(feature = "embeddings")]
+fn cut_report(input: usize, cut: usize) -> Option<String> {
+    (cut > 0).then(|| format!("embedding input {input} was cut: cut_tokens {cut}"))
+}
+
 /// The fingerprint of `model_id` at `dimension` under the recipe with that revision.
 #[cfg(feature = "embeddings")]
 fn fingerprint_of(model_id: &str, revision: &str, dimension: usize) -> String {
@@ -216,7 +223,17 @@ impl Embedder for LazyEmbedder {
             #[cfg(feature = "embeddings")]
             Ok(loaded) => {
                 let engine = loaded.0.lock().unwrap_or_else(|p| p.into_inner());
-                texts.iter().map(|t| engine.embed(t)).collect()
+                texts
+                    .iter()
+                    .enumerate()
+                    .map(|(input, text)| {
+                        let (vector, read) = engine.embed_counted_cut(text)?;
+                        if let Some(report) = cut_report(input, read.cut) {
+                            eprintln!("bf-context: {report}");
+                        }
+                        Ok(vector)
+                    })
+                    .collect()
             }
             #[cfg(not(feature = "embeddings"))]
             Ok(_) => Err(anyhow!("embedder unavailable: built without the embeddings feature")),
@@ -272,6 +289,13 @@ mod tests {
     #[test]
     fn the_fingerprint_is_the_canonical_one_for_the_recipe() {
         assert_eq!(fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn only_a_cut_input_is_reported_with_its_cut_tokens() {
+        assert_eq!(cut_report(3, 0), None);
+        assert_eq!(cut_report(3, 977).unwrap(), "embedding input 3 was cut: cut_tokens 977");
     }
 
     #[cfg(feature = "embeddings")]

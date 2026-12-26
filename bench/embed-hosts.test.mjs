@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { compare, markdown } from './embed-hosts.mjs';
 
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
-const engine = (tokens, angle = 0) => ({ ids: Array(tokens).fill(1), vector: at(angle) });
+const engine = (tokens) => ({ ids: Array(tokens).fill(1), vector: at(0) });
 const response = (tokens, angle = 0, revision = 'r3', cut) => ({ data: [{ embedding: at(angle), cut_tokens: cut }], usage: { prompt_tokens: tokens }, bfi: { revision } });
 // bfi-web names a revision of its own; a response given any other than 'r3' keeps it.
 const asWeb = (r) => (r.bfi.revision === 'r3' ? { ...r, bfi: { revision: 'r3-web' } } : r);
@@ -37,12 +37,25 @@ test("the two hosts' vectors have verdicts of their own", () => {
   assert.match(markdown(both(engine(9), response(9, 0.02), response(9))), /^\*\*FAIL\*\*: bfi-node.*\n\n\*\*MET\*\*: bfi-web/);
 });
 
-test('a cut text is held to the other host, and its distance from the whole text is only shown', () => {
-  const e = engine(2000, 0.5);
+test("regression: a cut Engine row counts as the whole text", () => {
+  // regression: an Engine that cuts too made a host's cut_tokens look wrong.
+  const e = { ...engine(1024), cut_tokens: 976 };
+  assert.equal(failures(e, response(1024, 0, 'r3', 976)), '');
+  assert.match(failures(e, response(1024)), /cut_tokens undefined for 2000 tokens/);
+});
+
+test('regression: a cut text is held to the Engine at the same cut', () => {
+  // regression: a cut vector was held to bfi-node's own, so a wrong one of bfi-node passed.
+  const e = { ...engine(1024), cut_tokens: 976 };
   const cut = (angle) => response(1024, angle, 'r3', 976);
   assert.equal(failures(e, cut()), '');
-  assert.match(both(e, cut(), cut(0.02)).webVectors[0], /cosine 0\.999800 with bfi-node/);
+  assert.match(failures(e, cut(0.02)), /^a, bfi-node: cosine 0\.999800 with the Engine$/);
+  const web = both(e, cut(), cut(0.02));
+  assert.deepEqual([web.failures, web.webVectors], [[], ['a, bfi-web: cosine 0.999800 with the Engine']]);
+  assert.match(markdown(web), /bfi-web's vectors within 0\.9999 .*Least cosine: 0\.999800\./);
   assert.match(failures(e, cut(), response(1024)), /^a, bfi-web: cut_tokens undefined for 2000 tokens$/);
   assert.match(failures(e, response(2000)), /2000 tokens read of 2000/);
-  assert.match(markdown(compare(['a'], [e], { 'bfi-node': [cut()] })), /\| a \| bfi-node \| 2000 \| 1024 \| 0\.877583 \| 1\.000000 \|/);
+  const node = markdown(compare(['a'], [e], { 'bfi-node': [cut(0.02)] }));
+  assert.match(node, /bfi-node's least cosine: 0\.999800\./);
+  assert.match(node, /\| a \| bfi-node \| 2000 \| 1024 \| 0\.999800 \|/);
 });

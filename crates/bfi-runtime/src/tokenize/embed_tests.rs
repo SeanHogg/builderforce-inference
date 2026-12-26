@@ -116,6 +116,36 @@ fn a_file_that_does_not_say_it_is_for_embedding_is_embedded_as_before() {
 }
 
 #[test]
+fn regression_qwen3_embedding_reads_1024_tokens_in_every_host() {
+    // regression: the native engine read to the end of the context, bfi-node and bfi-web did not.
+    let eos = key("tokenizer.ggml.eos_token_id", 151_643);
+    let tok = tokenizer(&[text("general.basename", "qwen3-embedding"), text("general.size_label", "0.6B"), eos]);
+    // A token per letter; a context of 32,768, then the bound of bfi-node and bfi-web.
+    for bound in [32_768, 1024] {
+        for (letters, read, cut) in [(1022, 1023, 0), (1023, 1024, 0), (1024, 1024, 1), (2000, 1024, 977)] {
+            let input = tok.embed_input(&"a".repeat(letters), bound).unwrap();
+            assert_eq!((input.ids.len(), input.cut, input.ids.last()), (read, cut, Some(&151_643)), "{letters}, {bound}");
+        }
+    }
+    let smaller = tok.embed_input("aaaa", 3).unwrap();
+    assert_eq!(smaller, EmbedInput { ids: vec![0, 0, 151_643], cut: 2 });
+}
+
+#[test]
+fn a_model_without_a_limit_of_its_own_reads_to_the_hosts_bound() {
+    let tok = tokenizer(&[text("general.name", "Bonsai-4B"), key("tokenizer.ggml.eos_token_id", TEXT_END)]);
+    let input = tok.embed_input(&"a".repeat(2000), 32_768).unwrap();
+    assert_eq!((input.ids.len(), input.cut), (2001, 0));
+}
+
+#[test]
+fn only_the_cut_inputs_are_marked() {
+    let mut response = serde_json::json!({ "data": [{}, {}, {}] });
+    mark_cut(&mut response, &[0, 7, 0]);
+    assert_eq!(response, serde_json::json!({ "data": [{}, { "cut_tokens": 7 }, {}] }));
+}
+
+#[test]
 fn a_cut_text_keeps_its_end_token_and_says_what_is_left_out() {
     let tok = tokenizer(&[key("tokenizer.ggml.eos_token_id", TEXT_END)]);
     assert_eq!(tok.embed_input("aaaa", 3).unwrap(), EmbedInput { ids: vec![0, 0, TEXT_END], cut: 2 });

@@ -41,14 +41,22 @@ const length = (v) => Math.sqrt(dot(v, v));
 export const cosine = (a, b) => dot(a, b) / (length(a) * length(b));
 export const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
 
-/** llama.cpp's `{ ids, vector, ms }` per text; `ms` is the whole embedding request. */
-export const llamaVectors = ({ server, threads }, gguf, texts) =>
+/** The most tokens bfi reads of one input of this model, the end token included. */
+export const INPUT_LIMIT = 1024;
+
+/** `ids` as bfi reads them when it leaves `cut` tokens of the text out: the end token stays. */
+export const keptOf = (ids, cut = 0) => (cut ? [...ids.slice(0, -1 - cut), ids.at(-1)] : ids);
+
+/** llama.cpp's `{ ids, vector, ms }` per text; `ms` is the whole embedding request. A text of
+ *  which bfi left `cuts[i]` tokens out is given to it as the ids that are left. */
+export const llamaVectors = ({ server, threads }, gguf, texts, cuts) =>
   withServer({ server, threads, context: CONTEXT }, gguf, ['--embedding', '-b', String(CONTEXT), '-ub', String(CONTEXT)], async () => {
     const rows = [];
-    for (const text of texts) {
-      const { tokens: ids } = await postJson(PORT, '/tokenize', { content: text, add_special: true, parse_special: true });
+    for (const [i, text] of texts.entries()) {
+      const { tokens } = await postJson(PORT, '/tokenize', { content: text, add_special: true, parse_special: true });
+      const ids = keptOf(tokens, cuts[i]);
       const start = performance.now();
-      const { data, usage } = await postJson(PORT, '/v1/embeddings', { input: text });
+      const { data, usage } = await postJson(PORT, '/v1/embeddings', { input: cuts[i] ? ids : text });
       const ms = performance.now() - start;
       if (usage.prompt_tokens !== ids.length) throw new Error(`llama.cpp embedded ${usage.prompt_tokens} tokens, /tokenize gives ${ids.length}`);
       rows.push({ ids, vector: data[0].embedding, ms });
@@ -81,7 +89,8 @@ export function verdict(names, { bfi, llama, float, official }) {
   const rows = names.map((name, i) => {
     const [b, l, f] = [bfi[i], llama[i], float[i]];
     const fail = (why) => failures.push(`${name}: ${why}`);
-    if (!same(b.ids, official[i])) fail("bfi's token ids are not those of the model's tokenizer");
+    if (b.ids.length > INPUT_LIMIT || (b.cut_tokens && b.ids.length !== INPUT_LIMIT)) fail(`bfi read ${b.ids.length} tokens and cut ${b.cut_tokens ?? 0}, at a limit of ${INPUT_LIMIT}`);
+    if (!same(b.ids, keptOf(official[i], b.cut_tokens))) fail("bfi's token ids are not those of the model's tokenizer");
     if (!same(b.ids, l.ids)) fail("bfi's token ids are not llama.cpp's");
     if (b.ids.at(-1) !== END) fail(`the last token is ${b.ids.at(-1)}, not ${END}`);
     if (!(Math.abs(length(b.vector) - 1) <= LIMITS.length)) fail(`the vector's length is ${length(b.vector)}`);
@@ -115,9 +124,10 @@ export function markdown({ rows, meanCosine, floatRatio, failures }, threads, ch
 async function run(o) {
   const texts = TEXTS.map((t) => t.text);
   const nfc = texts.map(composed);
-  const llama = await llamaVectors(o, o.gguf, nfc);
-  const float = await llamaVectors(o, o.float, nfc);
   const bfi = await bfiVectors(o, o.gguf, texts);
+  const cuts = bfi.map((r) => r.cut_tokens);
+  const llama = await llamaVectors(o, o.gguf, nfc, cuts);
+  const float = await llamaVectors(o, o.float, nfc, cuts);
   const official = JSON.parse(readFileSync(join(o.out, 'official-ids.json'), 'utf8'));
   const result = verdict(TEXTS.map((t) => t.name), { bfi, llama, float, official });
   const text = markdown(result, o.threads, TEXTS.filter((t, i) => t.text !== nfc[i]).map((t) => t.name));

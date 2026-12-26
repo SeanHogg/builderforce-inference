@@ -3,7 +3,8 @@
 //! `cargo run --release -p bfi-runtime --example embed_texts -- <gguf> <texts.json> <out.jsonl>`
 //!
 //! `texts.json` is a JSON list of strings. The output has a line per text, in that order:
-//! `ids`, the tokens read, `vector`, and `ms`, the time from the text to the vector.
+//! `ids`, the tokens read, `cut_tokens`, how many of the text's were not, `vector`, and `ms`, the
+//! time from the text to the vector.
 
 use std::io::Write;
 use std::time::Instant;
@@ -13,9 +14,9 @@ use bfi_runtime::Engine;
 
 fn embed_line(engine: &Engine, text: &str) -> anyhow::Result<serde_json::Value> {
     let start = Instant::now();
-    let vector = engine.embed(text)?;
+    let (vector, read) = engine.embed_counted_cut(text)?;
     let ms = start.elapsed().as_secs_f64() * 1e3;
-    Ok(serde_json::json!({ "ids": engine.embed_input(text)?, "vector": vector, "ms": ms }))
+    Ok(serde_json::json!({ "ids": read.ids, "cut_tokens": read.cut, "vector": vector, "ms": ms }))
 }
 
 fn main() -> anyhow::Result<()> {
