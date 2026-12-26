@@ -49,8 +49,7 @@ fn soft_cap(logits: &mut [f32], c: f32) {
 
 impl DenseModel {
     fn dims(&self) -> LayerDims {
-        let c = &self.cfg.base;
-        LayerDims::new(c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim)
+        self.cfg.base.layer_dims()
     }
 }
 

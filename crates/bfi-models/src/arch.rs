@@ -9,6 +9,23 @@ use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 
+/// A tensor that may hold several weights, one below the other: its name in `blk.{i}.`, then
+/// each weight's and its rows.
+pub(crate) type Parts<const N: usize> = (&'static str, [(&'static str, usize); N]);
+
+/// [`Parts`] of block `layer`.
+pub struct FusedTensor {
+    pub(crate) layer: usize,
+    pub(crate) name: &'static str,
+    pub(crate) parts: Vec<(&'static str, usize)>,
+}
+
+impl FusedTensor {
+    pub(crate) fn new<const N: usize>(layer: usize, (name, parts): Parts<N>) -> Self {
+        Self { layer, name, parts: parts.to_vec() }
+    }
+}
+
 /// One registered architecture (qwen3, qwen35, …).
 pub trait Architecture: Send + Sync {
     fn name(&self) -> &'static str;
@@ -24,6 +41,12 @@ pub trait Architecture: Send + Sync {
     fn splits(&self, name: &str) -> bool {
         let _ = name;
         false
+    }
+    /// The tensors in which a file with `header` may hold several weights that another file
+    /// has one by one, by layer. Refuses what [`Self::kv_shape`] does.
+    fn fused_tensors(&self, header: &ModelHeader) -> anyhow::Result<Vec<FusedTensor>> {
+        let _ = header;
+        Ok(Vec::new())
     }
     /// Load with no adapter.
     fn load_gguf(
