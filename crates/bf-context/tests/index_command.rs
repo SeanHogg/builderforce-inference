@@ -67,6 +67,23 @@ fn regression_a_list_that_cannot_be_changed_is_reported() {
 }
 
 #[test]
+fn regression_a_damaged_list_that_is_replaced_says_what_that_means() {
+    // regression: both lists said that the open workspaces were kept.
+    let home = home();
+    for (what, list, meaning) in [
+        ("index", "workspaces", "no longer resumed until they are opened again"),
+        ("remove", "removed-workspaces", "earlier removals had to leave"),
+    ] {
+        std::fs::create_dir_all(home.path().join("data")).unwrap();
+        std::fs::write(home.path().join(format!("data/{list}.json")), "no list").unwrap();
+        let out = run(home.path(), what, None);
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && told.contains(meaning), "{out:?}");
+        assert!(told.contains(&format!("{list}.damaged-")), "{out:?}");
+    }
+}
+
+#[test]
 fn regression_a_removal_that_finds_no_index_says_which_path_it_looked_for() {
     // regression: it only printed `"removed": false`.
     let home = home();

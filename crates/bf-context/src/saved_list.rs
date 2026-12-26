@@ -6,36 +6,69 @@ use anyhow::{bail, Context, Result};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How long a change waits for another process that changes the list. That takes
 /// milliseconds, so one that takes longer hangs.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(5);
-/// How long a list that is none may be one that is being written: an old release writes into
-/// the file itself.
+/// How long a list that cannot be read may be one that is being written: an old release
+/// writes into the file itself.
 const HALF_WRITTEN: Duration = Duration::from_millis(100);
+
+/// What users are told about a list.
+pub struct Texts {
+    pub name: &'static str,
+    /// What it means for them that a new list has replaced a damaged one.
+    pub replaced: &'static str,
+}
+
+const WORKSPACES: Texts = Texts {
+    name: "list of workspaces",
+    replaced: "the workspaces that are not open in this process are no longer resumed until they are opened again",
+};
 
 pub struct SavedList {
     file: PathBuf,
+    texts: Texts,
 }
 
 impl SavedList {
+    /// The list of the workspaces that the service resumes.
     pub fn new(file: PathBuf) -> Self {
-        Self { file }
+        Self::with_texts(file, WORKSPACES)
+    }
+
+    pub fn with_texts(file: PathBuf, texts: Texts) -> Self {
+        Self { file, texts }
+    }
+
+    /// The list and its file, for a message.
+    fn name(&self) -> String {
+        format!("the {} {}", self.texts.name, self.file.display())
     }
 
     /// The saved workspaces, also those whose folder is not there now. An error when there is
     /// a file that cannot be read as a list.
     pub fn read(&self) -> Result<Vec<PathBuf>> {
-        let text = match fs::read(&self.file) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            text => text.with_context(|| format!("the list of workspaces {} cannot be read", self.file.display()))?,
-        };
-        serde_json::from_slice(&text).with_context(|| {
-            let file = self.file.display();
-            format!("the list of workspaces {file} is damaged; repair it, or the next workspace that is added starts a new one")
+        Ok(self.load()?.unwrap_or_default())
+    }
+
+    /// The same; `None` when there is no file.
+    fn load(&self) -> Result<Option<Vec<PathBuf>>> {
+        self.load_once().or_else(|_| {
+            std::thread::sleep(HALF_WRITTEN);
+            self.load_once()
         })
+    }
+
+    fn load_once(&self) -> Result<Option<Vec<PathBuf>>> {
+        let text = match fs::read(&self.file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            text => text.with_context(|| format!("{} cannot be read", self.name()))?,
+        };
+        let roots = serde_json::from_slice(&text);
+        roots.map(Some).with_context(|| format!("{} is damaged; repair it, or the next entry starts a new one", self.name()))
     }
 
     /// Returns whether it was not on the list before.
@@ -43,8 +76,10 @@ impl SavedList {
         self.add_to(Vec::new(), root)
     }
 
-    /// The same. A damaged list is kept under another name, and a new one starts with `known`.
-    pub fn add_to(&self, known: Vec<PathBuf>, root: &Path) -> Result<bool> {
+    /// The same. When the list is gone or damaged, a new one starts with `known`; a copy of a
+    /// damaged one is kept.
+    pub fn add_to(&self, mut known: Vec<PathBuf>, root: &Path) -> Result<bool> {
+        known.retain(|r| r != root);
         self.change(Some(known), |roots| {
             let new = !roots.iter().any(|r| r == root);
             if new {
@@ -86,53 +121,60 @@ impl SavedList {
             match lock.try_lock() {
                 Ok(()) => return Ok(lock),
                 Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(LOCK_POLL),
-                Err(TryLockError::WouldBlock) => bail!("another process does not let go of the list {}", self.file.display()),
-                Err(TryLockError::Error(e)) => return Err(e).context("lock the list of workspaces"),
+                Err(TryLockError::WouldBlock) => bail!("another process does not let go of {}", self.name()),
+                Err(TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", self.name())),
             }
         }
     }
 
-    /// The list, or `known` in its place if it is damaged: the damaged one gets another name.
-    fn read_or_replace(&self, known: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-        let mut read = self.read();
-        if read.is_err() {
-            std::thread::sleep(HALF_WRITTEN);
-            read = self.read();
-        }
-        match read {
-            Err(e) if e.is::<serde_json::Error>() => {
-                let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                let aside = self.file.with_extension(format!("damaged-{seconds}"));
-                fs::rename(&self.file, &aside).context("give the damaged list another name")?;
-                eprintln!("bf-context: {e:#}. It is now {}, and a new list has the workspaces that are open", aside.display());
-                Ok(known)
-            }
-            read => read,
-        }
+    /// Copy the damaged list to a name that its content gives: one copy, however often its
+    /// replacement fails.
+    fn keep_copy(&self) -> Result<PathBuf> {
+        let text = fs::read(&self.file)?;
+        let copy = self.file.with_extension(format!("damaged-{}", &blake3::hash(&text).to_hex()[..8]));
+        write(&copy, &text).with_context(|| format!("keep a copy of {}", self.name()))?;
+        Ok(copy)
     }
 
     /// Read the list, let `change` change it, and save it if that returns true, which is what
     /// this returns. No other process changes it meanwhile, and one that reads it finds the
-    /// list from before or after. A damaged one is replaced if there is an `instead`.
+    /// list from before or after. One that is gone or damaged starts with `instead`, if given.
     fn change(&self, instead: Option<Vec<PathBuf>>, change: impl Fn(&mut Vec<PathBuf>) -> bool) -> Result<bool> {
         // Where nothing is to be changed, a hanging process is not in the way.
         if self.read().is_ok_and(|mut roots| !change(&mut roots)) {
             return Ok(false);
         }
         let _lock = self.lock()?;
-        let mut roots = instead.map_or_else(|| self.read(), |known| self.read_or_replace(known))?;
+        let mut copy = None;
+        let mut roots = match (self.load(), instead) {
+            (Ok(None), Some(known)) => known,
+            (Err(e), Some(known)) if e.is::<serde_json::Error>() => {
+                copy = Some(self.keep_copy()?);
+                known
+            }
+            (roots, _) => roots?.unwrap_or_default(),
+        };
         if !change(&mut roots) {
             return Ok(false);
         }
+        // Until the last step the file is as it was, whatever fails.
         let part = self.file.with_extension("part");
-        let mut file = File::create(&part)?;
-        file.write_all(&serde_json::to_vec_pretty(&roots)?)?;
-        // Else a power cut can leave the new name with nothing in it.
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&part, &self.file).with_context(|| format!("replace {}", self.file.display()))?;
+        write(&part, &serde_json::to_vec_pretty(&roots)?)?;
+        fs::rename(&part, &self.file).with_context(|| format!("replace {}", self.name()))?;
+        if let Some(copy) = copy {
+            let (list, copy, replaced) = (self.name(), copy.display(), self.texts.replaced);
+            eprintln!("bf-context: {list} was damaged, and there is a new one: {replaced}. The old one is kept as {copy}");
+        }
         Ok(true)
     }
+}
+
+/// Write the file so that it is on the disk before it gets another name: else a power cut can
+/// leave that name with nothing in it.
+fn write(path: &Path, text: &[u8]) -> Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(text)?;
+    Ok(file.sync_all()?)
 }
 
 #[cfg(test)]
@@ -169,6 +211,44 @@ mod tests {
             assert!(error.unwrap().to_string().contains("is damaged; repair it"));
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "[\"/a\", ");
+    }
+
+    #[test]
+    fn regression_a_damaged_list_stays_until_the_new_one_is_written() {
+        // regression: it was moved away first, and when the new one could not be written there
+        // was none: the next workspace that was added began a list of its own.
+        let dir = tempfile::tempdir().unwrap();
+        let list = SavedList::new(dir.path().join("workspaces.json"));
+        fs::write(&list.file, "[\"/a\", ").unwrap();
+        let part = list.file.with_extension("part");
+        fs::create_dir(&part).unwrap();
+        for _ in 0..2 {
+            assert!(list.add_to(vec!["/open".into()], Path::new("/b")).is_err());
+            assert_eq!(fs::read_to_string(&list.file).unwrap(), "[\"/a\", ");
+        }
+        fs::remove_dir(&part).unwrap();
+        assert!(list.add_to(vec!["/open".into()], Path::new("/b")).unwrap());
+        assert_eq!(list.read().unwrap(), [Path::new("/open"), Path::new("/b")]);
+        let names = fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert_eq!(names.filter(|name| name.contains("damaged")).count(), 1);
+    }
+
+    #[test]
+    fn regression_a_list_that_an_old_release_is_writing_is_read_a_moment_later() {
+        // regression: only adding tried again; the service resumed nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let list = SavedList::new(dir.path().join("workspaces.json"));
+        let read_while_written = || {
+            fs::write(&list.file, "[\"/a\", ").unwrap();
+            std::thread::scope(|s| {
+                let read = s.spawn(|| list.read());
+                std::thread::sleep(HALF_WRITTEN / 4);
+                fs::write(&list.file, "[\"/a\", \"/b\"]").unwrap();
+                read.join().unwrap().is_ok_and(|roots| roots.len() == 2)
+            })
+        };
+        // More than once: a busy machine may let the moment pass.
+        assert!((0..5).any(|_| read_while_written()));
     }
 
     #[test]

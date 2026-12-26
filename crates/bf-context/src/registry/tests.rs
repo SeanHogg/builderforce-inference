@@ -43,8 +43,8 @@ fn regression_a_damaged_list_is_kept_aside_and_the_new_one_has_every_open_worksp
 }
 
 #[test]
-fn regression_a_failed_opening_takes_off_the_list_only_what_it_put_there() {
-    // regression: a workspace that another process had listed was no longer resumed.
+fn a_failed_opening_takes_off_the_list_only_what_it_put_there() {
+    // What another process had listed before stays, and is resumed.
     let (dir, registry, _) = opened(&[]);
     let roots = ["listed", "new"].map(|name| folder(&dir, name));
     registry.saved.add(&roots[0]).unwrap();
@@ -53,6 +53,35 @@ fn regression_a_failed_opening_takes_off_the_list_only_what_it_put_there() {
         assert!(registry.ensure(root).is_err());
     }
     assert_eq!(registry.saved.read().unwrap(), roots[..1]);
+}
+
+#[test]
+fn regression_a_list_that_is_gone_starts_again_with_every_open_workspace() {
+    // regression: it started with the one that was added next.
+    let (dir, registry, mut roots) = opened(&["a", "b"]);
+    std::fs::remove_file(dir.path().join("data/workspaces.json")).unwrap();
+    roots.push(folder(&dir, "c"));
+    registry.ensure(&roots[2]).unwrap();
+    assert_eq!(registry.saved.read().unwrap(), roots);
+    roots.iter().for_each(|root| assert!(registry.remove(root).unwrap()));
+    assert!(registry.saved.read().unwrap().is_empty(), "a list that a user has emptied stays empty");
+}
+
+#[test]
+fn regression_a_round_lists_the_workspaces_that_could_not_be_listed_before() {
+    // regression: they stayed off the list for as long as the service ran.
+    let (dir, registry, _) = opened(&[]);
+    let roots = ["a", "b"].map(|name| folder(&dir, name));
+    // A folder in its place, which cannot be read or replaced.
+    let list = dir.path().join("data/workspaces.json");
+    std::fs::create_dir_all(&list).unwrap();
+    roots.iter().for_each(|root| drop(registry.ensure(root).unwrap()));
+    registry.list_again();
+    std::fs::remove_dir(&list).unwrap();
+    registry.workspaces.lock().unwrap().remove(&roots[0]);
+    registry.list_again();
+    assert_eq!(registry.saved.read().unwrap(), roots[1..], "the one that is still open");
+    assert!(registry.unlisted.lock().unwrap().is_empty());
 }
 
 #[test]

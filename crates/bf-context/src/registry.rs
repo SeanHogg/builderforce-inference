@@ -60,6 +60,8 @@ pub struct Registry {
     leftovers: leftovers::Leftovers,
     embedder: Arc<LazyEmbedder>,
     workspaces: Mutex<BTreeMap<PathBuf, Entry>>,
+    /// Those that could not be put on the saved list. Taken after `workspaces`.
+    unlisted: Mutex<Vec<PathBuf>>,
     /// How many there are, for those who must not wait for the lock.
     open: AtomicUsize,
     /// Removed workspaces whose index file is not deleted yet, with the index while it is in
@@ -96,6 +98,7 @@ impl Registry {
             data_dir,
             embedder,
             workspaces: Mutex::new(BTreeMap::new()),
+            unlisted: Mutex::default(),
             open: AtomicUsize::new(0),
             closing: Mutex::default(),
             activity: Activity::default(),
@@ -116,6 +119,7 @@ impl Registry {
             // A round can take hours, and holds only the index that it is at.
             let open: Vec<Weak<Index>> = registry.workspaces.lock().unwrap().values().map(|e| Arc::downgrade(&e.index)).collect();
             open.iter().filter_map(Weak::upgrade).for_each(|index| round(&index));
+            registry.list_again();
             registry.delete_closed();
         });
         if self.embedder.configured() {
@@ -168,12 +172,32 @@ impl Registry {
         match listed {
             // Its file is in use again, and nobody deletes it any more.
             Ok(_) => self.leftovers.forget(&root),
-            Err(e) => eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display()),
+            Err(e) => {
+                eprintln!("bf-context: {} is indexed, but not resumed with the next start: {e:#}", root.display());
+                self.unlisted.lock().unwrap().push(root.clone());
+            }
         }
         let index = entry.index.clone();
         ws.insert(root, entry);
         self.open.store(ws.len(), Ordering::SeqCst);
         Ok(index)
+    }
+
+    /// Try once more to put the open workspaces on the saved list that are not there because
+    /// it could not be written when they were opened.
+    fn list_again(&self) {
+        let ws = self.workspaces.lock().unwrap();
+        let mut unlisted = self.unlisted.lock().unwrap();
+        while let Some(root) = unlisted.last() {
+            if ws.contains_key(root) {
+                if let Err(e) = self.saved.add_to(ws.keys().cloned().collect(), root) {
+                    eprintln!("bf-context: {} is still not on the saved list: {e:#}", root.display());
+                    return;
+                }
+                self.leftovers.forget(root);
+            }
+            unlisted.pop();
+        }
     }
 
     /// Open the index of `root`, watch the folder, and scan and embed it in the background.

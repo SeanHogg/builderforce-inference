@@ -2,7 +2,7 @@
 //! that a later start of the service deletes what this one had to leave. Files that are not
 //! on it are not touched: they may be another build's.
 
-use crate::saved_list::SavedList;
+use crate::saved_list::{SavedList, Texts};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -10,6 +10,11 @@ use std::time::SystemTime;
 
 /// The size of each file and when it was written.
 type Stamp = Vec<Option<(u64, SystemTime)>>;
+
+const REMOVED: Texts = Texts {
+    name: "list of removed workspaces",
+    replaced: "index files that earlier removals had to leave are deleted only when their workspace is removed again",
+};
 
 pub(super) struct Leftovers {
     list: SavedList,
@@ -19,7 +24,7 @@ pub(super) struct Leftovers {
 
 impl Leftovers {
     pub(super) fn new(file: PathBuf) -> Self {
-        Self { list: SavedList::new(file), seen: Mutex::default() }
+        Self { list: SavedList::with_texts(file, REMOVED), seen: Mutex::default() }
     }
 
     pub(super) fn roots(&self) -> Vec<PathBuf> {
