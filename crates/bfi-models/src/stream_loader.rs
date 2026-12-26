@@ -3,7 +3,7 @@
 //! [`bfi_gguf::TensorStream`], goes onto the backend through the SAME `Tables::place` the
 //! file loader uses (matrices stay packed: `Q1_0` is 18 bytes per 128 weights in wasm
 //! memory; a LoRA target is merged and kept f32), and the model is assembled by the SAME
-//! `assemble` as the family's file load ([`StreamedConfig`]) — this file only collects
+//! `assemble` as the family's file load ([`crate::streamed::Assemble`]) — this file only collects
 //! tensors by name.
 
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use bfi_gguf::{ModelHeader, StreamedTensor};
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::{LoraAdapter, StreamMerge};
 use crate::session::Session;
-use crate::streamed::{accepted, StreamBackend, StreamedConfig};
+use crate::streamed::{accepted, AssembleBoxed, StreamBackend};
 use crate::weights::Tables;
 
 /// The engine named when a streamed header is refused ([`accepted`]).
@@ -24,7 +24,7 @@ const ENGINE: &str = "CPU engine";
 
 pub struct StreamLoader {
     backend: Arc<dyn Backend>,
-    cfg: Box<dyn StreamedConfig>,
+    cfg: Box<dyn AssembleBoxed>,
     shape: SequenceShape,
     tables: Tables,
     tensors: HashMap<String, Tensor>,
@@ -86,7 +86,7 @@ impl StreamLoader {
         }
         cfg.attention().cap_context(n_ctx);
         cfg.attention().set_kv_dtype(kv_dtype);
-        let model = cfg.assemble(backend, &mut |_, name| Ok(tensors.remove(name)))?;
+        let model = cfg.assemble_boxed(backend, &mut |_, name| Ok(tensors.remove(name)))?;
         Session::try_new(model, params)
     }
 }

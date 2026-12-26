@@ -8,13 +8,12 @@ use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use super::{DenseLayer, DenseModel};
-use crate::arch::Model;
 use crate::dense::{DenseWeights, LayerDims};
 use crate::family::{Family, FamilyConfig, Fused};
 use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
-use crate::streamed::{StreamedConfig, Take};
+use crate::streamed::{Assemble, AssembleBoxed, StreamedConfig, Take};
 use crate::weights::{refuse_biases, WeightSource};
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
@@ -43,7 +42,7 @@ struct Streamed {
 }
 
 /// [`load`]'s config and assembly, for a file whose tensors arrive one by one.
-pub(crate) fn open_streamed(family: &'static Family, h: &ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>> {
+pub(crate) fn open_streamed(family: &'static Family, h: &ModelHeader) -> anyhow::Result<Box<dyn AssembleBoxed>> {
     Ok(Box::new(Streamed { family, cfg: open(family, h)? }))
 }
 
@@ -51,9 +50,13 @@ impl StreamedConfig for Streamed {
     fn attention(&mut self) -> &mut Qwen3Config {
         &mut self.cfg.base
     }
+}
 
-    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>> {
-        Ok(Box::new(assemble(self.family, self.cfg, backend, take)?))
+impl Assemble for Streamed {
+    type Built = DenseModel;
+
+    fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<DenseModel> {
+        assemble(self.family, self.cfg, backend, take)
     }
 }
 

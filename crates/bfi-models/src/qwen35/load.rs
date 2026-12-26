@@ -11,13 +11,12 @@ use super::delta::{DeltaAttn, DeltaDims};
 use super::full::FullAttn;
 use super::projections::{required, LayerSource};
 use super::{Attn, Qwen35Config, Qwen35Layer, Qwen35Model, ARCH_NAME};
-use crate::arch::Model;
 use crate::dense::{Ffn, LayerDims};
 use crate::hadamard::Folding;
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
-use crate::streamed::{StreamedConfig, Take};
+use crate::streamed::{Assemble, StreamedConfig, Take};
 use crate::weights::refuse_biases;
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
@@ -77,42 +76,43 @@ impl StreamedConfig for Qwen35Config {
     fn stored_adapter(&self, backend: &dyn Backend, adapter: &LoraAdapter) -> anyhow::Result<Option<LoraAdapter>> {
         self.folding.as_ref().map(|folding| folding.adapter(backend, adapter)).transpose()
     }
-
-    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>> {
-        Ok(Box::new(assemble(*self, backend, take)?))
-    }
 }
 
-/// Build the model from the tensors `take` gives by name; of the ones it reads only
-/// `output.weight` may be absent (tied to `token_embd.weight`).
-pub(super) fn assemble(mut cfg: Qwen35Config, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Qwen35Model> {
-    let b = backend.as_ref();
-    let tok_embd = cfg.base.checked_embedding(required(take, b, "token_embd.weight")?)?;
+impl Assemble for Qwen35Config {
+    type Built = Qwen35Model;
 
-    let mut layers = Vec::with_capacity(cfg.base.n_layer);
-    for layer in 0..cfg.base.n_layer {
-        let mut at = LayerSource { take: &mut *take, backend: b, layer, folding: cfg.folding.as_ref() };
-        layers.push(load_layer(&mut at, &cfg)?);
+    /// Build the model from the tensors `take` gives by name; of the ones it reads only
+    /// `output.weight` may be absent (tied to `token_embd.weight`).
+    fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Qwen35Model> {
+        let mut cfg = self;
+        let b = backend.as_ref();
+        let tok_embd = cfg.base.checked_embedding(required(take, b, "token_embd.weight")?)?;
+
+        let mut layers = Vec::with_capacity(cfg.base.n_layer);
+        for layer in 0..cfg.base.n_layer {
+            let mut at = LayerSource { take: &mut *take, backend: b, layer, folding: cfg.folding.as_ref() };
+            layers.push(load_layer(&mut at, &cfg)?);
+        }
+
+        let n_embd = cfg.base.n_embd;
+        let output_norm = required(take, b, "output_norm.weight")?;
+        ensure!(output_norm.n_elems() == n_embd, "output_norm.weight shape {:?} != [{n_embd}]", output_norm.shape);
+        let output = take(b, "output.weight")?;
+        cfg.base.check_output(output.as_ref())?;
+        let (embd_fold, head_fold) = match &cfg.folding {
+            Some(folding) => (folding.embedding(n_embd)?, folding.head(output.is_none(), n_embd)?),
+            None => (None, None),
+        };
+
+        let mut mtp = Vec::with_capacity(cfg.mtp.len());
+        for name in std::mem::take(&mut cfg.mtp) {
+            let w = required(take, b, &name)?;
+            mtp.push((name, w));
+        }
+        // The sections do not matter for text ([`check_rope_sections`]).
+        let rope = cfg.base.rope();
+        Ok(Qwen35Model { backend, cfg, rope, tok_embd, output_norm, output, embd_fold, head_fold, layers, mtp })
     }
-
-    let n_embd = cfg.base.n_embd;
-    let output_norm = required(take, b, "output_norm.weight")?;
-    ensure!(output_norm.n_elems() == n_embd, "output_norm.weight shape {:?} != [{n_embd}]", output_norm.shape);
-    let output = take(b, "output.weight")?;
-    cfg.base.check_output(output.as_ref())?;
-    let (embd_fold, head_fold) = match &cfg.folding {
-        Some(folding) => (folding.embedding(n_embd)?, folding.head(output.is_none(), n_embd)?),
-        None => (None, None),
-    };
-
-    let mut mtp = Vec::with_capacity(cfg.mtp.len());
-    for name in std::mem::take(&mut cfg.mtp) {
-        let w = required(take, b, &name)?;
-        mtp.push((name, w));
-    }
-    // The sections do not matter for text ([`check_rope_sections`]).
-    let rope = cfg.base.rope();
-    Ok(Qwen35Model { backend, cfg, rope, tok_embd, output_norm, output, embd_fold, head_fold, layers, mtp })
 }
 
 fn load_layer(at: &mut LayerSource<'_, '_>, cfg: &Qwen35Config) -> anyhow::Result<Qwen35Layer> {

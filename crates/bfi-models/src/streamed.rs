@@ -52,9 +52,25 @@ pub(crate) trait StreamedConfig: Send {
     fn stored_adapter(&self, _backend: &dyn Backend, _adapter: &LoraAdapter) -> anyhow::Result<Option<LoraAdapter>> {
         Ok(None)
     }
+}
+
+/// How a family's config becomes its model.
+pub(crate) trait Assemble: StreamedConfig {
+    type Built: Model + 'static;
 
     /// Build the model from the tensors `take` gives.
-    fn assemble(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>>;
+    fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Self::Built>;
+}
+
+/// [`Assemble`] for a config whose family is known only at run time.
+pub(crate) trait AssembleBoxed: StreamedConfig {
+    fn assemble_boxed(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>>;
+}
+
+impl<C: Assemble> AssembleBoxed for C {
+    fn assemble_boxed(self: Box<Self>, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<Box<dyn Model>> {
+        Ok(Box::new((*self).assemble(backend, take)?))
+    }
 }
 
 /// One row: a family and the backends that load it.
@@ -62,7 +78,7 @@ pub(crate) struct StreamedFamily {
     /// `general.architecture`.
     name: &'static str,
     backends: &'static [StreamBackend],
-    open: fn(&ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>>,
+    open: fn(&ModelHeader) -> anyhow::Result<Box<dyn AssembleBoxed>>,
 }
 
 static FAMILIES: &[StreamedFamily] = &[
@@ -86,7 +102,7 @@ static FAMILIES: &[StreamedFamily] = &[
 impl StreamedFamily {
     /// Parse `header` (whose `general.architecture` is this family), refusing what the
     /// family's file load refuses.
-    pub(crate) fn open(&self, header: &ModelHeader) -> anyhow::Result<Box<dyn StreamedConfig>> {
+    pub(crate) fn open(&self, header: &ModelHeader) -> anyhow::Result<Box<dyn AssembleBoxed>> {
         (self.open)(header)
     }
 }

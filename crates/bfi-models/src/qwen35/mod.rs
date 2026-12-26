@@ -17,7 +17,7 @@ use crate::kv_plan::KvShape;
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::state::{Logits, SeqState, StateLayout};
-use crate::streamed::StreamedConfig;
+use crate::streamed::{Assemble, StreamedConfig};
 use crate::weights::WeightSource;
 
 mod delta;
@@ -29,7 +29,6 @@ use delta::{DeltaAttn, DeltaDims};
 use full::FullAttn;
 pub(crate) use load::default_is_recurrent;
 pub(crate) use load::parse_config;
-use load::assemble;
 
 pub const ARCH_NAME: &str = "qwen35";
 
@@ -113,7 +112,7 @@ impl Qwen35Model {
         let cfg = parse_config(file.header())?;
         let stored = adapter.map(|a| cfg.stored_adapter(backend.as_ref(), a)).transpose()?.flatten();
         let src = WeightSource::new(file, stored.as_ref().or(adapter));
-        assemble(cfg, backend, &mut |b, name| src.optional(b, name))
+        cfg.assemble(backend, &mut |b, name| src.optional(b, name))
     }
 }
 
