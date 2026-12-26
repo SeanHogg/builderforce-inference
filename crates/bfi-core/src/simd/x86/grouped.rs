@@ -26,10 +26,12 @@ enum Units {
 
 /// The types each kind stores in groups, and what that rests on:
 ///
-/// - `Half`: whole models on an EPYC 9V74 (run 51854093930) and no other CPU. Unmeasured: all
-///   others that report it, such as a Zen 5 part that has, or is set to, half width.
-/// - `Amx`: whole models on two Xeon 6975P-C and two Xeon Platinum 8573C (run 51854093930).
-///   The Xeon 6973P-C has kernel timings only (run 51866894198).
+/// - `Half`: whole models on the EPYC 9V74 (runs 51854093930 and 51873562723) and no other CPU.
+///   Unmeasured: all others that report it, such as a Zen 5 part that has, or is set to, half
+///   width.
+/// - `Amx`: whole models on the Xeon 6975P-C and, with groups forced, the Xeon Platinum 8573C
+///   (run 51854093930), and on a Xeon 6973P-C (run 51873562723). Some 8573C machines hide the
+///   bit: those are `Other`.
 /// - `Other`: nothing changed. Two such CPUs were measured. An EPYC 9V45, whose hypervisor
 ///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198);
 ///   a Xeon Platinum 8370C gained (run 51854093930). No measured CPU reports 512-bit paths.
