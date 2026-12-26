@@ -23,6 +23,7 @@ const MENTIONS_ONLY = {
   'bfi-gguf/src/lib.rs': 'points at types/ (listed)',
   'bfi-models/src/header_shape.rs': "the same block limit as llama.cpp's loader",
   'bfi-models/src/weights.rs': 'why an unread bias tensor is refused',
+  'bfi-runtime/src/chat/render.rs': 'names the Jinja whitespace settings also used by llama.cpp and transformers',
   'bfi-runtime/src/engine/generate.rs': 'its output is compared with llama.cpp',
   'bfi-server/src/handlers/requests.rs': "accepts llama.cpp's `grammar` request field",
   'bfi-web/src/lib.rs': 'names the publisher of the Bonsai models',
