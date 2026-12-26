@@ -204,3 +204,38 @@ fn regression_spec_decode_verify_batches_stay_on_the_tiles() {
         assert!(min > 8, "{}: group threshold {min}", lookup_type(id).unwrap().name);
     }
 }
+
+#[test]
+fn columns_of_some_rows_hold_those_rows_alone() {
+    let mut out = [0.0f32; 2 * 3];
+    let cols = Columns::of_rows(&mut out, 8..11);
+    cols.write(1, 9, &[1.0, 2.0]);
+    cols.update(2, 8..9, |at, y| y + at as f32 + 5.0);
+    assert_eq!(out, [5.0, 0.0, 0.0, 8.0, 1.0, 2.0]);
+}
+
+#[test]
+#[should_panic(expected = "column write out of bounds")]
+fn columns_of_some_rows_refuse_the_row_before_them() {
+    Columns::of_rows(&mut [0.0f32; 6], 8..11).write(0, 7, &[1.0]);
+}
+
+#[test]
+fn regression_a_fused_calls_second_products_take_one_tasks_rows() {
+    // regression: swiglu's `up` products had a buffer of the whole output's size: 20 MB for 512
+    // tokens of a 4B model, past what `scratch` keeps, so every layer took new pages for it.
+    let (n_tokens, n_out, n_in) = (40, 40 * MAX_TASK_ROWS, 256);
+    let w = synthetic_blocks(TYPE_Q4_K, n_out, 31).unwrap();
+    let q = quant_dot(TYPE_Q4_K);
+    let Some(q) = q else { return crate::skip_test("no Q4_K integer kernel at this SIMD level") };
+    let weight = || Weight { q, rows: WeightRows::Gguf(&w, w.len() / n_out) };
+    let x = synthetic_floats(n_tokens * n_in, 32);
+    let mut out = vec![f32::NAN; n_tokens * n_out];
+    let kept = crate::par::with_sequential(|| {
+        SECOND.with(Cell::take);
+        assert!(matmul_tiled_fused(&[weight(), weight()], &x, &mut out, (n_tokens, n_out, n_in), Epilogue::SwiGlu));
+        SECOND.with(Cell::take).capacity()
+    });
+    assert!((1..=2 * n_tokens * MAX_TASK_ROWS).contains(&kept), "{kept} values kept");
+    assert!(out.iter().all(|v| v.is_finite()));
+}

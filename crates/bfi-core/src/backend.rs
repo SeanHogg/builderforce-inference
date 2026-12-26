@@ -129,6 +129,14 @@ pub trait Backend: Send + Sync {
     fn matmul_swiglu(&self, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
         compose::matmul_swiglu(self, gate, up, x)
     }
+    /// [`Backend::matmul_swiglu`], which may take `spare`, the values of a result the caller is
+    /// done with, for its output: a long prompt's result is new pages from the system every
+    /// time it is allocated. The flag is true when the result's values are worth handing to
+    /// the next call as its `spare`: only a fused CPU result is. The default frees `spare`.
+    fn matmul_swiglu_in(&self, spare: Vec<f32>, gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::Result<(Tensor, bool)> {
+        drop(spare);
+        Ok((self.matmul_swiglu(gate, up, x)?, false))
+    }
     /// `add(residual, x · Wᵀ)`.
     fn matmul_add(&self, w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::Result<Tensor> {
         compose::matmul_add(self, w, x, residual)

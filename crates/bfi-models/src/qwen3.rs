@@ -11,7 +11,7 @@ use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
-use crate::dense::{DenseWeights, LayerDims, QkNorm};
+use crate::dense::{Act, DenseWeights, LayerDims, QkNorm};
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::lora::LoraAdapter;
@@ -285,6 +285,7 @@ impl Decoder for Qwen3Model {
         let cfg = &self.cfg;
         let dims = cfg.layer_dims();
         let eps = cfg.rms_eps;
+        let mut spare = Vec::new();
 
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.dense.attn_norm, eps)?;
@@ -297,7 +298,7 @@ impl Decoder for Qwen3Model {
             let rope = |x: &mut Tensor| b.rope(x, pos, &self.rope);
             let attn = dims.full_attention(b, [q, k, v], norm, rope, state, i)?;
             x = b.matmul_add(&layer.dense.wo, &attn, &x)?;
-            x = layer.dense.ffn(b, &x, eps)?;
+            x = layer.dense.ffn_with(b, &x, eps, Act::SwiGlu, None, &mut spare)?;
         }
 
         state.n += t;
