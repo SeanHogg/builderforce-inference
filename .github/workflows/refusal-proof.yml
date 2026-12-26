@@ -1,0 +1,20 @@
+# Branch-only: the two crates bench/refusal-followup changes.
+name: refusal-proof
+on:
+  push:
+    branches: ['bench/refusal-proof']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: env -u CI cargo test -p bfi-runtime -p bfi-prefix --no-fail-fast
+      - if: always()
+        run: cargo clippy -p bfi-runtime -p bfi-prefix --no-deps --all-targets --keep-going -- -D warnings
