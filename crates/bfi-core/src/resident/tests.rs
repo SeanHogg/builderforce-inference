@@ -181,7 +181,7 @@ fn regression_rope_neox_scales_like_the_cpu() {
     let mut want = crate::Tensor::f32(vec![t, h, d], x.clone());
     CpuBackend.rope(&mut want, &pos, &params).unwrap();
     let got = g.upload_f32(&x);
-    g.rope_neox(&got, &g.upload_u32(&pos.map(|p| p as u32)), &g.rope_table(&params, d), t, h, d);
+    g.rope_neox(&got, &g.upload_u32(&pos.map(|p| p as u32)), g.rope_table(&params, d), t, h, d);
     assert!(max_rel_err(&read(&g, &got), want.as_f32().unwrap()) <= 1e-3);
 }
 

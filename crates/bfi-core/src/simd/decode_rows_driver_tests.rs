@@ -17,7 +17,7 @@ fn every_format_is_its_ggml_block() {
         assert_eq!(fmt.subs * QK8_0, ty.block_elems, "{}", fmt.name);
         assert_eq!(fmt.codes + fmt.subs * fmt.sub_bytes, fmt.block_bytes, "{}: codes fill the block", fmt.name);
     }
-    assert!(Q1_0.sums && !Q8_0.sums, "only Q1_0 reads the activation sums");
+    const { assert!(Q1_0.sums && !Q8_0.sums, "only Q1_0 reads the activation sums") };
 }
 
 #[test]
