@@ -13,7 +13,8 @@
 //! - A weight stored as interleaved groups (`simd::layout`) has no GGUF rows to run a tile on.
 //!   Short prefills run the layout's one-token kernel token after token. Long ones pack the
 //!   16-row groups from the stored ones where the level can (`WideGroup::expand`, from its own
-//!   `min_tokens`), else run the steps above on the task's rows, first put back in GGUF order
+//!   `min_tokens`) or the 8-row ones (`prefill::halves`, likewise), else run the steps above on
+//!   the task's rows, first put back in GGUF order
 //!   (`super::weight_rows`).
 //! - Several weights that read one activation format (gate and up) run in ONE region
 //!   ([`matmul_tiled_fused`]): the activations are quantized once, a task computes its
@@ -83,6 +84,8 @@ struct Operand<'a, B: 'static> {
     group: Option<GroupDot<B>>,
     /// The 16-row group kernel, on a level that has one, when `group` is used.
     wide: Option<&'static WideGroup>,
+    /// On a level without that one: how a stored 16-row group becomes two of `group`'s.
+    halves: Option<ExpandFn>,
     rows: WeightRows<'a>,
 }
 
@@ -140,14 +143,19 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
             let (tile, group) = pick(&w.q.tile)?;
             let wide = prefill::wide(w.q.type_id);
             // Until then a stored weight runs its one-token kernel token by token.
-            let stored = wide.and_then(|g| g.expand.as_ref()).filter(|_| matches!(w.rows, WeightRows::Interleaved(_)));
-            let min_tokens = stored.map_or(group.min_tokens, |e| e.min_tokens);
+            let expand = match (w.rows, wide) {
+                (WeightRows::Gguf(..), _) => None,
+                (_, Some(g)) => g.expand.as_ref(),
+                (_, None) => prefill::halves(w.q.type_id),
+            };
+            let min_tokens = expand.map_or(group.min_tokens, |e| e.min_tokens);
             let group = Some(group).filter(|_| n_tokens >= group_min_tokens(min_tokens));
             Some(Operand {
                 tile,
                 tile_max: tile_width(w.q.max_tokens),
                 group,
                 wide: group.and(wide),
+                halves: expand.filter(|_| wide.is_none()).map(|e| e.expand),
                 rows: w.rows,
             })
         })
@@ -181,6 +189,10 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
                         run_wide::<B>(g, &|r0, dst| expand(w.group(r0 / LAYOUT_ROWS), dst), r.clone(), panels, (stride, s.n_tokens), col);
                         continue;
                     }
+                    if let (Some(g), Some(expand), WeightRows::Interleaved(w)) = (op.group, op.halves, op.rows) {
+                        run_groups(g, LAYOUT_ROWS, &|r0, dst| expand(w.group(r0 / LAYOUT_ROWS), dst), r.clone(), xs, s, col);
+                        continue;
+                    }
                     op.rows.with(r.clone(), |row| {
                         let mut at = r.start;
                         if let Some(g) = op.wide {
@@ -194,7 +206,11 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
                         }
                         if let Some(g) = op.group {
                             let n = (r.end - at) / GROUP_ROWS * GROUP_ROWS;
-                            run_groups(g, row, at, n, xs, s, col);
+                            let repack = |r0: usize, dst: &mut [u8]| {
+                                let rows: [&[u8]; GROUP_ROWS] = core::array::from_fn(|k| row(r0 + k));
+                                (g.repack)(&rows, dst);
+                            };
+                            run_groups(g, GROUP_ROWS, &repack, at..at + n, xs, s, col);
                             at += n;
                         }
                         run_tiles(op.tile, op.tile_max, row, at..r.end, xs, s, col);
@@ -241,39 +257,41 @@ pub(super) fn token_block(row_bytes: usize, width: usize) -> usize {
     (TOKEN_BLOCK_BYTES / row_bytes.max(1) / width).max(1) * width
 }
 
-/// Rows `r0..r0 + n_rows` (`n_rows` a multiple of `GROUP_ROWS`): repack each 8-row
-/// group once, then every token block against every group in tiles of `g.max_tokens`.
-fn run_groups<'a, B: ActBlock>(
+/// `rows` in 8-row groups: `pack(r0, out)` packs the `unit` rows from `r0` (one or more whole
+/// groups) once, then every token block meets every group in tiles of `g.max_tokens`. Rows
+/// packed past `rows.end` are dropped.
+fn run_groups<B: ActBlock>(
     g: GroupDot<B>,
-    row: &dyn Fn(usize) -> &'a [u8],
-    r0: usize,
-    n_rows: usize,
+    unit: usize,
+    pack: &dyn Fn(usize, &mut [u8]),
+    rows: Range<usize>,
     xs: &[B],
     s: Shape,
     cols: &Columns,
 ) {
-    if n_rows == 0 {
+    if rows.is_empty() {
         return;
     }
     let stride = s.n_in / B::ELEMS;
     let per_group = stride * g.group_bytes;
     let width = tile_width(g.max_tokens);
     let block = token_block(stride * std::mem::size_of::<B>(), width);
-    scratch::with(&PACKED, n_rows / GROUP_ROWS * per_group, 0, |packed| {
-        for (i, dst) in packed.chunks_exact_mut(per_group).enumerate() {
-            let rows: [&[u8]; GROUP_ROWS] = core::array::from_fn(|k| row(r0 + GROUP_ROWS * i + k));
-            (g.repack)(&rows, dst);
+    let per_unit = unit / GROUP_ROWS * per_group;
+    scratch::with(&PACKED, rows.len().div_ceil(unit) * per_unit, 0, |packed| {
+        for (i, dst) in packed.chunks_exact_mut(per_unit).enumerate() {
+            pack(rows.start + unit * i, dst);
         }
         let mut lanes = [[0.0f32; GROUP_ROWS]; MAX_TILE_TOKENS];
         for b0 in (0..s.n_tokens).step_by(block) {
             let b1 = (b0 + block).min(s.n_tokens);
-            for (i, grp) in packed.chunks_exact(per_group).enumerate() {
-                let r = r0 + GROUP_ROWS * i;
+            for (i, grp) in packed.chunks_exact(per_group).enumerate().take(rows.len().div_ceil(GROUP_ROWS)) {
+                let r = rows.start + GROUP_ROWS * i;
+                let n_rows = (rows.end - r).min(GROUP_ROWS);
                 for t0 in (b0..b1).step_by(width) {
                     let n = (b1 - t0).min(width);
                     (g.dot)(grp, &xs[t0 * stride..], stride, &mut lanes[..n]);
                     for (k, l) in lanes[..n].iter().enumerate() {
-                        cols.write(t0 + k, r, l);
+                        cols.write(t0 + k, r, &l[..n_rows]);
                     }
                 }
             }

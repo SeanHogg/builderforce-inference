@@ -2,7 +2,7 @@
 //! against the repack of the GGUF rows it holds.
 
 use super::layout::{kernel_of, Layout, LAYOUT_ROWS};
-use super::prefill::active;
+use super::prefill::{active, halves};
 use super::prefill_tests::assert_refused;
 use super::wide::{ExpandFn, WideGroup};
 use crate::skip_test;
@@ -70,6 +70,34 @@ fn an_expand_into_the_wrong_size_is_refused() {
         let mut out = vec![0; packed.len()];
         assert_refused(|| expand(&stored, &mut out[1..]), "expand: a group");
         assert_refused(|| expand(&stored[1..], &mut out), "expand: a group");
+    }
+}
+
+#[test]
+fn a_stored_group_expands_to_the_repack_of_its_two_halves_byte_for_byte() {
+    for ty in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K, bfi_gguf::TYPE_Q8_0] {
+        let (Some(h), Some(k)) = (halves(ty), kernel_of(ty)) else { continue };
+        let super::QuantTile::Q8K(_, g) = super::quant_dot(ty).unwrap().tile else { panic!("type {ty}: a K-quant") };
+        let l = k.layout;
+        for blocks in [1, 2, 5] {
+            for noise in [false, true] {
+                let mut bytes = synthetic_blocks(ty, LAYOUT_ROWS * blocks, 41 + blocks as u32).unwrap();
+                if noise {
+                    bytes.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 167 + i / 251 * 13 + 5) as u8);
+                    // Finite scales: F16C quiets a NaN, the scalar repack keeps its bits.
+                    let scales: &[usize] = if ty == bfi_gguf::TYPE_Q6_K { &[209] } else { &[1, 3] };
+                    bytes.chunks_exact_mut(l.block_bytes).for_each(|b| scales.iter().for_each(|&at| b[at] &= 0x3b));
+                }
+                let rows: [&[u8]; LAYOUT_ROWS] = core::array::from_fn(|r| &bytes[r * blocks * l.block_bytes..][..blocks * l.block_bytes]);
+                let half = blocks * g.group_bytes;
+                let (mut stored, mut want, mut got) = (vec![0; bytes.len()], vec![0xAA; 2 * half], vec![0xAA; 2 * half]);
+                l.write_group(l.write, &rows, &mut stored);
+                rows.chunks_exact(8).zip(want.chunks_exact_mut(half)).for_each(|(r, o)| (g.repack)(r, o));
+                (h.expand)(&stored, &mut got);
+                assert_eq!(got.iter().zip(&want).position(|(a, b)| a != b), None, "type {ty} blocks {blocks} noise {noise}: first other byte");
+                assert_refused(|| (h.expand)(&stored, &mut got[1..]), "expand: a group");
+            }
+        }
     }
 }
 
