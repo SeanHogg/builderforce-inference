@@ -61,8 +61,8 @@ fn with_panels<B: PanelBlock, R>(
     let Some(shape) = shape else { return f(&[]) };
     let per_token = stride * B::WORDS;
     let words = n_tokens * per_token;
-    scratch::with(&PANELS, words + LINE / 4, 0, |buf| {
-        let pad = line_start(buf);
+    scratch::with(&PANELS, words + LINE / 2, 0, |buf| {
+        let pad = line_start(buf) + 5;
         let panels = &mut buf[pad..pad + words];
         par::for_each_chunk_indexed(par::Pool::for_tokens(n_tokens), panels, shape.tokens * per_token, |c, out| {
             let from = c * shape.tokens;
