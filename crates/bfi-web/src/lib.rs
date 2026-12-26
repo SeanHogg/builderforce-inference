@@ -12,6 +12,7 @@
 //!   yield), the `ReadableStream` byte source, JSON ↔ JS.
 //! - [`recheck`]: a timer, so a GPU that stops answering ends the wait.
 //! - [`threads`]: the threaded artifact's rayon pool.
+//! - [`types`]: the TypeScript types of the contract.
 //!
 //! Natively this crate is empty (all dependencies are wasm32-only); build it with
 //! `wasm-pack build crates/bfi-web --target web --release --out-dir pkg`.
@@ -26,6 +27,8 @@ mod recheck;
 mod support;
 #[cfg(target_arch = "wasm32")]
 mod threads;
+#[cfg(target_arch = "wasm32")]
+mod types;
 
 #[cfg(target_arch = "wasm32")]
 pub use engine::BfiEngine;
