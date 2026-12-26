@@ -142,6 +142,11 @@ impl Index {
         if cache.is_empty() {
             return Ok(Vec::new());
         }
+        // Among a part of the chunks the nearest are seldom the right ones.
+        let min_share = embedder.fusion().min_share;
+        if min_share > 0.0 && (cache.len() as f32) < min_share * self.store.lock().unwrap().counts()?.chunks as f32 {
+            return Ok(Vec::new());
+        }
         let q = embedder.embed(&[query.to_string()])?.pop().unwrap_or_default();
         // The shared total order (builderforce-memory `compareHits`): score descending,
         // quantized to 1e-4 so float noise cannot flip a near-tie, then path, then id.
