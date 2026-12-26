@@ -17,29 +17,24 @@ use bfi_gguf::{TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
 enum Units {
     /// Data paths of 256 bits: a 512-bit instruction takes two passes.
     Half,
-    /// Data paths of 512 bits.
-    Full,
     /// Intel, no width, but `AMX-INT8`. A marker for the server Xeons that were measured, not
     /// the cause of their gain: no kernel here uses AMX.
     Amx,
-    /// None of these, or no AVX-512 VNNI.
+    /// Neither of these, 512-bit paths, or no AVX-512 VNNI.
     Other,
 }
 
 /// The types each kind stores in groups, and what that rests on:
 ///
-/// - `Half`: whole models on an EPYC 9V74 (run 51854093930). Unmeasured: every other CPU that
-///   reports it, such as a Zen 5 part that has, or is set to, half width.
-/// - `Full`: no CPU that reports it was measured. Its row kernels should already read as fast
-///   as memory gives, as those of an EPYC 9V45 do.
+/// - `Half`: whole models on an EPYC 9V74 (run 51854093930) and no other CPU. Unmeasured: all
+///   others that report it, such as a Zen 5 part that has, or is set to, half width.
 /// - `Amx`: whole models on two Xeon 6975P-C and two Xeon Platinum 8573C (run 51854093930).
 ///   The Xeon 6973P-C has kernel timings only (run 51866894198).
 /// - `Other`: nothing changed. Two such CPUs were measured. An EPYC 9V45, whose hypervisor
 ///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51866894198);
-///   a Xeon Platinum 8370C gained (run 51854093930).
-const STORED: [(Units, &[u32]); 4] = [
+///   a Xeon Platinum 8370C gained (run 51854093930). No measured CPU reports 512-bit paths.
+const STORED: [(Units, &[u32]); 3] = [
     (Units::Half, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
-    (Units::Full, &[]),
     (Units::Amx, &[TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0]),
     (Units::Other, &[]),
 ];
@@ -72,7 +67,7 @@ const AMX_INT8: u32 = 1 << 25;
 fn units(cpu: Reported) -> Units {
     match cpu.widths {
         _ if !cpu.avx512_vnni => Units::Other,
-        Some(w) if w & FP512 != 0 => Units::Full,
+        Some(w) if w & FP512 != 0 => Units::Other,
         Some(w) if w & FP256 != 0 => Units::Half,
         // Also a hypervisor that answers the leaf with zeros.
         _ if cpu.intel && cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
@@ -117,8 +112,8 @@ mod tests {
     #[test]
     fn full_width_units_keep_their_gguf_rows() {
         for leaf7_edx in [0, AMX_INT8] {
-            let full = Reported { widths: Some(FP256 | FP512), leaf7_edx, ..PLAIN };
-            assert_eq!((units(full), stored(full)), (Units::Full, &[][..]), "the width goes before AMX");
+            let full = Reported { widths: Some(FP256 | FP512), leaf7_edx, intel: true, ..PLAIN };
+            assert_eq!((units(full), stored(full)), (Units::Other, &[][..]), "the width goes before AMX");
         }
     }
 
