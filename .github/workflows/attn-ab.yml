@@ -1,0 +1,50 @@
+# Throwaway (branch bench/ai15-prefill-attnab only): prefill and decode speed of N revs in one job.
+name: Attention A/B
+on:
+  push:
+    branches: [bench/ai15-prefill-attnab]
+env:
+  CARGO_TERM_COLOR: never
+  REVS: "base:3bf26dc40d02008edc37f7920a0a7e92ebab1701 new:72995c6b521b2000108e18bbfb0f05674fa5f1e7 fma:2ffb33af746e30947b10ceb62cb6fc40387559ed pfma:a647689c9c98aa9a44a2d1be04d75f18b3296855 prof:011f6688999b4f95372c51143383923626c8687f"
+  SIZES: "32-16 128-16 512-128"
+  ROUNDS: "12"
+jobs:
+  ab:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix: { include: [{ os: ubuntu-24.04-arm, n: 1 }] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Build
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc)"
+          for x in $REVS; do git checkout -q -f ${x#*:}; cargo build --release -p bfi; cp target/release/bfi bfi-${x%%:*}; done
+          sha256sum bfi-*
+      - name: Models
+        run: |
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o $q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c Q8_0.gguf | sha256sum -c -
+      - name: Interleaved rounds
+        run: |
+          export BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l); echo "HOST threads $BFI_THREADS"
+          names=($(for x in $REVS; do echo ${x%%:*}; done | grep -v prof)); k=${#names[@]}
+          for r in $(seq 1 $ROUNDS); do for q in Q4_K_M Q8_0; do for s in $SIZES; do for i in $(seq 0 $((k-1))); do
+            e=${names[$(( (i + r) % k ))]}
+            ./bfi-$e bench $q.gguf --pp ${s%-*} --tg ${s#*-} 2>&1 | grep -E '\| (pp|tg)[0-9]|generated [0-9]' | sed "s/^/AB $e $q $s /"
+          done; done; done; done > ab.txt
+          head -4 ab.txt
+          for r in 1 2 3 4 5; do for s in 128 512; do ATTNPROF=1 ./bfi-prof bench Q8_0.gguf --pp $s --tg 1 2>&1 | grep -aE "^ATT" | sed "s/^/RES r$r m1 pp$s /"; done; done
+          python3 - <<'PY'
+          import collections,os,re,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('ab.txt'):
+              m=re.match(r'AB (\S+) (\S+) (\S+) .*\| *([^|]+?) *\| *([\d.]+) *\|\s*$',l)
+              if m: d[m.group(2,3,4)][m.group(1)].append(float(m.group(5)))
+          f=lambda v: f"{s.median(v):.2f} ({min(v):.2f}-{max(v):.2f}) n={len(v)}" if v else '-'
+          for k,v in d.items(): print('RES',*k,*(f"| {n.split(':')[0]} {f(v[n.split(':')[0]])}" for n in os.environ['REVS'].split() if not n.startswith('prof')))
+          PY
+          grep -c generated ab.txt | sed 's/^/HOST short runs /' || true
