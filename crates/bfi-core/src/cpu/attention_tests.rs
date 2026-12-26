@@ -292,3 +292,16 @@ fn regression_a_decode_equals_its_prefill_row_for_every_cache_type_and_row_count
         }
     }
 }
+
+#[test]
+fn regression_a_prefill_by_panels_is_the_same_at_any_thread_count() {
+    // regression: a unit's panels (`attention_panels`) depend on how many tokens the thread
+    // count gives it.
+    let (tq, hq, hkv, d) = (77, 6, 2, 64);
+    let (q, k, v) = (synthetic_floats(tq * hq * d, 1), synthetic_floats(tq * hkv * d, 2), synthetic_floats(tq * hkv * d, 3));
+    let want = reference(&q, &k, &v, (tq, hq, d), (tq, hkv));
+    for threads in [1, 2, 3, 8, 64] {
+        let got = on_threads(threads, || attention_rows(&q, &k, &v, (tq, hq, d), (tq, hkv), true));
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{threads} threads");
+    }
+}

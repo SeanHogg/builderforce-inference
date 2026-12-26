@@ -8,6 +8,7 @@
 //! entry gives that loop's bits, so nothing depends on which one ran:
 //! - [`AttnRows::dots`] is the level's `dot_f32` per query row;
 //! - [`AttnRows::add_rows`] is the level's `axpy` per key, in key order, zeros skipped;
+//! - [`AttnPanels`] is those two and `softmax`, with a query row per lane;
 //! - `softmax`, `swiglu` and `quantize` are the scalar loops' float operations per
 //!   element (`exp` is `simd::expf::exp`);
 //! - a [`WideGroup`] is the type's 1-row tile per (row, token).
@@ -40,9 +41,50 @@ pub(crate) struct AttnRows {
     pub min_rows: usize,
 }
 
+/// Query rows of a panel ([`AttnPanels`]).
+pub(crate) const PANEL_ROWS: usize = 16;
+
+/// One value of each of a panel's query rows.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+pub(crate) struct Lanes(pub [f32; PANEL_ROWS]);
+
+impl Lanes {
+    pub const ZERO: Lanes = Lanes([0.0; PANEL_ROWS]);
+}
+
+/// At most [`PANEL_ROWS`] queries of `panel.len()` floats in the order the level's `score`
+/// reads them. It scores the rows past the last query too, as any numbers.
+pub(crate) type PackFn = fn(queries: &[&[f32]], panel: &mut [Lanes]);
+/// `out[s].0[r] = dot_f32(keys[s · stride..][..d], query r) · scale` for a packed panel of `d`.
+pub(crate) type ScoreFn = fn(panel: &[Lanes], keys: &[f32], stride: usize, scale: f32, out: &mut [Lanes]);
+/// Every lane, over `s` in order, as [`Prefill::softmax`] of its own row.
+pub(crate) type SoftmaxFn = fn(scores: &mut [Lanes]);
+/// `outs[r] += Σ_s weights[s].0[r] · values[s · stride..][..d]` in key order `s`, a zero
+/// weight's row skipped.
+pub(crate) type AddPanelFn = fn(outs: &mut [&mut [f32]], weights: &[Lanes], values: &[f32], stride: usize);
+
+/// Attention over F32 K/V with a unit's scores kept key by key, [`PANEL_ROWS`] query rows
+/// side by side: a softmax and its running sums take a register of rows per key. AVX-512
+/// only: with NEON's registers of 4 a Neoverse V3 prompt was no faster (run 51882335405).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct AttnPanels {
+    pub pack: PackFn,
+    pub score: ScoreFn,
+    pub softmax: SoftmaxFn,
+    pub add: AddPanelFn,
+    /// The head widths it takes: whole steps of the level's `dot_f32`.
+    pub step: usize,
+    /// Fewest query rows per panel of a unit for which this beats [`AttnRows`] (a short
+    /// panel costs a full one), as timed on a CPU of the level (`cpu::prefill_sizes_tests`).
+    pub min_rows: usize,
+}
+
 /// One level's table.
 pub(crate) struct Prefill {
     pub attn: Option<AttnRows>,
+    pub panels: Option<AttnPanels>,
     /// `row = softmax(row)` (`cpu::elementwise::softmax_row`'s contract).
     pub softmax: Option<fn(&mut [f32])>,
     pub swiglu: Option<SwigluFn>,
@@ -52,7 +94,7 @@ pub(crate) struct Prefill {
 }
 
 /// No entry: every caller runs its own loop.
-pub(crate) static NONE: Prefill = Prefill { attn: None, softmax: None, swiglu: None, quantize: None, wide: &[] };
+pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[] };
 
 /// The active level's table ([`NONE`] under `BFI_SIMD=scalar`).
 pub(crate) fn active() -> &'static Prefill {
