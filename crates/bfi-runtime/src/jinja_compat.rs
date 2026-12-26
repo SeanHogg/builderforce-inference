@@ -15,8 +15,12 @@ const ESCAPED_BYTES: usize = 6;
 
 /// What a template said through `raise_exception`: the source of the error that ends its render.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct Raised(pub(crate) String);
+#[error("{why}")]
+pub(crate) struct Raised {
+    pub(crate) why: String,
+    /// The instructions the render had left.
+    pub(crate) fuel_left: u64,
+}
 
 /// Register the shims on `env`. What `replace` makes, the method and minijinja's filter,
 /// comes out of `room`.
@@ -36,8 +40,10 @@ pub fn install(env: &mut Environment<'_>, room: Room) {
         filters::replace(state, s, from, to)
     });
     env.set_unknown_method_callback(move |_, value, method, args| unknown_method(value, method, args, &room));
-    env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
-        Err(Error::new(ErrorKind::InvalidOperation, msg.clone()).with_source(Raised(msg)))
+    env.add_function("raise_exception", |state: &State, msg: String| -> Result<Value, Error> {
+        // A render without fuel has none to hand on.
+        let fuel_left = state.fuel_levels().map_or(0, |(_, left)| left);
+        Err(Error::new(ErrorKind::InvalidOperation, msg.clone()).with_source(Raised { why: msg, fuel_left }))
     });
 }
 

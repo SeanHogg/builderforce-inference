@@ -14,7 +14,8 @@ use crate::prompt_error::PromptError;
 
 /// The template instructions a render may run, and the bytes it may write. As many bytes again
 /// may come out of its `{{ }}` (before any escaping) and `replace`, all together, also where a
-/// `{% set %}` block or a macro captures the text.
+/// `{% set %}` block or a macro captures the text. A conversation that is refused and rendered
+/// again, folded, has these once for both renders.
 ///
 /// Not a full bound on what a template costs: minijinja 2.24 has no hook in its other
 /// operators and filters.
@@ -81,16 +82,20 @@ pub(super) fn bound(env: &mut Environment, limits: TemplateLimits) -> Room {
     room
 }
 
-/// Render `template`, whose environment [`bound`] holds to `limits`. Past them, and where the
-/// template itself refuses the conversation, the error is a [`PromptError`].
-pub(super) fn render(template: &Template, context: Value, limits: TemplateLimits) -> Result<String> {
-    let mut out = Capped { bytes: Vec::new(), room: limits.bytes, full: false };
+/// Render `template`, whose environment [`bound`] holds to `limits`, with the instructions and
+/// output bytes `left` of them. Past them, and where the template itself refuses the
+/// conversation, the error is a [`PromptError`]. A refusal takes what it used out of `left`.
+pub(super) fn render(template: &Template, context: Value, limits: TemplateLimits, left: &mut TemplateLimits) -> Result<String> {
+    let mut out = Capped { bytes: Vec::new(), room: left.bytes, full: false };
     let rendered = template.render_captured_to(context, &mut out).map(drop);
     match rendered {
         Ok(()) => Ok(String::from_utf8(out.bytes)?),
         Err(e) if out.full || out_of_fuel(&e) => Err(PromptError::Template(limits).into()),
         Err(e) => {
-            let refused = causes::<Raised>(&e).next().map(|raised| PromptError::Refused(raised.0.clone()));
+            let refused = causes::<Raised>(&e).next().map(|raised| {
+                *left = TemplateLimits { instructions: raised.fuel_left, bytes: out.room };
+                PromptError::Refused(raised.why.clone())
+            });
             Err(refused.map_or_else(|| e.into(), Into::into))
         }
     }

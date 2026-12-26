@@ -1,17 +1,20 @@
 //! Chat-template rendering (`tokenizer.chat_template`, minijinja) with fallbacks.
 //!
-//! A template that refuses the conversation (`raise_exception`) is a refusal of the prompt.
-//! Otherwise the order is: the GGUF's own template (with [`crate::jinja_compat`] shims) →
+//! A template that refuses the conversation (`raise_exception`) gets it once more, folded into
+//! the turns most templates take; a second refusal is a refusal of the prompt, for the first
+//! reason. For a template that cannot run, the order is: the GGUF's own template (with [`crate::jinja_compat`] shims) →
 //! ChatML when the template is ChatML-shaped but uses Jinja we cannot run →
 //! `role: content` lines.
 
 use anyhow::Result;
-use minijinja::{context, Environment, Value};
+use minijinja::Value;
 use serde::Serialize;
 
 use crate::prompt_error::PromptError;
 
+mod fold;
 mod limits;
+mod render;
 
 pub use limits::TemplateLimits;
 pub(crate) use limits::Room;
@@ -68,21 +71,23 @@ impl ChatTemplate<'_> {
         rendered
     }
 
-    /// The prompt for `messages`. Where there is no template, or this engine cannot run it,
+    /// The prompt for `messages`. `retry` is the same conversation as folding needs it, made
+    /// only where the template refuses the first. Where there is no template, or this engine cannot run it,
     /// `builtin` makes it then, and the prompt says why it did. A template that refuses the
-    /// conversation is an error, since any other prompt is one the model was not made for, and
-    /// so is a render over [`LIMITS`]: another try would cost as much.
+    /// conversation, folded too, is an error, since any other prompt is one the model was not
+    /// made for, and so is a render over [`LIMITS`]: another try would cost as much.
     pub(crate) fn prompt(
         self,
         messages: impl FnOnce() -> Value,
+        retry: impl FnOnce() -> Value,
         tools: Option<&serde_json::Value>,
         builtin: impl FnOnce() -> String,
     ) -> Result<ChatPrompt, PromptError> {
         if self.is_empty() {
-            return Ok(ChatPrompt { text: builtin(), warning: None });
+            return Ok(ChatPrompt { text: builtin(), warning: None, folded: false });
         }
-        let failure = match render_template(self, messages(), tools, true) {
-            Ok(text) => return Ok(ChatPrompt { text, warning: None }),
+        let failure = match render::render(LIMITS, self, messages(), retry, tools, true) {
+            Ok(render::Rendered { text, folded }) => return Ok(ChatPrompt { text, warning: None, folded }),
             Err(e) => match e.downcast::<PromptError>() {
                 Ok(refused) => return Err(refused),
                 Err(failure) => failure,
@@ -90,7 +95,7 @@ impl ChatTemplate<'_> {
         };
         let format = if is_chatml(self.source) { "ChatML" } else { "`role: content` lines" };
         let warning = format!("the model's chat template failed, so the prompt is {format}: {failure:#}");
-        Ok(ChatPrompt { text: builtin(), warning: Some(warning) })
+        Ok(ChatPrompt { text: builtin(), warning: Some(warning), folded: false })
     }
 }
 
@@ -101,6 +106,9 @@ pub struct ChatPrompt {
     /// Why it is not the model's own template's, for the host to report ([`OnceReport`]):
     /// this crate has no log that every host reads.
     pub warning: Option<String>,
+    /// Whether the template refused the conversation and `text` is its render of the folded
+    /// one: `system` and `tool` turns as labeled user text, no role twice in a row.
+    pub folded: bool,
 }
 
 /// Lets the first warning of a loaded model through. A template that fails does so at every
@@ -134,6 +142,7 @@ pub fn apply_chat_template<'a>(
 /// `name`, and `tools` is exposed to the template (Qwen3 renders its own
 /// `<tools>` block and expects `<tool_call>` output). The result is for
 /// `Tokenizer::encode` with `add_special`, which adds the BOS the model asks for.
+/// A template that refuses `messages` renders them folded ([`ChatPrompt::folded`]).
 pub fn render_template<'a>(
     template: impl Into<ChatTemplate<'a>>,
     messages: Value,
@@ -150,34 +159,16 @@ fn render_within(
     tools: Option<&serde_json::Value>,
     add_generation_prompt: bool,
 ) -> Result<String> {
-    let mut env = Environment::new();
-    let room = limits::bound(&mut env, limits);
-    // What chat templates are written for: transformers and llama.cpp set both. A trailing
-    // newline of the template is dropped by default here, as in Jinja2.
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    crate::jinja_compat::install(&mut env, room);
-    env.add_template("chat", template.source)?;
-    let tmpl = env.get_template("chat")?;
-    let tools = tools
-        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
-        .map(Value::from_serialize);
-    let context = context! {
-        messages => messages,
-        tools => tools,
-        add_generation_prompt => add_generation_prompt,
-        bos_token => template.bos,
-        eos_token => template.eos,
-    };
-    let rendered = limits::render(&tmpl, context, limits)?;
-    Ok(template.without_added_tokens(rendered))
+    let again = messages.clone();
+    render::render(limits, template, messages, move || again, tools, add_generation_prompt).map(|rendered| rendered.text)
 }
 
 /// The prompt a model sees for `messages`: the GGUF template when it renders, else
 /// [`builtin_prompt`] and a warning.
 pub fn chat_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> Result<ChatPrompt, PromptError> {
     let template = template.into();
-    template.prompt(|| Value::from_serialize(messages), None, || builtin_prompt(template, messages))
+    let values = || Value::from_serialize(messages);
+    template.prompt(values, values, None, || builtin_prompt(template, messages))
 }
 
 /// [`chat_prompt`] for a command-line tool: what went wrong is on stderr, and where a server
@@ -185,7 +176,7 @@ pub fn chat_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMe
 pub fn render_prompt<'a>(template: impl Into<ChatTemplate<'a>>, messages: &[ChatMessage]) -> String {
     let template = template.into();
     let prompt = chat_prompt(template, messages)
-        .unwrap_or_else(|e| ChatPrompt { text: builtin_prompt(template, messages), warning: Some(e.to_string()) });
+        .unwrap_or_else(|e| ChatPrompt { text: builtin_prompt(template, messages), warning: Some(e.to_string()), folded: false });
     if let Some(warning) = prompt.warning {
         eprintln!("bfi: {warning}");
     }
@@ -234,6 +225,8 @@ fn turns(messages: &[ChatMessage], [open, between, close]: [&str; 3], generation
     s
 }
 
+#[cfg(test)]
+mod fold_tests;
 #[cfg(test)]
 mod real_templates;
 #[cfg(test)]

@@ -60,15 +60,18 @@ jobs:
         with:
           path: models
           key: family-check-${{ hashFiles('bench/models.mjs') }}
-      - name: Build bfi, the addon and the wasm artifact
+      - name: Build bfi, the addon, the wasm artifact and the template report
         run: |
           set -euo pipefail
           cargo build --release -p bfi
+          cargo build --release -p bfi-runtime --example template_tools
           node crates/bfi-node/build.mjs
           (cd crates/bfi-web && npm run build)
       # Their own tests, which no other workflow runs before a release.
       - name: The chat, tokenizer and decode-loop tests
         run: cargo test --release -p bfi-runtime --lib
+      - name: The template report's tests
+        run: cargo test --release -p bfi-runtime --example template_tools
       - name: The server's and the command line's tests
         run: cargo test --release -p bfi-server -p bfi
       - run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs
@@ -79,8 +82,8 @@ jobs:
           SLOW: ${{ github.ref != 'refs/heads/main' && 'qwen35-bonsai2-2b qwen35-bonsai2-4b' || '' }}
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
-          --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3
-          qwen35 $SLOW
+          --dir models --template-tools target/release/examples/template_tools
+          qwen3 llama llama-spm llama-mistral gemma3 phi3 qwen35 $SLOW
       # Same release and hash as arch-parity.yml. The published files above are older than the
       # padding llama.cpp's writer gives a tensor's dims since b13341.
       - name: A file that llama.cpp b13628 wrote

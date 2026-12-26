@@ -8,14 +8,18 @@
  * a family needs both.
  *
  *   node scripts/family-check.mjs --bfi <bfi> --node <package dir> --web <dir of bfi_web.js>
- *     --dir <models> [--quantize <llama-quantize>] <name in bench/models.mjs>...
+ *     --dir <models> [--quantize <llama-quantize>] [--template-tools <template_tools>]
+ *     <name in bench/models.mjs>...
+ *
+ * With `--template-tools` (crates/bfi-runtime/examples/template_tools.rs) each model's line about
+ * whether its chat template renders offered tools is printed, and added to CI's job summary.
  *
  * With `--quantize` the engines read a copy of each file that llama.cpp wrote, the weights
  * unchanged, and answer as the native one does on the file itself: bfi reads what llama.cpp's
  * writer makes of a header now, which the published files may be older than.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -27,11 +31,13 @@ import { runProbe } from '../bench/run-probe.mjs';
 
 const text = { type: 'string' };
 const { values, positionals } = parseArgs({
-  options: { bfi: text, node: text, web: text, dir: text, quantize: text, port: { type: 'string', default: '18434' } },
+  options: { bfi: text, node: text, web: text, dir: text, quantize: text, 'template-tools': text, port: { type: 'string', default: '18434' } },
   allowPositionals: true,
 });
 // A lookup that found no tool must not pass as a check of the files themselves.
 if (values.quantize !== undefined && !existsSync(values.quantize)) throw new Error(`--quantize: no file "${values.quantize}"`);
+const templateTools = values['template-tools'];
+if (templateTools !== undefined && !existsSync(templateTools)) throw new Error(`--template-tools: no file "${templateTools}"`);
 /**
  * `limitMs` is what an engine gets for one answer. The slowest to the first two questions, phi3 in
  * Chrome, takes 3.5 minutes, and to THOUGHT, Bonsai 2 4B there, about 12. The job takes about 17
@@ -153,6 +159,26 @@ async function compareNative(file, given, question) {
   }
 }
 
+/** A line of the job's summary, where CI keeps one. */
+const summarize = (line) => {
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
+};
+
+/** Models whose template could not be probed at all: unlike any outcome of a probe, a failure. */
+let unprobed = 0;
+/** Whether `file`'s chat template renders offered tools: one line, printed and summarized. */
+function reportTemplateTools(name, file) {
+  let line;
+  try {
+    line = execFileSync(resolve(templateTools), [file], { encoding: 'utf8', timeout: MINUTE }).trim();
+  } catch (e) {
+    unprobed += 1;
+    line = `probe failed: ${e.message.replace(/\s+/g, ' ')}`;
+  }
+  console.log(`template tools: ${line}`);
+  summarize(`- **${name}**: ${line}`);
+}
+
 let asked = 0;
 let failed = 0;
 const report = (result) => {
@@ -160,6 +186,7 @@ const report = (result) => {
   asked += 1;
   failed += result.startsWith('ok') ? 0 : 1;
 };
+if (templateTools !== undefined) summarize('### Offered tools in chat templates\n');
 for (const model of pickModels(positionals)) {
   // Alone in its folder, which `bfi serve` takes as its store.
   const dir = resolve(values.dir, model.name);
@@ -167,10 +194,12 @@ for (const model of pickModels(positionals)) {
   const given = await fetchModel(model, dir);
   const file = values.quantize !== undefined ? copied(given, model.name) : given;
   console.log(`\n== ${model.name} (${model.file}${file === given ? '' : ', copied by llama-quantize'})`);
+  if (templateTools !== undefined) reportTemplateTools(model.name, given);
   for (const question of QUESTIONS[model.name] ?? [LONG, SHORT]) {
     if (file !== given) report(await compareNative(file, given, question));
     for (const kind of Object.keys(KERNELS)) report(await compare(file, given, kind, question));
   }
 }
 console.log(`\n${failed} of ${asked} comparisons failed, ${killed} probes killed`);
-process.exitCode = failed ? 1 : 0;
+if (unprobed) console.log(`${unprobed} chat templates could not be probed`);
+process.exitCode = failed || unprobed ? 1 : 0;

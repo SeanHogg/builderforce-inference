@@ -54,17 +54,18 @@ impl Prompt {
     pub(crate) fn render<'a>(&self, template: impl Into<ChatTemplate<'a>>) -> Result<ChatPrompt, PromptError> {
         match self {
             Prompt::Chat(messages) => chat_prompt(template, messages),
-            Prompt::Raw(p) => Ok(ChatPrompt { text: p.clone(), warning: None }),
+            Prompt::Raw(p) => Ok(ChatPrompt { text: p.clone(), warning: None, folded: false }),
         }
     }
 }
 
 impl Loaded {
-    /// The text its engine is given for `prompt`.
-    pub(crate) fn render(&mut self, prompt: &Prompt) -> Result<String, ApiError> {
-        let ChatPrompt { text, warning } = prompt.render(self.engine.chat_template()).map_err(anyhow::Error::from)?;
+    /// The text its engine is given for `prompt`, and whether it was folded
+    /// ([`ChatPrompt::folded`]).
+    pub(crate) fn render(&mut self, prompt: &Prompt) -> Result<(String, bool), ApiError> {
+        let ChatPrompt { text, warning, folded } = prompt.render(self.engine.chat_template()).map_err(anyhow::Error::from)?;
         self.template_warning.report(warning, |why| eprintln!("bfi serve: {}: {why}", self.name));
-        Ok(text)
+        Ok((text, folded))
     }
 }
 
@@ -81,13 +82,13 @@ pub(crate) async fn respond(state: &AppState, model: &str, prompt: Prompt, param
         let probe = emit.probe();
         with_loaded(&state, &model, move || probe.is_closed(), |loaded| {
             emit.model(&loaded.name);
-            let text = loaded.render(&prompt)?;
+            let (text, prompt_folded) = loaded.render(&prompt)?;
             // The clock is marked at every TOKEN, as on the non-streamed route: one decode
             // window, even while text is held back for an incomplete UTF-8 sequence.
             let (_, usage) = loaded.timed(|engine, clock| {
                 engine.generate_text_events(&text, params, &mut || clock.mark_token(), &mut |ev| emit.event(ev))
             })?;
-            Ok(usage)
+            Ok(Usage { prompt_folded, ..usage })
         })
     })
     .await
