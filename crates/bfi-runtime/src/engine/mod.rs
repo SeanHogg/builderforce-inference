@@ -279,9 +279,14 @@ impl Engine {
 
     /// [`Self::embed`] and the number of tokens it read (for usage counts).
     pub fn embed_counted(&self, text: &str) -> Result<(Vec<f32>, usize)> {
-        let ids = self.tokenizer.encode(text, false)?;
-        let ids = bfi_models::embed_input_ids(&ids, self.tokenizer.eos(), self.model.n_ctx());
+        let ids = self.embed_input(text)?;
         Ok((self.embed_ids(&ids)?, ids.len()))
+    }
+
+    /// The token ids that [`Self::embed`] reads for `text`, the end token included.
+    pub fn embed_input(&self, text: &str) -> Result<Vec<u32>> {
+        let ids = self.tokenizer.encode(text, false)?;
+        Ok(bfi_models::embed_input_ids(&ids, self.tokenizer.eos(), self.model.n_ctx()))
     }
 
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to
