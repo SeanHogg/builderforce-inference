@@ -178,3 +178,49 @@ fn regression_tensors_that_share_bytes_are_refused_by_name() {
     assert_eq!(stream(&file(&[("b", &[4], 16), ("a", &[4], 0)], 64)).unwrap(), ["a", "b"], "touching is not sharing");
     assert_eq!(stream(&file(&[("a", &[4], 0), ("none", &[0], 0)], 64)).unwrap(), ["none", "a"], "nor is an empty tensor");
 }
+
+/// The dims of the one tensor of a header that gives it `dims`.
+fn parsed_dims(dims: &[u64]) -> Result<Vec<u64>, GgufError> {
+    Ok(ModelHeader::from_bytes(&file(&[("w", dims, 0)], 64))?.tensors.remove(0).dims)
+}
+
+#[test]
+fn regression_dims_padded_with_ones_are_the_tensors_own() {
+    // regression: ggml's writer pads every tensor to four dims since llama.cpp b13341, and the
+    // outer 1s were read as the shape.
+    let cases: [(&[u64], &[u64]); 12] = [
+        (&[8, 4, 1, 1], &[8, 4]),
+        (&[8, 4], &[8, 4]),
+        // A matrix of one row, a vector, and the vector padded: the same values in one row.
+        (&[8, 1], &[8]),
+        (&[8], &[8]),
+        (&[8, 1, 1, 1], &[8]),
+        // All 1: one dim is kept.
+        (&[1], &[1]),
+        (&[1, 1, 1, 1], &[1]),
+        // No dims are one value, as ggml reads them.
+        (&[], &[1]),
+        // A 1 before a larger dim is the shape's.
+        (&[4, 1, 8], &[4, 1, 8]),
+        (&[4, 1, 8, 1], &[4, 1, 8]),
+        (&[1, 8, 1, 1], &[1, 8]),
+        // An empty tensor stays empty.
+        (&[0, 1, 1, 1], &[0]),
+    ];
+    for (written, own) in cases {
+        assert_eq!(parsed_dims(written).unwrap(), own, "{written:?}");
+    }
+}
+
+#[test]
+fn a_malformed_tensors_dims_are_checked_before_its_padding_is_dropped() {
+    let corrupt = |dims: &[u64], why: &str| {
+        let e = parsed_dims(dims).unwrap_err();
+        assert!(matches!(&e, GgufError::Corrupt(said) if said.contains(why)), "{dims:?}: {e}");
+    };
+    corrupt(&[8, 1, 1, 1, 1], "5 dims");
+    corrupt(&[1; 5], "5 dims");
+    // The message has the dims as they are in the file.
+    corrupt(&[1 << 32, 1 << 32, 1, 1], "[4294967296, 4294967296, 1, 1]");
+    corrupt(&[1 << 32, 1, 1 << 32, 1], "[4294967296, 1, 4294967296, 1]");
+}

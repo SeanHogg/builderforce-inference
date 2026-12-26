@@ -27,7 +27,7 @@ static QWEN3_LIKE: Family = Family {
 static UNFUSED_PHI3: Family = Family { name: "llama", fused: Fused::None, ..crate::family::registry::PHI3_FAMILY };
 
 /// The qwen3 toy header renamed to `arch` (every `qwen3.*` key under `{arch}.*`).
-fn toy_meta(arch: &str, n_layer: u32) -> BTreeMap<String, MetaValue> {
+pub(super) fn toy_meta(arch: &str, n_layer: u32) -> BTreeMap<String, MetaValue> {
     qwen3_toy_meta(n_layer, 16)
         .into_iter()
         .map(|(k, v)| match k.strip_prefix("qwen3.") {
@@ -158,7 +158,7 @@ fn regression_a_family_entry_need_not_be_static() {
 }
 
 /// The two-layer toy as each family stores it.
-fn family_toys() -> [(&'static str, Vec<TensorWrite>); 3] {
+pub(super) fn family_toys() -> [(&'static str, Vec<TensorWrite>); 3] {
     let gemma = {
         let mut t = toy_tensors(2);
         for i in 0..2 {
@@ -263,12 +263,7 @@ fn the_activation_and_norm_variants_change_the_logits() {
 
 /// `BfiEngine`'s CPU load of a file: a session of 8 tokens.
 fn stream(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> anyhow::Result<crate::Session> {
-    let (stream, tensors) = crate::test_fixtures::streamed_whole(&write_gguf(meta, tensors).unwrap());
-    let mut loader = crate::StreamLoader::new(Arc::new(CpuBackend), stream.header().unwrap())?;
-    for t in tensors {
-        loader.accept(t)?;
-    }
-    loader.finish(8, bfi_core::DType::F32)
+    crate::test_fixtures::stream_session(&write_gguf(meta, tensors).unwrap(), None, 8)
 }
 
 #[test]

@@ -8,23 +8,30 @@
  * a family needs both.
  *
  *   node scripts/family-check.mjs --bfi <bfi> --node <package dir> --web <dir of bfi_web.js>
- *     --dir <models> <name in bench/models.mjs>...
+ *     --dir <models> [--quantize <llama-quantize>] <name in bench/models.mjs>...
+ *
+ * With `--quantize` the engines read a copy of each file that llama.cpp wrote, the weights
+ * unchanged, and answer as the native one does on the file itself: bfi reads what llama.cpp's
+ * writer makes of a header now, which the published files may be older than.
  */
-import { spawn } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { spawnCapture } from '../bench/engines-bench.mjs';
+import { readHeader } from '../bench/gguf-head.mjs';
 import { postJson } from '../bench/local-server.mjs';
 import { fetchModel, pickModels } from '../bench/models.mjs';
 
 const text = { type: 'string' };
 const { values, positionals } = parseArgs({
-  options: { bfi: text, node: text, web: text, dir: text, port: { type: 'string', default: '18434' } },
+  options: { bfi: text, node: text, web: text, dir: text, quantize: text, port: { type: 'string', default: '18434' } },
   allowPositionals: true,
 });
+// A lookup that found no tool must not pass as a check of the files themselves.
+if (values.quantize !== undefined && !existsSync(values.quantize)) throw new Error(`--quantize: no file "${values.quantize}"`);
 /** The first answer is cut at `max` tokens. The second must end by itself `within` so many. */
 const LONG = { prompt: 'Name three animals that live in the sea and say one thing about each.', max: 32 };
 const SHORT = { prompt: 'What is the capital of France? Answer with one word.', max: 32, within: 10 };
@@ -88,10 +95,10 @@ async function probe(kind, file, { prompt, max }) {
  */
 const KERNELS = { node: {}, web: { BFI_SIMD: 'scalar' } };
 
-/** One question to one build: the line to print. */
-async function compare(file, kind, question) {
+/** One question about `file` to one build, and to the native engine about `given`: the line to print. */
+async function compare(file, given, kind, question) {
   try {
-    const want = await native(file, KERNELS[kind], question);
+    const want = await native(given, KERNELS[kind], question);
     const got = await probe(kind, file, question);
     const ended = got.finish === 'stop' && got.tokens <= question.within && !END_MARKER.test(got.text);
     const same = want.text !== '' && got.text === want.text && got.tokens === want.tokens && (!question.within || ended);
@@ -101,21 +108,45 @@ async function compare(file, kind, question) {
   }
 }
 
+/** llama.cpp's copy of `given`, alone in its folder. Each tensor has the four dims its writer gives it. */
+function copied(given, name) {
+  const dir = resolve(`${values.dir}-copied`, name);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, basename(given));
+  execFileSync(values.quantize, [given, file, 'COPY'], { stdio: ['ignore', 'ignore', 'inherit'] });
+  const ranks = new Set(readHeader(readFileSync(file)).tensors.map((t) => t.dims.length));
+  if (ranks.size !== 1 || !ranks.has(4)) throw new Error(`llama-quantize wrote tensors of ${[...ranks]} dims, not 4`);
+  return file;
+}
+
+/** The native engine's answer about a copy and about the file itself: the line to print. */
+async function compareNative(file, given, question) {
+  try {
+    const [want, got] = [await native(given, {}, question), await native(file, {}, question)];
+    const same = want.text !== '' && got.text === want.text && got.tokens === want.tokens;
+    return `${same ? 'ok  ' : 'FAIL'} native: ${JSON.stringify(got)}${same ? '' : `, of the file itself ${JSON.stringify(want)}`}`;
+  } catch (e) {
+    return `FAIL native: ${e.message}`;
+  }
+}
+
 let asked = 0;
 let failed = 0;
+const report = (result) => {
+  console.log(result);
+  asked += 1;
+  failed += result.startsWith('ok') ? 0 : 1;
+};
 for (const model of pickModels(positionals)) {
   // Alone in its folder, which `bfi serve` takes as its store.
   const dir = resolve(values.dir, model.name);
   mkdirSync(dir, { recursive: true });
-  const file = await fetchModel(model, dir);
-  console.log(`\n== ${model.name} (${model.file})`);
+  const given = await fetchModel(model, dir);
+  const file = values.quantize !== undefined ? copied(given, model.name) : given;
+  console.log(`\n== ${model.name} (${model.file}${file === given ? '' : ', copied by llama-quantize'})`);
   for (const question of QUESTIONS[model.name] ?? [LONG, SHORT]) {
-    for (const kind of Object.keys(KERNELS)) {
-      const result = await compare(file, kind, question);
-      console.log(result);
-      asked += 1;
-      failed += result.startsWith('ok') ? 0 : 1;
-    }
+    if (file !== given) report(await compareNative(file, given, question));
+    for (const kind of Object.keys(KERNELS)) report(await compare(file, given, kind, question));
   }
 }
 console.log(`\n${failed} of ${asked} comparisons failed`);

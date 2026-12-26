@@ -165,6 +165,18 @@ pub fn streamed_whole(bytes: &[u8]) -> (TensorStream, Vec<StreamedTensor>) {
     (stream, tensors)
 }
 
+/// `bytes` loaded as `BfiEngine`'s CPU backend does, for `n_ctx` tokens of F32 cache.
+pub fn stream_session(bytes: &[u8], adapter: Option<&crate::LoraAdapter>, n_ctx: usize) -> anyhow::Result<crate::Session> {
+    let (stream, tensors) = streamed_whole(bytes);
+    let adapter = adapter.map(|a| std::sync::Arc::new(a.clone()));
+    let backend = std::sync::Arc::new(bfi_core::CpuBackend);
+    let mut loader = crate::StreamLoader::new_adapted(backend, stream.header().unwrap(), adapter)?;
+    for t in tensors {
+        loader.accept(t)?;
+    }
+    loader.finish(n_ctx, bfi_core::DType::F32)
+}
+
 /// A `256 x rows` matrix of `ty`: [`pattern`] in a float type, made-up blocks in a packed one.
 fn typed(name: &str, rows: u64, ty: &'static GgmlType, seed: usize) -> TensorWrite {
     let n = 256 * rows as usize;

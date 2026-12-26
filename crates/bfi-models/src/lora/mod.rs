@@ -216,10 +216,10 @@ fn base_in_out(dims: &[u64]) -> (usize, usize) {
     (base_in, base_out)
 }
 
-/// The GGUF `dims` (innermost first: `[n_in, n_out]`) against the pair's `[n_out, n_in]`.
+/// The GGUF `dims` (innermost first: `[n_in, n_out]`, `[n_in]` for one row) against the pair's `[n_out, n_in]`.
 fn check_shape(tensor: &str, pair: &LoraPair, dims: &[u64]) -> Result<(), LoraError> {
     let (base_in, base_out) = base_in_out(dims);
-    if dims.len() < 2 || base_in != pair.n_in || base_out != pair.n_out {
+    if base_in != pair.n_in || base_out != pair.n_out {
         return Err(LoraError::ShapeMismatch {
             tensor: tensor.to_string(),
             base_out,
