@@ -5,57 +5,66 @@ one-token step then reads one stream and fills a whole vector of rows per instru
 bits in another order, so a model takes the same memory and gives the same tokens. A weight is kept in one order only;
 where the layout is on, a long prompt packs its tiles from the groups.
 
-**It is on for the kinds of CPU below, each of which has a member that was measured to gain:** Neoverse-N2, EPYC 9V74, Xeon
-6973P-C and Xeon 6975P-C. Every other CPU that reports the same features stores groups unmeasured, such as an Apple chip or
-another Neoverse with `i8mm`, or a Zen 5 that runs at half width. Below, "rows" is the GGUF order and "layout" what the
-build chose by itself, both from the same binary (`BFI_WEIGHT_LAYOUT=gguf` for rows) in the same job. Speeds are tokens/s,
-median (min–max); tg128 is decode, 128 tokens; pp512 is a 512-token prompt. "Overlap" means the ranges overlap: no claim
-either way. Neoverse runs use 4 threads, x64 runs 2. Do not compare across CPUs or jobs.
+**It is on for the kinds of CPU below, each of which has a member that was measured to gain:** Neoverse-N2, EPYC 9V74,
+Xeon 6973P-C, Xeon 6975P-C, and for Q4_K and Q6_K alone a Xeon Platinum 8573C whose VM hid AMX and a Xeon Platinum 8370C. Every other CPU that
+reports the same features stores groups unmeasured, such as an Apple chip or another Neoverse with `i8mm`, or a Zen 5
+that runs at half width. A wrong choice costs speed, never output, and `BFI_WEIGHT_LAYOUT=gguf` undoes it. Below, "rows"
+is the GGUF order and "layout" what the build chose by itself unless the heading says it was forced, both from the same
+binary (`BFI_WEIGHT_LAYOUT=gguf` for rows) in the same job. **All speeds here, decode included, are historical:** every
+measured build was older than the attention changes in `0640727` and `2764907`. Speeds are
+tokens/s, median (min–max); tg128 is decode, 128 tokens; pp512 is a 512-token prompt. "Overlap" means the ranges
+overlap: no claim either way. Neoverse runs use 4 threads, x64 runs 2. Do not compare across CPUs or jobs.
 
 ## Which CPUs store groups
 
 arm64: every CPU with `dotprod` and `i8mm`. x64: by what CPUID reports (`simd/x86/grouped.rs`), never by a model name.
 
-| CPU | What it reports | Stored as | Measured in |
-|---|---|---|---|
-| Neoverse-N2 | `dotprod`, `i8mm` | groups | 3 machines, run 51873562723 |
-| EPYC 9V74 | 256-bit data paths (8000_001A EAX 6) | groups | 3 machines, run 51873562723; 1 in 51854093930 |
-| Xeon 6973P-C | Intel, AMX-INT8 | groups | 1 machine, run 51873562723 |
-| Xeon 6975P-C | Intel, AMX-INT8 | groups | 2 machines, run 51854093930 |
-| Xeon Platinum 8573C, VM shows AMX | Intel, AMX-INT8 | groups | see below |
-| Xeon Platinum 8573C, VM hides AMX | Intel, no width, no AMX | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine, run 51887485641 |
-| EPYC 9V45 | no width (EAX 2) | rows | 1 machine each, runs 51873562723 and 51866894198 |
-| Xeon Platinum 8370C | Intel, no width, no AMX | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine each, runs 51854093930 and 51874971451 (groups forced) |
-| EPYC 7763 | no AVX-512 | rows | 1 machine, run 51873562723 |
+"Measured" below means a log of the cited run shows the bit. "Inferred" means it does not, or none is cited here: the
+value is what the CPU model or the build's choice implies.
 
+| CPU | Bits taken to be reported | Measured or inferred | Stored as | Speeds measured in |
+|---|---|---|---|---|
+| Neoverse-N2 | `dotprod`, `i8mm` | not CPUID (arm64) | groups | 3 machines, run 51873562723 |
+| EPYC 9V74 | 256-bit data paths (8000_001A EAX 6) | width measured (51873562723) | groups | 3 machines, run 51873562723; 1 in 51854093930 |
+| Xeon 6973P-C | Intel, AMX-INT8 | AMX measured (51873562723, leaf 7 EDX `23d14010`); rest inferred | groups | 1 machine, run 51873562723 |
+| Xeon 6975P-C | Intel, AMX-INT8 | inferred | groups | 2 machines, run 51854093930 |
+| Xeon Platinum 8573C, VM shows AMX | Intel, AMX-INT8 | inferred | groups | no speed claim (below) |
+| Xeon Platinum 8573C, VM hides AMX | Intel, no width, AVX-512 VNNI, no AMX | AMX measured (51873562723, leaf 7 EDX `20000010`; 51887485641); VNNI measured (51887485641); width measured (51873562723, 51887485641, raw EAX `00000000`) | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine, run 51887485641 |
+| EPYC 9V45 | no width (EAX 2) | width measured (51873562723) | rows | 1 machine each, runs 51873562723 and 51866894198 |
+| Xeon Platinum 8370C | Intel, no width, no AMX | AMX measured (51874971451, leaf 7 EDX `20000010`); no widths leaf (51874971451, max extended leaf `80000008`); rest inferred | groups for Q4_K and Q6_K, rows for Q8_0 | 1 machine each, runs 51854093930 and 51874971451 (groups forced) |
+| EPYC 7763 | no AVX-512 | inferred | rows | 1 machine, run 51873562723 |
+
+- **Run 51854093930 logged no CPUID for any machine.** Its build stored groups on every AVX-512 VNNI CPU, so groups on
+  its 6975P-C and 8573C machines are no evidence of the AMX bit. Its 8370C bits were not logged either.
 - AMX is a marker for the server Xeons that were measured. No kernel here uses it, and it is not why they gain.
 - The 256-bit rule does not look at the vendor: any AVX-512 VNNI CPU that reports the width matches. Only AMD was measured
   (EPYC 9V74). On an AMD CPU with cores of two widths, the leaf answers for the core the process is on, unless the firmware
   makes all report the same. Such a machine can choose differently from one start to the next: its speed, never its output.
-- **An 8573C gets groups for Q8_0 only where its VM shows AMX.** Of the seven 8573C VMs whose bits were logged, five hide
-  it. The two in run 51854093930 had groups forced and their bits were not logged. No decode run of an 8573C logged AMX as
-  visible, so there is no speed claim for one that shows it.
-- **Intel with AVX-512 VNNI and no AMX stores Q4_K and Q6_K in groups on the word of one machine**, an 8573C that hides AMX. That
-  other Intel CPUs of this kind gain as it does is an assumption: Cascade Lake, Ice Lake, Tiger Lake and Rocket Lake
-  among them. The 8370C, an Ice Lake, gained too, but not in a run made to decide this.
+- **An 8573C gets groups for Q8_0 only where its VM shows AMX.** Later runs, which log CPUID, found 8573C VMs that hide
+  it. No decode run of an 8573C logged AMX as visible, so there is no speed claim for one that shows it.
+- **Intel with AVX-512 VNNI and no AMX stores Q4_K and Q6_K in groups on the word of one machine**, an 8573C that
+  hid AMX. The 8370C, an Ice Lake, gained too, but not in a run made to decide this. The rule is on the CPU's
+  features and not on model names: AVX-512 VNNI visible and AMX not visible. So it also takes in **unmeasured CPUs, for
+  example Cascade Lake, Tiger Lake and Rocket Lake** (not an exhaustive list). Only their speed is at risk, never their
+  output, and `BFI_WEIGHT_LAYOUT=gguf` undoes it.
 - Every other x64 CPU keeps rows. A CPU not in the table is unmeasured.
 
 ## Results: run 51873562723
 
 Seven rounds. llama.cpp `b13628` and ik_llama.cpp `4b410dc`, built from source in the job.
 
-What holds across the machines of this run:
+What held across the machines of this run:
 
-- **Neoverse-N2, all three machines:** decode is faster than rows, llama.cpp and ik_llama.cpp on all four models. pp512 is
+- **Neoverse-N2, all three machines:** decode was faster than rows, llama.cpp and ik_llama.cpp on all four models. pp512 was
   ahead of both there too.
-- **EPYC 9V74, all three machines:** decode is faster than both on Qwen3-0.6B Q4_K_M and Q8_0. 1.7B and 4B overlap llama.cpp
-  on two of the three. ik_llama.cpp leads pp512 on every model.
-- **Xeon 6973P-C, one machine:** decode is faster than both on the three Q4_K_M models; Q8_0 overlaps llama.cpp.
-  ik_llama.cpp has the highest pp512 median on every model; on 0.6B Q4_K_M the ranges overlap.
+- **EPYC 9V74, all three machines:** decode was faster than both on Qwen3-0.6B Q4_K_M and Q8_0. 1.7B and 4B overlapped
+  llama.cpp on two of the three. ik_llama.cpp led pp512 on every model.
+- **Xeon 6973P-C, one machine:** decode was faster than both on the three Q4_K_M models; Q8_0 overlapped llama.cpp.
+  ik_llama.cpp had the highest pp512 median on every model; on 0.6B Q4_K_M the ranges overlapped.
   1.7B Q4_K_M pp512 against the build before the layout (`8c4e0b0`): 177.52 (168.64–187.14) → 171.98 (163.41–183.63),
-  median 3.1% lower, ranges overlap, one machine.
-- **EPYC 7763, one machine:** nothing changes, and bfi is still behind both rivals on the three Q4_K_M models.
-- **EPYC 9V45:** the build keeps rows. This machine had low samples in most cells and nearly everything overlaps. In
+  median 3.1% lower, ranges overlapped, one machine.
+- **EPYC 7763, one machine:** nothing changed, and bfi was still behind both rivals on the three Q4_K_M models.
+- **EPYC 9V45:** the build kept rows. This machine had low samples in most cells and nearly everything overlaps. In
   run 51866894198 the rows path decoded only 0.6B Q4_K_M and Q8_0 faster than both; 1.7B and 4B Q4_K_M overlapped, and
   ik_llama.cpp was ahead at pp512 on all four (tables below).
 - No model lost pp512 with the ranges apart in this run. The 8573C, below, did in others.
@@ -190,7 +199,7 @@ What holds across the machines of this run:
 
 ### EPYC 9V45, groups forced
 
-This is why it keeps rows: 4B decodes 15% slower from groups.
+This is why it keeps rows: 4B decoded 15% slower from groups.
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -234,7 +243,7 @@ Rows in run 51866894198:
 ## Results: run 51854093930
 
 An earlier commit of this layout with the same group kernels, stored on every AVX-512 VNNI CPU. Seven rounds for 0.6B, five
-for 1.7B and 4B.
+for 1.7B and 4B. It logged no CPUID, so no heading here says which bits a machine reported.
 
 ### Xeon 6975P-C, machine 1
 
@@ -268,7 +277,7 @@ for 1.7B and 4B.
 | 1.7B Q4_K_M | 179.97 (178.55–187.36) | 180.79 (177.72–190.83) | +0.5%, overlap | 196.19 (192.39–199.30) | 206.02 (203.55–206.69) |
 | 4B Q4_K_M | 73.10 (71.25–73.55) | 72.02 (71.80–73.22) | −1.5%, overlap | 77.61 (75.02–79.72) | 80.56 (79.60–81.09) |
 
-### Xeon Platinum 8573C, machine 1, groups forced
+### Xeon Platinum 8573C, machine 1
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -284,7 +293,7 @@ for 1.7B and 4B.
 | 1.7B Q4_K_M | 159.52 (158.62–160.51) | 153.65 (151.32–155.36) | −3.7% | 91.41 (90.99–95.17) | 170.57 (168.38–171.32) |
 | 4B Q4_K_M | 62.73 (62.05–63.70) | 61.37 (60.50–62.53) | −2.2%, overlap | 36.64 (35.24–37.16) | 66.87 (66.44–68.08) |
 
-### Xeon Platinum 8573C, machine 2, groups forced
+### Xeon Platinum 8573C, machine 2
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -300,9 +309,9 @@ for 1.7B and 4B.
 | 1.7B Q4_K_M | 163.23 (160.74–170.06) | 157.12 (154.05–165.36) | −3.7%, overlap | 156.33 (154.40–157.80) | 170.53 (169.59–171.85) |
 | 4B Q4_K_M | 63.66 (63.31–64.13) | 62.61 (61.95–63.00) | −1.6% | 62.13 (61.12–65.59) | 67.54 (67.28–72.04) |
 
-### Xeon Platinum 8370C, groups forced
+### Xeon Platinum 8370C
 
-It gains on Q4_K_M and not on Q8_0, so only K-quants are stored in groups here.
+It gained on Q4_K_M and not on Q8_0, so only K-quants are stored in groups here.
 
 | tg128 | Rows | Layout | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -322,7 +331,7 @@ It gains on Q4_K_M and not on Q8_0, so only K-quants are stored in groups here.
 
 Supporting evidence only: run 51887485641 (below), whose limits were set before it, decided whether such CPUs store K-quants
 as groups. This one ran before that, with two more bfi variants in its rounds, and its log has the AMX bit (0) but not the
-AVX-512 VNNI bit.
+AVX-512 VNNI bit. It also has a maximum extended leaf of `80000008`, so this CPU reports no widths leaf (8000_001A).
 
 | | Rows | K-quant groups | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -336,7 +345,10 @@ AVX-512 VNNI bit.
 ## Intel without AMX: run 51887485641
 
 The run that decided it: a Xeon Platinum 8573C whose VM hides AMX (logged: AMX-INT8 0, AVX-512 VNNI 1), one machine, 2
-threads, seven rounds. "Groups" is Q4_K and Q6_K in groups and Q8_0 in rows.
+threads, seven rounds. The job built `34c604a`, older than the attention changes (`0640727`, `2764907`): the speeds below,
+decode included, are historical, and today's were not measured on this CPU. The groups were forced: "Groups" was
+`BFI_WEIGHT_LAYOUT=q4k6k` (Q4_K and Q6_K in groups, Q8_0 in rows), a value only that benchmark build knew, and "Rows" was
+the same binary with `=gguf`. A release build ignores `q4k6k` (it warns and chooses by itself); `gguf` gets rows.
 
 | | Rows | Groups | Change | llama.cpp | ik_llama |
 |---|---|---|---|---|---|
@@ -349,16 +361,16 @@ threads, seven rounds. "Groups" is Q4_K and Q6_K in groups and Q8_0 in rows.
 | 4B Q4_K_M pp512 | 62.26 (61.76–62.83) | 60.96 (60.27–61.37) | −2.1% | 35.92 (35.34–36.75) | 66.51 (65.93–67.45) |
 | 0.6B Q8_0 pp512 | 409.72 (406.19–416.63) | 410.76 (404.06–416.91) | +0.3%, overlap | 152.36 (149.65–154.26) | 470.28 (463.53–478.15) |
 
-- On this one machine, 128 tokens decode faster than from rows and than llama.cpp and ik_llama.cpp on the three Q4_K_M
-  models, all with the ranges apart; ik_llama.cpp leads pp512 on all of them.
-- **Long prompts read more slowly: 1.7B by 3.4%, 4B by 2.1%, both with the ranges apart.** For 1.7B that is the job's
-  runs by prompt length, 160.8 (158.8–161.5) → 155.4 (153.2–156.0) at 512 tokens; in the table above it loses 2.8% and
-  overlaps. The time is won back after 12 generated tokens on 1.7B and 6 on 4B. The limits set before the run were 4% and
-  16 tokens.
-- 8-token prompts read faster: 104.4 → 167.6, 39.3 → 73.1 and 16.5 → 33.1 tokens/s. Load falls from 356 to 265 ms, 744 to
-  453 ms and 1500 to 837 ms. Peak memory is the same.
+- On this one machine, 128 tokens decoded faster than from rows and than llama.cpp and ik_llama.cpp on the three Q4_K_M
+  models, all with the ranges apart; ik_llama.cpp led pp512 on all of them.
+- **Long prompts read more slowly in that build: 1.7B by 3.4%, 4B by 2.1%, both with the ranges apart.** For 1.7B that was
+  the job's runs by prompt length, 160.8 (158.8–161.5) → 155.4 (153.2–156.0) at 512 tokens; in the table above it lost 2.8%
+  and overlapped. The time was won back after 12 generated tokens on 1.7B and 6 on 4B. The limits set before the run were
+  4% and 16 tokens.
+- 8-token prompt medians: 104.4 → 167.6, 39.3 → 73.1 and 16.5 → 33.1 tokens/s. Load medians: 356 → 265 ms, 744 → 453 ms
+  and 1500 → 837 ms. No min–max is given for these. Peak memory was the same.
 
-## The 8573C reads long prompts more slowly from groups
+## The 8573C read long prompts more slowly from groups
 
 Rows → groups, pp512, medians. "Loss" is the extra time for 512 prompt tokens.
 
@@ -373,14 +385,15 @@ Rows → groups, pp512, medians. "Loss" is the extra time for 512 prompt tokens.
 | 4B Q4_K_M | 51874278163 (probe 1) | 62.59 (62.39–63.00) → 61.39 (60.66–62.01) | −1.9%, ranges apart | 160 ms |
 | 4B Q4_K_M | 51881760322 (probe 2) | 62.94 (62.59–63.40) → 61.97 (61.39–62.43) | −1.5%, ranges apart | 127 ms |
 
-- **Cause unknown; it follows the storage.** Packing is ruled out: it is cheaper from groups (99 against 126 thread-ms on 1.7B).
-  So are page faults: their number is the same, and with freed memory held by the allocator the loss is still there (1.7B
-  −2.5%, 4B −2.3%). The extra time is in the prompt kernels, in products with a side of 6,144 (1.7B) or 9,728 (4B).
-- **A long prompt with a short answer is slightly slower on this CPU.** The time is won back after about 13 generated
-  tokens on 1.7B and 6 on 4B (machine 1, after 512 prompt tokens). If the loss grows with the prompt's length, 4,096 tokens
-  cost 0.5 to 1.0 s on 1.7B and 1.0 to 1.4 s on 4B; that length was not measured.
-- The rule set beforehand, at most 3% of pp512 for at least 20% of decode, is **not met** on 1.7B: machine 1 loses 3.7%,
-  and machine 2 gains 18.1%. The layout was accepted here on the break-even instead.
+- **Cause unknown; it followed the storage.** Packing was ruled out: it was cheaper from groups (99 against 126 thread-ms
+  on 1.7B). So were page faults: their number was the same, and with freed memory held by the allocator the loss was still
+  there (1.7B −2.5%, 4B −2.3%). The extra time was in the prompt kernels, in products with a side of 6,144 (1.7B) or 9,728
+  (4B).
+- **A long prompt with a short answer was slightly slower on this CPU.** The time was won back after about 13 generated
+  tokens on 1.7B and 6 on 4B (machine 1, after 512 prompt tokens). Had the loss grown with the prompt's length, 4,096
+  tokens would have cost 0.5 to 1.0 s on 1.7B and 1.0 to 1.4 s on 4B; that length was not measured.
+- The rule set beforehand, at most 3% of pp512 for at least 20% of decode, was **not met** on 1.7B: machine 1 lost 3.7%,
+  and machine 2 gained 18.1%. The layout was accepted here on the break-even instead.
 
 ## Load time and memory
 
@@ -392,9 +405,9 @@ Milliseconds, rows → layout, both from the same build in the same job.
 | EPYC 9V74, machine 1 | 292 (289–310) → 240 (236–251) | 407 (399–441) → 342 (335–347) | 614 (603–619) → 454 (447–456) | 1284 (1272–1297) → 876 (867–897) |
 | Xeon 6973P-C | 300 (296–315) → 228 (223–232) | 425 (424–466) → 322 (320–342) | 685 (664–716) → 404 (392–415) | 1368 (1326–1425) → 752 (741–793) |
 | Xeon 6975P-C, machine 1 (51854093930) | 262 (260–269) → 194 (190–196) | 368 (365–373) → 278 (273–280) | not measured | 1205 (1197–1208) → 648 (646–656) |
-| Xeon Platinum 8573C, groups forced, machine 1 (51854093930) | 350 (348–356) → 260 (257–264) | 483 (481–491) → 350 (345–354) | not measured | 1495 (1490–1505) → 822 (816–833) |
+| Xeon Platinum 8573C, machine 1 (51854093930) | 350 (348–356) → 260 (257–264) | 483 (481–491) → 350 (345–354) | not measured | 1495 (1490–1505) → 822 (816–833) |
 
-Peak resident memory of a process is the same (x64: 834, 1297, 2193 and 4845 MB), and so is the engine's own count of the weights
+Peak resident memory of a process was the same (x64: 834, 1297, 2193 and 4845 MB), and so was the engine's own count of the weights
 it keeps (374, 605, 1051 and 2377 MB). A clone of a weight shares its groups. Resident memory after a
 prompt was not measured.
 
@@ -408,9 +421,9 @@ An 8-token prompt no longer packs a tile. Rows → layout, tokens/s, both from t
 | EPYC 9V74, machine 1 | 136.1 (120.3–137.8) → 184.8 (183.8–186.2) | 77.2 (76.4–77.8) → 185.6 (183.9–188.8) | 50.9 (50.7–51.4) → 76.9 (76.6–77.1) | 21.4 (21.1–21.6) → 33.8 (33.6–34.0) |
 | Xeon 6973P-C | 105.4 (100.0–107.6) → 185.3 (172.4–187.9) | 54.7 (48.9–55.3) → 172.6 (159.9–173.9) | 40.2 (36.3–42.6) → 78.7 (70.8–79.3) | 17.0 (16.7–17.5) → 35.1 (33.7–35.6) |
 
-At 128 tokens no cell of these CPUs is slower with the ranges apart.
+At 128 tokens no cell of these CPUs was slower with the ranges apart.
 
-## What picking a step costs
+## What picking a step cost
 
 Groups have two candidate steps, with and without prefetch, timed as in `decode-steps-2026-12-25.md`. Milliseconds the slower
 candidates added over one process, the sum over region shapes of the medians of 20 processes, run 51873562723:
@@ -425,6 +438,8 @@ candidates added over one process, the sum over region shapes of the medians of 
 
 ## Open
 
-- Intel CPUs with AVX-512 VNNI and no AMX other than the 8573C and the 8370C: not timed.
+- Intel CPUs with AVX-512 VNNI visible and AMX not, other than the 8573C and the 8370C (for example Cascade Lake, Tiger
+  Lake, Rocket Lake): not timed. The automatic mix there, K-quants in groups beside large Q8_0 matrices in rows, is not
+  known to have run on CI; each half was tested separately, on other CPUs.
 - Neoverse-V3, other arm64 CPUs and desktop x64 CPUs: no whole-model comparison of this build.
 - CI logs the CPUID bits with every x64 test and benchmark (`scripts/cpuid-bits.sh`). Quote a speed with them.
