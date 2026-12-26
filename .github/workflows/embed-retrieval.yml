@@ -70,6 +70,16 @@ jobs:
           gh run download 51863890088 -R "$GITHUB_REPOSITORY" -n quality-set -D quality
           chmod +x quality/tool
 
+      - name: Chunks over the cut of BfiEngine
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 -o tokenizer.json https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json
+          echo "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a  tokenizer.json" | sha256sum -c --strict
+          python3 -m venv venv
+          venv/bin/pip install --quiet 'tokenizers==0.22.1'
+          mkdir -p embed-out
+          venv/bin/python bench/embed-cut.py tokenizer.json quality/all.json | tee embed-out/cut.md | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Embed with both engines and search
         run: |
           set -euo pipefail
