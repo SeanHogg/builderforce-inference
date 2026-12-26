@@ -19,8 +19,8 @@ enum Units {
     Half,
     /// Data paths of 512 bits.
     Full,
-    /// No width, but `AMX-INT8`. A marker for the server Xeons that were measured, not the
-    /// cause of their gain: no kernel here uses AMX.
+    /// Intel, no width, but `AMX-INT8`. A marker for the server Xeons that were measured, not
+    /// the cause of their gain: no kernel here uses AMX.
     Amx,
     /// None of these, or no AVX-512 VNNI.
     Other,
@@ -51,6 +51,9 @@ struct Reported {
     widths: Option<u32>,
     /// CPUID 7.0 EDX.
     leaf7_edx: u32,
+    /// The vendor string is [`INTEL`]: an AMD CPU whose width a hypervisor hides must not pass
+    /// for a Xeon.
+    intel: bool,
 }
 
 /// CPUID 8000_001A EAX, "Performance Optimization Identifiers": the width of the FP/SIMD
@@ -59,6 +62,8 @@ struct Reported {
 const WIDTHS_LEAF: u32 = 0x8000_001A;
 const FP256: u32 = 1 << 2;
 const FP512: u32 = 1 << 3;
+/// CPUID 0 EBX, EDX, ECX: `GenuineIntel`.
+const INTEL: [u32; 3] = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
 /// In CPUID 7.0 EDX.
 const AMX_INT8: u32 = 1 << 25;
 
@@ -68,7 +73,7 @@ fn units(cpu: Reported) -> Units {
         Some(w) if w & FP512 != 0 => Units::Full,
         Some(w) if w & FP256 != 0 => Units::Half,
         // Also a hypervisor that answers the leaf with zeros.
-        _ if cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
+        _ if cpu.intel && cpu.leaf7_edx & AMX_INT8 != 0 => Units::Amx,
         _ => Units::Other,
     }
 }
@@ -83,13 +88,14 @@ pub(crate) fn types() -> &'static [u32] {
     // SAFETY: every x86_64 CPU has CPUID; a leaf is read only where its range reaches it (a
     // leaf beyond it answers with another leaf's registers).
     #[allow(unused_unsafe)]
-    let (widths, leaf7_edx) = unsafe {
+    let (widths, leaf7_edx, vendor) = unsafe {
         let last_extended = __cpuid(0x8000_0000).eax;
         let widths = (last_extended >= WIDTHS_LEAF).then(|| __cpuid(WIDTHS_LEAF).eax);
-        let leaf7_edx = if __cpuid(0).eax >= 7 { __cpuid_count(7, 0).edx } else { 0 };
-        (widths, leaf7_edx)
+        let first = __cpuid(0);
+        let leaf7_edx = if first.eax >= 7 { __cpuid_count(7, 0).edx } else { 0 };
+        (widths, leaf7_edx, [first.ebx, first.edx, first.ecx])
     };
-    stored(Reported { avx512_vnni: super::vnni::avx512_vnni(), widths, leaf7_edx })
+    stored(Reported { avx512_vnni: super::vnni::avx512_vnni(), widths, leaf7_edx, intel: vendor == INTEL })
 }
 
 #[cfg(test)]
@@ -97,8 +103,8 @@ mod tests {
     use super::*;
 
     const ALL: [u32; 3] = [TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0];
-    /// An AVX-512 VNNI CPU that reports no width and no AMX.
-    const PLAIN: Reported = Reported { avx512_vnni: true, widths: None, leaf7_edx: 0 };
+    /// An AVX-512 VNNI CPU of another vendor than Intel that reports no width and no AMX.
+    const PLAIN: Reported = Reported { avx512_vnni: true, widths: None, leaf7_edx: 0, intel: false };
 
     #[test]
     fn half_width_units_store_groups() {
@@ -119,24 +125,39 @@ mod tests {
     fn a_server_xeon_is_known_by_amx_and_stores_groups() {
         // The Xeon 6975P-C has no such leaf; the hypervisor of an 8573C answers it with zeros.
         for widths in [None, Some(0)] {
-            let xeon = Reported { widths, leaf7_edx: AMX_INT8, ..PLAIN };
+            let xeon = Reported { widths, leaf7_edx: AMX_INT8, intel: true, ..PLAIN };
             assert_eq!((units(xeon), stored(xeon)), (Units::Amx, &ALL[..]), "{widths:?}");
+        }
+    }
+
+    #[test]
+    fn amx_without_a_width_is_no_xeon_from_another_vendor() {
+        for widths in [None, Some(0)] {
+            let cpu = Reported { widths, leaf7_edx: AMX_INT8, ..PLAIN };
+            assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?}");
         }
     }
 
     #[test]
     fn a_cpu_that_reports_no_width_and_no_amx_keeps_its_gguf_rows() {
         for widths in [None, Some(0), Some(0x2)] {
-            let cpu = Reported { widths, ..PLAIN };
-            assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?}");
+            for intel in [false, true] {
+                let cpu = Reported { widths, intel, ..PLAIN };
+                assert_eq!((units(cpu), stored(cpu)), (Units::Other, &[][..]), "{widths:?} intel {intel}");
+            }
         }
+    }
+
+    #[test]
+    fn the_vendor_words_spell_genuine_intel() {
+        assert_eq!(INTEL.map(u32::to_le_bytes).concat(), b"GenuineIntel");
     }
 
     #[test]
     fn a_cpu_without_avx512_vnni_keeps_its_gguf_rows_whatever_else_it_reports() {
         for widths in [None, Some(FP256), Some(FP512)] {
             for leaf7_edx in [0, AMX_INT8] {
-                assert!(stored(Reported { avx512_vnni: false, widths, leaf7_edx }).is_empty());
+                assert!(stored(Reported { avx512_vnni: false, widths, leaf7_edx, intel: true }).is_empty());
             }
         }
     }
