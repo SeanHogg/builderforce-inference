@@ -180,7 +180,10 @@ fn regression_swiglu_into_spare_memory_gives_the_bits_of_a_new_buffer() {
             for held in [n_tokens * n_out, 200 * n_out, 3] {
                 let run = || bits(b.matmul_swiglu_in(vec![f32::NAN; held], &gate, &up, &x).unwrap());
                 assert_eq!(run(), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}");
-                assert_eq!(crate::par::with_sequential(run), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}, one thread");
+                assert_eq!(crate::par::with_sequential(run), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}, sequential");
+                for threads in [1, 2, 3, 4] {
+                    assert_eq!(crate::par::on_threads(threads, run), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}, {threads} threads");
+                }
             }
         }
     }
