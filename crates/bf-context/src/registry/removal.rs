@@ -250,7 +250,8 @@ mod tests {
     /// Rounds of `registry` until none has anything left to do, or for [`CLOSE_WAIT`].
     fn rounds(registry: &Registry) {
         let until = Instant::now() + CLOSE_WAIT;
-        while !registry.leftovers.roots().is_empty() && Instant::now() < until {
+        let left = || !registry.leftovers.roots().is_empty() || !registry.closing.lock().unwrap().is_empty();
+        while left() && Instant::now() < until {
             registry.delete_closed();
             std::thread::sleep(CLOSE_POLL);
         }
