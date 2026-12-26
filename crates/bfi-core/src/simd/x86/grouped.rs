@@ -18,7 +18,7 @@ enum Units {
     /// Data paths of 256 bits: a 512-bit instruction takes two passes.
     Half,
     /// Intel, no width, but `AMX-INT8`. A marker for the server Xeons that were measured, not
-    /// the cause of their gain: no kernel here uses AMX.
+    /// the cause of their gain: no decode kernel uses AMX.
     Amx,
     /// Neither of these, 512-bit paths, or no AVX-512 VNNI.
     Other,
