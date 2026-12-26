@@ -117,6 +117,42 @@ fn regression_two_builds_with_different_recipes_keep_their_own_vectors() {
     }
 }
 
+/// [`Axes`] as wide as another model's.
+struct Wider(Axes);
+
+impl Embedder for Wider {
+    fn fingerprint(&self) -> String {
+        self.0.fingerprint()
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.0.embed(texts)?.into_iter().map(|v| [v, vec![0.0; 3]].concat()).collect())
+    }
+}
+
+#[test]
+fn an_index_that_moves_to_another_model_is_searchable_throughout_and_embedded_once() {
+    let w = Workspace::new();
+    w.open(R2).embed_pending().unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let other = || Axes { recipe: "emb1|bfi|another-model|r3|7|last-token|l2", shift: 1 };
+    let index = w.open(Wider(other()));
+    assert_eq!(index.status().embedded, 0);
+    for word in WORDS {
+        assert_eq!(index.search(word, 5, None).unwrap()[0].path, format!("{word}.ts"), "by keywords, before the first vector");
+    }
+    assert_eq!(index.embed_pending().unwrap(), WORDS.len());
+    assert_own_vectors(&index, "after the move");
+    drop(index);
+
+    // The next start has nothing left to do, and an app that still has the old model keeps its set.
+    assert_eq!(w.open(Counted(other(), calls.clone())).embed_pending().unwrap(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let old = w.open(R2);
+    assert_own_vectors(&old, "the old model");
+    assert_eq!(old.embed_pending().unwrap(), 0);
+}
+
 #[test]
 fn regression_equal_text_under_a_new_recipe_is_embedded_by_the_new_recipe() {
     // regression: a cache in builderforce-memory was keyed by the text's hash without the

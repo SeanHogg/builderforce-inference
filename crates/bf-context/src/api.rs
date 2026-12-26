@@ -174,7 +174,11 @@ pub fn dispatch(reg: &Arc<Registry>, op: &str, body: Value) -> Result<Value> {
             }
             let index = reg.ensure(&r.root)?;
             let results = index.search(&r.query, r.limit.unwrap_or(DEFAULT_LIMIT), r.path_prefix.as_deref())?;
-            Ok(json!({ "results": results, "status": index.status() }))
+            let mut answer = json!({ "results": results, "status": index.status() });
+            if let Some(notice) = reg.search_notice() {
+                answer["notice"] = json!(notice);
+            }
+            Ok(answer)
         }
         ops::REPO_MAP => {
             let r: RepoMapReq = serde_json::from_value(body)?;
