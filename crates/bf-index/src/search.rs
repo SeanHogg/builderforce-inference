@@ -14,11 +14,13 @@ pub struct Fusion {
     pub k: f32,
     /// The weight of the vector list over that of the keyword list.
     pub vector_weight: f32,
+    /// The share of the chunks that must have a vector before the vector list counts at all.
+    pub min_share: f32,
 }
 
 impl Fusion {
     /// Both lists alike: for an embedder whose lists were never measured against the keyword's.
-    pub const EQUAL: Self = Self { k: 60.0, vector_weight: 1.0 };
+    pub const EQUAL: Self = Self { k: 60.0, vector_weight: 1.0, min_share: 0.0 };
 }
 
 /// How a hit was found. Serialized in the shared contract's words
@@ -106,7 +108,7 @@ mod tests {
         let (kw, vec): (Vec<i64>, _) = ((1..=12).collect(), vec![19, 18, 17, 12]);
         let first = |how| fuse(how, &kw, &vec, &[], |_| None)[0].id;
         assert_eq!(first(Fusion::EQUAL), 12, "twelfth and fourth");
-        let measured = Fusion { k: 10.0, vector_weight: 3.0 };
+        let measured = Fusion { k: 10.0, vector_weight: 3.0, min_share: 0.0 };
         assert_eq!(first(measured), 19);
 
         // A chunk named in the query still leads the keyword list, from its last place too.
