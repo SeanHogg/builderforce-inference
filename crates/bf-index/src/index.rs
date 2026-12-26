@@ -8,7 +8,7 @@ use crate::chunk;
 use crate::embed::Embedder;
 use crate::refs::{self, CodeRef, RefKind};
 use crate::repo_map::{self, RepoMapOptions};
-use crate::search::{self, Source};
+use crate::search::{self, Fusion, Source};
 use crate::store::{ChunkRow, Store, TextHash, Vector};
 use crate::terms;
 use crate::walk;
@@ -294,7 +294,8 @@ impl Index {
             self.forget_vectors();
         }
         let words: Vec<String> = terms::identifiers(query, 2).map(|w| w.to_ascii_lowercase()).collect();
-        let fused = search::fuse(&keyword, &vector, &words, |id| rows.get(&id).and_then(|r| r.symbol.clone()));
+        let how = self.embedder.as_ref().map_or(Fusion::EQUAL, |e| e.fusion());
+        let fused = search::fuse(how, &keyword, &vector, &words, |id| rows.get(&id).and_then(|r| r.symbol.clone()));
         Ok(fused
             .into_iter()
             .filter_map(|f| {

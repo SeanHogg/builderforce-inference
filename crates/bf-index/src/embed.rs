@@ -1,6 +1,7 @@
 //! Embedding port. The index depends on this trait, never on a model crate, so it runs
 //! (keyword + structure) with no embedder at all and tests use a deterministic stub.
 
+use crate::search::Fusion;
 use anyhow::Result;
 
 /// The first field of a canonical fingerprint — the same tag builderforce-memory writes.
@@ -20,6 +21,11 @@ pub trait Embedder: Send + Sync {
     /// the index then neither reads nor writes vectors.
     fn fingerprint(&self) -> String;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// How its ranking counts beside the keyword search's: a property of the model, measured
+    /// on questions about code.
+    fn fusion(&self) -> Fusion {
+        Fusion::EQUAL
+    }
 }
 
 /// The text a chunk is embedded as: where it lives and what it is named carry as much
