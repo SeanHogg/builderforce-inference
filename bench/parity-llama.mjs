@@ -104,7 +104,7 @@ async function waitHealthy(exited, alias, timeoutMs = 300_000) {
 const post = (path, body) => postJson(PORT, path, body);
 
 /** Run `fn` against a llama-server on `gguf` with `extra` flags; the server is gone afterwards. */
-async function withServer({ server, threads, context }, gguf, extra, fn) {
+export async function withServer({ server, threads, context }, gguf, extra, fn) {
   const alias = `parity-${randomUUID()}`;
   const args = ['-m', gguf, '--port', String(PORT), '-t', String(threads), '-c', String(context), '-np', '1', '--no-warmup', '--alias', alias, ...extra];
   const proc = spawn(server, args, { stdio: ['ignore', 'inherit', 'inherit'] });

@@ -1,0 +1,111 @@
+# Whether bfi embeds a text as llama.cpp does, with the same official Qwen3-Embedding 0.6B file:
+# token ids, end token, pooling, norm and vector, for short, code, multibyte and long texts, each
+# as a document and as a query (bench/embed-parity.mjs holds the texts and the limits). The token
+# ids are also compared with the model's own tokenizer.json. Speed is reported, without a limit.
+name: Embedding parity (bfi vs llama.cpp)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'bench/embed-**']
+    paths:
+      - 'Cargo.lock'
+      - 'crates/bfi-core/**'
+      - 'crates/bfi-gguf/**'
+      - 'crates/bfi-models/**'
+      - 'crates/bfi-runtime/src/tokenize.rs'
+      - 'crates/bfi-runtime/src/tokenize/**'
+      - 'crates/bfi-runtime/src/engine/**'
+      - 'crates/bfi-runtime/examples/embed_texts.rs'
+      - 'bench/embed-parity*'
+      - 'bench/parity-llama.mjs'
+      - 'bench/parity-prompts.mjs'
+      - 'bench/models.mjs'
+      - '.github/workflows/embed-parity.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embed-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: embed-parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # The same release as arch-parity.yml.
+      LLAMA_TAG: b13628
+      LLAMA_SHA256: d68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959
+      # Qwen/Qwen3-Embedding-0.6B, the model that the GGUF was made from
+      TOKENIZER_URL: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json
+      TOKENIZER_SHA256: def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the comparison
+        run: node --test bench/embed-parity.test.mjs bench/models.test.mjs
+
+      # Same pin as arch-parity.yml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - name: Build bfi's embed_texts (release)
+        run: cargo build --release -p bfi-runtime --example embed_texts
+
+      - name: Official prebuilt llama.cpp (CPU)
+        run: |
+          set -euo pipefail
+          mkdir -p llama-dl llama-prebuilt
+          curl -fL --retry 5 -o llama-dl/llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_SHA256  llama-dl/llama.tar.gz" | sha256sum -c --strict
+          tar -xzf llama-dl/llama.tar.gz -C llama-prebuilt
+          SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)
+          test -n "$SERVER"
+          echo "LLAMA_SERVER=$SERVER" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: models
+          key: embed-parity-models-${{ hashFiles('bench/models.mjs') }}
+
+      - name: Download the model (pinned by HF revision and SHA256)
+        run: |
+          set -euo pipefail
+          node bench/models.mjs models qwen3-embedding qwen3-embedding-f16 | sed 's/^qwen3-embedding=/GGUF=/; s/^qwen3-embedding-f16=/GGUF_F16=/' >> "$GITHUB_ENV"
+
+      - name: Token ids of the model's own tokenizer
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 -o tokenizer.json "$TOKENIZER_URL"
+          echo "$TOKENIZER_SHA256  tokenizer.json" | sha256sum -c --strict
+          python3 -m venv venv
+          venv/bin/pip install --quiet 'tokenizers==0.22.1'
+          node bench/embed-parity.mjs texts --out embed-out
+          venv/bin/python bench/embed-parity-ids.py tokenizer.json embed-out/texts.json embed-out/official-ids.json
+
+      - name: Embed with both engines and compare
+        run: |
+          set -euo pipefail
+          THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+          lscpu | grep 'Model name'
+          node bench/embed-parity.mjs run --server "$LLAMA_SERVER" --bfi target/release/examples/embed_texts \
+            --gguf "$GGUF" --float "$GGUF_F16" --threads "$THREADS" --out embed-out
+
+      - name: Job summary
+        if: always()
+        run: if [ -f embed-out/results.md ]; then cat embed-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: embed-parity
+          path: embed-out/
