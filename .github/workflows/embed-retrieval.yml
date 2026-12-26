@@ -1,0 +1,197 @@
+# Throwaway checks of the Qwen3 embedding changes. Never lands.
+#   unit      the Rust tests of the crates they touch
+#   groups    GGUF rows against groups of 16 rows, x64 and arm64 (bench/embed-grouped.sh)
+#   parity    bench/embed-retrieval.mjs, on the chunks and questions of the quality test
+name: Embedding retrieval (bfi vs llama.cpp)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['try/qwen-check-*']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: embed-retrieval-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unit:
+    name: unit tests of the affected crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # bfi-runtime's tests/manifest_golden.rs fails on CI without the fixture (as in release.yml).
+      - name: Pick the golden fixture ref
+        id: golden
+        run: echo "ref=$(grep -v '^[[:space:]]*#' .github/golden-ref | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: SeanHogg/Builderforce.ai
+          path: .parity/Builderforce.ai
+          sparse-checkout: packages/model-artifact/test-fixtures
+          ref: ${{ steps.golden.outputs.ref }}
+
+      # Same pin as arch-parity.yml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - name: Rust tests
+        env:
+          BF_MANIFEST_GOLDEN: ${{ github.workspace }}/.parity/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json
+        run: |
+          cargo test -p bfi-runtime --example embed_texts
+          cargo test -p bfi-gguf -p bfi-core -p bfi-models -p bfi-runtime -p bfi-engine -p bfi-server -p bf-context -p bf-index
+
+      # The two hosts have no Rust tests of their own: they must still compile.
+      - name: Check bfi-node and bfi-web
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo check -p bfi-node
+          cargo check -p bfi-web --target wasm32-unknown-unknown
+
+  groups:
+    name: rows vs groups (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the comparison
+        run: node --test bench/embed-grouped.test.mjs bench/embed-parity.test.mjs bench/models.test.mjs
+
+      # Same pin as arch-parity.yml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: models
+          key: qwen-check-models-${{ hashFiles('bench/models.mjs') }}
+
+      - name: Download the model (pinned by HF revision and SHA256)
+        run: |
+          set -euo pipefail
+          node bench/models.mjs models qwen3-embedding | sed 's/^qwen3-embedding=/GGUF=/' >> "$GITHUB_ENV"
+
+      # Fail if the runner lacks the required grouped kernel.
+      - name: The same vectors in GGUF rows and in groups
+        run: bash bench/embed-grouped.sh "$GGUF"
+
+      - name: Job summary
+        if: always()
+        run: if [ -f grouped-out/results.md ]; then cat grouped-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: embed-grouped-${{ matrix.arch }}
+          path: grouped-out/
+
+  parity:
+    name: embed-retrieval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      # The same release as arch-parity.yml.
+      LLAMA_TAG: b13628
+      LLAMA_SHA256: d68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Unit tests of the comparison
+        run: node --test bench/embed-both.test.mjs bench/embed-verdict.test.mjs bench/embed-retrieval.test.mjs bench/embed-parity.test.mjs bench/models.test.mjs
+
+      # Same pin as arch-parity.yml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+
+      - name: Build bfi's embed_texts (release)
+        run: cargo build --release -p bfi-runtime --example embed_texts
+
+      - name: Official prebuilt llama.cpp (CPU)
+        run: |
+          set -euo pipefail
+          mkdir -p llama-dl llama-prebuilt
+          curl -fL --retry 5 -o llama-dl/llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
+          echo "$LLAMA_SHA256  llama-dl/llama.tar.gz" | sha256sum -c --strict
+          tar -xzf llama-dl/llama.tar.gz -C llama-prebuilt
+          SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)
+          test -n "$SERVER"
+          echo "LLAMA_SERVER=$SERVER" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: models
+          key: qwen-check-models-${{ hashFiles('bench/models.mjs') }}
+
+      - name: Download the model (pinned by HF revision and SHA256)
+        run: |
+          set -euo pipefail
+          node bench/models.mjs models qwen3-embedding | sed 's/^qwen3-embedding=/GGUF=/' >> "$GITHUB_ENV"
+
+      - name: Chunks and questions of the quality test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # quality-set, run 51863890088. Check the entire archive before extracting its search tool.
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17879555235/zip" > quality.zip || {
+            echo "::error::Could not fetch quality-set from run 51863890088. Check artifact expiry and read access."
+            exit 1
+          }
+          echo "3182b6251926d6d2c6c7a9834681dae158d5301f870638f2d22048cbffcd8cda  quality.zip" | sha256sum -c --strict
+          unzip -q quality.zip -d quality
+          chmod +x quality/tool
+
+      - name: Chunks over the cut of BfiEngine
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 -o tokenizer.json https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json
+          echo "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a  tokenizer.json" | sha256sum -c --strict
+          python3 -m venv venv
+          venv/bin/pip install --quiet 'tokenizers==0.22.1'
+          mkdir -p embed-out
+          LIMIT=$(node --input-type=module -e "import { INPUT_LIMIT } from './bench/embed-parity.mjs'; console.log(INPUT_LIMIT)")
+          venv/bin/python bench/embed-cut.py tokenizer.json quality/all.json "$LIMIT" | tee embed-out/cut.md | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Embed with both engines and search
+        run: |
+          set -euo pipefail
+          lscpu | grep -E 'Model name|^CPU|Thread'
+          node bench/embed-retrieval.mjs --server "$LLAMA_SERVER" --bfi target/release/examples/embed_texts --gguf "$GGUF" --quality quality --tool quality/tool --out embed-out
+
+      - name: Job summary
+        if: always()
+        run: if [ -f embed-out/results.md ]; then cat embed-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: embed-retrieval
+          path: embed-out/
