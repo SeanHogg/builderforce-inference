@@ -83,7 +83,9 @@ bfi import-ollama [--ollama-dir DIR]     # link Ollama's GGUF blobs into the sto
 `cacheHit` (a prefix-cache hit), `promptTokens` and `completionTokens`. `bfi run` sends the
 completion to stderr; `bfi bench` reports its cold tg run (prefix cache emptied first) and adds
 `ppTokensPerSec` and `tgTokensPerSec` (equal to `decodeTokensPerSec`: one clock, one rate —
-the forwards in the window from the first token chosen to the last token's forward).
+the forwards in the window from the first token chosen to the last token's forward),
+`ppPromptTokens` (the prompt tokens the pp run read) and `prefillGroups` (the CPU kernels a long
+prompt runs on: `amx-int8`, `avx512-vnni`, `i8mm` or `none`).
 
 ### Tenant models and LoRA adapters
 

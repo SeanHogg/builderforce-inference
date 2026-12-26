@@ -97,9 +97,12 @@ pub(super) fn prefill() -> &'static Prefill {
     }
 }
 
-/// Every 16-row group table this CPU can run.
+/// Every 16-row group table this CPU can run; a test without the AMX one says so.
 #[cfg(test)]
 pub(super) fn wide_tables() -> Vec<&'static [super::wide::WideGroup]> {
+    if !amx::amx_int8() {
+        crate::skip_test("AMX int8 not available; only the AVX-512 groups ran");
+    }
     let tables: [(bool, &'static [super::wide::WideGroup]); 2] = [(vnni::avx512_vnni(), &vnni_wide::WIDE), (amx::amx_int8(), &amx_wide::WIDE)];
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
@@ -128,6 +131,7 @@ static PREFILL_AVX512: Prefill = Prefill {
     softmax: Some(|row| unsafe { exp512::softmax(row) }),
     swiglu: Some(|gate, up| unsafe { exp512::swiglu(gate, up) }),
     quantize: Some(|x, qs| unsafe { exp512::quantize(x, qs) }),
+    groups: "avx512-vnni",
     wide: &vnni_wide::WIDE,
     wide_short: None,
 };
@@ -139,7 +143,7 @@ static PREFILL_AVX512: Prefill = Prefill {
 const AMX_MIN_TOKENS: usize = 128;
 
 // SAFETY: as `PREFILL_AVX512`, and `amx::amx_int8()` held.
-static PREFILL_AMX: Prefill = Prefill { wide: &amx_wide::WIDE, wide_short: Some((AMX_MIN_TOKENS, &vnni_wide::WIDE)), ..PREFILL_AVX512 };
+static PREFILL_AMX: Prefill = Prefill { groups: "amx-int8", wide: &amx_wide::WIDE, wide_short: Some((AMX_MIN_TOKENS, &vnni_wide::WIDE)), ..PREFILL_AVX512 };
 
 /// Widest token tile of the 1-row tiles and of the group kernels (measured: see
 /// `docs/bench/cpu-kernels-phase3-2026-12-23.md`).

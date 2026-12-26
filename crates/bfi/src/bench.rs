@@ -37,7 +37,12 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
 
     if metrics_json {
         let mut extra = local.span_extra(model);
-        extra.extend([("ppTokensPerSec", json!(r.pp_ts)), ("tgTokensPerSec", json!(r.tg_ts))]);
+        extra.extend([
+            ("ppTokensPerSec", json!(r.pp_ts)),
+            ("tgTokensPerSec", json!(r.tg_ts)),
+            ("ppPromptTokens", json!(pp_run.timing.prompt_tokens)),
+            ("prefillGroups", json!(bfi_core::prefill_groups())),
+        ]);
         println!("{}", ServeMetrics::of(load_ms, &engine, &tg_run).to_json(&extra));
         return Ok(());
     }
@@ -57,6 +62,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     }
     println!("{RATE_DEFINITION}");
     println!("{LB_RATE_DEFINITION}");
+    println!("prefill groups: {}", bfi_core::prefill_groups());
     for line in bfi_core::decode_step_report() {
         println!("{line}");
     }

@@ -89,6 +89,8 @@ pub(crate) struct Prefill {
     pub softmax: Option<fn(&mut [f32])>,
     pub swiglu: Option<SwigluFn>,
     pub quantize: Option<QuantizeFn>,
+    /// What [`Prefill::wide`] runs on, for reports.
+    pub groups: &'static str,
     /// 16-row group kernels by GGML weight type.
     pub wide: &'static [WideGroup],
     /// The ones to run in their place on fewer tokens than this, where that is faster.
@@ -96,7 +98,7 @@ pub(crate) struct Prefill {
 }
 
 /// No entry: every caller runs its own loop.
-pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, wide: &[], wide_short: None };
+pub(crate) static NONE: Prefill = Prefill { attn: None, panels: None, softmax: None, swiglu: None, quantize: None, groups: "none", wide: &[], wide_short: None };
 
 /// The active level's table ([`NONE`] under `BFI_SIMD=scalar`).
 pub(crate) fn active() -> &'static Prefill {
@@ -104,9 +106,18 @@ pub(crate) fn active() -> &'static Prefill {
     ACTIVE.get_or_init(|| if super::level() == super::SimdLevel::Scalar { &NONE } else { best() })
 }
 
-/// Every 16-row group table this CPU can run, the active one included.
+/// The kernels a long prompt's 16-row groups run on in this process: `amx-int8`, `avx512-vnni`,
+/// `i8mm`, or `none`.
+pub fn prefill_groups() -> &'static str {
+    active().groups
+}
+
+/// Every 16-row group table this CPU can run, the active one included; none at a level without one.
 #[cfg(test)]
 pub(crate) fn wide_tables() -> Vec<&'static [WideGroup]> {
+    if active().wide.is_empty() {
+        return Vec::new();
+    }
     #[cfg(target_arch = "x86_64")]
     return super::x86::wide_tables();
     #[cfg(not(target_arch = "x86_64"))]
