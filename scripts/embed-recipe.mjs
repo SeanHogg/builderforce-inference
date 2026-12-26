@@ -18,12 +18,24 @@ export const RECIPE = {
   normalised: constant('EMBED_NORMALISED'),
 };
 
+/** The model with a revision for each host: its vectors from the two must not share an index. Every
+ *  other model, Bonsai among them, has RECIPE on both, which does not establish browser/native
+ *  parity: keep separate indexes by host and revision. Written out here, so that a host that
+ *  advertises the other's revision fails. */
+export const QWEN = { model: 'qwen3-embedding-0.6b', revisions: { 'bfi-node': 'r3', 'bfi-web': 'r3-web' } };
+
+/** Check what `support()` of `host` says of the models with a recipe of their own. */
+export function checkEmbeddingModels(host, support) {
+  assert.deepEqual(support.embeddingModels, { [QWEN.model]: { ...RECIPE, revision: QWEN.revisions[host] } }, `${host}: support().embeddingModels`);
+}
+
 /** The inputs both hosts embed: a string, an array of one, an array of several, one of them longer
  *  than embed() reads. The toy model has a token per byte and no end token. */
 export const INPUTS = ['a', ['b'], ['c', 'd e', 'f'], ['g', 'h'.repeat(MAX_INPUT_TOKENS + 476), 'i'.repeat(MAX_INPUT_TOKENS)]];
 
-/** Check the response JSON to `{ input }` against `support()`, which was asked first. */
-export function checkEmbedResponse(support, input, json) {
+/** Check the response JSON to `{ input }` against `support()` of `host`, which was asked first. */
+export function checkEmbedResponse(host, support, input, json) {
+  checkEmbeddingModels(host, support);
   const response = JSON.parse(json);
   const { dimensions, ...recipe } = response.bfi;
   assert.deepEqual(support.embedding, RECIPE, 'support().embedding');

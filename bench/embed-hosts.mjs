@@ -11,7 +11,8 @@
 // A host reports how many tokens it read, not which; a wrong id would show in the vector.
 //
 // Each host has a verdict of its own. bfi-web does NOT meet the cosine limit (run 51892444900: least
-// 0.999126, bfi-node 1.000000), so its vectors must not share an index with native ones. By the code,
+// 0.999126, bfi-node 1.000000), so its vectors must not share an index with native ones, and it has
+// a revision of its own (scripts/embed-recipe.mjs), which this checks. By the code,
 // not measured: it has no integer kernels (bfi-core/src/simd/wasm.rs), and multiplies by the
 // activations as they are, where the native engine rounds them to 8 bits. That known miss is a
 // warning; anything else, of either host, fails the check.
@@ -23,11 +24,11 @@ import { Readable } from 'node:stream';
 import { parseArgs } from 'node:util';
 
 import { inChrome, inCrate } from '../crates/bfi-web/in-chrome.mjs';
+import { checkEmbeddingModels, QWEN } from '../scripts/embed-recipe.mjs';
 import { TEXTS } from './embed-parity-texts.mjs';
 import { cosine } from './embed-parity.mjs';
 
 export const LIMITS = { cosine: 0.9999, tokens: 1024 };
-const RECIPE = { model: 'qwen3-embedding-0.6b', revision: 'r3' };
 const CHROME_LIMIT_MS = 90 * 60_000;
 
 /** One row per text, and what is outside LIMITS: `failures`, and `webVectors` for the vectors of bfi-web. `engine`: embed_texts' rows; `hosts`: `{ name: responses }`. */
@@ -43,7 +44,7 @@ export function compare(names, engine, hosts) {
     const said = hosts[host][i].data[0].cut_tokens;
     if (said !== (cut ? full - LIMITS.tokens : undefined)) failures.push(`${name}, ${host}: cut_tokens ${said} for ${full} tokens`);
     if (!((cut ? row.toFirst : row.cosine) >= LIMITS.cosine)) (host === 'bfi-web' ? webVectors : failures).push(`${name}, ${host}: cosine ${(cut ? row.toFirst : row.cosine).toFixed(6)} with ${cut ? first : 'the Engine'}`);
-    if (hosts[host][i].bfi.revision !== RECIPE.revision) failures.push(`${name}, ${host}: revision ${hosts[host][i].bfi.revision}`);
+    if (hosts[host][i].bfi.revision !== QWEN.revisions[host]) failures.push(`${name}, ${host}: revision ${hosts[host][i].bfi.revision}`);
     return row;
   }));
   return { rows, failures, webVectors };
@@ -116,7 +117,8 @@ if (process.argv[1]?.endsWith('embed-hosts.mjs')) {
   const node = await inNode(o.addon, o.gguf, texts);
   const web = await inWeb(o.gguf, texts);
   console.log(contract('bfi-node', node), contract('bfi-web', web));
-  for (const { support } of [node, web]) assert.equal(support.embeddingModels[RECIPE.model].revision, RECIPE.revision);
+  checkEmbeddingModels('bfi-node', node.support);
+  checkEmbeddingModels('bfi-web', web.support);
   const parsed = (r) => r.responses.map((json) => JSON.parse(json));
   const result = compare(used.map((t) => t.name), used.map((t) => engine[t.i]), { 'bfi-node': parsed(node), 'bfi-web': parsed(web) });
   writeFileSync(join(o.out, 'hosts.md'), markdown(result));

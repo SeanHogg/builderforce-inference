@@ -7,7 +7,9 @@ import { compare, markdown } from './embed-hosts.mjs';
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
 const engine = (tokens, angle = 0) => ({ ids: Array(tokens).fill(1), vector: at(angle) });
 const response = (tokens, angle = 0, revision = 'r3', cut) => ({ data: [{ embedding: at(angle), cut_tokens: cut }], usage: { prompt_tokens: tokens }, bfi: { revision } });
-const both = (e, node, web = node) => compare(['a'], [e], { 'bfi-node': [node], 'bfi-web': [web] });
+// bfi-web names a revision of its own; a response given any other than 'r3' keeps it.
+const asWeb = (r) => (r.bfi.revision === 'r3' ? { ...r, bfi: { revision: 'r3-web' } } : r);
+const both = (e, node, web = node) => compare(['a'], [e], { 'bfi-node': [node], 'bfi-web': [asWeb(web)] });
 const failures = (...args) => both(...args).failures.join('; ');
 
 test('hosts that read and embed what the Engine does pass', () => {
@@ -18,6 +20,14 @@ test('another vector, token count or revision is named with its host', () => {
   assert.match(failures(engine(9), response(9, 0.02), response(9)), /^a, bfi-node: cosine 0\.999800 with the Engine$/);
   assert.match(failures(engine(9), response(8), response(9)), /^a, bfi-node: 8 tokens read of 9$/);
   assert.match(failures(engine(9), response(9), response(9, 0, 'r2')), /^a, bfi-web: revision r2$/);
+});
+
+test("regression: a host that names the other's revision fails", () => {
+  // regression: both hosts said r3 for vectors that must not share an index.
+  const of = (host, revision) => compare(['a'], [engine(9)], { [host]: [response(9, 0, revision)] }).failures;
+  assert.deepEqual([of('bfi-node', 'r3'), of('bfi-web', 'r3-web')], [[], []]);
+  assert.deepEqual(of('bfi-node', 'r3-web'), ['a, bfi-node: revision r3-web']);
+  assert.deepEqual(of('bfi-web', 'r3'), ['a, bfi-web: revision r3']);
 });
 
 test("the two hosts' vectors have verdicts of their own", () => {
