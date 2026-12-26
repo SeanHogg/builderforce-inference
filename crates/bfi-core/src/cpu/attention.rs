@@ -16,8 +16,8 @@
 //! into a few units a thread instead, for slack on a loaded machine. Every query row
 //! is computed by the same float operations in the same order whichever unit runs it
 //! and whichever rows share its unit, so the result is bit-identical at any thread
-//! count and batching — and, for F32 K/V, to the former per-head copy-then-attend
-//! loop.
+//! count and batching — and, for F32 K/V, to a per-head loop of the same level's
+//! `dot_f32` and `axpy`. (Native levels fuse `axpy`; scalar and wasm32 do not.)
 
 use std::cell::Cell;
 

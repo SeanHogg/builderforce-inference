@@ -1,5 +1,5 @@
-//! NEON f32 kernels: the dot product (four accumulator chains) and `axpy` (multiply
-//! then add, bit-identical to scalar).
+//! NEON f32 kernels: the dot product (four accumulator chains) and `axpy` (one
+//! fused multiply-add per element).
 
 use core::arch::aarch64::*;
 

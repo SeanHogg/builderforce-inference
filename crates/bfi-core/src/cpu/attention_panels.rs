@@ -19,8 +19,10 @@ thread_local! {
 }
 
 /// The level's kernels for a unit of `n_rows` query rows of `d`, if it has them and its
-/// panels hold `min_rows` rows each on average. A unit with fewer, such as every decode
-/// step's or one of 17 rows, stays whole on `attention_blocks` or the per-pair loop.
+/// panels hold `min_rows` rows each on average. A unit with fewer, such as one of
+/// 17 rows, stays whole on `attention_blocks` or the per-pair loop. So does a decode step's,
+/// unless it has that many query heads: 32 over one K/V head on one thread come here. No
+/// decode step of that shape was timed.
 pub(super) fn kernels(n_rows: usize, d: usize) -> Option<&'static AttnPanels> {
     prefill::active().panels.as_ref().filter(|p| n_rows > 0 && n_rows >= p.min_rows * n_rows.div_ceil(PANEL_ROWS) && d.is_multiple_of(p.step))
 }

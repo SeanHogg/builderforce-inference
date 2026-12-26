@@ -7,13 +7,11 @@
 
 use core::arch::x86_64::*;
 
-use super::float::{axpy_avx2, dot_f32_avx2};
+use super::float::{axpy_avx2, dot_f32_avx2, DOT_STEP as STEP};
 use crate::simd::attn_rows::RowKernels;
 
 /// Queries per pass.
 const DOT_ROWS: usize = 8;
-/// Floats per step of the AVX2 dot: 4 accumulators × 8 lanes.
-const STEP: usize = 32;
 
 pub(super) struct Avx512Rows;
 

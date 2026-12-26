@@ -1,8 +1,9 @@
 //! How [`super::attention::attend`] cuts a call into work units ([`Plan`]), and the output
 //! pieces of each.
 
-/// Most scores a unit holds (its query rows × the keys they see): bounds how many
-/// query tokens one unit batches at a long context.
+/// Scores [`Plan::new`] gives a unit at most (its query rows × the keys they see): bounds how
+/// many query tokens one unit batches at a long context. `attention_panels::whole_panels` may
+/// go past it, by less than twice.
 pub(super) const UNIT_SCORES: usize = 1 << 17;
 /// Most query tokens one unit batches.
 pub(super) const MAX_UNIT_TOKENS: usize = 16;

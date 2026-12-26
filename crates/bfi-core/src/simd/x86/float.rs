@@ -13,6 +13,9 @@ unsafe fn load8(p: *const f32) -> __m256 {
     unsafe { _mm256_loadu_ps(p) }
 }
 
+/// Floats per step of [`dot_f32_avx2`]: 4 accumulators × 8 lanes.
+pub(super) const DOT_STEP: usize = 32;
+
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
