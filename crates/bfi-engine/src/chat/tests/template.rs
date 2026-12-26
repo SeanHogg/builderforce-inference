@@ -51,13 +51,25 @@ fn regression_a_failing_template_is_told_to_the_host_once_per_model() {
     // regression: every request wrote it to stderr, which a browser does not have.
     let host = Listening::default();
     for models in 1..3 {
-        let tok = tokenizer("{{ raise_exception('roles must alternate') }}");
+        let tok = tokenizer("{{ messages.nope() }}");
         let mut loaded = Loaded::new(runner(false).0, tok, PrefixCache::new(1 << 20));
         for _ in 0..3 {
             // The prompt made instead may be more than the toy can tokenize.
             let _ = block_on(chat(&mut loaded, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}"#, &host, &mut |_| Ok(()), &|| false));
         }
         assert_eq!(host.0.borrow().len(), models, "{:?}", host.0.borrow());
-        assert!(host.0.borrow()[0].contains("roles must alternate"));
+        assert!(host.0.borrow()[0].contains("nope"));
     }
+}
+
+#[test]
+fn regression_a_conversation_the_template_refuses_is_an_invalid_request() {
+    // regression: the host was warned and the model answered another prompt.
+    let host = Listening::default();
+    let tok = tokenizer("{{ raise_exception('roles must alternate') }}");
+    let mut loaded = Loaded::new(runner(false).0, tok, PrefixCache::new(1 << 20));
+    let request = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}"#;
+    let refused = block_on(chat(&mut loaded, request, &host, &mut |_| Ok(()), &|| false)).unwrap_err().to_string();
+    assert!(refused.starts_with("invalid_request: prompt_refused: ") && refused.ends_with(": roles must alternate"), "{refused}");
+    assert!(host.0.borrow().is_empty(), "{:?}", host.0.borrow());
 }

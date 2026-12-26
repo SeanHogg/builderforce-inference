@@ -57,7 +57,7 @@ const limitMs = (max) => (600_000 * max) / 32;
 /** The probes that did not end by themselves. */
 let killed = 0;
 
-/** `bfi serve`'s answer, `{ text, tokens }`, the request being the one of bench/probe-engine.mjs. */
+/** `bfi serve`'s answer, `{ text, tokens, finish }`, the request being the one of bench/probe-engine.mjs. */
 async function native(file, env, { prompt, max }) {
   const args = ['serve', '--port', values.port, '--models-dir', dirname(file)];
   const server = spawn(resolve(values.bfi), args, { stdio: 'inherit', env: { ...process.env, ...env } });
@@ -85,8 +85,7 @@ async function native(file, env, { prompt, max }) {
     const { choices, usage } = await postJson(Number(values.port), '/v1/chat/completions', request);
     console.log(`bfi serve: ${JSON.stringify(usage)}`);
     const text = choices[0].message.content || choices[0].message.reasoning_content || '';
-    // Its finish_reason is "stop" at the limit too: the tokens tell.
-    return { text, tokens: usage.completion_tokens };
+    return { text, tokens: usage.completion_tokens, finish: choices[0].finish_reason };
   };
   try {
     return await Promise.race([ask(), late, early]);
@@ -121,7 +120,8 @@ async function compare(file, given, kind, question) {
     const want = await native(given, KERNELS[kind], question);
     const got = await probe(kind, file, question);
     const ended = got.finish === 'stop' && got.tokens <= question.within && !END_MARKER.test(got.text);
-    const same = want.text !== '' && got.text === want.text && got.tokens === want.tokens && (!question.within || ended);
+    const equal = got.text === want.text && got.tokens === want.tokens && got.finish === want.finish;
+    const same = want.text !== '' && equal && (!question.within || ended);
     return `${same ? 'ok  ' : 'FAIL'} ${kind}: ${JSON.stringify(got)}${same ? '' : `, native ${JSON.stringify(want)}`}`;
   } catch (e) {
     return `FAIL ${kind}: ${e.message}`;

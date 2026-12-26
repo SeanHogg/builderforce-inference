@@ -130,6 +130,8 @@ pub(crate) mod scripted {
         pub cached_prompt_tokens: usize,
         /// Prompt tokens forwarded so far ([`ServeEngine::forwarded_tokens`]).
         pub forwarded: u64,
+        /// The model's chat template, if any.
+        pub template: &'static str,
         /// The refusal every prompt and embedded text gets, if any.
         pub refuse: Option<fn() -> PromptError>,
     }
@@ -198,7 +200,7 @@ pub(crate) mod scripted {
 
     impl ServeEngine for Scripted {
         fn chat_template(&self) -> bfi_runtime::ChatTemplate<'_> {
-            bfi_runtime::ChatTemplate::default()
+            self.template.into()
         }
 
         fn n_ctx(&self) -> usize {

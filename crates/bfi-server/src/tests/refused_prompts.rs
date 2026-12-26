@@ -44,6 +44,20 @@ async fn regression_a_prompt_the_tokenizer_cannot_take_is_a_400() {
     assert_refused(|| PromptError::Tokenize(anyhow::anyhow!("no vocab entry for byte 0x3F")), &["no vocab entry for byte 0x3F"]).await;
 }
 
+#[tokio::test]
+async fn regression_a_conversation_the_template_refuses_is_a_400_with_its_reason() {
+    // regression: a 200 with the answer to another prompt.
+    let template = "{{ raise_exception('roles must alternate') }}";
+    let state = serving_engine(Scripted { template, ..Scripted::saying(&["a"], 3) });
+    let chats: Vec<_> = PROMPTS.iter().filter(|(_, body)| body.contains("messages")).collect();
+    assert_eq!(chats.len(), 5);
+    for (route, body) in chats {
+        let (status, text) = post(&state, route, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {body}: {text}");
+        assert!(text.contains("prompt_refused: ") && text.contains("roles must alternate"), "{route} {body}: {text}");
+    }
+}
+
 /// The status every route answers a prompt with, which must be the same, over a real engine
 /// with the tokenizer keys `tokenizer`; `says` is in each body.
 async fn assert_all(tokenizer: &[(&str, MetaValue)], prompt: &str, status: StatusCode, says: &str) {

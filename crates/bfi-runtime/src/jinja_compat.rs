@@ -13,6 +13,11 @@ use crate::chat::Room;
 /// The most bytes that one byte is escaped to, in HTML (`&quot;`) and in JSON (`\u0000`).
 const ESCAPED_BYTES: usize = 6;
 
+/// What a template said through `raise_exception`: the source of the error that ends its render.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Raised(pub(crate) String);
+
 /// Register the shims on `env`. What `replace` makes, the method and minijinja's filter,
 /// comes out of `room`.
 pub fn install(env: &mut Environment<'_>, room: Room) {
@@ -32,7 +37,7 @@ pub fn install(env: &mut Environment<'_>, room: Room) {
     });
     env.set_unknown_method_callback(move |_, value, method, args| unknown_method(value, method, args, &room));
     env.add_function("raise_exception", |msg: String| -> Result<Value, Error> {
-        Err(Error::new(ErrorKind::InvalidOperation, msg))
+        Err(Error::new(ErrorKind::InvalidOperation, msg.clone()).with_source(Raised(msg)))
     });
 }
 
