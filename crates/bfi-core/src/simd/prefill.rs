@@ -77,7 +77,7 @@ pub(crate) struct AttnPanels {
     /// The head widths it takes: whole steps of the level's `dot_f32`.
     pub step: usize,
     /// Fewest query rows per panel of a unit for which this beats [`AttnRows`] (a short
-    /// panel costs a full one), as timed on a CPU of the level (`cpu::prefill_sizes_tests`).
+    /// panel costs a full one). `cpu::prefill_sizes_tests` prints the timings.
     pub min_rows: usize,
 }
 

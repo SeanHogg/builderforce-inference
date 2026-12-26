@@ -99,6 +99,12 @@ pub(super) fn accumulate<'w, const BLOCK: usize>(a: AttnRows, pieces: &mut [Piec
     }
 }
 
+/// The rows of K/V head `h` of `hkv` in `x`, K or V rows of `d` laid out as [`score`]'s keys.
+#[cfg(test)]
+pub(super) fn head_rows(x: &[f32], (h, hkv, d): (usize, usize, usize)) -> Vec<f32> {
+    x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::attention::{attention_rows, Plan, IN_PLACE_UNITS_PER_THREAD, MAX_UNIT_TOKENS};
@@ -125,8 +131,7 @@ mod tests {
             let v = synthetic_floats(tq * hkv * d, 43);
             let all = attention_rows(&q, &k, &v, (tq, hq, d), (tq, hkv), true);
             assert!(kernels(1).is_none(), "the reference is the per-pair loop");
-            let of_head = |x: &[f32], h: usize| x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect::<Vec<f32>>();
-            let heads: Vec<_> = (0..hkv).map(|h| (of_head(&k, h), of_head(&v, h))).collect();
+            let heads: Vec<_> = (0..hkv).map(|h| (head_rows(&k, (h, hkv, d)), head_rows(&v, (h, hkv, d)))).collect();
             for (i, (row, query)) in all.chunks_exact(d).zip(q.chunks_exact(d)).enumerate() {
                 let (t, h) = (i / hq, i % hq);
                 let (k, v) = &heads[h / (hq / hkv)];

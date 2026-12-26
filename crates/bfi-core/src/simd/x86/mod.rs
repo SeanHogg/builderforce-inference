@@ -101,7 +101,10 @@ static PREFILL_AVX512: Prefill = Prefill {
         score: |panel, k, stride, scale, out| unsafe { panel512::score(panel, k, stride, scale, out) },
         softmax: |scores| unsafe { exp512::softmax_lanes(scores) },
         add: |outs, w, v, stride| unsafe { panel512::add(outs, w, v, stride) },
-        step: panel512::STEP,
+        step: float::DOT_STEP,
+        // 12 itself was not timed. On an EPYC 9V45 and a Xeon 6975P-C (run 51873849720, one
+        // thread, softmax included) 8 rows were slower than `attn` (level at 128
+        // keys on the 9V45) and 16 were faster.
         min_rows: 12,
     }),
     softmax: Some(|row| unsafe { exp512::softmax(row) }),

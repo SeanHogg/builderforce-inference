@@ -9,14 +9,13 @@
 use core::arch::x86_64::*;
 
 use super::attn512::Avx512Rows;
+use super::float::DOT_STEP as STEP;
 use super::repack512::steps;
 use crate::simd::attn_rows::strips;
 use crate::simd::prefill::{Lanes, ADD_ROWS, PANEL_ROWS};
 
 /// Keys per pass: 4 chains of each fill 16 registers; the sums and a column take 13 more.
 const KEYS: usize = 4;
-/// Floats per step of the AVX2 dot: 4 accumulators × 8 lanes.
-pub(super) const STEP: usize = 32;
 
 /// `panel[i].0[r] = queries[r][i]`; the lanes past the last query repeat the first one.
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]

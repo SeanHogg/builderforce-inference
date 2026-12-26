@@ -1,6 +1,7 @@
 //! Attention by panels against the same rows one token at a time.
 
 use super::super::attention::{attend_window, attention_rows, Values, MAX_UNIT_TOKENS};
+use super::super::attention_blocks::head_rows;
 use super::super::gemv::Kernel;
 use super::*;
 use crate::backend::KeyWindow;
@@ -34,8 +35,7 @@ fn regression_a_prefill_by_panels_equals_one_token_at_a_time_bit_for_bit() {
         let v = synthetic_floats(tk * hkv * d, 43);
         let keys_seen = window.map(|keys| KeyWindow { keys, n_tokens: tq });
         let all = attend_window(&q, Kernel::F32(&k, d), Values::F32(&v), (tq, hq, d), (tk, hkv), true, keys_seen);
-        let of_head = |x: &[f32], h: usize| x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect::<Vec<f32>>();
-        let heads: Vec<_> = (0..hkv).map(|h| (of_head(&k, h), of_head(&v, h))).collect();
+        let heads: Vec<_> = (0..hkv).map(|h| (head_rows(&k, (h, hkv, d)), head_rows(&v, (h, hkv, d)))).collect();
         for (i, (row, query)) in all.chunks_exact(d).zip(q.chunks_exact(d)).enumerate() {
             let (t, (k, v)) = (cached + i / hq, &heads[i % hq / (hq / hkv)]);
             let sees = window.map_or(0, |w: usize| (t + 1).saturating_sub(w)) * d..(t + 1) * d;
@@ -52,8 +52,7 @@ fn a_unit_with_leftover_rows_keeps_every_rows_bits() {
     let (hkv, h, d, most) = (2, 1, 2 * p.step, 2 * PANEL_ROWS + 1);
     let n_keys = most + 40;
     let (q, k, v) = (synthetic_floats(most * d, 51), synthetic_floats(n_keys * hkv * d, 52), synthetic_floats(n_keys * hkv * d, 53));
-    let of_head = |x: &[f32]| x.chunks_exact(d).skip(h).step_by(hkv).flatten().copied().collect::<Vec<f32>>();
-    let (k1, v1) = (of_head(&k), of_head(&v));
+    let (k1, v1) = (head_rows(&k, (h, hkv, d)), head_rows(&v, (h, hkv, d)));
     for n in 1..=most {
         // Row r sees keys r / 3 .. 40 + r: its own window and its own end.
         let rows: Vec<(usize, usize, usize)> = (0..n).map(|r| (r * d, 40 + r, r / 3)).collect();
@@ -69,7 +68,10 @@ fn a_unit_with_leftover_rows_keeps_every_rows_bits() {
 
 #[test]
 fn a_unit_comes_here_from_the_levels_min_rows_and_with_whole_heads() {
-    let Some(p) = prefill::active().panels.as_ref() else { return assert!(kernels(PANEL_ROWS, 128).is_none()) };
+    let Some(p) = prefill::active().panels.as_ref() else {
+        assert!(kernels(PANEL_ROWS, 128).is_none());
+        return skip_test("no attention panels at this level");
+    };
     // One panel, then two: a short last panel costs a full one.
     for (n_rows, here) in [(0, false), (1, false), (p.min_rows - 1, false), (p.min_rows, true), (16, true), (17, false), (2 * p.min_rows - 1, false), (2 * p.min_rows, true), (32, true)] {
         assert_eq!(kernels(n_rows, 128).is_some(), here, "{n_rows} rows");
