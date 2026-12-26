@@ -26,7 +26,7 @@ function killTree(child) {
  * which it finds in PROBE_LIMIT_MS, is killed: code null. One that has answered gets `exitMs` to
  * exit by itself, with a code that counts. After that it is killed and its answer taken, code 0: a
  * hang in Node's exit, cause not proven. A kill sets `killed`, and says so of `name` in a line of
- * `log` and in the last line of `err`.
+ * `log`, a warning on the page of a GitHub run (nobody opens a green job), and in the last of `err`.
  */
 export async function runProbe(exe, args, env, limitMs, { name = exe, exitMs = EXIT_MS, log = console.log } = {}) {
   let kill;
@@ -56,10 +56,10 @@ export async function runProbe(exe, args, env, limitMs, { name = exe, exitMs = E
     }
   };
   // `watch` ends the run, children included; the limit of spawnCapture, which does not, comes later.
-  const given = { ...env, PROBE_LIMIT_MS: String(limitMs) };
+  const given = { ...env, PROBE_LIMIT_MS: String(Math.round(limitMs)) };
   const result = await spawnCapture(exe, args, given, limitMs + 6 * exitMs, watch, { detached: process.platform !== 'win32' });
   if (!kill) return { ...result, killed: false };
   const line = `probe killed: ${name}: ${kill.why}`;
-  log(line);
+  log(`::warning::${line}`);
   return { ...result, code: kill.code, err: `${result.err}${kill.code === 0 ? '' : 'error: '}${line}\n`, killed: true };
 }
