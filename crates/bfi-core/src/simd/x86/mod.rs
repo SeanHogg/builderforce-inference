@@ -2,7 +2,7 @@
 //! [`available`] confirmed all three features at runtime; every entry point relies on it.
 //! [`best`] picks, on top of that, a table whose decode passes and prefill group kernels
 //! run on VNNI ([`KERNELS_AVX512_VNNI`], [`KERNELS_AVX_VNNI`]); the three tables share
-//! the 1-row tiles and widths ([`x86_tiles!`]).
+//! the AVX2 1-row tiles and the widths ([`x86_tiles!`]).
 //!
 //! - [`float`]: the f32 dot and `axpy`.
 //! - [`q8`]: `Q8_0`, `Q1_0`, `PQ2_0`, `PTQ1_0` weights over `Q8_0` activations (tiles).
@@ -10,6 +10,8 @@
 //! - [`group`]: the 8-row × T-token group kernels over `simd::repack`ed rows.
 //! - [`decode_rows`]: the one-token `Q1_0` and `Q8_0` passes, eight rows at a time
 //!   (`simd::decode_rows`). `Q4_K`, `Q5_K` and `Q6_K` decode on their 1-row tiles.
+//! - [`k_row`], [`q8_seq`]: the AVX-512 VNNI table's other one-row decode kernels
+//!   (`decode_streams`), which `cpu::decode_pick` times against those.
 //! - [`vnni`]: the decode passes' VNNI integer dots; [`vnni_group`]: the VNNI prefill group
 //!   kernels.
 //! - [`PREFILL_AVX512`] (`simd::prefill`, AVX-512 VNNI CPUs): [`attn512`] attention over
@@ -24,17 +26,20 @@ use core::arch::x86_64::*;
 use super::act::{BlockQ8K, BlockQ8_0};
 use super::attn_rows;
 use super::decode_rows::entry as rows_entry;
-use super::decode_step::DECODE_STEPS;
+use super::decode_step::{DecodeStep, DECODE_STEPS, DECODE_STEPS_STREAM};
 use super::prefill::{AttnRows, Prefill, NONE};
 use super::{Kernels, QuantDot, SimdLevel};
+use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 mod attn512;
 mod decode_rows;
 mod exp512;
 mod float;
 mod group;
+mod k_row;
 mod kquant;
 mod q8;
+mod q8_seq;
 mod repack512;
 mod vnni;
 mod vnni_group;
@@ -128,8 +133,8 @@ macro_rules! x86_tiles {
 const TILES: &[QuantDot] =
     x86_tiles!(GROUP_MIN_TOKENS: group_q8, group_q8_small, group_q8_small, group_q8_small, group_k_sum4, group_k_sum4, group_k);
 
-/// What the three tables share; each sets its own `decode_rows` (and a VNNI table its
-/// own group kernels).
+/// What the three tables start from; each sets its own `decode_rows`, a VNNI table its own
+/// group kernels, and the AVX-512 VNNI one its `decode_streams` and `decode_steps`.
 const BASE: Kernels = Kernels {
     level: SimdLevel::Avx2Fma,
     dot_f32,
@@ -137,6 +142,7 @@ const BASE: Kernels = Kernels {
     rows: &[],
     tiles: TILES,
     decode_rows: &[],
+    decode_streams: &[],
     decode_steps: DECODE_STEPS,
 };
 
@@ -175,8 +181,9 @@ pub(super) static KERNELS_AVX_VNNI: Kernels = Kernels {
     ..BASE
 };
 
-/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm);
-/// the `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
+/// AVX-512 VNNI decode passes: `Q1_0` on byte k-masks, `Q8_0` on EVEX `vpdpbusd` (ymm),
+/// with the one-row streams ([`q8_seq`], [`k_row`]) as other decode steps; the
+/// `Q8_0` prefill group on zmm, the K-quant groups on EVEX ymm.
 pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
     // SAFETY (the VNNI groups): installed only after `vnni::avx512_vnni()`.
     tiles: x86_tiles!(
@@ -195,6 +202,17 @@ pub(super) static KERNELS_AVX512_VNNI: Kernels = Kernels {
         unsafe { rows_entry::<Avx512Vnni<Q1Mask>>() },
         unsafe { rows_entry::<Avx512Vnni<Q8Vnni<Evex>>>() },
     ],
+    // SAFETY: as above.
+    decode_streams: &[
+        (TYPE_Q8_0, DecodeStep::StreamAhead, unsafe { q8_seq::entry() }),
+        (TYPE_Q4_K, DecodeStep::Stream, unsafe { k_row::entry::<k_row::Q4>() }),
+        (TYPE_Q4_K, DecodeStep::StreamAhead, unsafe { k_row::entry_ahead::<k_row::Q4>() }),
+        (TYPE_Q5_K, DecodeStep::Stream, unsafe { k_row::entry::<k_row::Q5>() }),
+        (TYPE_Q5_K, DecodeStep::StreamAhead, unsafe { k_row::entry_ahead::<k_row::Q5>() }),
+        (TYPE_Q6_K, DecodeStep::Stream, unsafe { k_row::entry::<k_row::Q6>() }),
+        (TYPE_Q6_K, DecodeStep::StreamAhead, unsafe { k_row::entry_ahead::<k_row::Q6>() }),
+    ],
+    decode_steps: DECODE_STEPS_STREAM,
     ..BASE
 };
 
@@ -251,131 +269,5 @@ fn f16_at(b: &[u8], off: usize) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::tests::{assert_row_kernels_match_reference, skip_note};
-    use super::super::tile_tests::assert_tiles_match_reference;
-    use super::*;
-
-    #[test]
-    fn avx2_kernels_match_their_scalar_references() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 kernel tests skipped");
-            return;
-        }
-        assert_row_kernels_match_reference(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_tiles_match_the_dequantized_references_at_every_width() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 tile tests skipped");
-            return;
-        }
-        assert_tiles_match_reference(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_kernels_are_exact_on_saturated_blocks() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 saturation tests skipped");
-            return;
-        }
-        super::super::saturation_tests::assert_saturated_blocks_are_exact(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_q1_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
-            return;
-        }
-        super::super::decode_rows_tests::assert_decode_rows_match_reference(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_q8_0_decode_rows_equal_the_scalar_reference_and_the_tile_bit_for_bit() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 decode-rows tests skipped");
-            return;
-        }
-        super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference(&KERNELS);
-    }
-
-    #[test]
-    fn avx2_k_quant_tiles_equal_the_exact_reference_bit_for_bit() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 K-quant tile tests skipped");
-            return;
-        }
-        super::super::k_tile_tests::assert_k_tiles_match_reference(&KERNELS);
-    }
-
-    /// The shared checks a VNNI table passes: everything but the shared `Q8_0` decode-rows
-    /// check, whose tile comparison holds only where the AVX2 sign trick is exact — the
-    /// VNNI `Q8_0` pass gives the true dot on a `−128` activation, which the quantizer
-    /// never produces (`vnni_tests` covers it against the AVX2 pass and tile instead).
-    fn assert_vnni_table_matches_reference(k: &Kernels) {
-        use super::super::decode_rows_tests::assert_decode_rows_match_reference;
-        assert_row_kernels_match_reference(k);
-        assert_tiles_match_reference(k);
-        super::super::saturation_tests::assert_saturated_blocks_are_exact(k);
-        assert_decode_rows_match_reference(k);
-        super::super::k_tile_tests::assert_k_tiles_match_reference(k);
-    }
-
-    #[test]
-    fn the_best_x86_table_passes_the_shared_checks() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; x86 table tests skipped");
-            return;
-        }
-        let k = best();
-        assert_vnni_table_matches_reference(k);
-        if core::ptr::eq(k, &KERNELS) {
-            super::super::decode_rows_tests::assert_q8_0_decode_rows_match_reference(k);
-        }
-    }
-
-    #[test]
-    fn the_vnni_tables_pass_the_shared_checks_where_detected() {
-        if vnni::avx_vnni() {
-            assert_vnni_table_matches_reference(&KERNELS_AVX_VNNI);
-        } else {
-            skip_note("AVX-VNNI not detected; its table's checks skipped");
-        }
-        if vnni::avx512_vnni() {
-            assert_vnni_table_matches_reference(&KERNELS_AVX512_VNNI);
-        } else {
-            skip_note("AVX-512 VNNI/BW/VL not detected; its table's checks skipped");
-        }
-    }
-
-    #[test]
-    fn the_vnni_tables_keep_the_avx2_tile_types_and_decode_formats() {
-        for (name, k) in [("avxvnni", &KERNELS_AVX_VNNI), ("avx512vnni", &KERNELS_AVX512_VNNI)] {
-            let types = |t: &Kernels| t.tiles.iter().map(|q| (q.type_id, q.max_tokens)).collect::<Vec<_>>();
-            assert_eq!(types(k), types(&KERNELS), "{name}: the AVX2 tiles");
-            assert_eq!(k.level, KERNELS.level, "{name}");
-            let formats = |t: &Kernels| t.decode_rows.iter().map(|d| d.format.type_id).collect::<Vec<_>>();
-            assert_eq!(formats(k), formats(&KERNELS), "{name}: every AVX2 decode format, in order");
-        }
-    }
-
-    #[test]
-    fn f16c_scale_conversion_is_exact() {
-        if !available() {
-            skip_note("AVX2+FMA+F16C not detected; F16C test skipped");
-            return;
-        }
-        for bits in [0u16, 0x3C00, 0xBC00, 0x0001, 0x7BFF, 0x2E66, 0x8000, 0x7C00] {
-            let b = bits.to_le_bytes();
-            // SAFETY: `available()` confirmed F16C.
-            let got = unsafe { f16_at(&b, 0) };
-            assert_eq!(
-                got.to_bits(),
-                bfi_gguf::f16_to_f32(bits).to_bits(),
-                "{bits:#06x}"
-            );
-        }
-    }
-}
+#[path = "table_tests.rs"]
+mod tests;

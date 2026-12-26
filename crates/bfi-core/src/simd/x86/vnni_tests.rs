@@ -10,7 +10,7 @@ use super::super::KERNELS;
 use super::{avx512_vnni, avx_vnni, Avx512Vnni, AvxVnni, Evex, Q1Mask, Q8Vnni, Vex};
 use crate::simd::act::{quantize_rows, BlockQ8_0, QK8_0};
 use crate::simd::decode_rows::{act_sums, drive, entry, DecodeRows, Format, Pass, PASS_ROWS, Q1_0, Q8_0};
-use crate::simd::tests::skip_note;
+use crate::skip_test;
 use crate::simd::kernel_cases::EDGE_SCALES;
 use crate::simd::Kernels;
 use bfi_gguf::{synthetic_blocks, synthetic_floats};
@@ -192,7 +192,7 @@ fn assert_dots_exact(fmt: &Format, name: &str, dots: DotsFn<'_>) {
 #[test]
 fn avx_vnni_q8_0_dots_are_the_exact_integer_dot() {
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI dot test skipped");
+        skip_test("AVX-VNNI not detected; VNNI dot test skipped");
         return;
     }
     // SAFETY: AVX-VNNI (and AVX2 + FMA + F16C) were detected.
@@ -202,7 +202,7 @@ fn avx_vnni_q8_0_dots_are_the_exact_integer_dot() {
 #[test]
 fn avx512_vnni_q8_0_and_q1_0_dots_are_the_exact_integer_dot() {
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI dot test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI dot test skipped");
         return;
     }
     // SAFETY: AVX-512 F/BW/VL/VNNI (and AVX2 + FMA + F16C) were detected.
@@ -213,7 +213,7 @@ fn avx512_vnni_q8_0_and_q1_0_dots_are_the_exact_integer_dot() {
 #[test]
 fn regression_avx_vnni_q8_0_pass_equals_the_avx2_pass_and_tile_bit_for_bit() {
     if !avx_vnni() {
-        skip_note("AVX-VNNI not detected; VNNI pass test skipped");
+        skip_test("AVX-VNNI not detected; VNNI pass test skipped");
         return;
     }
     assert_pass_equals_avx2::<AvxVnni<Q8Vnni<Vex>>, Avx2<RowsQ8>, TileQ8_0>(&Q8_0, "avxvnni q8_0");
@@ -222,7 +222,7 @@ fn regression_avx_vnni_q8_0_pass_equals_the_avx2_pass_and_tile_bit_for_bit() {
 #[test]
 fn regression_avx512_vnni_passes_equal_the_avx2_passes_and_tiles_bit_for_bit() {
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI pass test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI pass test skipped");
         return;
     }
     assert_pass_equals_avx2::<Avx512Vnni<Q8Vnni<Evex>>, Avx2<RowsQ8>, TileQ8_0>(&Q8_0, "avx512vnni q8_0");
@@ -232,7 +232,7 @@ fn regression_avx512_vnni_passes_equal_the_avx2_passes_and_tiles_bit_for_bit() {
 #[test]
 fn the_avx512_vnni_q1_0_entry_passes_the_shared_decode_rows_checks() {
     if !avx512_vnni() {
-        skip_note("AVX-512 VNNI/BW/VL not detected; VNNI decode-rows test skipped");
+        skip_test("AVX-512 VNNI/BW/VL not detected; VNNI decode-rows test skipped");
         return;
     }
     // SAFETY: the table below is used only now that AVX-512 F/BW/VL/VNNI were detected.
@@ -244,6 +244,7 @@ fn the_avx512_vnni_q1_0_entry_passes_the_shared_decode_rows_checks() {
         rows: KERNELS.rows,
         tiles: KERNELS.tiles,
         decode_rows: &ROWS,
+        decode_streams: &[],
         decode_steps: KERNELS.decode_steps,
     };
     // Vs the scalar reference on every input (`−128` activations included), vs the AVX2

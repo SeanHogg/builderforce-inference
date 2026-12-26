@@ -249,16 +249,6 @@ fn requested(raw: Option<std::ffi::OsString>) -> Option<String> {
     raw.map(|name| name.to_string_lossy().into_owned())
 }
 
-/// [`backend_from_env`] for a caller that cannot fail: a `BFI_BACKEND` that cannot be
-/// honoured is reported on stderr, then the choice is automatic.
-pub fn select_backend() -> Box<dyn Backend> {
-    backend_from_env().unwrap_or_else(|e| {
-        let backend = automatic_backend();
-        eprintln!("bfi: {e}; using {}", backend.name());
-        backend
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

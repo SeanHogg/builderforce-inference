@@ -1,11 +1,21 @@
-//! Sequence state the runtime allocates from [`StateLayout`].
+//! Sequence state: a length and the memory behind it ([`SeqStore`]), which declares what it
+//! can do ([`StateCaps`]). The CPU's memory is [`HostState`], allocated from [`StateLayout`].
 //!
 //! qwen3 uses a per-layer KV cache only (`n_recurrent = 0`). qwen35 fills
-//! [`SeqState::recurrent`] for gated-delta layers (`n_recurrent > 0`).
+//! [`HostState::recurrent`] for gated-delta layers (`n_recurrent > 0`).
 
+mod host;
+mod kept;
+mod store;
+
+use std::any::Any;
+use std::ops::Range;
+
+use anyhow::{ensure, Context};
 use bfi_core::{DType, Tensor};
 
-use crate::tutil;
+pub use host::HostState;
+pub use store::{Checkpoint, Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 
 /// Last-token logits, length `n_vocab`.
 #[derive(Clone, Debug)]
@@ -39,57 +49,55 @@ pub struct StateLayout {
     pub kv_dtype: DType,
 }
 
-/// Per-sequence KV (and later recurrent) state.
+impl StateLayout {
+    /// What a host state of this layout can do, known before one is allocated.
+    pub fn caps(&self) -> StateCaps {
+        let rewind = if self.n_recurrent == 0 { Rewind::InPlace } else { Rewind::No };
+        StateCaps { rewind, snapshot: Snapshot::Host }
+    }
+}
+
+/// One sequence: its length and its memory. Who needs the CPU's tensors asks for
+/// [`Self::host`]; everyone else asks for a capability.
 pub struct SeqState {
     /// Tokens already committed to the cache.
     pub n: usize,
-    /// Per full-attention layer: `[n_ctx, n_head_kv, head_dim]`.
-    pub k: Vec<Tensor>,
-    pub v: Vec<Tensor>,
-    /// Per-layer recurrent state; `None` for full-attention layers. A gated-delta layer
-    /// with a causal conv adds a second entry, `n_layer` further on: the conv's last input
-    /// rows ([`Self::conv_history`]). Whoever snapshots or restores this list whole keeps both.
-    pub recurrent: Vec<Option<Tensor>>,
+    store: Box<dyn SeqStore>,
 }
 
 impl SeqState {
-    pub fn allocate(layout: &StateLayout) -> Self {
-        let kv_shape = [layout.n_ctx, layout.n_head_kv, layout.head_dim];
-        let kv = layout.kv_dtype;
-        let k = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let v = (0..layout.n_layer).map(|_| crate::kv_cache::zeroed(kv_shape, kv)).collect();
-        let rec_shape = layout.recurrent_shape;
-        let recurrent = (0..layout.n_layer)
-            .map(|_| {
-                if layout.n_recurrent > 0 && rec_shape.iter().all(|&d| d > 0) {
-                    Some(tutil::zeros_f32(rec_shape.to_vec()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        Self {
-            n: 0,
-            k,
-            v,
-            recurrent,
-        }
+    /// `store` already holding `n` tokens.
+    pub fn new(n: usize, store: Box<dyn SeqStore>) -> Self {
+        Self { n, store }
     }
 
-    /// `layer`'s causal-conv history: its last `min(n, kernel - 1)` input rows, `None`
-    /// before the first token. Kept in [`Self::recurrent`], after the layers' own entries.
-    pub(crate) fn conv_history(&mut self, layer: usize) -> &mut Option<Tensor> {
-        let at = self.k.len() + layer;
-        if self.recurrent.len() <= at {
-            self.recurrent.resize_with(at + 1, || None);
-        }
-        &mut self.recurrent[at]
+    /// Host tensors already holding `n` tokens (the fields of [`HostState`]).
+    pub fn from_host(n: usize, k: Vec<Tensor>, v: Vec<Tensor>, recurrent: Vec<Option<Tensor>>) -> Self {
+        Self::new(n, Box::new(HostState { k, v, recurrent }))
+    }
+
+    /// An empty host state.
+    pub fn allocate(layout: &StateLayout) -> Self {
+        Self::new(0, Box::new(HostState::allocate(layout)))
+    }
+
+    /// The CPU's tensors; an error for a state that lives elsewhere (another model's).
+    pub fn host(&self) -> anyhow::Result<&HostState> {
+        (&*self.store as &dyn Any).downcast_ref().context(NOT_HOST)
+    }
+
+    pub fn host_mut(&mut self) -> anyhow::Result<&mut HostState> {
+        (&mut *self.store as &mut dyn Any).downcast_mut().context(NOT_HOST)
+    }
+
+    pub fn caps(&self) -> StateCaps {
+        self.store.caps()
     }
 
     /// Whether [`Self::rewind`] can drop tokens: true for KV-only state. A recurrent
     /// state folds every token in and cannot be un-folded.
     pub fn is_rewindable(&self) -> bool {
-        self.recurrent.iter().all(Option::is_none)
+        self.caps().rewind == Rewind::InPlace
     }
 
     /// Roll the sequence back to its first `n` tokens (a rejected speculative draft, a
@@ -111,17 +119,68 @@ impl SeqState {
             return;
         }
         self.n = 0;
-        // The conv histories follow the layers' own entries.
-        self.recurrent.truncate(self.k.len());
-        for memory in self.recurrent.iter_mut().flatten() {
-            *memory = tutil::zeros_f32(memory.shape.clone());
+        self.store.clear();
+    }
+
+    /// Where the sequence is now, to [`Self::roll_back`] to after forwarding tokens that
+    /// may be rejected. Copies only what a rewind cannot bring back.
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { n: self.n, saved: self.store.checkpoint() }
+    }
+
+    /// Drop the tokens past `keep` of those forwarded since `from`. Returns how many
+    /// tokens the state now holds: `keep`, or fewer when it could only go back to `from`,
+    /// and the caller then forwards the ones up to `keep` again.
+    pub fn roll_back(&mut self, from: Checkpoint, keep: usize) -> anyhow::Result<usize> {
+        ensure!(from.n <= keep && keep <= self.n, "roll back to {keep} tokens: not in {}..={}", from.n, self.n);
+        if keep == self.n {
+            return Ok(keep);
         }
+        let Some(saved) = from.saved else {
+            ensure!(self.rewind(keep), "roll back to {keep} tokens: the state cannot rewind");
+            return Ok(keep);
+        };
+        ensure!(self.store.roll_back(saved), "roll back to {keep} tokens: a checkpoint of another kind of state");
+        self.n = from.n;
+        Ok(self.n)
+    }
+
+    /// The sequence so far, copied; `None` where the store cannot be copied out.
+    pub fn snapshot(&self) -> Option<Box<dyn StateRows>> {
+        self.store.snapshot(self.n)
+    }
+
+    /// [`Self::snapshot`] of a finished sequence, without a copy where the store can.
+    pub fn into_snapshot(self) -> Option<Box<dyn StateRows>> {
+        self.store.into_snapshot(self.n)
+    }
+
+    /// Bytes a snapshot of the first `n` tokens would hold.
+    pub fn snapshot_bytes(&self, n: usize) -> usize {
+        self.store.snapshot_bytes(n)
+    }
+
+    /// Whether [`Self::page`] can cut rows out of this sequence.
+    pub fn can_page(&self) -> bool {
+        self.store.can_page(self.n)
+    }
+
+    /// Rows `rows` of this sequence on their own, copied.
+    pub fn page(&self, rows: Range<usize>) -> Option<Box<dyn StateRows>> {
+        self.store.page(self.n, rows)
     }
 }
+
+const NOT_HOST: &str = "this sequence state is not in host memory";
+
+#[cfg(test)]
+#[path = "state/seq_tests.rs"]
+mod seq_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tutil;
 
     fn layout(n_recurrent: usize) -> StateLayout {
         StateLayout {
@@ -171,13 +230,13 @@ mod tests {
 
         let mut r = SeqState::allocate(&layout(1));
         r.n = 3;
-        r.recurrent[0] = Some(tutil::ones_f32(vec![1, 2, 2]));
-        *r.conv_history(1) = Some(tutil::ones_f32(vec![1, 4]));
+        r.host_mut().unwrap().recurrent[0] = Some(tutil::ones_f32(vec![1, 2, 2]));
+        *r.host_mut().unwrap().conv_history(1) = Some(tutil::ones_f32(vec![1, 4]));
         r.rewind_or_clear(3);
-        assert_eq!((r.n, r.recurrent.len()), (3, 4), "nothing to drop");
+        assert_eq!((r.n, r.host().unwrap().recurrent.len()), (3, 4), "nothing to drop");
         r.rewind_or_clear(2);
-        assert_eq!((r.n, r.recurrent.len()), (0, 2));
+        assert_eq!((r.n, r.host().unwrap().recurrent.len()), (0, 2));
         let zeros = |m: &Option<Tensor>| tutil::as_f32(m.as_ref().unwrap()).unwrap() == [0.0; 4];
-        assert!(r.recurrent.iter().all(zeros));
+        assert!(r.host().unwrap().recurrent.iter().all(zeros));
     }
 }

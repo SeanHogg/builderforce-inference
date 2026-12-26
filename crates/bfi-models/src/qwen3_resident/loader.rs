@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use bfi_core::resident::{check_weight_type, DeviceTensor, Gpu, Weight, RESIDENT_WEIGHT_TYPES};
-use bfi_gguf::{dequant_tensor, require_type, ModelHeader, StreamedTensor};
+use bfi_core::resident::{check_buffer_size, check_weight_type, DeviceTensor, Gpu, ResidentError, Weight, RESIDENT_WEIGHT_TYPES};
+use bfi_gguf::{dequant_tensor, lookup_type, require_type, ModelHeader, StreamedTensor, TensorInfo};
 
 use super::{Layer, Qwen3Resident};
 use crate::kv_plan::KvShape;
@@ -32,6 +32,15 @@ pub struct Qwen3ResidentLoader {
     merge: Option<StreamMerge>,
 }
 
+/// The tensors of `header` that are uploaded packed, and whether `adapter` changes each.
+fn matrices<'a>(header: &'a ModelHeader, adapter: Option<&'a LoraAdapter>) -> impl Iterator<Item = (&'a TensorInfo, bool)> {
+    header
+        .tensors
+        .iter()
+        .filter(|t| t.dims.len() > 1)
+        .map(move |t| (t, adapter.is_some_and(|a| a.delta_for(&t.name).is_some())))
+}
+
 impl Qwen3ResidentLoader {
     pub fn new(gpu: Gpu, header: &ModelHeader) -> Result<Self> {
         Self::new_adapted(gpu, header, None)
@@ -49,9 +58,18 @@ impl Qwen3ResidentLoader {
     /// everything [`Self::new_adapted`] checks, then the type each matrix is uploaded as.
     pub fn check(header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<()> {
         streamed_base(header, ENGINE, adapter.clone())?;
-        for t in header.tensors.iter().filter(|t| t.dims.len() > 1) {
-            let merged = adapter.as_ref().is_some_and(|a| a.delta_for(&t.name).is_some());
+        for (t, merged) in matrices(header, adapter.as_deref()) {
             check_weight_type(&t.name, if merged { Self::merged_type().ggml_type() } else { t.ggml_type })?;
+        }
+        Ok(())
+    }
+
+    /// Every matrix fits one buffer of a device whose largest is `max_buffer_bytes`. A merged
+    /// adapter target is not in the file as it is uploaded: [`LoraAdapter::largest_merged`].
+    pub fn check_buffers(header: &ModelHeader, adapter: Option<&LoraAdapter>, max_buffer_bytes: u64) -> Result<(), ResidentError> {
+        for (t, _) in matrices(header, adapter).filter(|(_, merged)| !merged) {
+            let bytes = lookup_type(t.ggml_type).and_then(|ty| ty.bytes_for_elems(t.n_elems()));
+            check_buffer_size(&t.name, bytes.unwrap_or(0), max_buffer_bytes)?;
         }
         Ok(())
     }

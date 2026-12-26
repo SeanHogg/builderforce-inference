@@ -2,16 +2,17 @@
 //! device — so hosts can call it on every capability check) and `navigator.deviceMemory`,
 //! in `bfi-engine`'s record shape.
 
-use bfi_engine::{AdapterInfo, CpuInfo, HostProfile, Support};
+use bfi_engine::{AdapterInfo, CpuInfo, HostProfile, NoGpu, Support};
 use bfi_models::kv_plan::{cpu_memory_ceiling, WEBGPU_MIN_BINDING_BYTES};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::js;
+use crate::recheck::opened;
 
 pub async fn probe() -> Support {
     Support {
-        webgpu: probe_webgpu().await,
+        webgpu: opened(probe_webgpu()).await.unwrap_or_else(AdapterInfo::unsupported),
         cpu: probe_cpu(),
     }
 }
@@ -35,31 +36,37 @@ fn probe_cpu() -> CpuInfo {
 }
 
 pub async fn probe_webgpu() -> AdapterInfo {
+    webgpu_adapter().await.unwrap_or_else(|why| AdapterInfo::unsupported(why.into_reason()))
+}
+
+/// The adapter the browser offers, or whether it offers none or failed to say.
+pub async fn webgpu_adapter() -> Result<AdapterInfo, NoGpu> {
+    let missing = |why: &str| Err(NoGpu::Missing(why.into()));
     if !cfg!(feature = "webgpu") {
-        return AdapterInfo::unsupported("this bfi-web build is CPU-only (the threaded artifact)");
+        return missing("this bfi-web build is CPU-only (the threaded artifact)");
     }
     let global = js_sys::global();
     let navigator = js::get(&global, "navigator");
     if !js::present(&navigator) {
-        return AdapterInfo::unsupported("no navigator in this context");
+        return missing("no navigator in this context");
     }
     let gpu = js::get(&navigator, "gpu");
     if !js::present(&gpu) {
-        return AdapterInfo::unsupported(
+        return missing(
             "navigator.gpu is missing (browser without WebGPU, or not a secure context)",
         );
     }
     let opts: JsValue = js::to_js(&serde_json::json!({ "powerPreference": "high-performance" }));
     let promise = match js::call(&gpu, "requestAdapter", &[opts]) {
         Ok(p) => p,
-        Err(e) => return AdapterInfo::unsupported(format!("requestAdapter threw: {e:?}")),
+        Err(e) => return Err(NoGpu::Failed(format!("requestAdapter threw: {e:?}"))),
     };
     let adapter = match JsFuture::from(js_sys::Promise::from(promise)).await {
         Ok(a) => a,
-        Err(e) => return AdapterInfo::unsupported(format!("requestAdapter rejected: {e:?}")),
+        Err(e) => return Err(NoGpu::Failed(format!("requestAdapter rejected: {e:?}"))),
     };
     if !js::present(&adapter) {
-        return AdapterInfo::unsupported("no WebGPU adapter (blocklisted GPU or disabled WebGPU)");
+        return missing("no WebGPU adapter (blocklisted GPU or disabled WebGPU)");
     }
     let features = js::get(&adapter, "features");
     let f16 = js::call(&features, "has", &[JsValue::from_str("shader-f16")])
@@ -72,11 +79,11 @@ pub async fn probe_webgpu() -> AdapterInfo {
         .as_f64()
         // WebGPU's guaranteed binding when the adapter reports none.
         .unwrap_or(WEBGPU_MIN_BINDING_BYTES as f64);
-    AdapterInfo {
+    Ok(AdapterInfo {
         supported: true,
         reason: None,
         max_buffer_bytes,
         max_binding_bytes,
         f16,
-    }
+    })
 }

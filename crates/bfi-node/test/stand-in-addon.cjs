@@ -1,5 +1,7 @@
 'use strict';
-/** The addon's `support`, whose probes the test settles. */
+/** The addon's interface number and its `support`, whose probes the test settles. */
 const probes = [];
-const support = () => new Promise((resolve, reject) => probes.push({ resolve, reject }));
-module.exports = { probes, support };
+const support = (onEvent) => {
+  probes.push({ resolve: (json) => onEvent('done', json), reject: (e) => onEvent('error', e.message) });
+};
+module.exports = { INTERFACE: 2, probes, support };

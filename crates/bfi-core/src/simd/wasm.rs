@@ -23,6 +23,7 @@ pub(super) static KERNELS: Kernels = Kernels {
         (TYPE_Q6_K, dequant_dot_q6_k),
     ],
     decode_rows: &[],
+    decode_streams: &[],
     decode_steps: &[],
 };
 

@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import {
   isPublished, isNotFound, tagName, missingFiles, expandPlatformGlobs,
   missingFromPack, strayGitignores, publishArgs, npmView, tagTarget,
-  isCommitSha, fetchCommit, resolveTagTarget,
+  isCommitSha, fetchCommit, resolveTagTarget, addNotices,
 } from './npm-publish.mjs';
 import { BFI_NOTICES, copyNotices, REPO_ROOT } from './notices.mjs';
+import { STD_BEGIN, STD_END } from './rust-std-notices.mjs';
 
 test('isPublished: exact version match only', () => {
   assert.equal(isPublished('2026.12.23\n', '2026.12.23'), true);
@@ -146,6 +147,22 @@ test('copyNotices: both files byte for byte, and a missing one throws', () => {
     for (const name of BFI_NOTICES) assert.deepEqual(readFileSync(join(to, name)), readFileSync(join(REPO_ROOT, name)));
     writeFileSync(join(from, 'LICENSE'), 'x');
     assert.throws(() => copyNotices(to, from), /THIRD_PARTY_NOTICES/);
+  } finally {
+    for (const dir of [to, from]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('regression: a package is not published with the committed notices, which lack the standard library', () => {
+  // regression: only the collect step of the workflow added the section, so a lost step would have published without it.
+  const to = mkdtempSync(join(tmpdir(), 'bfi-notices-'));
+  const from = mkdtempSync(join(tmpdir(), 'bfi-root-'));
+  try {
+    assert.throws(() => addNotices(to), /THIRD_PARTY_NOTICES has no Rust standard library section/);
+    const built = `crates\n${STD_BEGIN}\nx\n${STD_END}\n`;
+    writeFileSync(join(from, 'LICENSE'), 'MIT');
+    writeFileSync(join(from, 'THIRD_PARTY_NOTICES'), built);
+    addNotices(to, from);
+    assert.equal(readFileSync(join(to, 'THIRD_PARTY_NOTICES'), 'utf8'), built);
   } finally {
     for (const dir of [to, from]) rmSync(dir, { recursive: true, force: true });
   }

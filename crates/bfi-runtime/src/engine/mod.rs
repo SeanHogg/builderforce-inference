@@ -79,7 +79,7 @@ impl Engine {
         }
         let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
-        let backend: Arc<dyn Backend> = Arc::from(bfi_core::select_backend());
+        let backend: Arc<dyn Backend> = Arc::from(bfi_core::backend_from_env()?);
 
         let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?;
         let model = bfi_models::load_model_with(&gguf, Arc::clone(&backend), adapter.as_ref())?;
@@ -301,9 +301,7 @@ impl Engine {
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to
     /// the model's whole context.
     fn embed_ids(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        let mut layout = self.model.state_layout();
-        layout.n_ctx = ids.len();
-        let mut state = bfi_models::SeqState::allocate(&layout);
+        let mut state = self.model.new_state(ids.len())?;
         bfi_models::embed_ids(self.model.as_ref(), ids, &mut state)
     }
 

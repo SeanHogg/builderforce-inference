@@ -41,7 +41,7 @@ mod support;
 mod test_support;
 
 pub use adapter::{LoraSpec, LoraSummary};
-pub use device::{BackendChoice, Device};
+pub use device::{BackendChoice, Device, NoGpu};
 pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};
 pub use fallback::Fallback;

@@ -10,7 +10,7 @@
 //! and one non-finite policy (a block holding NaN / ±inf reads back as NaN).
 
 use anyhow::{bail, ensure};
-use bfi_gguf::{f32_to_f16, GgmlType, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
+use bfi_gguf::{f32_to_f16, f32_to_f16_le, GgmlType, BLOCK_Q8_0_BYTES, QK8_0, TYPE_F16, TYPE_Q8_0};
 
 use super::attention::{attend_window, Values};
 use super::gemv::Kernel;
@@ -44,16 +44,11 @@ pub(super) fn store_by(per_task: usize, cache: &mut Tensor, offset: usize, rows:
             let src = &rows.as_f32()?[..t * row];
             let dst = &mut cache.as_f32_mut()?[offset * row..(offset + t) * row];
             par::for_each_chunk_indexed(par::Pool::for_tokens(tokens(rows)), dst, per_task * row, |c, out| {
-                // A row at a time: one copy of a whole task's rows took 8 times as long (208
-                // against 25 µs a prompt) in one of two builds of the same loop on EPYC 7763
-                // (run 51760037397).
-                for (x, out) in src[c * per_task * row..].chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-                    out.copy_from_slice(x);
-                }
+                out.copy_from_slice(&src[c * per_task * row..][..out.len()]);
             });
             return Ok(());
         }
-        Storage::Quant { ggml_id: TYPE_F16, .. } => (pack_f16, 2 * d),
+        Storage::Quant { ggml_id: TYPE_F16, .. } => (f32_to_f16_le, 2 * d),
         Storage::Quant { ggml_id: TYPE_Q8_0, .. } if d.is_multiple_of(QK8_0) => (pack_q8_0, d / QK8_0 * BLOCK_Q8_0_BYTES),
         _ => bail!("kv_store: unsupported KV cache {:?} (head dim {d})", cache.dtype),
     };
@@ -109,12 +104,6 @@ pub(super) fn attention_windowed(q: &Tensor, k: &Tensor, v: &Tensor, n_kv: usize
 /// Bytes of one (position, head) row of `d` values, whole blocks of `ty`.
 fn row_bytes(ty: &GgmlType, d: usize) -> usize {
     d / ty.block_elems * ty.block_bytes
-}
-
-fn pack_f16(x: &[f32], out: &mut [u8]) {
-    for (v, o) in x.iter().zip(out.chunks_exact_mut(2)) {
-        o.copy_from_slice(&f32_to_f16(*v).to_le_bytes());
-    }
 }
 
 /// Rows in the ggml `block_q8_0` layout: each 32 values quantized by

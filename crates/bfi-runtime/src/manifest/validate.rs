@@ -7,6 +7,7 @@
 use serde_json::Value;
 
 use super::numbers::{is_safe_integer, MAX_SAFE_INTEGER};
+use super::path::colliding_paths;
 use super::{is_hf_repo, is_safe_artifact_id, is_sha256_hex, is_trace_id, ArtifactManifest, MAX_SAFE_BYTES};
 
 /// The fields whose value, when present and not null, must be a JSON object (a null one is
@@ -37,9 +38,9 @@ pub(super) fn shape(v: &Value) -> Result<(), String> {
 
 /// The parsed manifest of the store folder `folder`: the folder is a safe artifact id the
 /// manifest names; it lists at least one file, each no larger than JS's safe integer and
-/// with a 64-hex `sha256`; `tenantId` and `metrics.rows` are JS-safe integers; `adapterOf`
-/// and `base.artifactId` are safe artifact ids and `base.hfRepo` an `org/name` repo; and any
-/// `traceId` is 32 hex.
+/// with a 64-hex `sha256`, no two of them one file on some platform; `tenantId` and
+/// `metrics.rows` are JS-safe integers; `adapterOf` and `base.artifactId` are safe artifact ids
+/// and `base.hfRepo` an `org/name` repo; and any `traceId` is 32 hex.
 pub(super) fn stored(folder: &str, m: &ArtifactManifest) -> Result<(), String> {
     if !is_safe_artifact_id(folder) {
         return Err(format!("folder {folder:?} is not an artifact id ([A-Za-z0-9_-]+)"));
@@ -61,6 +62,10 @@ pub(super) fn stored(folder: &str, m: &ArtifactManifest) -> Result<(), String> {
     }
     if let Some(f) = m.files.iter().find(|f| !is_sha256_hex(&f.sha256)) {
         return Err(format!("file {:?} sha256 {:?} is not 64 lowercase hex", f.path, f.sha256));
+    }
+    // The second would overwrite the first, which then fails its own digest.
+    if let Some((first, second)) = colliding_paths(&m.files) {
+        return Err(format!("duplicate file: {first:?} and {second:?} are one file on some platforms"));
     }
     let base_id = m.base.as_ref().and_then(|b| b.artifact_id.as_deref());
     for (field, id) in [("adapterOf", m.adapter_of.as_deref()), ("base.artifactId", base_id)] {

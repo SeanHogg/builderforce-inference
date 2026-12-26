@@ -1,8 +1,8 @@
 //! The GPU backend's load: every tensor uploaded packed into its own GPU buffer as the
 //! stream completes it (inside the device's error scopes where the host has them, so an
-//! out-of-memory upload fails the load), then a KV cache sized by `kv_plan` and
-//! allocated with halving retries. A LoRA adapter's targets are merged on the CPU and
-//! uploaded merged (F16); see `bfi_models::lora::StreamMerge::resident`.
+//! out-of-memory upload fails the load as `gpu_out_of_memory`), then a KV cache sized by
+//! `kv_plan` and allocated with halving retries. A LoRA adapter's targets are merged on the
+//! CPU and uploaded merged (F16); see `bfi_models::lora::StreamMerge::resident`.
 
 use std::sync::Arc;
 
@@ -44,11 +44,11 @@ impl<'a> GpuSink<'a> {
     }
 
     /// Why this device would refuse the file `header` opens, by the checks the load itself
-    /// makes and nothing placed: the family, the adapter, every matrix's type.
+    /// makes and nothing placed: the family, the adapter, every matrix's type and size.
     pub(crate) fn refusal(&self, header: &ModelHeader) -> Option<Fallback> {
         let refused = Qwen3ResidentLoader::check(header, self.lora.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))
-            .and_then(|()| check_merge(&self.lora, header, max_buffer_bytes(self.adapter)));
+            .and_then(|()| check_buffers(&self.lora, header, max_buffer_bytes(self.adapter)));
         let e = refused.err()?;
         let listed = header.architecture().is_some_and(|a| streamed_architectures(StreamBackend::WebGpu).contains(&a));
         let code = if listed { e.kind.prefix() } else { UNSUPPORTED_ARCHITECTURE };
@@ -65,7 +65,7 @@ impl<'a> GpuSink<'a> {
         // context); f32 otherwise. Start at the planned context (what `contextFor`
         // predicts) and halve on allocation failure down to the floor, never above
         // the trained context. A failure is either the probe or the real
-        // allocation (inside error scopes) reporting out-of-memory.
+        // allocation (inside error scopes); the smallest context's names the load's error.
         let shape = loader.kv_shape();
         let kv_f16 = opts.resolve_kv_f16(adapter.f16);
         let planned = served_context(&shape, kv_f16, kv_budget, max_buffer_bytes(adapter));
@@ -74,25 +74,26 @@ impl<'a> GpuSink<'a> {
             .await
             .map_err(|e| gpu_error(Kind::LoadFailed, &e))?
             .map_err(|e| classify(Kind::LoadFailed, &e))?;
-        let mut failures: Vec<String> = Vec::new();
+        let (mut failures, mut kind) = (Vec::<String>::new(), Kind::LoadFailed);
         for ctx in retry_contexts(planned, &shape) {
-            if !gpu.kv_fits(kv_buffer_bytes(&shape, kv_f16, ctx), 2 * shape.n_layer).await {
-                failures.push(format!("{ctx} (probe)"));
-                continue;
-            }
-            match gpu.checked("KV cache", || model.allocate_kv(ctx)).await {
+            let fits = match gpu.probe_kv(kv_buffer_bytes(&shape, kv_f16, ctx), 2 * shape.n_layer).await {
+                Ok(()) => gpu.checked("KV cache", || model.allocate_kv(ctx)).await,
+                refused => refused,
+            };
+            match fits {
                 Ok(()) => break,
                 Err(e @ ResidentError::DeviceLost(_)) => return Err(gpu_error(Kind::LoadFailed, &e)),
                 Err(e) => {
                     model.release_kv();
                     gpu.release_unused();
+                    kind = gpu_error(Kind::LoadFailed, &e).kind;
                     failures.push(format!("{ctx} ({e})"));
                 }
             }
         }
         if model.n_ctx() == 0 {
             return Err(error(
-                Kind::LoadFailed,
+                kind,
                 format!(
                     "the KV cache does not fit: planned {planned} tokens; tried {} and none allocated (kvBudgetBytes {kv_budget})",
                     failures.join(", "),
@@ -103,12 +104,12 @@ impl<'a> GpuSink<'a> {
     }
 }
 
-/// Every merged target of `lora` fits one buffer of the device.
-fn check_merge(lora: &Option<Arc<LoraAdapter>>, header: &ModelHeader, max_buffer_bytes: u64) -> Result<(), EngineError> {
-    match lora {
-        Some(lora) => check_gpu_merge(lora, header, Qwen3ResidentLoader::merged_type(), max_buffer_bytes),
-        None => Ok(()),
+/// Every matrix, the merged targets of `lora` included, fits one buffer of the device.
+fn check_buffers(lora: &Option<Arc<LoraAdapter>>, header: &ModelHeader, max_buffer_bytes: u64) -> Result<(), EngineError> {
+    if let Some(lora) = lora {
+        check_gpu_merge(lora, header, Qwen3ResidentLoader::merged_type(), max_buffer_bytes)?;
     }
+    Qwen3ResidentLoader::check_buffers(header, lora.as_deref(), max_buffer_bytes).map_err(|e| gpu_error(Kind::LoadFailed, &e))
 }
 
 impl TensorSink for GpuSink<'_> {
@@ -124,8 +125,8 @@ impl TensorSink for GpuSink<'_> {
     }
 }
 
-/// Create the loader + tokenizer once (checking an adapter's merged targets fit the
-/// device first), then upload the tensors this chunk completed.
+/// Create the loader + tokenizer once (checking that every matrix fits the device first),
+/// then upload the tensors this chunk completed.
 fn place(
     gpu: &Gpu,
     header: &ModelHeader,
@@ -134,7 +135,9 @@ fn place(
     done: Vec<StreamedTensor>,
 ) -> Result<(), EngineError> {
     if pending.is_none() {
-        check_merge(adapter, header, max_buffer_bytes)?;
+        // Only an engine that was told to use the GPU gets here with a matrix that does not fit.
+        check_buffers(adapter, header, max_buffer_bytes)
+            .map_err(|e| e.noting("an engine created with backend 'cpu' or 'auto' has no such limit"))?;
         let loader = Qwen3ResidentLoader::new_adapted(gpu.clone(), header, adapter.clone())
             .map_err(|e| classify(Kind::LoadFailed, &e))?;
         *pending = Some((loader, tokenizer_for(header)?));

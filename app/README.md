@@ -18,6 +18,7 @@ extensions, and runs upstream's own packaging. Design: `Builderforce.ai/docs/spe
 | `scripts/build.mjs` | The build CLI. |
 | `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE` and `THIRD_PARTY_NOTICES` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg` / the silently installed Windows setup. |
 | `scripts/sign-macos.mjs` | Inside-out macOS signing of the packaged `.app` (tested in `sign-macos.test.mjs`). |
+| `scripts/make-dmg.mjs` | Creates the `.dmg`. Repeats `hdiutil create`, three attempts at most, only for "Resource busy" (tested in `make-dmg.test.mjs`). |
 | `../.github/workflows/synapse.yml` | CI matrix: win32-x64, darwin-arm64, darwin-x64, linux-x64. |
 
 Installer names (`Synapse_<v>_x64-setup.exe`, `_aarch64.dmg`, `_x64.dmg`, `_amd64.deb`) are matched by the

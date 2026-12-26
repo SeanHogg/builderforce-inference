@@ -1,6 +1,6 @@
-use crate::f16::read_f16_le;
+use crate::f16::f16_le_to_f32;
 
-/// F16: one weight, 2 bytes, IEEE-754 binary16.
-pub fn dequant_f16(block: &[u8], out: &mut [f32]) {
-    out[0] = read_f16_le(block);
+/// F16: 2 bytes a weight, IEEE-754 binary16; any number of weights.
+pub fn dequant_f16(bytes: &[u8], out: &mut [f32]) {
+    f16_le_to_f32(bytes, &mut out[..bytes.len() / 2]);
 }

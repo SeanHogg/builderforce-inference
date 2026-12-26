@@ -11,20 +11,15 @@
 
 use std::collections::HashMap;
 
-use bfi_core::Tensor;
+use bfi_models::StateRows;
 
 use crate::lru::Lru;
-use crate::snapshot::Kept;
 use crate::{mix, Hit, PrefixCache, HASH_SEED};
 
 struct Page {
     parent: Option<u64>,
     tokens: Vec<u32>,
-    k: Vec<Kept>,
-    v: Vec<Kept>,
-    /// The source tensors were exactly `n` rows long (the GPU export) rather than
-    /// full-context capacity (the CPU session): decides the restored leading dimension.
-    exact: bool,
+    rows: Box<dyn StateRows>,
     /// Cached pages whose parent is this one.
     children: u32,
     bytes: usize,
@@ -99,31 +94,14 @@ impl PageStore {
 
     pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> Option<bfi_models::SeqState> {
         let chain = self.chain(hit.id)?;
-        let p = self.page_tokens;
-        if chain.len() * p != hit.restore {
+        if chain.len() * self.page_tokens != hit.restore {
             return None;
         }
         for h in &chain {
             self.touch(*h, tick);
         }
-        let tip = &self.pages[&hit.id];
-        let layers = tip.k.len();
-        let lay = |pick: fn(&Page) -> &Vec<Kept>, l: usize| -> Option<Tensor> {
-            let Kept::Rows { shape, .. } = &pick(tip)[l] else { return None };
-            let row = Kept::row_len(shape);
-            let lead = if tip.exact { hit.restore } else { shape[0] };
-            let mut shape = shape.clone();
-            shape[0] = lead;
-            let mut data = vec![0.0f32; lead * row];
-            for (i, h) in chain.iter().enumerate() {
-                let Kept::Rows { used, .. } = &pick(&self.pages[h])[l] else { return None };
-                data[i * p * row..i * p * row + used.len()].copy_from_slice(used);
-            }
-            Some(Tensor::f32(shape, data))
-        };
-        let k = (0..layers).map(|l| lay(|pg| &pg.k, l)).collect::<Option<Vec<_>>>()?;
-        let v = (0..layers).map(|l| lay(|pg| &pg.v, l)).collect::<Option<Vec<_>>>()?;
-        Some(bfi_models::SeqState { n: hit.restore, k, v, recurrent: vec![None; layers] })
+        let rows: Vec<&dyn StateRows> = chain.iter().map(|h| &*self.pages[h].rows).collect();
+        rows.last()?.join(&rows, hit.restore)
     }
 
     /// The least recently used LEAF page except `protect`: (last_used, hash).
@@ -181,16 +159,11 @@ impl PrefixCache {
     /// is not cached.
     pub(crate) fn insert_paged(&mut self, tokens: &[u32], state: &bfi_models::SeqState) -> bool {
         let p = self.pages.page_tokens;
-        let n = tokens.len();
-        let pageable = p > 0
-            && state.recurrent.iter().all(Option::is_none)
-            && state.k.iter().chain(&state.v).all(|t| Kept::sliceable(t, n));
-        if !pageable {
+        if p == 0 || !state.can_page() {
             return false;
         }
         self.tick += 1;
         let tick = self.tick;
-        let exact = state.k.first().is_some_and(|t| t.shape.first() == Some(&n));
         let (mut h, mut parent) = (HASH_SEED, None::<u64>);
         for (i, chunk) in tokens.chunks_exact(p).enumerate() {
             for &t in chunk {
@@ -205,9 +178,8 @@ impl PrefixCache {
                 Some(_) => break, // hash collision with a different prefix
                 None => {}
             }
-            let rows = |ts: &[Tensor]| ts.iter().map(|t| Kept::rows_of(t, i * p, (i + 1) * p)).collect::<Option<Vec<_>>>();
-            let (Some(k), Some(v)) = (rows(&state.k), rows(&state.v)) else { break };
-            let bytes = p * 4 + k.iter().chain(&v).map(Kept::bytes).sum::<usize>();
+            let Some(rows) = state.page(i * p..(i + 1) * p) else { break };
+            let bytes = p * 4 + rows.bytes();
             if bytes > self.budget_bytes {
                 break;
             }
@@ -216,7 +188,7 @@ impl PrefixCache {
             if self.used_bytes() + bytes > self.budget_bytes {
                 break;
             }
-            let page = Page { parent, tokens: chunk.to_vec(), k, v, exact, children: 0, bytes, last_used: tick };
+            let page = Page { parent, tokens: chunk.to_vec(), rows, children: 0, bytes, last_used: tick };
             self.pages.insert(h, page);
             parent = Some(h);
         }
@@ -227,6 +199,7 @@ impl PrefixCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bfi_core::Tensor;
 
     const P: usize = 4;
 
@@ -238,12 +211,8 @@ mod tests {
             data[i * 2] = t as f32;
             data[i * 2 + 1] = t as f32 + 0.5;
         }
-        bfi_models::SeqState {
-            n: ids.len(),
-            k: vec![Tensor::f32(vec![512, 1, 2], data.clone())],
-            v: vec![Tensor::f32(vec![512, 1, 2], data)],
-            recurrent: vec![None],
-        }
+        let rows = |data| vec![Tensor::f32(vec![512, 1, 2], data)];
+        bfi_models::SeqState::from_host(ids.len(), rows(data.clone()), rows(data), vec![None])
     }
 
     fn logits() -> bfi_models::Logits {
@@ -287,7 +256,7 @@ mod tests {
         let (state, logits) = c.restore(hit).unwrap();
         assert!(logits.is_none(), "pages carry no logits");
         assert_eq!(state.n, 8);
-        let k = state.k[0].as_f32().unwrap();
+        let k = state.host().unwrap().k[0].as_f32().unwrap();
         assert_eq!(k.len(), 1024, "restored at full capacity");
         assert_eq!(&k[..4], &[1.0, 1.5, 2.0, 2.5]);
         assert_eq!(&k[14..18], &[8.0, 8.5, 0.0, 0.0], "page 2 ends at row 8, nothing after");
@@ -344,7 +313,7 @@ mod tests {
         let mut c = PrefixCache::with_page_tokens(1 << 20, P);
         let a = ids(0..10);
         let mut s = kv_state(&a);
-        s.recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
+        s.host_mut().unwrap().recurrent = vec![Some(Tensor::f32(vec![1, 2, 2], vec![0.5; 4]))];
         c.insert_owned(a.clone(), s, logits());
         assert_eq!((c.page_count(), c.len()), (0, 1));
         let hit = c.lookup(&a).unwrap();

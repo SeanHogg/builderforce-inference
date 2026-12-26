@@ -83,7 +83,7 @@ pub(crate) fn check_gpu_merge(
     Err(error(
         Kind::AdapterRefused,
         format!(
-            "the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {max_buffer_bytes}-byte limit ({weights} bytes of weights after the merge); create the engine with backend 'cpu'"
+            "the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {max_buffer_bytes}-byte limit ({weights} bytes of weights after the merge)"
         ),
     ))
 }
@@ -303,7 +303,7 @@ mod tests {
             let mut bytes = Vec::with_capacity(total.min(4));
             for n in chunks {
                 reserve_for(&mut bytes, n, total);
-                bytes.extend(std::iter::repeat(0u8).take(n.min(total - bytes.len())));
+                bytes.extend(std::iter::repeat_n(0u8, n.min(total - bytes.len())));
                 assert!(bytes.capacity() <= total, "capacity {} past {total}", bytes.capacity());
             }
         }

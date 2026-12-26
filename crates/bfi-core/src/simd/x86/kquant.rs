@@ -40,7 +40,7 @@ unsafe fn act32(y: &BlockQ8K, off: usize) -> __m256i {
 /// The 16 `bsums` of `y` as i16 lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn bsums(y: &BlockQ8K) -> __m256i {
+pub(super) fn bsums(y: &BlockQ8K) -> __m256i {
     // SAFETY: `bsums` is 16 × i16 = 32 bytes.
     unsafe { load32(y.bsums.as_ptr() as *const u8) }
 }
@@ -148,7 +148,7 @@ pub(super) fn q6_k_tile<const T: usize>(
 /// `bsums` pair with. SAFETY (caller): a whole `Q6_K` block at `blk`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q6_scales16(blk: *const u8) -> __m256i {
+pub(super) unsafe fn q6_scales16(blk: *const u8) -> __m256i {
     // SAFETY: the block's 16 scale bytes (caller).
     _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(blk.add(192) as *const __m128i) })
 }
@@ -194,7 +194,7 @@ fn q6_dot(q: &[__m256i; 4], s: &[__m256i; 4], y: &BlockQ8K, n: usize) -> __m256i
 /// 32-weight sub-block `j / 2`, so each min twice.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-fn q45_mins(mn: [u8; 8]) -> __m256i {
+pub(super) fn q45_mins(mn: [u8; 8]) -> __m256i {
     _mm256_cvtepu8_epi16(_mm_shuffle_epi8(
         _mm_cvtsi64_si128(i64::from_le_bytes(mn)),
         _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7),

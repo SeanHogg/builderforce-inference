@@ -18,10 +18,12 @@ mod adapter;
 mod busy;
 mod device;
 mod health;
+mod limited;
 mod memory;
 #[cfg(not(target_family = "wasm"))]
 mod opening;
 mod ops;
+mod raised;
 #[cfg(test)]
 mod tests;
 mod wait;
@@ -39,11 +41,12 @@ use parking_lot::Mutex;
 pub use adapter::{AdapterIdentity, AdapterKind};
 pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
-pub use device::open_webgpu;
+pub use device::{open_webgpu, FoundGpu};
 #[cfg(not(target_family = "wasm"))]
-pub use device::{native_adapter, native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use device::{native_adapter, native_adapter_missing, native_backend, native_limits, open_native, probe_native, NativeLimits};
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 pub use device::panic_on_open;
+pub use limited::WithinOpenLimit;
 pub use memory::GpuMemory;
 pub use ops::RopeTable;
 pub use crate::resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
@@ -67,6 +70,16 @@ pub fn check_weight_type(tensor: &str, ggml_type: u32) -> Result<(), ResidentErr
     })
 }
 
+/// Refuse a buffer of `bytes` for `tensor` on a device whose largest is `limit`: for a
+/// caller that has only the header. Uploads are padded to whole words.
+pub fn check_buffer_size(tensor: &str, bytes: u64, limit: u64) -> Result<(), ResidentError> {
+    let bytes = bytes.next_multiple_of(4);
+    if bytes <= limit {
+        return Ok(());
+    }
+    Err(ResidentError::BufferLimit { tensor: tensor.to_string(), bytes, limit })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResidentError {
     #[error("tensor {tensor} has GGML type {type_name} (id {id}), which the WebGPU engine cannot run")]
@@ -75,12 +88,18 @@ pub enum ResidentError {
         id: u32,
         type_name: String,
     },
+    #[error("tensor {tensor} needs a {bytes}-byte GPU buffer, over this device's {limit}-byte limit")]
+    BufferLimit { tensor: String, bytes: u64, limit: u64 },
     #[error("tensor {tensor}: {msg}")]
     BadShape { tensor: String, msg: String },
     #[error("GPU readback failed: {0}")]
     Readback(String),
-    /// An allocation (upload, KV cache) hit a WebGPU out-of-memory or
-    /// validation error; the buffers it made are invalid.
+    /// An allocation (upload, KV cache) found the GPU's memory full; the buffers it made
+    /// are invalid. It may fit once other work gives memory back.
+    #[error("the GPU ran out of memory: {0}")]
+    OutOfMemory(String),
+    /// An allocation hit any other device error (a buffer over the device's limit, a
+    /// validation error); the buffers it made are invalid.
     #[error("GPU allocation failed: {0}")]
     Allocation(String),
     /// `device.lost` fired; nothing on this device works any more.

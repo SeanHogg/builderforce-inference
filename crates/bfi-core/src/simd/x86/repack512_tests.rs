@@ -5,7 +5,7 @@ use super::super::vnni_wide::repack_u8;
 use super::*;
 use crate::simd::prefill_tests::assert_refused;
 use crate::simd::repack::repack_k;
-use crate::simd::tests::skip_note;
+use crate::skip_test;
 use bfi_gguf::{lookup_type, q1_0_codes, q8_0_codes, synthetic_blocks, unpack_q4_k, unpack_q5_k, unpack_q6_k, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 type Repack = fn(&[&[u8]], &mut [u8]);
@@ -13,7 +13,7 @@ type Repack = fn(&[&[u8]], &mut [u8]);
 #[test]
 fn every_repack_writes_the_scalar_layouts_bytes() {
     if !avx512_vnni() {
-        return skip_note("AVX-512 VNNI not detected");
+        return skip_test("AVX-512 VNNI not detected");
     }
     // SAFETY (every closure): detected just above.
     let cases: [(u32, usize, Repack, Repack); 5] = [
@@ -39,7 +39,7 @@ fn every_repack_writes_the_scalar_layouts_bytes() {
 #[test]
 fn a_wide_repack_takes_exactly_sixteen_rows() {
     if !avx512_vnni() {
-        return skip_note("AVX-512 VNNI not detected");
+        return skip_test("AVX-512 VNNI not detected");
     }
     let row = [0u8; BLOCK_Q8_0_BYTES];
     // SAFETY: detected just above.

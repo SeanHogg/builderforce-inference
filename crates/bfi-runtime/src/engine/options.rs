@@ -2,6 +2,11 @@
 
 use std::path::PathBuf;
 
+use bfi_models::lora::ADAPTER_WEIGHTS_FILE;
+use bfi_models::{LoraAdapter, LoraError};
+
+use crate::artifact_path::safe_path;
+
 pub use bfi_prefix::DEFAULT_PREFIX_CACHE_BYTES;
 
 /// Prompt-lookup speculative decoding (PRD E4). Drafts come from the context itself, so
@@ -32,11 +37,14 @@ pub struct SpecDraft {
     pub draft_len: usize,
 }
 
-/// A PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
-/// merged into the model at load (`bfi_models::lora`).
+/// A PEFT LoRA adapter directory (`adapter_config.json` + the weights file) merged into the
+/// model at load (`bfi_models::lora`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoraDir {
     pub dir: PathBuf,
+    /// The weights' file name in `dir`: `adapter_model.safetensors` unless a tenant manifest
+    /// lists them under another. Part of what two adapters are compared by.
+    pub weights_file: String,
     /// The base architecture the adapter was trained for (a tenant manifest's
     /// `architecture`), checked against the GGUF; `None` = only the supported-arch check.
     pub architecture: Option<String>,
@@ -44,12 +52,19 @@ pub struct LoraDir {
 
 impl LoraDir {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), architecture: None }
+        Self { dir: dir.into(), weights_file: ADAPTER_WEIGHTS_FILE.into(), architecture: None }
     }
 
-    /// Read the adapter. A refusal is a typed `bfi_models::LoraError`.
-    pub fn load(&self) -> Result<bfi_models::LoraAdapter, bfi_models::LoraError> {
-        let adapter = bfi_models::LoraAdapter::from_dir(&self.dir)?;
+    /// Read the adapter. A refusal is a typed `bfi_models::LoraError`; so is a `weights_file`
+    /// that is not one file name inside `dir`, by the rules a manifest's paths are held to.
+    pub fn load(&self) -> Result<LoraAdapter, LoraError> {
+        let name = &self.weights_file;
+        let refuse = |why: &str| LoraError::Malformed(format!("weights file name {name:?} {why}"));
+        safe_path(name).map_err(|why| refuse(&why))?;
+        if name.contains('/') {
+            return Err(refuse("is not a file name"));
+        }
+        let adapter = LoraAdapter::from_files(&self.dir, name)?;
         Ok(match &self.architecture {
             Some(arch) => adapter.with_architecture(arch.clone()),
             None => adapter,

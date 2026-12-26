@@ -21,7 +21,9 @@
 use core::arch::aarch64::*;
 use core::marker::PhantomData;
 
-use super::idot::{I8Dot, Mull, Sdot};
+use bfi_gguf::f16x4;
+
+use super::idot::{totals4, I8Dot, Mull, Sdot};
 use super::q8::{lanes32, ld, Q1_LANE_BIT};
 use crate::simd::ahead::Hint;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
@@ -57,24 +59,6 @@ pass_features!(Sdot => run_sdot, "dotprod");
 /// the `dotprod` one (installed only after `dotprod` was detected).
 pub(super) type Neon<R, D> = On<D, Q8Loop<R, D>>;
 
-/// Four f16 (the `u16` lanes of `bits`, lane 0 lowest) widened exactly: `fcvtl`, base
-/// AdvSIMD (the f16 vector type is not stable Rust, so the one instruction is asm).
-#[inline(always)]
-fn f16x4(bits: u64) -> float32x4_t {
-    let out: float32x4_t;
-    // SAFETY: `fcvtl` only reads its vector operand and writes `out`; NEON is baseline.
-    unsafe {
-        core::arch::asm!(
-            "fcvtl {o:v}.4s, {h:v}.4h",
-            o = lateout(vreg) out,
-            h = in(vreg) vcreate_s16(bits),
-            // Not `preserves_flags`: a signalling NaN sets FPSR.IOC.
-            options(pure, nomem, nostack),
-        );
-    }
-    out
-}
-
 /// The eight rows' f16 scales at byte `off` (rows 0..4, 4..8), widened exactly.
 /// SAFETY (caller): 2 readable bytes at every `ptr[r] + off`.
 #[inline(always)]
@@ -87,13 +71,8 @@ unsafe fn row_scales(ptr: &[*const u8; PASS_ROWS], off: usize) -> [float32x4_t; 
 /// Eight rows' four-lane partial sums reduced to their totals, rows 0..4 and 4..8.
 #[inline(always)]
 fn row_totals(d: [int32x4_t; PASS_ROWS]) -> [int32x4_t; 2] {
-    // SAFETY: baseline NEON.
-    unsafe {
-        [
-            vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3])),
-            vpaddq_s32(vpaddq_s32(d[4], d[5]), vpaddq_s32(d[6], d[7])),
-        ]
-    }
+    let [a, b, c, d, e, f, g, h] = d;
+    [totals4([a, b, c, d]), totals4([e, f, g, h])]
 }
 
 /// The NEON pass loop of format `R` on byte dot `D`, over `Q8_0` activations.

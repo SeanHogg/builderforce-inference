@@ -19,8 +19,13 @@ on:
       - 'crates/bfi-prefix/**'
       - 'crates/bfi-gguf/**'
       - 'scripts/npm-publish.mjs'
+      - 'scripts/npm-publish.test.mjs'
       - 'scripts/notices.mjs'
+      - 'scripts/rust-std-notices.mjs'
       - 'scripts/notices.test.mjs'
+      - 'scripts/crate-notices.test.mjs'
+      - 'scripts/crate-texts.test.mjs'
+      - 'scripts/rust-std-notices.test.mjs'
       - 'scripts/publish-workflows.test.mjs'
       - 'LICENSE'
       - 'THIRD_PARTY_NOTICES'
@@ -59,6 +64,15 @@ jobs:
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-pack
+      - name: Test the publish script
+        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
+      - name: Check the crate notices
+        uses: ./.github/actions/crate-notices
+      # Before the build, and from both toolchains: pkg/ is built with stable, pkg-threads/ with the nightly.
+      - name: Add the Rust standard library notices
+        run: |
+          tc=$(sed -n "s/.*THREADS_TOOLCHAIN = '\(.*\)'.*/\1/p" crates/bfi-web/build-threads.mjs)
+          node scripts/rust-std-notices.mjs add default "$tc"
       - name: Build (default + threads)
         working-directory: crates/bfi-web
         run: |
@@ -71,16 +85,17 @@ jobs:
         run: npm run check:threads
       - name: Check the files the package ships
         run: node crates/bfi-web/check-package.mjs
-      - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs
-      - name: Check the crate notices
-        uses: ./.github/actions/crate-notices
       - uses: actions/upload-artifact@v4
         with:
           name: bfi-web
           path: |
             crates/bfi-web/pkg/
             crates/bfi-web/pkg-threads/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices-web
+          path: THIRD_PARTY_NOTICES
           if-no-files-found: error
 
   publish:
@@ -100,6 +115,12 @@ jobs:
         with:
           name: bfi-web
           path: crates/bfi-web
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: notices-*
+          path: notices
+      - name: Take the notices the binaries were built with
+        run: node scripts/rust-std-notices.mjs collect notices
       # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry
       # exists and is in `npm pack --dry-run`, then publishes + tags.
       - name: Publish (skip if already on npm) and tag

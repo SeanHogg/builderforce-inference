@@ -117,6 +117,32 @@ fn regression_a_panic_on_a_lost_device_is_the_loss() {
     }
 }
 
+/// The driver tells wgpu half a second after the call that noticed the loss panicked.
+#[test]
+fn regression_a_loss_reported_well_after_the_panic_is_still_the_loss() {
+    let Some(g) = gpu() else { return };
+    let health = g.health.clone();
+    let ended = g.ask(move || -> () {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            health.mark_lost("Unknown: reset".into());
+        });
+        panic!("Error in Device::poll");
+    });
+    assert!(matches!(ended, Err(ResidentError::DeviceLost(why)) if why == "Unknown: reset"));
+}
+
+/// Out of memory is retried with a smaller KV cache, several times over: none of them may
+/// wait as long as a panic does.
+#[test]
+fn an_ordinary_error_is_not_held_up_like_a_panic() {
+    let Some(g) = gpu() else { return };
+    let started = Instant::now();
+    let error = g.lost_or(ResidentError::Allocation("too big".into()));
+    assert!(matches!(error, ResidentError::Allocation(_)));
+    assert!(started.elapsed() < Duration::from_millis(10) * LOOKS_AFTER_PANIC);
+}
+
 #[test]
 fn regression_a_lost_device_refuses_every_call() {
     let Some(g) = gpu() else { return };

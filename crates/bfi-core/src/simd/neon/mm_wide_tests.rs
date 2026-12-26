@@ -5,7 +5,7 @@
 use super::super::has_i8mm;
 use super::*;
 use crate::simd::act::{quantize_rows, ActBlock};
-use crate::simd::tests::skip_note;
+use crate::skip_test;
 use crate::simd::wide::{panel, WideFn, WIDE_TOKENS};
 use bfi_gguf::{lookup_type, synthetic_blocks, synthetic_floats};
 
@@ -39,7 +39,7 @@ fn inputs(g: &WideGroup, n_in: usize, tokens: usize) -> (Vec<u8>, Vec<u32>) {
 #[test]
 fn every_register_tile_width_gives_the_same_bits() {
     if !has_i8mm() {
-        return skip_note("i8mm not detected");
+        return skip_test("i8mm not detected");
     }
     for g in &WIDE {
         for tokens in 1..=WIDE_TOKENS {
@@ -59,7 +59,7 @@ fn every_register_tile_width_gives_the_same_bits() {
 #[ignore]
 fn time_prefill_gmacs_by_register_tile_width() {
     if !has_i8mm() {
-        return skip_note("i8mm not detected");
+        return skip_test("i8mm not detected");
     }
     println!("| type | 2 tokens, L1 | 4 | 6 | 8 |\n|---|---|---|---|---|");
     for g in &WIDE {

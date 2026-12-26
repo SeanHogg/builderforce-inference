@@ -19,8 +19,26 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use bfi_core::resident::Gpu;
 
 use crate::errors::{error, EngineError, Kind};
+use crate::fallback::{Fallback, GPU_UNAVAILABLE, NO_GPU};
 #[cfg(feature = "webgpu")]
 use crate::support::AdapterInfo;
+
+/// Why there is no GPU to run on, as the host that looked for one found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoGpu {
+    /// The machine, the browser or this build offers none.
+    Missing(String),
+    /// There is one, and it failed.
+    Failed(String),
+}
+
+impl NoGpu {
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::Missing(why) | Self::Failed(why) => why,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
@@ -44,7 +62,7 @@ impl BackendChoice {
     }
 
     /// Open what this choice names. `gpu` opens the GPU or says why not; when it panics,
-    /// that is why not. `auto` then takes the CPU, `webgpu` is `webgpu_unavailable: <why>`.
+    /// that is why not: [`Self::without_gpu`].
     pub fn open(self, gpu: impl FnOnce() -> Result<Device, String>) -> Result<Device, EngineError> {
         if self == Self::Cpu {
             return Ok(Device::Cpu);
@@ -54,9 +72,23 @@ impl BackendChoice {
         match opened {
             Ok(device) if self == Self::Auto => Ok(device.or_cpu()),
             Ok(device) => Ok(device),
-            Err(_) if self == Self::Auto => Ok(Device::Cpu),
-            Err(why) => Err(error(Kind::WebgpuUnavailable, why)),
+            Err(why) => self.without_gpu(NoGpu::Failed(why)),
         }
+    }
+
+    /// What this choice runs on without a GPU: `auto` takes the CPU and says why with every
+    /// model, `webgpu` is `webgpu_unavailable: <why>`.
+    pub fn without_gpu(self, why: NoGpu) -> Result<Device, EngineError> {
+        let code = match why {
+            NoGpu::Missing(_) => NO_GPU,
+            NoGpu::Failed(_) => GPU_UNAVAILABLE,
+        };
+        let detail = why.into_reason();
+        self.wants_gpu(false, Some(&detail))?;
+        Ok(match self {
+            Self::Cpu => Device::Cpu,
+            _ => Device::CpuInstead(Fallback { code, detail }),
+        })
     }
 
     /// Resolve against whether a GPU adapter exists: `cpu` → CPU; `auto` without an
@@ -81,6 +113,8 @@ pub enum Device {
     #[cfg(feature = "webgpu")]
     Auto { gpu: Gpu, adapter: AdapterInfo },
     Cpu,
+    /// Opened by `auto` without a GPU to use: the CPU, and why.
+    CpuInstead(Fallback),
 }
 
 impl Device {
@@ -109,7 +143,7 @@ impl Device {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu { .. } | Self::Auto { .. } => "webgpu",
-            Self::Cpu => "cpu",
+            Self::Cpu | Self::CpuInstead(_) => "cpu",
         }
     }
 
@@ -118,16 +152,18 @@ impl Device {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu { gpu, .. } | Self::Auto { gpu, .. } => gpu.lost(),
-            Self::Cpu => None,
+            Self::Cpu | Self::CpuInstead(_) => None,
         }
     }
 
     /// Return freed GPU buffers to the device; nothing to do on the CPU (dropping the
-    /// model frees its memory for reuse).
+    /// model frees its memory for reuse), nor on a lost GPU.
     pub fn release_unused(&self) {
         #[cfg(feature = "webgpu")]
         if let Self::Gpu { gpu, .. } | Self::Auto { gpu, .. } = self {
-            gpu.release_unused();
+            if gpu.lost().is_none() {
+                gpu.release_unused();
+            }
         }
     }
 }
@@ -160,5 +196,24 @@ mod tests {
             assert_eq!(BackendChoice::Auto.open(open).unwrap().name(), "cpu");
         }
         assert_eq!(BackendChoice::Cpu.open(|| panic!("never asked")).unwrap().name(), "cpu");
+    }
+
+    #[test]
+    fn regression_auto_keeps_why_it_has_no_gpu_and_tells_none_from_a_broken_one() {
+        // regression: the reason was dropped, so nobody could see why a machine with a GPU
+        // ran on the CPU.
+        let instead = |device: Device| match device {
+            Device::CpuInstead(why) => why,
+            other => panic!("opened {}", other.name()),
+        };
+        let failed = instead(BackendChoice::Auto.open(|| Err("the driver said no".into())).unwrap());
+        assert_eq!(failed, Fallback { code: "gpu_unavailable", detail: "the driver said no".into() });
+        let panicked = instead(BackendChoice::Auto.open(|| panic!("no server")).unwrap());
+        assert_eq!(panicked, Fallback { code: "gpu_unavailable", detail: "opening the GPU panicked: no server".into() });
+        let none = || NoGpu::Missing("no adapter".into());
+        let missing = instead(BackendChoice::Auto.without_gpu(none()).unwrap());
+        assert_eq!(missing, Fallback { code: "no_gpu", detail: "no adapter".into() });
+        assert_eq!(BackendChoice::Webgpu.without_gpu(none()).err().unwrap().to_string(), "webgpu_unavailable: no adapter");
+        assert!(matches!(BackendChoice::Cpu.without_gpu(none()), Ok(Device::Cpu)));
     }
 }

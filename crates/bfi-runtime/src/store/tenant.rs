@@ -13,12 +13,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use bfi_models::lora::{ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
 use bfi_models::LoraError;
 
 use super::{InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::LoraDir;
-use crate::manifest::{tally, tenant_model_name, ArtifactDir, ArtifactFile, ArtifactFormat, ArtifactManifest, Provenance, MANIFEST_FILE};
+use crate::manifest::{tally, tenant_model_name, ArtifactDir, ArtifactFile, ArtifactFormat, ArtifactManifest, Provenance};
 
 /// Store directory names a Hugging Face repo's GGUF may be pulled under: the repo itself,
 /// or the conventional `-GGUF` repo beside a transformers one (compared case-insensitively).
@@ -67,26 +66,22 @@ pub(super) fn resolve(store: &Path, plain: Vec<InstalledModel>, artifact_dirs: V
 }
 
 /// A `lora-adapter` artifact as a servable model over its installed base. Its two files
-/// (`adapter_config.json`, `adapter_model.safetensors`) must be listed in the manifest in
-/// one directory, and be on disk inside it with their listed sizes ([`listed_on_disk`]):
-/// the engine reads exactly those two paths of the directory.
+/// ([`ArtifactManifest::adapter_files`]) must be on disk inside the artifact with their listed
+/// sizes ([`listed_on_disk`]): the engine reads exactly those two.
 fn adapter_model(dir: &Path, m: ArtifactManifest, bases: &Bases) -> Result<InstalledModel, String> {
     let artifact = ArtifactDir::open(dir)?;
-    let mut weights = 0;
-    let mut folder = None;
-    for name in [ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE] {
-        let mut matches = m.files.iter().filter(|f| f.path.rsplit('/').next() == Some(name));
-        let file = matches.next().ok_or_else(|| format!("lora-adapter artifact does not list {name} in its {MANIFEST_FILE}"))?;
-        let parent = Path::new(&file.path).parent().unwrap_or(Path::new(""));
-        if matches.next().is_some() || folder.is_some_and(|first| first != parent) {
-            return Err(format!("lora-adapter artifact does not list a unique {name} beside its other members"));
-        }
-        folder = Some(parent);
-        let (_, size) = listed_on_disk(&artifact, file)?.ok_or_else(|| format!("lora-adapter artifact has no {name}"))?;
-        if name == ADAPTER_WEIGHTS_FILE {
-            weights = size;
-        }
-    }
+    let files = m.adapter_files()?;
+    let size_of = |file: &ArtifactFile| match listed_on_disk(&artifact, file)? {
+        Some((_, size)) => Ok(size),
+        None => Err(format!("lora-adapter artifact has no {}", file.path)),
+    };
+    size_of(files.config)?;
+    let weights = size_of(files.weights)?;
+    let adapter = LoraDir {
+        dir: dir.join(files.folder()),
+        weights_file: files.weights_name().to_string(),
+        architecture: Some(m.architecture.clone()),
+    };
     // A missing base is exactly `adapter_base_missing: <base ref>` ([`LoraError::BaseMissing`]):
     // the ref the manifest names (`tenant/<artifactId>` or the hfRepo) and nothing after it,
     // since a host takes the rest as the ref to download. The human hint is printed by
@@ -103,7 +98,7 @@ fn adapter_model(dir: &Path, m: ArtifactManifest, bases: &Bases) -> Result<Insta
         name: m.model_name(),
         path: base.path.clone(),
         size: base.size + weights,
-        adapter: Some(LoraDir { dir: dir.join(folder.unwrap_or(Path::new(""))), architecture: Some(m.architecture.clone()) }),
+        adapter: Some(adapter),
         provenance: Some(Provenance { manifest: m, dir: dir.to_path_buf() }),
     })
 }

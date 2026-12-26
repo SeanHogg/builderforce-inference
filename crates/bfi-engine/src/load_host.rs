@@ -68,7 +68,7 @@ impl CpuSink {
             return Err(error(
                 Kind::CpuMemoryExceeded,
                 format!(
-                    "{weights} bytes of weights + a {planned}-token KV cache need {need} bytes, over this host's {} for the CPU backend; lower kvBudgetBytes ({}) or use the GPU",
+                    "{weights} bytes of weights + a {planned}-token KV cache need {need} bytes, over this host's {} for the CPU backend; lower kvBudgetBytes ({})",
                     self.memory_cap, self.kv_budget
                 ),
             ));

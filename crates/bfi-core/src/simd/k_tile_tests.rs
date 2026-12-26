@@ -5,6 +5,8 @@
 use super::act::{ActBlock, BlockQ8K, QK_K};
 use super::decode_rows_tests::bits_of;
 use super::kernel_cases::{k_reference, Acts, Rng, EDGE_SCALES};
+use super::decode_rows::DecodeActs;
+use super::decode_step::StepKernel;
 use super::{Kernels, QuantTile, TileFn};
 use bfi_gguf::{
     lookup_type, synthetic_blocks, unpack_q4_k, unpack_q5_k, unpack_q6_k, KUnpackFn, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K,
@@ -100,7 +102,8 @@ fn reference(fmt: &KFormat, rows: &[u8], xs: &[BlockQ8K], out: &mut [f32]) {
     }
 }
 
-/// `k`'s `Q4_K`, `Q5_K` and `Q6_K` tiles at width 1 equal [`reference`] bit for bit, on
+/// `k`'s `Q4_K`, `Q5_K` and `Q6_K` tiles at width 1, and its streams of those types
+/// (`Kernels::decode_streams`), equal [`reference`] bit for bit, on
 /// random and edge blocks (random / maximal / zero codes, scales and mins; edge f16
 /// scales; `±127` / `−128` activations) over several super-block counts.
 pub(super) fn assert_k_tiles_match_reference(k: &Kernels) {
@@ -124,6 +127,16 @@ pub(super) fn assert_k_tiles_match_reference(k: &Kernels) {
                         tile(row, &xs, xs.len(), y);
                     }
                     assert_eq!(bits_of(&got), bits_of(&want), "{name} {}: {codes:?} codes, {mode:?} acts, {nb} blocks", ty.name);
+                    let acts = DecodeActs { q8k: &xs[..nb], q8_0: &[], q8_0_sums: &[] };
+                    for (_, step, kernel) in k.decode_streams.iter().filter(|s| s.0 == fmt.type_id) {
+                        got.fill(f32::NAN);
+                        match *kernel {
+                            StepKernel::Rows { rows, .. } => rows(&w, &acts, &mut got),
+                            StepKernel::RowsAhead { rows, .. } => rows(&w, &acts, w.as_ptr_range().end, &mut got),
+                            StepKernel::Tile { .. } => panic!("{name} {}: {step:?} is a tile", ty.name),
+                        }
+                        assert_eq!(bits_of(&got), bits_of(&want), "{name} {}: {step:?}, {codes:?} codes, {mode:?} acts, {nb} blocks", ty.name);
+                    }
                 }
             }
         }
