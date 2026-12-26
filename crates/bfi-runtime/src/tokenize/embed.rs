@@ -1,12 +1,12 @@
 //! What of a text is embedded, and with which files bfi does not embed at all.
 
 use anyhow::Result;
-use bfi_gguf::{lookup_type, ModelHeader};
+use bfi_gguf::{lookup_type, MetaValue, ModelHeader};
 use bfi_models::{embed_input_ids, EmbedRecipe};
 use serde_json::{json, Value};
 
 use super::ends::ends_a_turn;
-use super::meta::eos_id;
+use super::meta::{describe_value, eos_id, whole_number, EOS_KEY};
 use super::Tokenizer;
 
 /// `LLAMA_POOLING_TYPE_LAST`, the one pooling of [`bfi_models::EMBED_POOLING`].
@@ -20,6 +20,12 @@ const POOLING_LAST: u64 = 3;
 pub enum EmbedRefusal {
     #[error("embedding_refused: this file declares pooling type {}, and bfi makes a vector from the last token only (type {})", .0, POOLING_LAST)]
     Pooling(u64),
+    /// `pooling_type` is there and is no pooling type at all: negative, or not an integer.
+    #[error("embedding_refused: this file's pooling_type is {}, not a pooling type, and bfi makes a vector from the last token only (type {})", .0, POOLING_LAST)]
+    MalformedPooling(String),
+    /// The end token the file names is no token of its vocabulary.
+    #[error("embedding_refused: this file's end token id is {named}, and its vocabulary holds {vocabulary} tokens")]
+    EndTokenOutsideVocabulary { named: String, vocabulary: usize },
     /// Of a model with a recipe of its own, which names its end token.
     #[error("embedding_refused: this file names {}, and {model} is embedded with end token {needs}", .names.map_or("no end token".into(), |id| format!("end token {id}")))]
     OtherEndToken { model: &'static str, needs: u32, names: Option<u32> },
@@ -60,19 +66,46 @@ impl EmbedRefusal {
 
     /// Where the vector would be read: the pooling and the end token.
     fn of_reading(h: &ModelHeader, recipe: &EmbedRecipe) -> Option<Self> {
-        let pooling = h.arch_u64("pooling_type");
-        if let Some(other) = pooling.filter(|p| *p != POOLING_LAST) {
-            return Some(Self::Pooling(other));
-        }
-        let names = eos_id(h);
+        let declared = match Self::declares_last_token(h) {
+            Ok(declared) => declared,
+            Err(refusal) => return Some(refusal),
+        };
+        let names = match Self::end_token_of(h) {
+            Ok(names) => names,
+            Err(refusal) => return Some(refusal),
+        };
         if let Some(needs) = recipe.end_token {
             return (names != Some(needs)).then_some(Self::OtherEndToken { model: recipe.model, needs, names });
         }
-        pooling?;
+        if !declared {
+            return None;
+        }
         let Some(id) = names else { return Some(Self::NoEndToken) };
         let tokens = h.get("tokenizer.ggml.tokens")?.as_string_array()?;
         let piece = tokens.get(id as usize)?.to_string();
         ends_a_turn(&piece).then_some(Self::ChatEndToken { id, piece })
+    }
+
+    /// Whether the file says that it pools the last token; a refusal if it says anything else.
+    fn declares_last_token(h: &ModelHeader) -> Result<bool, Self> {
+        let Some(value) = h.arch_value("pooling_type") else { return Ok(false) };
+        match whole_number(value) {
+            Some(POOLING_LAST) => Ok(true),
+            Some(other) => Err(Self::Pooling(other)),
+            None => Err(Self::MalformedPooling(describe_value(value))),
+        }
+    }
+
+    /// The end token the file names ([`eos_id`]), which must be a token of its vocabulary,
+    /// whether or not the file says that it is for embedding: it is fed to the model.
+    fn end_token_of(h: &ModelHeader) -> Result<Option<u32>, Self> {
+        let Some(value) = h.get(EOS_KEY).cloned().or_else(|| eos_id(h).map(MetaValue::U32)) else { return Ok(None) };
+        let vocabulary = match h.get("tokenizer.ggml.tokens") {
+            Some(MetaValue::Array(tokens)) => tokens.len(),
+            _ => 0,
+        };
+        let id = whole_number(&value).and_then(|id| u32::try_from(id).ok()).filter(|id| (*id as usize) < vocabulary);
+        id.map(Some).ok_or_else(|| Self::EndTokenOutsideVocabulary { named: describe_value(&value), vocabulary })
     }
 
     /// What the vector would be computed from, by the tensor table alone: `general.file_type`

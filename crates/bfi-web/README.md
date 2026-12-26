@@ -297,7 +297,7 @@ round activations to 8 bits, the browser's do not.
 | `context_exceeded:` | the prompt does not fit the loaded context |
 | `draft_vocab_mismatch:` | reported in `info.draftModel.refused` (not thrown): the `draftModel`'s vocabulary is not the target's |
 | `adapter_refused:` | the `loraAdapter` does not fit the base (architecture, missing target, rank or shape mismatch), uses an unsupported PEFT option, has no `chunks`, or (WebGPU) has a merged target over the device's buffer limit |
-| `embedding_refused:` | `embed` with a file whose header asks for another pooling than the last token's, or names no end token, a chat's, or another than its model's, or whose matrices are not all of the type its model is embedded with (or that holds no matrix), or whose `embedding_length` is not the width of its model's vectors. The same model still chats |
+| `embedding_refused:` | `embed` with a file whose header asks for another pooling than the last token's (or whose `pooling_type` is negative or not an integer), or names an end token outside its vocabulary, or names no end token, a chat's, or another than its model's, or whose matrices are not all of the type its model is embedded with (or that holds no matrix), or whose `embedding_length` is not the width of its model's vectors. The same model still chats |
 | `aborted` | `signal` fired, or `unload()` during `chat` |
 | `invalid_request:` / `not_loaded:` / `busy:` / `load_failed:` / `engine_error:` | malformed request or a conversation the model's chat template refuses (`invalid_request: prompt_refused: ` and the template's reason), chat before load, concurrent call, bad/truncated GGUF or an architecture this backend does not list in `support()`, other engine failures |
 

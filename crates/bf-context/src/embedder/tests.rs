@@ -69,6 +69,8 @@ fn header_of_type(dir: &std::path::Path, keys: &[(&str, &str)], width: u32, end_
     meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
     meta.insert("qwen3.embedding_length".into(), MetaValue::U32(width));
     meta.insert("tokenizer.ggml.eos_token_id".into(), MetaValue::U32(end_token));
+    // Holds the end tokens these tests name, 151643 and 151645.
+    meta.insert("tokenizer.ggml.tokens".into(), MetaValue::Array(vec![MetaValue::String("x".into()); 151_646]));
     // A `:` cannot be part of a file's name on Windows.
     let gguf = dir.join(format!("{}.gguf", model_id.replace(':', "_")));
     let ty = bfi_gguf::lookup_type(type_id).unwrap();

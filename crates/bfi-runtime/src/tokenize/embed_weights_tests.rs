@@ -30,6 +30,8 @@ fn refusal_with(extra: &[(&str, MetaValue)], tensors: &[TensorWrite]) -> Option<
         ("general.basename".to_string(), text("qwen3-embedding")),
         ("general.size_label".to_string(), text("0.6B")),
         ("tokenizer.ggml.eos_token_id".to_string(), MetaValue::U32(151_643)),
+        // Holds that id, and 151645.
+        ("tokenizer.ggml.tokens".to_string(), MetaValue::Array(vec![text("x"); 151_646])),
     ]);
     meta.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
     EmbedRefusal::of(&ModelHeader::from_bytes(&write_gguf(&meta, tensors).unwrap()).unwrap())

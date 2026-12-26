@@ -24,14 +24,24 @@ fn last_token() -> (&'static str, MetaValue) {
     key("qwen3.pooling_type", 3)
 }
 
-/// A qwen3 file of three tokens and one Q8_0 matrix, with `keys` in its header.
-fn tokenizer(keys: &[(&str, MetaValue)]) -> Tokenizer {
-    let tokens = ["a", "<|im_end|>", "<|endoftext|>"].map(|t| MetaValue::String(t.into()));
+/// A vocabulary that holds Qwen3's end of a text (151643) and of a chat turn (151645).
+const QWEN_VOCABULARY: usize = 151_646;
+
+/// The header of a qwen3 file of `vocabulary` tokens and one Q8_0 matrix, with `keys` in it.
+fn header(keys: &[(&str, MetaValue)], vocabulary: usize) -> ModelHeader {
+    let mut tokens: Vec<_> = ["a", "<|im_end|>", "<|endoftext|>"].map(|t| MetaValue::String(t.into())).into();
+    tokens.resize(vocabulary, MetaValue::String("x".into()));
     let mut meta: BTreeMap<String, MetaValue> = keys.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
-    meta.insert("tokenizer.ggml.tokens".into(), MetaValue::Array(tokens.into()));
+    meta.insert("tokenizer.ggml.tokens".into(), MetaValue::Array(tokens));
     let weights = matrix("token_embd.weight", TYPE_Q8_0);
-    Tokenizer::from_header(&ModelHeader::from_bytes(&write_gguf(&meta, &[weights]).unwrap()).unwrap()).unwrap()
+    ModelHeader::from_bytes(&write_gguf(&meta, &[weights]).unwrap()).unwrap()
+}
+
+/// [`header`] of three tokens, or of Qwen3's vocabulary where `keys` name one of its ends.
+fn tokenizer(keys: &[(&str, MetaValue)]) -> Tokenizer {
+    let qwen = keys.iter().any(|(k, v)| *k == "tokenizer.ggml.eos_token_id" && matches!(v, MetaValue::U32(151_643 | 151_645)));
+    Tokenizer::from_header(&header(keys, if qwen { QWEN_VOCABULARY } else { 3 })).unwrap()
 }
 
 fn ids(tok: &Tokenizer) -> Vec<u32> {
@@ -84,6 +94,81 @@ fn regression_a_file_that_declares_another_pooling_is_refused() {
     // regression: a model trained for the mean of its tokens was read at the last one.
     let mean = [key("qwen3.pooling_type", 1), key("tokenizer.ggml.eos_token_id", TEXT_END)];
     assert_eq!(refusal(&tokenizer(&mean)), EmbedRefusal::Pooling(1));
+}
+
+fn pooled(value: MetaValue) -> Option<EmbedRefusal> {
+    EmbedRefusal::of(&header(&[("qwen3.pooling_type", value), key("tokenizer.ggml.eos_token_id", TEXT_END)], 3))
+}
+
+#[test]
+fn regression_a_pooling_type_of_the_wrong_type_is_refused() {
+    // regression: a text or a fraction was read as no pooling_type at all, and a boolean as 0 or 1.
+    let bad = [
+        (MetaValue::String("last".into()), "a string"),
+        (MetaValue::F32(3.0), "the fraction 3.0"),
+        (MetaValue::Bool(true), "a boolean"),
+        (MetaValue::Array(vec![MetaValue::U32(3)]), "a list"),
+    ];
+    for (value, named) in bad {
+        let refused = pooled(value).unwrap();
+        assert_eq!(refused, EmbedRefusal::MalformedPooling(named.into()));
+        assert!(refused.to_string().starts_with("embedding_refused: "), "{refused}");
+    }
+}
+
+#[test]
+fn regression_a_negative_pooling_type_is_refused() {
+    // regression: it was read as no pooling_type at all.
+    assert_eq!(pooled(MetaValue::I32(-1)), Some(EmbedRefusal::MalformedPooling("-1".into())));
+}
+
+/// The refusal of a file of `vocabulary` tokens with `keys` that names `eos` as its end token.
+fn ending(keys: &[(&str, MetaValue)], eos: MetaValue, vocabulary: usize) -> Option<EmbedRefusal> {
+    EmbedRefusal::of(&header(&[keys, &[("tokenizer.ggml.eos_token_id", eos)]].concat(), vocabulary))
+}
+
+fn outside(named: &str, vocabulary: usize) -> Option<EmbedRefusal> {
+    Some(EmbedRefusal::EndTokenOutsideVocabulary { named: named.into(), vocabulary })
+}
+
+#[test]
+fn regression_an_end_token_outside_the_vocabulary_is_refused() {
+    // regression: the model was fed a token it does not have.
+    for keys in [&[][..], &[last_token()][..]] {
+        assert_eq!(ending(keys, MetaValue::U32(2), 3), None, "the last token of the vocabulary");
+        assert_eq!(ending(keys, MetaValue::U32(3), 3), outside("3", 3));
+    }
+    let says = outside("3", 3).unwrap().to_string();
+    assert!(says.starts_with("embedding_refused: ") && says.contains("3 tokens"), "{says}");
+}
+
+#[test]
+fn regression_an_end_token_too_large_for_an_id_is_not_cut_to_fit() {
+    // regression: 2^32 + 151643 was read as 151643, the model's own end token.
+    let model = [text("general.basename", "qwen3-embedding"), text("general.size_label", "0.6B")];
+    let wraps = MetaValue::U64((1 << 32) + 151_643);
+    assert_eq!(ending(&model, wraps, QWEN_VOCABULARY), outside("4295118939", QWEN_VOCABULARY));
+    assert_eq!(ending(&model, MetaValue::U64(151_643), QWEN_VOCABULARY), None);
+}
+
+#[test]
+fn regression_an_end_token_that_is_no_id_is_refused() {
+    // regression: it was read as no end token, and the file embedded without one.
+    assert_eq!(ending(&[], MetaValue::I32(-1), 3), outside("-1", 3));
+    assert_eq!(ending(&[], MetaValue::String("2".into()), 3), outside("a string", 3));
+}
+
+#[test]
+fn regression_a_boolean_end_token_is_refused() {
+    // regression: true was read as token 1.
+    assert_eq!(ending(&[], MetaValue::Bool(true), 3), outside("a boolean", 3));
+}
+
+#[test]
+fn a_sentence_piece_file_that_omits_its_end_token_has_token_2_which_its_vocabulary_must_hold() {
+    let sentence_piece = |vocabulary| EmbedRefusal::of(&header(&[text("tokenizer.ggml.model", "llama")], vocabulary));
+    assert_eq!(sentence_piece(2), outside("2", 2));
+    assert_eq!(sentence_piece(3), None);
 }
 
 #[test]
