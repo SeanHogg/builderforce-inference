@@ -30,7 +30,7 @@ const FIXES = [
   ['10 remove', 'crates/bf-context/src/saved_list.rs', 'roots.retain(|r| r != root);', 'roots.retain(|r| r != root && r.is_dir());', 'regression_removing_a_workspace_takes_only_that_one_off_the_list', 'bf-context'],
   ['11 order', 'crates/bf-context/src/registry/removal.rs', 'let saved = self.saved.remove(&root);', 'drop(workspaces); let saved = self.saved.remove(&root);', 'regression_the_saved_list_changes_before_anyone_finds_the_workspace_gone', 'bf-context'],
   ['11 restart', 'crates/bf-context/src/registry/removal.rs', 'if paths::index_db(&self.data_dir, &root).exists() {', 'if false {', 'regression_what_a_removal_had_to_leave_is_deleted_after_a_restart', 'bf-context'],
-  ['11 listed', 'crates/bf-context/src/saved_list.rs', 'if self.read()?.iter().any(|r| r == root) {', 'if self.read()?.iter().any(|r| r == root) && false {', 'regression_a_round_keeps_an_index_that_another_process_has_added_again', 'bf-context'],
+  ['11 listed', 'crates/bf-context/src/saved_list.rs', 'if self.look()?.iter().any(|r| r == root) {', 'if self.look()?.iter().any(|r| r == root) && false {', 'regression_a_round_keeps_an_index_that_another_process_has_added_again', 'bf-context'],
   ['11 changed', 'crates/bf-context/src/registry/removal.rs', 'if !self.leftovers.unchanged(', 'if false && !self.leftovers.unchanged(', 'regression_a_round_leaves_a_file_that_somebody_writes_to', 'bf-context'],
   ['11 spelling', 'crates/bf-context/src/registry/removal.rs', 'let root = paths::canonical_root_or_gone(root);', 'let root = paths::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());', 'regression_the_index_of_a_deleted_folder_is_found_by_another_spelling_of_the_path', 'bf-context'],
   ['11 not found', 'crates/bf-context/src/main.rs', 'if out["removed"] == false {', 'if false {', 'regression_a_removal_that_finds_no_index_says_which_path_it_looked_for', 'bf-context'],
@@ -46,9 +46,14 @@ const FIXES = [
   ['12 health', 'crates/bf-context/src/registry.rs', 'self.open.load(Ordering::SeqCst)', 'self.workspaces.lock().unwrap().len()', 'regression_the_health_is_told_while_the_saved_list_is_locked', 'bf-context'],
   ['13 copy', 'crates/bf-context/src/saved_list.rs', 'copy = Some(self.keep_copy()?);', 'copy = Some(self.keep_copy()?); fs::remove_file(&self.file)?;', 'regression_a_damaged_list_stays_until_the_new_one_is_written', 'bf-context'],
   ['13 gone', 'crates/bf-context/src/saved_list.rs', '(Ok(None), Some(known)) => known,', '(Ok(None), Some(_)) => Vec::new(),', 'regression_a_list_that_is_gone_starts_again_with_every_open_workspace', 'bf-context'],
-  ['13 moment', 'crates/bf-context/src/saved_list.rs', 'std::thread::sleep(HALF_WRITTEN);\n            self.load_once()', 'self.load_once()', 'regression_a_list_that_an_old_release_is_writing_is_read_a_moment_later', 'bf-context'],
+  ['13 moment', 'crates/bf-context/src/saved_list.rs', 'std::thread::sleep(HALF_WRITTEN);\n        self.load_once()', 'self.load_once()', 'regression_a_list_that_an_old_release_is_writing_is_read_a_moment_later', 'bf-context'],
   ['13 texts', 'crates/bf-context/src/registry/leftovers.rs', 'SavedList::with_texts(file, REMOVED)', '{ let _ = REMOVED; SavedList::new(file) }', 'regression_a_damaged_list_that_is_replaced_says_what_that_means', 'bf-context'],
   ['13 round', 'crates/bf-context/src/registry.rs', 'self.unlisted.lock().unwrap().push(root.clone());', '', 'regression_a_round_lists_the_workspaces_that_could_not_be_listed_before', 'bf-context'],
+  ['14 note removed', 'crates/bf-context/src/registry/removal.rs', 'self.unlisted.lock().unwrap().retain(|r| *r != root);', '', 'regression_an_old_note_does_not_undo_a_removal_by_another_process', 'bf-context'],
+  ['14 note listed', 'crates/bf-context/src/registry.rs', 'self.unlisted.lock().unwrap().retain(|r| *r != root);', '', 'regression_an_old_note_does_not_undo_a_removal_by_another_process', 'bf-context'],
+  ['14 waits', 'crates/bf-context/src/saved_list.rs', 'if self.look().is_ok_and(', 'if self.read().is_ok_and(', 'regression_opening_many_workspaces_waits_for_a_damaged_list_no_more_often_than_opening_one', 'bf-context'],
+  ['14 once', 'crates/bf-context/src/registry/leftovers.rs', 'if !self.told.swap(true, Ordering::SeqCst) {', 'if !self.told.swap(true, Ordering::SeqCst) || true {', 'regression_a_damaged_list_is_reported_once_and_not_for_each_workspace', 'bf-context'],
+  ['14 not known', 'crates/bf-context/src/registry/leftovers.rs', 'return self.unreadable(&e);', '', 'regression_a_damaged_list_is_reported_once_and_not_for_each_workspace', 'bf-context'],
   ...(process.platform === 'win32' ? [
     ['12 drive', 'crates/bf-context/src/registry/removal.rs', 'known.find(|known| *known == root)', 'known.find(|known| *known == root && false)', 'regression_a_drive_letter_in_the_other_case_finds_the_index', 'bf-context'],
     ['9 as before', 'crates/bf-context/src/registry/removal.rs', 'match self.delete_index(&root) {', 'match Ok::<Deletion, anyhow::Error>(Deletion::Done(std::fs::remove_file(paths::index_db(&self.data_dir, &root)).is_ok())) {', 'regression_a_removed_workspace_leaves_no_index_file', 'bf-context'],
@@ -59,7 +64,7 @@ const FIXES = [
 let missed = 0;
 for (const [name, file, fixed, reverted, test, crate = 'bf-index'] of FIXES) {
   // Only the entries of the saved lists: the rest did not change.
-  if (!/^1[0-3] /.test(name)) continue;
+  if (!/^1[0-4] /.test(name)) continue;
   const source = readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   if (source.split(fixed).length !== 2) throw new Error(`${name}: ${fixed} is not there once`);
   writeFileSync(file, source.replace(fixed, () => reverted));
