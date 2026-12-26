@@ -1,0 +1,83 @@
+# The one run that decides whether the AMX prefill kernels land: docs/bench/amx-prefill-rule.md. Started
+# by pushing the reviewed commit to bench/ai15-amx-rule, and by nothing else.
+#
+# Hosted runners do not say which CPU they get, so up to 12 jobs try one after another. The first on an
+# AMX host decides; the ones after it find its result and do nothing. A job that fails (a kernel test,
+# an invalid bench) cancels the rest: nothing is tried again by itself.
+name: AMX rule
+on:
+  push:
+    branches: [bench/ai15-amx-rule]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: amx-rule
+env:
+  CARGO_TERM_COLOR: never
+  BASE_COMMIT: 8748f9183ef70732df2095254117a6eb1d336da3
+  LLAMA_TAG: b13628
+  IK_COMMIT: 4b410dc16a0a1a2857d2744f7e29f3e4a2145273
+  CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+jobs:
+  decide:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix: { try: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Is this an AMX host, and is the decision still open?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "CPU $(lscpu | grep 'Model name' | sed 's/.*: *//'), commit $GITHUB_SHA, run $GITHUB_RUN_ID, try ${{ matrix.try }}"
+          decided=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" -q '[.artifacts[] | select(.name == "amx-rule")] | length')
+          if [ "$decided" != 0 ]; then echo "decided by an earlier job"
+          elif grep -qw amx_int8 /proc/cpuinfo; then echo "AMX host"; echo GO=1 >> "$GITHUB_ENV"
+          else echo "no AMX"; fi
+          echo "THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.GO
+      # A failed test, too few tests, or an AMX test that skipped itself stops everything here.
+      - name: Kernel tests, AMX ones included
+        if: env.GO
+        run: |
+          bash scripts/cargo-test-at-least.sh 290 --release -p bfi-core 2>&1 | tee ../tests.txt
+          if grep -a 'SKIPPED .*AMX' ../tests.txt; then echo "::error::an AMX test did not run on an AMX host"; exit 1; fi
+          grep -aq 'amx::tests::' ../tests.txt && grep -aq 'amx_wide::tests::' ../tests.txt
+      - name: Build this commit, the base and the rivals
+        if: env.GO
+        run: |
+          cargo build --release -p bfi; cp target/release/bfi ../bfi-new
+          git worktree add -q --detach ../base "$BASE_COMMIT"
+          cargo build --release -p bfi --manifest-path ../base/Cargo.toml --target-dir target; cp target/release/bfi ../bfi-base
+          if cmp -s ../bfi-new ../bfi-base; then echo "::error::the two builds are the same file"; exit 1; fi
+          git clone -q --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp ../llama
+          git init -q ../ik; git -C ../ik fetch -q --depth 1 https://github.com/ikawrakow/ik_llama.cpp "$IK_COMMIT"; git -C ../ik checkout -q FETCH_HEAD
+          for e in llama ik; do
+            cmake -S "../$e" -B "../$e/build" $CMAKE_FLAGS > /dev/null
+            cmake --build "../$e/build" --target llama-bench -j4 | tail -1
+          done
+      - name: Models
+        if: env.GO
+        run: |
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o "../$q.gguf" "$u/Qwen3-0.6B-$q.gguf"; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a ../Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c ../Q8_0.gguf | sha256sum -c -
+      - name: The run
+        if: env.GO
+        run: |
+          w=$(cd .. && pwd)
+          node bench/paired-run.mjs --out amx-rule --threads "$THREADS" --new "$w/bfi-new" --new-commit "$GITHUB_SHA" --base "$w/bfi-base" --base-commit "$BASE_COMMIT" \
+            --llamacpp "$w/llama/build/bin/llama-bench" --ik "$w/ik/build/bin/llama-bench" --q4 "$w/Q4_K_M.gguf" --q8 "$w/Q8_0.gguf"
+          cat amx-rule/rule.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.GO }}
+        with: { name: amx-rule, path: amx-rule, if-no-files-found: ignore }
