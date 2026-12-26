@@ -38,7 +38,10 @@ fn a_missing_gguf_is_unavailable_with_its_reason_and_an_empty_fingerprint() {
 #[cfg(feature = "embeddings")]
 #[test]
 fn the_fingerprint_is_the_canonical_one_for_the_recipe() {
-    assert_eq!(fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+    let key = fingerprint_of("bonsai-4b-q1_0", bfi_models::EmbedRecipe::GENERAL.revision, 2560);
+    assert_eq!(key, "emb1|bfi|bonsai-4b-q1_0|r4|2560|last-token|l2");
+    assert_ne!(key, fingerprint_of("bonsai-4b-q1_0", "r2", 2560));
+    assert_ne!(key, fingerprint_of("bonsai-4b-q1_0", "r4-web", 2560));
 }
 
 #[cfg(feature = "embeddings")]
@@ -101,7 +104,7 @@ fn regression_a_model_brings_its_own_revision_and_weights() {
     assert_eq!(qwen.fusion(), Fusion { k: 10.0, vector_weight: 3.0, min_share: 0.75 });
 
     let bonsai = header_only(dir.path(), &BONSAI, 2560, 151_645, "bonsai-4b-q1_0");
-    assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r2|2560|last-token|l2");
+    assert_eq!(bonsai.fingerprint(), "emb1|bfi|bonsai-4b-q1_0|r4|2560|last-token|l2");
     assert_eq!(bonsai.fusion(), Fusion::EQUAL);
 }
 
@@ -194,6 +197,6 @@ fn an_alias_that_claims_no_other_recipe_is_accepted_as_it_is_written() {
     assert_eq!(qwen.notice(), None);
 
     let bonsai = header_only(dir.path(), &BONSAI, 2560, 151_645, "my-embedder");
-    assert_eq!(bonsai.fingerprint(), "emb1|bfi|my-embedder|r2|2560|last-token|l2");
+    assert_eq!(bonsai.fingerprint(), "emb1|bfi|my-embedder|r4|2560|last-token|l2");
     assert_eq!(bonsai.notice(), None);
 }

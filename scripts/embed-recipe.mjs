@@ -11,22 +11,23 @@ const MAX_INPUT_TOKENS = Number(engine.match(/const MAX_INPUT_TOKENS: usize = (\
 const source = readFileSync(new URL('../crates/bfi-models/src/embed.rs', import.meta.url), 'utf8');
 const constant = (name) => JSON.parse(source.match(new RegExp(`const ${name}: [^=]+ = ([^;]+);`))[1]);
 
-/** The recipe as the engine's source writes it, the one place it is written. */
-export const RECIPE = {
-  revision: constant('EMBED_RECIPE_REVISION'),
+const shared = {
   pooling: constant('EMBED_POOLING'),
   normalised: constant('EMBED_NORMALISED'),
 };
 
-/** The model with a revision for each host: its vectors from the two must not share an index. Every
- *  other model, Bonsai among them, has RECIPE on both, which does not establish browser/native
- *  parity: keep separate indexes by host and revision. Written out here, so that a host that
- *  advertises the other's revision fails. */
+/** Independent expectations for each host, including the general recipe used by Bonsai. */
+export function generalRecipe(host) {
+  assert.ok(host === 'bfi-node' || host === 'bfi-web', 'unknown embedding host');
+  return { ...shared, revision: host === 'bfi-web' ? 'r4-web' : 'r4' };
+}
+
 export const QWEN = { model: 'qwen3-embedding-0.6b', revisions: { 'bfi-node': 'r3', 'bfi-web': 'r3-web' } };
 
-/** Check what `support()` of `host` says of the models with a recipe of their own. */
+/** Check the general recipe and each model-specific override advertised by this host. */
 export function checkEmbeddingModels(host, support) {
-  assert.deepEqual(support.embeddingModels, { [QWEN.model]: { ...RECIPE, revision: QWEN.revisions[host] } }, `${host}: support().embeddingModels`);
+  assert.deepEqual(support.embedding, generalRecipe(host), `${host}: support().embedding`);
+  assert.deepEqual(support.embeddingModels, { [QWEN.model]: { ...shared, revision: QWEN.revisions[host] } }, `${host}: support().embeddingModels`);
 }
 
 /** The inputs both hosts embed: a string, an array of one, an array of several, one of them longer
@@ -38,8 +39,7 @@ export function checkEmbedResponse(host, support, input, json) {
   checkEmbeddingModels(host, support);
   const response = JSON.parse(json);
   const { dimensions, ...recipe } = response.bfi;
-  assert.deepEqual(support.embedding, RECIPE, 'support().embedding');
-  assert.deepEqual(recipe, RECIPE, 'bfi');
+  assert.deepEqual(recipe, support.embedding, 'bfi');
   assert.equal(response.data.length, [input].flat().length);
   for (const { embedding } of response.data) assert.equal(embedding.length, dimensions);
   // regression: a text was cut and nothing in the response said so.

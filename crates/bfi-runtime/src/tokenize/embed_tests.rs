@@ -62,7 +62,7 @@ fn an_embedding_file_that_asks_for_its_end_token_gets_it_once() {
     for size in ["4B", "8B"] {
         let eos = key("tokenizer.ggml.eos_token_id", 151_643);
         let tok = tokenizer(&[last_token(), eos, text("general.basename", "Qwen3-Embedding"), text("general.size_label", size)]);
-        assert_eq!((ids(&tok), tok.embed_recipe().revision), (vec![0, 0, 151_643], "r2"));
+        assert_eq!((ids(&tok), tok.embed_recipe().revision), (vec![0, 0, 151_643], bfi_models::EMBED_RECIPE_REVISION));
     }
 }
 
@@ -177,7 +177,7 @@ fn regression_a_model_with_a_recipe_is_embedded_with_its_own_end_token_only() {
     let model = [text("general.basename", "qwen3-embedding"), text("general.size_label", "0.6B"), last_token()];
     let with = |id: u32| tokenizer(&[&model[..], &[key("tokenizer.ggml.eos_token_id", id)]].concat());
     assert_eq!(ids(&with(151_643)), [0, 0, 151_643]);
-    assert_eq!(with(151_643).embed_recipe().revision, "r3");
+    assert_eq!(with(151_643).embed_recipe().revision, if cfg!(target_arch = "wasm32") { "r3-web" } else { "r3" });
 
     let other = |names| EmbedRefusal::OtherEndToken { model: "qwen3-embedding-0.6b", needs: 151_643, names };
     assert_eq!(refusal(&with(151_645)), other(Some(151_645)));
@@ -185,13 +185,15 @@ fn regression_a_model_with_a_recipe_is_embedded_with_its_own_end_token_only() {
 }
 
 #[test]
-fn bonsai_4b_is_embedded_as_before() {
+fn bonsai_4b_keeps_its_end_token_but_requires_a_new_index() {
     // The header of the file the app downloads, prism-ml/Bonsai-4B-gguf Bonsai-4B-Q1_0.gguf at
     // 78f2c2bacd0904ffaba24b4873ed975e5818354a: it has no pooling_type, and a chat's end token.
     let eos = key("tokenizer.ggml.eos_token_id", 151_645);
     let tok = tokenizer(&[text("general.name", "Bonsai-4B"), text("general.size_label", "4.0B"), eos]);
     assert_eq!(ids(&tok), [0, 0, 151_645]);
-    assert_eq!(tok.embed_recipe().revision, "r2");
+    let revision = if cfg!(target_arch = "wasm32") { "r4-web" } else { "r4" };
+    assert_eq!(tok.embed_recipe().revision, revision);
+    assert_eq!(tok.embed_recipe().revision, bfi_models::EMBED_RECIPE_REVISION);
 }
 
 #[test]

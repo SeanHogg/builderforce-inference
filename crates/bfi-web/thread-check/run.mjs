@@ -15,7 +15,7 @@
 import { existsSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 
-import { RECIPE } from '../../../scripts/embed-recipe.mjs';
+import { generalRecipe } from '../../../scripts/embed-recipe.mjs';
 import { inChrome, inCrate } from '../in-chrome.mjs';
 
 const pkgDir = inCrate('pkg-threads');
@@ -63,6 +63,6 @@ const result = await inChrome({
 const { check, cpu, webgpu } = result;
 // This build has no GPU engine, so its record lists nothing for one.
 const lists = cpu?.architectures.length > 0 && cpu.weightTypes.length > 0 && !webgpu.supported && !webgpu.architectures.length && !webgpu.weightTypes.length;
-const ok = lists && !result.error && isDeepStrictEqual(result.embedding, RECIPE) && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && cpu.threads > 1;
+const ok = lists && !result.error && isDeepStrictEqual(result.embedding, generalRecipe('bfi-web')) && check?.identical === true && check.threads > 1 && check.threadsUsed === check.threads && cpu.threads > 1;
 console.log(JSON.stringify(result, null, 2));
 process.exit(ok ? 0 : 1);

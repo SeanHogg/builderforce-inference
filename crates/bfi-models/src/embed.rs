@@ -18,11 +18,12 @@ use anyhow::{ensure, Result};
 use crate::arch::Model;
 use crate::state::SeqState;
 
-/// The revision of a model without an entry in [`crate::EMBED_RECIPES`]. Mirrors the `revision` of the declared Bonsai link in
-/// builderforce-memory's `EMBEDDER_CHAIN`.
+/// The revision of a model without an entry in [`crate::EMBED_RECIPES`], including Bonsai.
 ///
 /// - `r2`: a model's RoPE scaling is applied (Bonsai asks for YaRN). `r1` ignored it.
-pub const EMBED_RECIPE_REVISION: &str = "r2";
+/// - `r4` (native), `r4-web` (browser): changed CPU attention put Bonsai outside the
+///   compatibility bound. Qwen3-Embedding 0.6B keeps its separate `r3` and `r3-web`.
+pub const EMBED_RECIPE_REVISION: &str = crate::EmbedRecipe::GENERAL.revision;
 /// How the per-token states become one vector.
 pub const EMBED_POOLING: &str = "last-token";
 /// Whether [`Model::embed_last`] returns unit vectors.
@@ -92,16 +93,17 @@ mod tests {
         // and (2/3 + 1/3 / 4) of it at pair 20, a third of the way from 15 to 30.
         let inv = rope.pairs(128).inv_freq();
         let recipe = (EMBED_RECIPE_REVISION, [0, 15, 20, 30, 63].map(|i| inv[i]), rope.magnitude());
-        let r2 = [1.0, 0.026_910_942, 0.006_048_297, 0.000_181_049_7, 6.362_699e-8];
+        let yarn = [1.0, 0.026_910_942, 0.006_048_297, 0.000_181_049_7, 6.362_699e-8];
         let near = |a: f32, b: f32| (a / b - 1.0).abs() < 2e-6;
-        assert_eq!(recipe.0, "r2");
-        assert!(recipe.1.iter().zip(r2).all(|(&a, b)| near(a, b)) && near(recipe.2, 1.138_629_4), "{recipe:?}");
+        assert_eq!(recipe.0, if cfg!(target_arch = "wasm32") { "r4-web" } else { "r4" });
+        assert!(recipe.1.iter().zip(yarn).all(|(&a, b)| near(a, b)) && near(recipe.2, 1.138_629_4), "{recipe:?}");
     }
 
     #[test]
     fn the_pooling_the_end_token_and_the_norm_belong_to_the_revision() {
         // When this fails, bump EMBED_RECIPE_REVISION and write the new recipe here.
-        assert_eq!((EMBED_RECIPE_REVISION, EMBED_POOLING, EMBED_NORMALISED), ("r2", "last-token", true));
+        let revision = if cfg!(target_arch = "wasm32") { "r4-web" } else { "r4" };
+        assert_eq!((EMBED_RECIPE_REVISION, EMBED_POOLING, EMBED_NORMALISED), (revision, "last-token", true));
         let ids = embed_input_ids(&[1, 5], Some(9), 32);
         assert_eq!(ids, [1, 5, 9], "one end token, no begin token");
 

@@ -187,7 +187,12 @@ same text and file differ slightly (least cosine 0.999126 in CI run 51892444900)
 package stored as `r3` before `r3-web` are browser ones under the native label: embed them again.
 By the code, the cause of the difference is that the browser build has no integer kernels and
 multiplies by the activations as they are, where the native engine rounds them to 8 bits; that has not
-been measured. Bonsai is `r2` in both; the shared label does not establish browser/native parity.
+been measured.
+
+Bonsai and all other models using `support().embedding` now use `r4-web` here and `r4` in
+`bfi-node`. Rebuild browser indexes from the original text. Relabelling an old `r2` vector
+would allow new queries to search incompatible vectors.
+
 It needs a `qwen3` model (the other families reject with `engine_error:`) on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It

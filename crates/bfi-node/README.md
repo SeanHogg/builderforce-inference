@@ -45,8 +45,9 @@ engine.dispose();                               // stop the engine thread
 **Do not mix hosts or revisions in one index**: keep one index per host and `revision` of
 `embed()`'s response, and embed queries with the same host and revision its vectors have.
 Qwen3-Embedding 0.6B is `r3` here and `r3-web` in `bfi-web`, whose vectors for the same text and
-file differ slightly. Bonsai is `r2` in both; the shared label does not establish browser/native
-parity.
+file differ slightly. Bonsai and all other models using `support().embedding` now use `r4`
+here and `r4-web` in `bfi-web`. Rebuild native indexes from the original text. Relabelling
+an old `r2` vector would allow new queries to search incompatible vectors.
 
 `info.fallback` is present whenever an `auto` engine loaded the file on the CPU, so also with every
 model on a machine without a GPU. Its `code`:

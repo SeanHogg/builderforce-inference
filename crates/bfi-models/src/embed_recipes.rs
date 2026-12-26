@@ -13,8 +13,6 @@
 
 use bfi_gguf::{lookup_type, ModelHeader, TYPE_Q8_0};
 
-use crate::embed::EMBED_RECIPE_REVISION;
-
 /// Whether this is the browser's build (bfi-web).
 const WASM: bool = cfg!(target_arch = "wasm32");
 
@@ -68,7 +66,9 @@ impl EmbedRecipe {
         model: "",
         header: ("", ""),
         width: None,
-        revision: EMBED_RECIPE_REVISION,
+        // Bonsai missed the r2 compatibility bound on ARM64. Keep browser and native
+        // vectors separate even when the GGUF has no model-specific recipe.
+        revision: of_build(WASM, "r4", "r4-web"),
         nfc: false,
         end_token: None,
         matrix_type: None,
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_without_an_entry_has_the_recipe_it_always_had() {
+    fn models_without_an_entry_including_bonsai_use_the_general_revision_of_this_host() {
         // As their files say: Bonsai 4B, the chat model of Qwen3-Embedding 0.6B's shape, a larger one.
         let bonsai = [("general.architecture", "qwen3"), ("general.name", "Bonsai-4B"), ("general.size_label", "4.0B")];
         let chat = [("general.architecture", "qwen3"), ("general.basename", "Qwen3"), ("general.size_label", "0.6B")];
@@ -188,7 +188,7 @@ mod tests {
         for keys in [&[][..], &bonsai, &chat, &larger] {
             let recipe = EmbedRecipe::of(&header(keys));
             assert_eq!(recipe, &EmbedRecipe::GENERAL, "{keys:?}");
-            assert_eq!((recipe.revision, recipe.nfc), ("r2", false));
+            assert_eq!((recipe.revision, recipe.nfc), (if WASM { "r4-web" } else { "r4" }, false));
             assert_eq!((recipe.rank_damping, recipe.vector_weight, recipe.min_vector_share), (60.0, 1.0, 0.0));
         }
     }
@@ -198,7 +198,8 @@ mod tests {
         // When this fails because the vectors change, raise this entry's revision, not the others'.
         let of_file = header(&[("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")]);
         let recipe = EmbedRecipe::of(&of_file);
-        assert_eq!((recipe.model, recipe.revision, recipe.nfc), ("qwen3-embedding-0.6b", "r3", true));
+        let revision = if WASM { "r3-web" } else { "r3" };
+        assert_eq!((recipe.model, recipe.revision, recipe.nfc), ("qwen3-embedding-0.6b", revision, true));
     }
 
     #[test]

@@ -3,6 +3,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { compare, markdown } from './embed-hosts.mjs';
+import { checkEmbedResponse } from '../scripts/embed-recipe.mjs';
+
+test('general responses match the advertised host recipe while Qwen keeps its own revision', () => {
+  const recipe = revision => ({ revision, pooling: 'last-token', normalised: true });
+  for (const [host, current, other, qwen] of [['bfi-node', 'r4', 'r4-web', 'r3'], ['bfi-web', 'r4-web', 'r4', 'r3-web']]) {
+    const check = (advertised, returned) => checkEmbedResponse(host, {
+      embedding: recipe(advertised), embeddingModels: { 'qwen3-embedding-0.6b': recipe(qwen) },
+    }, 'a', JSON.stringify({
+      bfi: { dimensions: 1, ...recipe(returned) }, data: [{ embedding: [1] }], usage: { prompt_tokens: 1, total_tokens: 1 },
+    }));
+    check(current, current);
+    for (const wrong of ['r2', other, qwen]) {
+      assert.throws(() => check(wrong, wrong), /support\(\).embedding/);
+      assert.throws(() => check(current, wrong), /bfi/);
+    }
+  }
+});
 
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
 const engine = (tokens) => ({ ids: Array(tokens).fill(1), vector: at(0) });

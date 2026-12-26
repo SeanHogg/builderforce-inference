@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(v["bfi"]["dimensions"], 2);
         assert_eq!(v["bfi"]["pooling"], "last-token");
         assert_eq!(v["bfi"]["normalised"], true);
-        assert_eq!(v["bfi"]["revision"], "r2");
+        assert_eq!(v["bfi"]["revision"], EMBED_RECIPE_REVISION);
     }
 
     #[test]
@@ -171,11 +171,12 @@ mod tests {
         let webgpu = crate::AdapterInfo::unsupported("no adapter");
         let cpu = crate::CpuInfo { simd: true, threads: 1, kv_budget_bytes: 1, max_memory_bytes: 2, device_memory_bytes: None };
         let support = crate::Support { webgpu, cpu }.to_json();
+        let (general, qwen) = if cfg!(target_arch = "wasm32") { ("r4-web", "r3-web") } else { ("r4", "r3") };
         assert_eq!(
             support["embeddingModels"],
-            json!({ "qwen3-embedding-0.6b": { "revision": "r3", "pooling": "last-token", "normalised": true } })
+            json!({ "qwen3-embedding-0.6b": { "revision": qwen, "pooling": "last-token", "normalised": true } })
         );
-        assert_eq!(support["embedding"]["revision"], "r2");
-        assert_eq!(response_json(&EMBED_RECIPES[0], &[vec![1.0]], 1)["bfi"]["revision"], "r3");
+        assert_eq!(support["embedding"]["revision"], general);
+        assert_eq!(response_json(&EMBED_RECIPES[0], &[vec![1.0]], 1)["bfi"]["revision"], qwen);
     }
 }
