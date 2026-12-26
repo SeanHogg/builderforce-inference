@@ -123,7 +123,7 @@ fn regression_a_tenant_model_whose_base_is_missing_is_a_503_leading_with_adapter
         models: Vec::new(),
         refused: vec![StoreRefusal { path: "store/tenant/l1".into(), reason, model: Some("tenant/l1".into()) }],
     };
-    let api = resolve_in(&refused(missing.to_string()), "tenant/l1", &EngineOptions::default()).expect_err("refused");
+    let api = resolve_in(&refused(missing.to_string()), "tenant/l1", &EngineOptions::default()).err().expect("refused");
     assert!(matches!(&api, ApiError::BaseMissing(_)));
     // The leading code is what `bfiErrors.ts` reads (`/^([a-z_]+):/`): base missing → 503 and
     // a download offer; an `adapter_refused:` prefix would make it a 422 and hide the offer.
