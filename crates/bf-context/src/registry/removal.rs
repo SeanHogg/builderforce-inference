@@ -46,6 +46,7 @@ impl Registry {
             let root = self.as_indexed(root, &workspaces);
             let entry = workspaces.remove(&root);
             self.open.store(workspaces.len(), Ordering::SeqCst);
+            self.unlisted.lock().unwrap().retain(|r| *r != root);
             if let Some(entry) = &entry {
                 entry.index.close();
                 // Before anyone else can find the workspace gone and its index not in use.
@@ -81,7 +82,7 @@ impl Registry {
     /// equal paths, and yet the files of two names.
     fn as_indexed(&self, root: PathBuf, workspaces: &BTreeMap<PathBuf, Entry>) -> PathBuf {
         // A list that cannot be read is reported when the workspace is taken off it.
-        let saved = self.saved.read().unwrap_or_default();
+        let saved = self.saved.look().unwrap_or_default();
         let mut known = workspaces.keys().cloned().chain(saved).chain(self.leftovers.roots());
         known.find(|known| *known == root).unwrap_or(root)
     }

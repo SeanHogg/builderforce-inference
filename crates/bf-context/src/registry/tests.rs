@@ -85,6 +85,38 @@ fn regression_a_round_lists_the_workspaces_that_could_not_be_listed_before() {
 }
 
 #[test]
+fn regression_an_old_note_does_not_undo_a_removal_by_another_process() {
+    // regression: a workspace that could not be listed once was listed again by every later
+    // round in which it was open, also after another process had removed it.
+    let (dir, registry, roots) = opened(&["a", "b"]);
+    let note = |root: &PathBuf| registry.unlisted.lock().unwrap().push(root.clone());
+    note(&roots[0]);
+    assert!(registry.remove(&roots[0]).unwrap());
+    assert!(registry.unlisted.lock().unwrap().is_empty(), "removed here");
+    note(&roots[0]);
+    registry.ensure(&roots[0]).unwrap();
+    let other = Registry::new(dir.path().join("data"));
+    assert!(other.saved.remove(&roots[0]).unwrap());
+    registry.list_again();
+    assert_eq!(registry.saved.read().unwrap(), roots[1..], "listed here, and then removed there");
+}
+
+#[test]
+fn regression_opening_many_workspaces_waits_for_a_damaged_list_no_more_often_than_opening_one() {
+    // regression: the start of the service waited twice for each of them.
+    let waits = |names: &[&str]| {
+        let (dir, _, roots) = opened(names);
+        std::fs::write(dir.path().join("data/removed-workspaces.json"), "no list").unwrap();
+        let registry = Registry::new(dir.path().join("data"));
+        registry.delete_closed();
+        roots.iter().for_each(|root| drop(registry.ensure(root).unwrap()));
+        assert_eq!(registry.statuses().len(), names.len());
+        [&registry.saved, &registry.leftovers.list].map(|list| list.waits.load(Ordering::SeqCst))
+    };
+    assert_eq!(waits(&["a"]), waits(&["a", "b", "c", "d"]));
+}
+
+#[test]
 fn regression_the_health_is_told_while_the_saved_list_is_locked() {
     // regression: it waited for the workspaces, and they for the process that had the lock.
     let (dir, registry, _) = opened(&["a"]);

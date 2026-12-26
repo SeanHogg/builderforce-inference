@@ -5,6 +5,7 @@
 use crate::saved_list::{SavedList, Texts};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -13,25 +14,34 @@ type Stamp = Vec<Option<(u64, SystemTime)>>;
 
 const REMOVED: Texts = Texts {
     name: "list of removed workspaces",
-    replaced: "index files that earlier removals had to leave are deleted only when their workspace is removed again",
+    replaced: "index files that earlier removals had to leave are deleted by the service that left them, \
+               or when their workspace is removed again",
 };
 
 pub(super) struct Leftovers {
-    list: SavedList,
+    pub(super) list: SavedList,
+    /// Whether it was told that the list cannot be read: once is enough.
+    told: AtomicBool,
     /// What each of them looked like in the last round.
     seen: Mutex<HashMap<PathBuf, Stamp>>,
 }
 
 impl Leftovers {
     pub(super) fn new(file: PathBuf) -> Self {
-        Self { list: SavedList::with_texts(file, REMOVED), seen: Mutex::default() }
+        Self { list: SavedList::with_texts(file, REMOVED), told: AtomicBool::new(false), seen: Mutex::default() }
     }
 
     pub(super) fn roots(&self) -> Vec<PathBuf> {
-        self.list.read().unwrap_or_else(|e| {
-            eprintln!("bf-context: what earlier removals left is not deleted: {e:#}");
+        self.list.look().unwrap_or_else(|e| {
+            self.unreadable(&e);
             Vec::new()
         })
+    }
+
+    fn unreadable(&self, e: &anyhow::Error) {
+        if !self.told.swap(true, Ordering::SeqCst) {
+            eprintln!("bf-context: which removed workspaces still have an index file is not known, and none is deleted: {e:#}");
+        }
     }
 
     pub(super) fn add(&self, root: &Path) {
@@ -43,6 +53,9 @@ impl Leftovers {
     pub(super) fn forget(&self, root: &Path) {
         self.seen.lock().unwrap().remove(root);
         if let Err(e) = self.list.remove(root) {
+            if self.list.look().is_err() {
+                return self.unreadable(&e);
+            }
             eprintln!("bf-context: {} stays on the list of indexes to delete: {e:#}", root.display());
         }
     }

@@ -169,6 +169,8 @@ impl Registry {
                 }
             }
         })?;
+        // An older note would undo a removal by another process.
+        self.unlisted.lock().unwrap().retain(|r| *r != root);
         match listed {
             // Its file is in use again, and nobody deletes it any more.
             Ok(_) => self.leftovers.forget(&root),

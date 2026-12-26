@@ -84,6 +84,20 @@ fn regression_a_damaged_list_that_is_replaced_says_what_that_means() {
 }
 
 #[test]
+fn regression_a_damaged_list_is_reported_once_and_not_for_each_workspace() {
+    // regression: each workspace was said to stay on a list that nobody could read.
+    let home = home();
+    save_two_others(home.path());
+    assert!(run(home.path(), "index", None).status.success());
+    std::fs::write(home.path().join("data/removed-workspaces.json"), "no list").unwrap();
+    // It opens the saved workspaces first.
+    let out = run(home.path(), "remove", None);
+    let told = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(told.matches("is damaged; repair it").count(), 1, "{told}");
+    assert!(told.contains("is not known") && !told.contains("stays on the list"), "{told}");
+}
+
+#[test]
 fn regression_a_removal_that_finds_no_index_says_which_path_it_looked_for() {
     // regression: it only printed `"removed": false`.
     let home = home();

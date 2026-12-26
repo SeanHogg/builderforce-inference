@@ -25,12 +25,16 @@ pub struct Texts {
 
 const WORKSPACES: Texts = Texts {
     name: "list of workspaces",
-    replaced: "the workspaces that are not open in this process are no longer resumed until they are opened again",
+    replaced: "the workspaces that are not open in this process are no longer resumed until they are opened again, \
+               and another service that has them open does that only after a restart",
 };
 
 pub struct SavedList {
     file: PathBuf,
     texts: Texts,
+    /// How often this has waited for a list that another process may be writing.
+    #[cfg(test)]
+    pub waits: std::sync::atomic::AtomicUsize,
 }
 
 impl SavedList {
@@ -40,7 +44,12 @@ impl SavedList {
     }
 
     pub fn with_texts(file: PathBuf, texts: Texts) -> Self {
-        Self { file, texts }
+        Self {
+            file,
+            texts,
+            #[cfg(test)]
+            waits: Default::default(),
+        }
     }
 
     /// The list and its file, for a message.
@@ -49,19 +58,24 @@ impl SavedList {
     }
 
     /// The saved workspaces, also those whose folder is not there now. An error when there is
-    /// a file that cannot be read as a list.
+    /// a file that cannot be read as a list, now and a moment later.
     pub fn read(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.load()?.unwrap_or_default())
+        Ok(self.load_once().or_else(|_| self.load_a_moment_later())?.unwrap_or_default())
     }
 
-    /// The same; `None` when there is no file.
-    fn load(&self) -> Result<Option<Vec<PathBuf>>> {
-        self.load_once().or_else(|_| {
-            std::thread::sleep(HALF_WRITTEN);
-            self.load_once()
-        })
+    /// The same without the wait, for what is done for each workspace.
+    pub fn look(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.load_once()?.unwrap_or_default())
     }
 
+    fn load_a_moment_later(&self) -> Result<Option<Vec<PathBuf>>> {
+        #[cfg(test)]
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(HALF_WRITTEN);
+        self.load_once()
+    }
+
+    /// `None` when there is no file.
     fn load_once(&self) -> Result<Option<Vec<PathBuf>>> {
         let text = match fs::read(&self.file) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -102,7 +116,7 @@ impl SavedList {
     /// `None` when it is on the list.
     pub fn unless_listed<T>(&self, root: &Path, work: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
         let _lock = self.lock()?;
-        if self.read()?.iter().any(|r| r == root) {
+        if self.look()?.iter().any(|r| r == root) {
             return Ok(None);
         }
         work().map(Some)
@@ -141,12 +155,16 @@ impl SavedList {
     /// list from before or after. One that is gone or damaged starts with `instead`, if given.
     fn change(&self, instead: Option<Vec<PathBuf>>, change: impl Fn(&mut Vec<PathBuf>) -> bool) -> Result<bool> {
         // Where nothing is to be changed, a hanging process is not in the way.
-        if self.read().is_ok_and(|mut roots| !change(&mut roots)) {
+        if self.look().is_ok_and(|mut roots| !change(&mut roots)) {
             return Ok(false);
         }
         let _lock = self.lock()?;
+        let list = match self.load_once() {
+            Err(e) if instead.is_some() && e.is::<serde_json::Error>() => self.load_a_moment_later(),
+            list => list,
+        };
         let mut copy = None;
-        let mut roots = match (self.load(), instead) {
+        let mut roots = match (list, instead) {
             (Ok(None), Some(known)) => known,
             (Err(e), Some(known)) if e.is::<serde_json::Error>() => {
                 copy = Some(self.keep_copy()?);
