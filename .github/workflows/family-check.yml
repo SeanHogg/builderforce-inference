@@ -18,6 +18,7 @@ on:
       - 'crates/bfi-server/**'
       - 'crates/bfi-web/**'
       - 'scripts/family-check.mjs'
+      - 'bench/gguf-head.mjs'
       - 'bench/models.mjs'
       - 'bench/probe-*.mjs'
       - 'bench/release-probe*.mjs'
@@ -67,3 +68,15 @@ jobs:
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
           --dir models qwen3 llama llama-spm llama-mistral gemma3 phi3
+      # Same release and hash as arch-parity.yml. The published files above are older than the
+      # padding llama.cpp's writer gives a tensor's dims since b13341.
+      - name: A file that llama.cpp b13628 wrote
+        run: |
+          set -euo pipefail
+          mkdir -p llama-prebuilt
+          curl -fL --retry 5 -o llama.tar.gz \
+            https://github.com/ggml-org/llama.cpp/releases/download/b13628/llama-b13628-bin-ubuntu-x64.tar.gz
+          echo "d68fb2f855c5be352074749205b421c065183efab8853c2e6d629dc96b66d959  llama.tar.gz" | sha256sum -c --strict
+          tar -xzf llama.tar.gz -C llama-prebuilt
+          node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg \
+            --dir models --quantize "$(find "$PWD/llama-prebuilt" -name llama-quantize -type f | head -1)" llama
