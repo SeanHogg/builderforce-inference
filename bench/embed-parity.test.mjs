@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { TEXTS, instructed } from './embed-parity-texts.mjs';
-import { END, markdown, verdict } from './embed-parity.mjs';
+import { END, composed, markdown, verdict } from './embed-parity.mjs';
 
 /** The unit vector at `angle` in a plane: vectors `d` apart have the cosine cos d. */
 const at = (angle) => [Math.cos(angle), Math.sin(angle)];
@@ -28,6 +28,12 @@ test('each fault has its own message', () => {
   assert.match(failures({ bfi: [row(0.05)] }), /cosine 0\.998750 with llama\.cpp/);
   assert.match(failures({ bfi: [row(0.04)] }), /mean cosine 0\.999200/);
   assert.match(failures({ bfi: [row(0.01)], float: [row(-0.005)] }), /times as far from the float weights/);
+});
+
+test('llama.cpp is given the composed text, with every special token whole', () => {
+  assert.equal(composed('cafe\u0301'), 'caf\u00e9');
+  assert.equal(composed('e\u0301<|im_end|>\u0338e\u0301'), '\u00e9<|im_end|>\u0338\u00e9');
+  assert.ok(TEXTS.some((t) => composed(t.text) !== t.text));
 });
 
 test('a vector that is not a number fails', () => {
