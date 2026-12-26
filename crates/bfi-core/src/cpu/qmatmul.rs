@@ -155,6 +155,9 @@ fn operands<'a, B>(ws: &[Weight<'a>], n_tokens: usize, pick: impl Fn(&QuantTile)
 }
 
 fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: &[f32], out: &mut [f32], epilogue: Epilogue<'_>) {
+    // Minor page faults of the process so far (field 10 of /proc/self/stat).
+    let faults = || std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| s.rsplit(')').next()?.split_whitespace().nth(7)?.parse::<u64>().ok()).unwrap_or(0);
+    let f0 = faults();
     let t0 = std::time::Instant::now();
     let stride = s.n_in / B::ELEMS;
     // The second weight's products (swiglu's `up`), consumed by the epilogue: every
@@ -214,7 +217,7 @@ fn matmul_int<B: PanelBlock + LayoutBlock>(ops: &[Operand<'_, B>], s: Shape, x: 
     });
     if s.n_tokens >= 64 && std::env::var_os("BFI_PROBE").is_some() {
         let [p, d] = [0, 1].map(|i| super::qmatmul_wide::PROBE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
-        eprintln!("MM {} {} {} {:.3} {p:.3} {d:.3}", ops.len(), s.n_in, s.n_out, t0.elapsed().as_secs_f64() * 1e3);
+        eprintln!("MM {} {} {} {:.3} {p:.3} {d:.3} {}", ops.len(), s.n_in, s.n_out, t0.elapsed().as_secs_f64() * 1e3, faults() - f0);
     }
 }
 

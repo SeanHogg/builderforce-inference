@@ -38,7 +38,11 @@ jobs:
         if: env.KIND == 'run'
         run: |
           export BFI_THREADS=2
-          for i in 1 2 3 4 5 6 7 8 9; do for m in 17-Q4_K_M 06-Q8_0 4B-Q4_K_M; do for v in gguf:0 groups:0 groups:1024 groups:4096; do
-            BFI_PROBE=1 BFI_WEIGHT_LAYOUT=${v%:*} BFI_EXPAND=${v#*:} ./target/release/bfi bench ../m/$m.gguf --pp 512 --tg 1 > o.txt 2> e.txt || tail -3 e.txt
-            echo "AB PP | $m | $v | $i | $(grep -E '^\|.*pp512' o.txt | head -1) | $(awk '/^MM/{k=$2"x"$3"x"$4; w[k]+=$5; p[k]+=$6; d[k]+=$7; n[k]++} END {for (k in w) printf "%s n%d wall %.1f pack %.1f dot %.1f; ", k, n[k], w[k], p[k], d[k]}' e.txt)"
+          command -v /usr/bin/time >/dev/null || sudo apt-get install -y time >/dev/null
+          cat /sys/kernel/mm/transparent_hugepage/enabled | sed 's/^/AB THP /'
+          keep=glibc.malloc.mmap_threshold=4294967296:glibc.malloc.trim_threshold=8589934592
+          for i in 1 2 3 4 5 6 7 8 9; do for m in 17-Q4_K_M 4B-Q4_K_M 06-Q8_0; do for v in gguf:plain groups:plain gguf:keep groups:keep groups:huge; do
+            case ${v#*:} in plain) T=;; keep) T=$keep;; huge) T=glibc.malloc.hugetlb=1;; esac
+            GLIBC_TUNABLES=$T BFI_PROBE=1 BFI_WEIGHT_LAYOUT=${v%:*} /usr/bin/time -f 'FAULTS %R sys %S peak %M' ./target/release/bfi bench ../m/$m.gguf --pp 512 --tg 1 > o.txt 2> e.txt || tail -3 e.txt
+            echo "AB PP | $m | $v | $i | $(grep -E '^\|.*pp512' o.txt | head -1) | $(awk '/^MM/{k=$2"x"$3"x"$4; w[k]+=$5; p[k]+=$6; d[k]+=$7; n[k]++; f[k]+=$8} END {for (k in w) printf "%s n%d wall %.1f pack %.1f dot %.1f faults %d; ", k, n[k], w[k], p[k], d[k], f[k]}' e.txt) $(grep FAULTS e.txt)"
           done; done; done
