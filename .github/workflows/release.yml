@@ -166,9 +166,12 @@ jobs:
           set -euo pipefail
           tag="${{ steps.t.outputs.tag }}"
           title="bfi CLI ${{ steps.t.outputs.version }}"
-          if existing=$(gh release view "$tag" --json isDraft,name 2>/dev/null); then
-            if ! jq -e --arg title "$title" '.isDraft and .name == $title' <<< "$existing" >/dev/null; then
-              echo "::error::$tag already belongs to a different or published release"
+          if existing=$(gh release view "$tag" --json isDraft,name,targetCommitish,body 2>/dev/null); then
+            if ! jq -e --arg title "$title" --arg sha "$GITHUB_SHA" --rawfile notes docs/cli-release.md '
+              def clean: gsub("\\r"; "") | sub("\\n+$"; "");
+              .isDraft and .name == $title and .targetCommitish == $sha and (.body | clean) == ($notes | clean)
+            ' <<< "$existing" >/dev/null; then
+              echo "::error::$tag already exists with a different target, title or notes, or has been published"
               exit 1
             fi
           else
