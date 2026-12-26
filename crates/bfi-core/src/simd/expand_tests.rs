@@ -75,8 +75,10 @@ fn an_expand_into_the_wrong_size_is_refused() {
 
 #[test]
 fn a_stored_group_expands_to_the_repack_of_its_two_halves_byte_for_byte() {
+    let mut compared = false;
     for ty in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K, bfi_gguf::TYPE_Q8_0] {
         let (Some(h), Some(k)) = (halves(ty), kernel_of(ty)) else { continue };
+        compared = true;
         let super::QuantTile::Q8K(_, g) = super::quant_dot(ty).unwrap().tile else { panic!("type {ty}: a K-quant") };
         let l = k.layout;
         for blocks in [1, 2, 5] {
@@ -98,6 +100,9 @@ fn a_stored_group_expands_to_the_repack_of_its_two_halves_byte_for_byte() {
                 assert_refused(|| (h.expand)(&stored, &mut got[1..]), "expand: a group");
             }
         }
+    }
+    if !compared {
+        skip_test("no stored group packs into halves at this level");
     }
 }
 

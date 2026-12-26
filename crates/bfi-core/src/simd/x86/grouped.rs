@@ -8,8 +8,9 @@
 //! has what was measured for each kind of CPU (`docs/bench/weight-layout-2026-12-25.md`); a CPU
 //! of no known kind keeps its GGUF rows: what an earlier release ran there. A hypervisor can
 //! hide bits, and the CPU is then taken for the kind that is left: an AMD AVX-512 CPU without
-//! its width keeps rows, an Intel one without AMX stores `Q4_K` and `Q6_K` in groups. A wrong choice costs
-//! speed, never output, and `BFI_WEIGHT_LAYOUT=gguf` undoes it.
+//! its width keeps rows, an Intel one that shows AVX-512 VNNI and hides AMX stores `Q4_K` and
+//! `Q6_K` in groups. A wrong choice costs speed, never output, and `BFI_WEIGHT_LAYOUT=gguf`
+//! undoes it.
 
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
@@ -47,9 +48,8 @@ enum Units {
 ///   did gain, and keeps its rows. The rule is on the bits and not on models (AVX-512 VNNI
 ///   visible, AMX not), so it takes in CPUs that were not measured, for example Cascade Lake,
 ///   Tiger Lake and Rocket Lake. Only their speed is at risk.
-/// - `AmdAvx2`: whole models on the EPYC 7763 (runs 51881817457, groups forced, and
-///   51912023545; `docs/bench/weight-layout-amd-avx2-2026-12-26.md`). There is no `Q8_0`
-///   kernel. Assumed, not measured: that every other AMD CPU without AVX-512 is like it. An
+/// - `AmdAvx2`: whole models on the EPYC 7763 (run 51912023545;
+///   `docs/bench/weight-layout-amd-avx2-2026-12-26.md`). There is no `Q8_0` kernel. Assumed, not measured: that every other AMD CPU without AVX-512 is like it. An
 ///   Intel CPU without AVX-512 keeps its rows: none was measured.
 /// - `Other`: nothing changed. One such CPU was measured: an EPYC 9V45, whose hypervisor
 ///   reports neither width, decoded Qwen3-4B Q4_K_M 15% slower from groups (run 51873562723).
@@ -228,7 +228,8 @@ mod tests {
     #[test]
     fn regression_an_epyc_7763_stores_its_k_quants_in_groups() {
         // regression: no AVX2 CPU had kernels for groups, and this one decoded Q4_K_M models
-        // more slowly than llama.cpp. It reports EAX 2, as the 9V45 does, but no AVX-512.
+        // more slowly than llama.cpp. It has no AVX-512. Its EAX 2 here is inferred, not
+        // logged: the rule for it does not read the widths.
         let epyc_7763 = Reported { avx512_vnni: false, avx512: false, widths: Some(0x2), ..PLAIN };
         assert_eq!((units(epyc_7763), stored(epyc_7763)), (Units::AmdAvx2, &[TYPE_Q4_K, TYPE_Q6_K][..]));
     }

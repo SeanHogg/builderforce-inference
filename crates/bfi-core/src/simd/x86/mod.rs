@@ -87,8 +87,9 @@ pub(super) fn detected() -> Vec<&'static Kernels> {
     tables.into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 
-/// The `simd::prefill` table of this CPU: the AVX-512 ones where [`best`] is the AVX-512
-/// VNNI table, else none.
+/// The `simd::prefill` table of this CPU: the AVX-512 one where [`best`] is the AVX-512
+/// VNNI table, else the AVX2 one, which only packs `Q4_K` and `Q6_K` tiles from interleaved
+/// groups. Called only after [`available`] held.
 pub(super) fn prefill() -> &'static Prefill {
     if vnni::avx512_vnni() { &PREFILL_AVX512 } else { &PREFILL_AVX2 }
 }
@@ -99,12 +100,16 @@ pub(super) fn layouts() -> &'static [LayoutKernel] {
     if vnni::avx512_vnni() { &layout512::LAYOUTS } else { &layout_avx2::LAYOUTS }
 }
 
+/// Fewest prefill tokens for which [`PREFILL_AVX2`] packs tiles from stored groups. An
+/// assumed threshold: no batch size was timed to choose it.
+const AVX2_HALVES_MIN_TOKENS: usize = 8;
+
 // SAFETY (every closure): `prefill()` is called only after `available()` detected AVX2 + FMA +
 // F16C.
 static PREFILL_AVX2: Prefill = Prefill {
     halves: &[
-        (TYPE_Q4_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q4_k(g, o) }, min_tokens: 8 }),
-        (TYPE_Q6_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q6_k(g, o) }, min_tokens: 8 }),
+        (TYPE_Q4_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q4_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),
+        (TYPE_Q6_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q6_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),
     ],
     ..NONE
 };
