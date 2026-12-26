@@ -8,6 +8,7 @@ use std::borrow::Borrow;
 use anyhow::ensure;
 use bfi_core::{Backend, Tensor};
 
+use crate::arch::Parts;
 use crate::hadamard::{folded, Fold};
 use crate::state::SeqState;
 use crate::tutil;
@@ -52,6 +53,11 @@ impl LayerDims {
     /// The K (and V) projection's width, `n_head_kv × head_dim`.
     pub(crate) fn kv_out(&self) -> usize {
         self.n_head_kv * self.head_dim
+    }
+
+    /// The one tensor a file may hold Q (`q` rows), K and V in.
+    pub(crate) fn qkv_parts(&self, q: usize) -> Parts<3> {
+        ("attn_qkv.weight", [("attn_q.weight", q), ("attn_k.weight", self.kv_out()), ("attn_v.weight", self.kv_out())])
     }
 
     /// Full attention for layer `i` over the projected `[t, ·]` rows `q, k, v`: split into

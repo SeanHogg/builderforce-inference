@@ -5,6 +5,7 @@
 use bfi_core::{Backend, RopeParams, Tensor};
 
 use super::projections::{LayerSource, Projections};
+use crate::arch::Parts;
 use crate::dense::{LayerDims, QkNorm};
 use crate::hadamard::{fold_owned, Fold};
 use crate::state::SeqState;
@@ -19,16 +20,15 @@ pub(super) struct FullAttn {
     out_fold: Option<Fold>,
 }
 
+/// The one tensor a file may hold Q, K and V in. Q's rows are the gate's too.
+pub(super) fn qkv_parts(dims: &LayerDims) -> Parts<3> {
+    dims.qkv_parts(2 * dims.q_out())
+}
+
 impl FullAttn {
     pub(super) fn load(at: &mut LayerSource<'_, '_>, dims: &LayerDims) -> anyhow::Result<Self> {
-        let (q, kv) = (2 * dims.q_out(), dims.kv_out());
         Ok(Self {
-            qkv: Projections::load(
-                at,
-                "attn_qkv.weight",
-                [("attn_q.weight", q), ("attn_k.weight", kv), ("attn_v.weight", kv)],
-                dims.n_embd,
-            )?,
+            qkv: Projections::load(at, qkv_parts(dims), dims.n_embd)?,
             q_norm: at.vector("attn_q_norm.weight", dims.head_dim)?,
             k_norm: at.vector("attn_k_norm.weight", dims.head_dim)?,
             out: at.matrix("attn_output.weight", dims.q_out(), dims.n_embd)?,

@@ -12,10 +12,21 @@ use crate::test_fixtures::pattern;
 
 const N_IN: usize = 24;
 
-/// A header of `arch` with `keys` and F32 matrices `(stem in blk.0, columns, rows)`.
+/// What a loader needs of any header: one block, 2 heads of 4 values, 1 of them K/V.
+const HEADS: [(&str, u32); 7] = [
+    ("block_count", 1),
+    ("embedding_length", N_IN as u32),
+    ("feed_forward_length", 32),
+    ("context_length", 16),
+    ("attention.head_count", 2),
+    ("attention.head_count_kv", 1),
+    ("attention.key_length", 4),
+];
+
+/// A header of `arch` with [`HEADS`], `keys` and F32 matrices `(stem in blk.0, columns, rows)`.
 fn header(arch: &str, keys: &[(&str, u32)], tensors: &[(&str, usize, usize)]) -> ModelHeader {
     let mut meta = BTreeMap::from([("general.architecture".to_string(), MetaValue::String(arch.into()))]);
-    meta.extend(keys.iter().map(|(k, v)| (format!("{arch}.{k}"), MetaValue::U32(*v))));
+    meta.extend(HEADS.iter().chain(keys).map(|(k, v)| (format!("{arch}.{k}"), MetaValue::U32(*v))));
     let mut header = ModelHeader::from_bytes(&write_gguf(&meta, &[]).unwrap()).unwrap();
     header.tensors = tensors
         .iter()
@@ -68,7 +79,10 @@ fn regression_a_llama_adapter_follows_the_converters_rotary_rows() {
 
 /// qwen35's delta layer: 2 K heads, 4 V heads, 2 wide. The converter puts the V heads of
 /// the K heads (0, 1), (2, 3) in the order 0, 2, 1, 3.
-const DELTA: [(&str, u32); 3] = [("ssm.group_count", 2), ("ssm.time_step_rank", 4), ("ssm.state_size", 2)];
+const DELTA: [(&str, u32); 5] =
+    [("ssm.group_count", 2), ("ssm.time_step_rank", 4), ("ssm.state_size", 2), ("ssm.conv_kernel", 4), ("ssm.inner_size", 8)];
+/// Every layer a full-attention one.
+const FULL: (&str, u32) = ("full_attention_interval", 1);
 const V_ORDER: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
 
 fn delta_adapter() -> LoraAdapter {
@@ -125,7 +139,7 @@ fn regression_an_adapter_changes_its_rows_of_a_fused_matrix() {
     let got = merged(&gate.stored_in(&fused).unwrap(), "attn_qkv_gate", w.clone());
     assert_eq!(got[..16 * N_IN], w[..16 * N_IN]);
     assert_eq!(got[16 * N_IN..], merged(&gate.stored_in(&split).unwrap(), "attn_gate", w[16 * N_IN..].to_vec()));
-    let full = header("qwen35", &[], &[("attn_qkv", N_IN, 24)]);
+    let full = header("qwen35", &[FULL], &[("attn_qkv", N_IN, 24)]);
     let kv = self::adapter(&[("self_attn.k_proj", N_IN, 4), ("self_attn.v_proj", N_IN, 4)]);
     let got = merged(&kv.stored_in(&full).unwrap(), "attn_qkv", w.clone());
     let want = [w[..16 * N_IN].to_vec(), merged(&kv, "attn_k", w[16 * N_IN..20 * N_IN].to_vec()), merged(&kv, "attn_v", w[20 * N_IN..].to_vec())].concat();
@@ -133,7 +147,24 @@ fn regression_an_adapter_changes_its_rows_of_a_fused_matrix() {
 
     // A part that cannot be in the matrix.
     let wide = self::adapter(&[("linear_attn.in_proj_z", N_IN, 32)]).stored_in(&fused).unwrap_err();
-    assert!(matches!(&wide, LoraError::ShapeMismatch { tensor, adapter_out: 32, .. } if tensor == "blk.0.attn_qkv_gate.weight"), "{wide}");
+    assert!(matches!(&wide, LoraError::ShapeMismatch { tensor, base_out: 8, adapter_out: 32, .. } if tensor == "blk.0.attn_gate.weight"), "{wide}");
+}
+
+#[test]
+fn regression_a_matrix_and_its_part_are_not_both_changed() {
+    // regression: the whole's delta replaced the part's.
+    let base = header("phi3", &[], &[("attn_qkv", N_IN, 16)]);
+    let q = ("self_attn.q_proj", N_IN, 8);
+    assert_eq!(adapter(&[q]).stored_in(&base).unwrap().targets().collect::<Vec<_>>(), ["blk.0.attn_qkv.weight"]);
+    let both = adapter(&[q, ("self_attn.qkv_proj", N_IN, 16)]).stored_in(&base).unwrap_err();
+    assert!(matches!(&both, LoraError::Malformed(m) if m.contains("q_proj") && m.contains("qkv_proj")), "{both}");
+}
+
+#[test]
+fn regression_heads_without_rows_reorder_nothing() {
+    // regression: it went through every head the header names, for no rows.
+    let base = header("llama", &[("attention.head_count", 64)], &[("attn_q", N_IN, 16)]);
+    assert_eq!(REORDERED[0].sources(&base, 16), None);
 }
 
 #[test]

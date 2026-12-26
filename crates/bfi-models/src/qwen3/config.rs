@@ -4,7 +4,6 @@ use anyhow::{anyhow, ensure};
 use bfi_gguf::ModelHeader;
 
 use super::{Qwen3Config, Qwen3Layer};
-use crate::dense::LayerDims;
 use crate::header_shape::check_header_shape;
 use crate::rope_scaling::RopeScaling;
 use crate::weights::arch_usize;
@@ -59,7 +58,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
 
 impl Qwen3Layer {
     pub(super) fn checked(self, cfg: &Qwen3Config, i: usize) -> anyhow::Result<Self> {
-        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let dims = cfg.layer_dims();
         self.dense.check(&dims, i)?;
         dims.check_qk_norm(&self.q_norm, &self.k_norm, i)?;
         Ok(self)

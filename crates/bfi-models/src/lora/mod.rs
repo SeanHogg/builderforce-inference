@@ -171,11 +171,8 @@ impl LoraAdapter {
     /// Extra bytes the merged targets take over `header`'s packed tensors when each merged
     /// weight is `bytes_per_weight` bytes (4 on the CPU, 2 for an F16 GPU upload).
     pub fn extra_bytes_as(&self, header: &ModelHeader, bytes_per_weight: u64) -> u64 {
-        // Two targets may be parts of one tensor.
-        let tensors: BTreeMap<_, _> =
-            self.merged().filter_map(|(tensor, _)| layout::stored_info(header, tensor)).map(|info| (&info.name, info)).collect();
-        tensors
-            .values()
+        layout::holders(header, self.merged().map(|(tensor, _)| tensor))
+            .into_iter()
             .filter_map(|info| {
                 let packed = lookup_type(info.ggml_type)?.bytes_for_elems(info.n_elems())?;
                 Some((info.n_elems() * bytes_per_weight).saturating_sub(packed))

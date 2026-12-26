@@ -8,7 +8,7 @@ use bfi_core::Backend;
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use super::{Family, Fused, QueryScale, SwaLayers};
-use crate::arch::{ArchReg, Architecture, Model};
+use crate::arch::{ArchReg, Architecture, FusedTensor, Model};
 use crate::dense::Act;
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
@@ -86,6 +86,16 @@ impl Architecture for Family {
 
     fn splits(&self, name: &str) -> bool {
         self.fused.splits(name)
+    }
+
+    fn fused_tensors(&self, header: &ModelHeader) -> anyhow::Result<Vec<FusedTensor>> {
+        if self.fused == Fused::None {
+            return Ok(Vec::new());
+        }
+        // `ffn_up` is fused in the checkpoint already: no adapter has its parts.
+        let base = self.parse(header)?.base;
+        let dims = base.layer_dims();
+        Ok((0..base.n_layer).map(|layer| FusedTensor::new(layer, dims.qkv_parts(dims.q_out()))).collect())
     }
 
     fn load_gguf_adapted(

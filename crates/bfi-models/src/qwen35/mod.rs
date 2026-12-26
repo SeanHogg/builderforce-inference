@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bfi_core::{Backend, RopeParams, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
-use crate::arch::{ArchReg, Architecture, Model};
+use crate::arch::{ArchReg, Architecture, FusedTensor, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{Act, Ffn, LayerDims};
 use crate::hadamard::{folded, Fold, Folding};
@@ -55,8 +55,23 @@ pub(crate) struct Qwen35Config {
 
 impl Qwen35Config {
     fn layer_dims(&self) -> LayerDims {
-        let c = &self.base;
-        LayerDims::new(c.n_embd, c.n_ff, c.n_head, c.n_head_kv, c.head_dim)
+        self.base.layer_dims()
+    }
+
+    /// The delta layers' shape, when `layer` is one.
+    fn delta_at(&self, layer: usize) -> Option<DeltaDims> {
+        self.delta.filter(|_| self.layer_recurrent[layer])
+    }
+
+    /// What a layer's file may fuse goes by the layer's kind: both have an `attn_qkv`, a delta
+    /// layer one of other rows, which no `attn_q` is among.
+    fn fused_tensors(&self) -> Vec<FusedTensor> {
+        let dims = self.layer_dims();
+        let of = |layer| match self.delta_at(layer) {
+            Some(d) => vec![FusedTensor::new(layer, d.qkv_z_parts()), FusedTensor::new(layer, d.beta_alpha_parts())],
+            None => vec![FusedTensor::new(layer, full::qkv_parts(&dims))],
+        };
+        (0..self.base.n_layer).flat_map(of).collect()
     }
 }
 
@@ -99,6 +114,10 @@ impl Architecture for Qwen35Arch {
 
     fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape> {
         Ok(parse_config(header)?.sequence_shape())
+    }
+
+    fn fused_tensors(&self, header: &ModelHeader) -> anyhow::Result<Vec<FusedTensor>> {
+        Ok(parse_config(header)?.fused_tensors())
     }
 
     fn load_gguf_adapted(

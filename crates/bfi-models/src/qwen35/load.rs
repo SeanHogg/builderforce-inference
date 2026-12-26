@@ -118,7 +118,7 @@ impl Assemble for Qwen35Config {
 fn load_layer(at: &mut LayerSource<'_, '_>, cfg: &Qwen35Config) -> anyhow::Result<Qwen35Layer> {
     let dims = cfg.layer_dims();
     let LayerDims { n_embd, n_ff, .. } = dims;
-    let attn = match cfg.delta.filter(|_| cfg.layer_recurrent[at.layer]) {
+    let attn = match cfg.delta_at(at.layer) {
         Some(delta) => Attn::Delta(DeltaAttn::load(at, delta, n_embd)?),
         None => Attn::Full(FullAttn::load(at, &dims)?),
     };

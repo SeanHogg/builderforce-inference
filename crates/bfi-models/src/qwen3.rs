@@ -146,6 +146,10 @@ impl Qwen3Config {
         self.kv_dtype = crate::kv_cache::effective(dtype, self.head_dim);
     }
 
+    pub(crate) fn layer_dims(&self) -> LayerDims {
+        LayerDims::new(self.n_embd, self.n_ff, self.n_head, self.n_head_kv, self.head_dim)
+    }
+
     /// The KV-relevant shape, for [`crate::kv_plan`].
     pub(crate) fn kv_shape(&self) -> KvShape {
         KvShape {
@@ -277,7 +281,7 @@ impl Decoder for Qwen3Model {
         let t = tokens.len();
 
         let cfg = &self.cfg;
-        let dims = LayerDims::new(cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let dims = cfg.layer_dims();
         let eps = cfg.rms_eps;
 
         for (i, layer) in self.layers.iter().enumerate() {
