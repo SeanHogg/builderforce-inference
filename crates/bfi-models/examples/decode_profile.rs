@@ -129,8 +129,11 @@ impl Backend for Timed {
         self.time_w(format!("matmul_many {shapes:?}"), bytes, || self.inner.matmul_many(ws, x))
     }
     fn matmul_swiglu(&self, g: &Tensor, u: &Tensor, x: &Tensor) -> R<Tensor> {
+        self.matmul_swiglu_in(Vec::new(), g, u, x)
+    }
+    fn matmul_swiglu_in(&self, spare: Vec<f32>, g: &Tensor, u: &Tensor, x: &Tensor) -> R<Tensor> {
         let op = format!("matmul_swiglu {:?}+{:?} {:?}", g.dtype, u.dtype, g.shape);
-        self.time_w(op, weight_bytes(g) + weight_bytes(u), || self.inner.matmul_swiglu(g, u, x))
+        self.time_w(op, weight_bytes(g) + weight_bytes(u), || self.inner.matmul_swiglu_in(spare, g, u, x))
     }
     fn matmul_add(&self, w: &Tensor, x: &Tensor, r: &Tensor) -> R<Tensor> {
         let op = format!("matmul_add {:?} {:?}", w.dtype, w.shape);

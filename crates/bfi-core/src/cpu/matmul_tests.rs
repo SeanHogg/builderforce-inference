@@ -165,6 +165,28 @@ fn regression_multi_token_swiglu_and_add_run_one_fused_region_with_the_composed_
 }
 
 #[test]
+fn regression_swiglu_into_spare_memory_gives_the_bits_of_a_new_buffer() {
+    // regression: every layer of a prompt took new pages for its hidden rows. In reused memory
+    // nothing of what it held may show, at any width, thread count or path: groups, tiles, the
+    // one-token kernels, two activation formats that do not fuse.
+    let b = CpuBackend;
+    let (n_out, n_in) = (150, 512);
+    for (gd, ud) in [(DType::Q4_K, DType::Q4_K), (DType::Q6_K, DType::Q4_K), (DType::Q8_0, DType::Q8_0), (DType::Q1_0, DType::Q1_0), (DType::Q8_0, DType::Q4_K)] {
+        let (gate, up) = (quant(gd, n_out, n_in, 41), quant(ud, n_out, n_in, 42));
+        for n_tokens in [1, 2, 9, 40, 99] {
+            let x = Tensor::f32(vec![n_tokens, n_in], synthetic_floats(n_tokens * n_in, 43));
+            let bits = |t: Tensor| (t.as_f32().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), t.shape);
+            let want = bits(b.matmul_swiglu(&gate, &up, &x).unwrap());
+            for held in [n_tokens * n_out, 200 * n_out, 3] {
+                let run = || bits(b.matmul_swiglu_in(vec![f32::NAN; held], &gate, &up, &x).unwrap());
+                assert_eq!(run(), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}");
+                assert_eq!(crate::par::with_sequential(run), want, "{gd:?}/{ud:?} t={n_tokens} spare={held}, one thread");
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore]
 fn time_fused_vs_composed_swiglu() {
     // Qwen3-4B's FFN (gate/up [9728, 2560] Q4_K) at spec-decode verify widths:
