@@ -6,10 +6,25 @@
 //!
 //! Revisions belong to the entry: a change to one model's recipe raises that entry's and no
 //! other, so the vectors stored for the other models stay valid.
+//!
+//! An entry whose browser vectors are not the native ones names a revision for each build
+//! ([`of_build`]), so the two are never mixed in one index.
 
 use bfi_gguf::{ModelHeader, TYPE_Q8_0};
 
 use crate::embed::EMBED_RECIPE_REVISION;
+
+/// Whether this is the browser's build (bfi-web).
+const WASM: bool = cfg!(target_arch = "wasm32");
+
+/// The revision a build advertises: `web` for the wasm one, `native` for every other.
+const fn of_build(wasm: bool, native: &'static str, web: &'static str) -> &'static str {
+    if wasm {
+        web
+    } else {
+        native
+    }
+}
 
 /// How one embedding model's vectors are made, and how its ranking is used.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,7 +90,9 @@ pub const EMBED_RECIPES: &[EmbedRecipe] = &[
     EmbedRecipe {
         model: "qwen3-embedding-0.6b",
         header: ("qwen3-embedding", "0.6B"),
-        revision: "r3",
+        // `r3-web`: bfi-web's vectors miss the native ones by more than the parity limit
+        // (bench/embed-hosts.mjs).
+        revision: of_build(WASM, "r3", "r3-web"),
         nfc: true,
         // <|endoftext|>, as in the model's config.json. Its tokenizer_config.json names the chat's
         // <|im_end|>, so a conversion may too.
@@ -122,6 +139,12 @@ mod tests {
         let of_file = header(&[("general.basename", "qwen3-embedding"), ("general.size_label", "0.6B")]);
         let recipe = EmbedRecipe::of(&of_file);
         assert_eq!((recipe.model, recipe.revision, recipe.nfc), ("qwen3-embedding-0.6b", "r3", true));
+    }
+
+    #[test]
+    fn the_wasm_build_takes_the_web_revision_and_every_other_the_native_one() {
+        assert_eq!(of_build(false, "r3", "r3-web"), "r3");
+        assert_eq!(of_build(true, "r3", "r3-web"), "r3-web");
     }
 
     #[test]

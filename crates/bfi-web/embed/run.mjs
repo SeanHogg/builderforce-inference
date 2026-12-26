@@ -42,5 +42,5 @@ const { error, support, responses } = await inChrome({
 });
 assert.equal(error, undefined);
 assert.equal(responses.length, INPUTS.length);
-INPUTS.forEach((input, i) => checkEmbedResponse(support, input, responses[i]));
+INPUTS.forEach((input, i) => checkEmbedResponse('bfi-web', support, input, responses[i]));
 console.log(`embed ok: ${responses.length} responses report the revision support() names`);

@@ -181,10 +181,13 @@ output norm, L2-normalised (`n_embd` floats; Bonsai 4B reads its width from the 
 store's fingerprint from what the engine says; `support().embedding` has the same recipe
 before the first `embed`, and `support().embeddingModels` the recipes of the models with their own. Inputs are cut at 1024 tokens (tail first,
 end token kept); the entry of a cut input says so in `cut_tokens`, the number of tokens left out.
-The vectors differ slightly from `bfi-node`'s for the same text and file (least cosine 0.999126 in CI
-run 51892444900), so do not mix the two in one index: `revision` is the same and does not tell them
-apart. By the code, the cause is that the browser build has no integer kernels and multiplies by the
-activations as they are, where the native engine rounds them to 8 bits; that has not been measured.
+**Do not mix hosts or revisions in one index**: keep one index per host and `revision`, and embed
+queries with the same host and revision its vectors have. Qwen3-Embedding 0.6B is `r3-web` here and `r3` in `bfi-node`: the vectors for the
+same text and file differ slightly (least cosine 0.999126 in CI run 51892444900). Vectors this
+package stored as `r3` before `r3-web` are browser ones under the native label: embed them again.
+By the code, the cause of the difference is that the browser build has no integer kernels and
+multiplies by the activations as they are, where the native engine rounds them to 8 bits; that has not
+been measured. Bonsai is `r2` in both; the shared label does not establish browser/native parity.
 It needs a `qwen3` model (the other families reject with `engine_error:`) on the CPU — create the engine with `{ backend: 'cpu' }`,
 or use an `auto` engine whose `backend` is `cpu` after the load;
 a model on the GPU rejects `engine_error:` because its kernels read back logits only. It
