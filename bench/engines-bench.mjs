@@ -211,11 +211,12 @@ export function runOnce(name, exe, gguf, threads) {
 
 /// Run `exe args` to completion: `{ code, out, err, seconds }`. SIGKILLed after `timeoutMs`; a spawn
 /// error is code -1 with the error text in `err`. `onSpawn(child)` runs once the process exists
-/// (the engines bench starts its load sampler there). Shared by bench/decode-profile.mjs.
-export function spawnCapture(exe, args, env = process.env, timeoutMs = RUN_TIMEOUT_MS, onSpawn = () => {}) {
+/// (the engines bench starts its load sampler there). `options` are more of spawn's. Shared by
+/// bench/decode-profile.mjs.
+export function spawnCapture(exe, args, env = process.env, timeoutMs = RUN_TIMEOUT_MS, onSpawn = () => {}, options = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const p = spawn(exe, args, { env });
+    const p = spawn(exe, args, { env, ...options });
     let out = '';
     let err = '';
     p.stdout.on('data', (d) => (out += d));

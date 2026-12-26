@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { inChrome } from '../crates/bfi-web/in-chrome.mjs';
 
 const [dir, gguf, prompt, maxTokens = 32] = process.argv.slice(2);
-/** For 32 tokens below release-probe.mjs's limit, which kills this process and would leave Chrome running. */
+/** For 32 tokens below release-probe.mjs's limit, so that a stall in the browser is reported as one. */
 const LIMIT_MS = 840_000 * Math.max(1, maxTokens / 64);
 
 const PAGE = `<!doctype html><meta charset="utf-8"><script type="module">
@@ -50,8 +50,9 @@ const { error, info, text, end, threads } = await inChrome({
 }).catch((e) => ({ error: e.message }));
 if (error === undefined) {
   console.error(`loaded ${JSON.stringify(info)}, ${threads} threads`);
-  console.error(end);
   console.log(text);
+  // The last line: the answer is whole (run-probe.mjs).
+  console.error(end);
 } else {
   console.error(`error: ${error}`);
 }

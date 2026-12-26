@@ -20,10 +20,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { spawnCapture } from '../bench/engines-bench.mjs';
 import { readHeader } from '../bench/gguf-head.mjs';
 import { postJson } from '../bench/local-server.mjs';
 import { fetchModel, pickModels } from '../bench/models.mjs';
+import { runProbe } from '../bench/run-probe.mjs';
 
 const text = { type: 'string' };
 const { values, positionals } = parseArgs({
@@ -44,8 +44,12 @@ const QUESTIONS = {
   // The file has no chat template: nothing tells the model that its turn is over.
   'llama-mistral': [LONG],
 };
-/** Over the limit bench/probe-web.mjs sets itself. */
-const PROBE_LIMIT_MS = 2_400_000;
+/**
+ * What a probe gets for an answer of `max` tokens: 10 minutes for 32. The slowest here, phi3 in
+ * Chrome, takes 3.5, and the whole check about 14 of the job's 45: two questions may hang and the
+ * job still ends with its report.
+ */
+const probeLimitMs = (max) => (600_000 * max) / 32;
 
 /** `bfi serve`'s answer, `{ text, tokens }`, the request being the one of bench/probe-engine.mjs. */
 async function native(file, env, { prompt, max }) {
@@ -82,7 +86,7 @@ async function native(file, env, { prompt, max }) {
 /** The answer of bench/probe-<kind>.mjs, `{ text, tokens, finish }`. */
 async function probe(kind, file, { prompt, max }) {
   const script = fileURLToPath(new URL(`../bench/probe-${kind}.mjs`, import.meta.url));
-  const { code, out, err } = await spawnCapture(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, PROBE_LIMIT_MS);
+  const { code, out, err } = await runProbe(process.execPath, [script, resolve(values[kind]), file, prompt, String(max)], process.env, probeLimitMs(max));
   if (code !== 0) throw new Error(`probe-${kind} exited ${code}: ${err}`);
   const [, finish, tokens] = err.match(/^ended: (\w+) after (\d+) tokens$/m);
   return { text: out.replace(/\n$/, ''), tokens: Number(tokens), finish };

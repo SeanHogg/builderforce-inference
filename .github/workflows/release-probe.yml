@@ -63,7 +63,7 @@ jobs:
           node-version: '22'
 
       - name: Unit tests of the probe
-        run: node --test bench/release-probe.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs
+        run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs
 
       - name: The released CLI, checked against the release's SHA256SUMS
         if: matrix.kind == 'cli'

@@ -22,6 +22,7 @@ on:
       - 'bench/models.mjs'
       - 'bench/probe-*.mjs'
       - 'bench/release-probe*.mjs'
+      - 'bench/run-probe*.mjs'
       - '.github/workflows/family-check.yml'
 
 permissions:
@@ -62,7 +63,7 @@ jobs:
       # Its own tests, which no other workflow runs before a release.
       - name: The chat, tokenizer and decode-loop tests
         run: cargo test --release -p bfi-runtime --lib
-      - run: node --test bench/release-probe.test.mjs
+      - run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
       - name: A long and a short answer, native, Node and Chrome
         run: >

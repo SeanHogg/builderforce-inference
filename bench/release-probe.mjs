@@ -11,8 +11,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { spawnCapture } from './engines-bench.mjs';
 import { fetchModel, pickModels, sha256 } from './models.mjs';
+import { runProbe } from './run-probe.mjs';
 
 const PROMPT = 'The capital of France is';
 const TIMEOUT_MS = 900_000;
@@ -62,8 +62,8 @@ export function sourceCommit(binary, hash) {
   return (file.startsWith('threads/') && source.threadsCommit) || source.commit;
 }
 
-/** One model's run: `ran` when it exited 0 and printed text. */
-export async function probe({ kind, bin }, name, gguf, run = spawnCapture) {
+/** One model's run: `ran` when it exited 0 (or hung in its exit: run-probe.mjs) and printed text. */
+export async function probe({ kind, bin }, name, gguf, run = runProbe) {
   const { code, out, err, seconds } = await run(...KINDS[kind].command(bin, gguf), process.env, TIMEOUT_MS);
   return { name, file: basename(gguf), code, seconds, stdout: out, stderr: err, ran: code === 0 && out.trim() !== '' };
 }
