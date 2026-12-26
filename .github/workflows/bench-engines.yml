@@ -269,6 +269,7 @@ jobs:
             --pair bfi_b:llamacpp_prebuilt --pair bfi_b:llamacpp_source --pair bfi_b:ik_llama \
             --pair llamacpp_prebuilt:llamacpp_source --pair ik_llama:llamacpp_source --pair llamacpp_norepack:llamacpp_source \
             --meta "runner=${{ matrix.runner }} (${{ matrix.arch }})" \
+            --meta "cpuid=$(bash repo/scripts/cpuid-bits.sh)" \
             --meta "image=${ImageOS:-unknown} ${ImageVersion:-unknown}" \
             --meta "bfi_a=$BFI_A_SHA" --meta "bfi_b=$BFI_B_SHA" \
             --meta "llama_tag=$LLAMA_TAG" --meta "ik_sha=$IK_SHA" \
@@ -333,6 +334,7 @@ jobs:
           set -euo pipefail
           mkdir -p profile-out
           { lscpu | grep -E 'Model name|L1d|L2|L3'; lscpu | grep -oE 'avx512_vnni|avx_vnni|amx_int8|i8mm|asimddp' | sort -u | tr '\n' ' '; echo; } | tee profile-out/prefill.md
+          bash repo/scripts/cpuid-bits.sh | tee -a profile-out/prefill.md
           export BFI_THREADS="$THREADS"
           # bfi A is profiled beside B (interleaved) where its decode_profile has the prefill mode.
           builds=b
