@@ -348,7 +348,8 @@ Medians, rows → layout. Rows here is the build before the layout.
 | Xeon 6975P-C (51854093930, machine 1) | 262 → 194 ms | 369 → 278 ms | not measured | 1211 → 648 ms |
 | Xeon Platinum 8573C, groups forced (51854093930, machine 1) | 349 → 260 ms | 487 → 350 ms | not measured | 1492 → 822 ms |
 
-Peak memory is the same (x64: 834, 1297, 2193 and 4845 MB), and so is what stays after loading (374, 605, 1051 and 2377 MB).
+Peak resident memory of a process is the same (x64: 834, 1297, 2193 and 4845 MB), and so is the engine's own count of the weights
+it keeps (374, 605, 1051 and 2377 MB). Resident memory after a prompt was not measured.
 
 ## Short prompts
 
