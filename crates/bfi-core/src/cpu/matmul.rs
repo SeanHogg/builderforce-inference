@@ -149,7 +149,7 @@ pub(super) fn matmul_fused_in(spare: Vec<f32>, ws: &[&Tensor], x: &Tensor, epilo
         }
     }
     // Every task writes its rows of every token, whatever the buffer held.
-    let mut out = scratch::reused(spare, n_tokens * n_out);
+    let mut out = scratch::reused(spare, n_tokens * n_out)?;
     Ok(matmul_tiled_fused(&weights, x_f, &mut out, (n_tokens, n_out, n_in), epilogue).then_some(out))
 }
 
