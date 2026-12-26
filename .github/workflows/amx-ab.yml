@@ -1,0 +1,77 @@
+# Throwaway (branch bench/ai15-prefill-amxab only): AMX groups against the layout base, two variants, ik and llama.cpp, in one job.
+name: AMX A/B
+on:
+  push:
+    branches: [bench/ai15-prefill-amxab]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  REVS: "lay:679e84c650f68026a2f991818c6a7d1ca3a7193c amx:b069b802dd14de93a2bfaac3593299098ed0701b call:2b152e7824b0bf39cd6bbc2a47535e5b9f7dc6fc unal:efd8308103ae36d27d915f7a591af325766528bf"
+  CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=ON -DBUILD_SHARED_LIBS=OFF
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix: { n: [1, 2, 3, 4, 5] }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: CPU
+        run: |
+          echo "HOST $(lscpu | grep 'Model name' | sed 's/.*: *//') | vcpu $(nproc) | $(grep -o -m1 amx_int8 /proc/cpuinfo || echo no amx)"
+          grep -q amx_int8 /proc/cpuinfo && echo AMX=1 >> $GITHUB_ENV || true
+          echo THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) >> $GITHUB_ENV
+      - name: Tests and kernel speed with AMX
+        if: env.AMX
+        run: |
+          set +e
+          git checkout -q -f $(echo $REVS | tr ' ' '\n' | sed -n 's/^amx://p')
+          cargo test --release -p bfi-core -- --nocapture 2>&1 | grep -aE 'x86::amx.*(ok|FAILED)|every_wide|a_stored_group_ex|test result|FAILED|has palette|left:|right:' | sed 's/^/RES /' | head -60
+          cargo test -q --release -p bfi-core time_prefill_gmacs -- --skip attention --ignored --nocapture --test-threads=1 | grep '^|' | sed 's/^/RES amx /'
+          BFI_AMX=0 cargo test -q --release -p bfi-core time_prefill_gmacs -- --skip attention --ignored --nocapture --test-threads=1 | grep '^|' | sed 's/^/RES vnni /'
+      - name: Build
+        if: env.AMX
+        run: |
+          set -euo pipefail
+          for x in $REVS; do git checkout -q -f ${x#*:}; cargo build --release -p bfi 2>&1 | tail -1; cp target/release/bfi ../bfi-${x%%:*}; done
+          sha256sum ../bfi-*
+          git clone -q --depth 1 --branch b13628 https://github.com/ggml-org/llama.cpp ../llama
+          mkdir -p ../ik; git -C ../ik init -q; git -C ../ik remote add origin https://github.com/ikawrakow/ik_llama.cpp
+          git -C ../ik fetch -q --depth 1 origin 4b410dc16a0a1a2857d2744f7e29f3e4a2145273; git -C ../ik checkout -q FETCH_HEAD
+          for e in llama ik; do cmake -S ../$e -B ../$e/build $CMAKE_FLAGS > /dev/null; cmake --build ../$e/build --target llama-bench -j4 2>&1 | tail -1; done
+      - name: Models
+        if: env.AMX
+        run: |
+          u=https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b
+          for q in Q4_K_M Q8_0; do curl -fsSL --retry 5 -o ../$q.gguf $u/Qwen3-0.6B-$q.gguf; done
+          printf '%s  %s\n' ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a ../Q4_K_M.gguf e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c ../Q8_0.gguf | sha256sum -c -
+      - name: The five or six engines in turn
+        if: env.AMX
+        run: |
+          set -euo pipefail
+          W="$(cd .. && pwd)"; E=""; P=""
+          for x in $REVS; do n=${x%%:*}; E="$E --engine bfi_$n=$W/bfi-$n"; [ $n = amx ] || P="$P --pair bfi_amx:bfi_$n"; done
+          node bench/engines-bench.mjs --out "$W/out" --threads "$THREADS" --rounds 10 $E --engine llamacpp_source=$W/llama/build/bin/llama-bench --engine ik_llama=$W/ik/build/bin/llama-bench \
+            --model "Q4_K_M=$W/Q4_K_M.gguf" --model "Q8_0=$W/Q8_0.gguf" $P --pair bfi_amx:llamacpp_source --pair bfi_amx:ik_llama > /dev/null
+          grep -hE '^#|^\|' "$W/out/results.md" | sed 's/^/RES /'
+      - name: Short prompts
+        if: env.AMX
+        run: |
+          export BFI_THREADS=$THREADS
+          names=($(for x in $REVS; do echo ${x%%:*}; done)); k=${#names[@]}
+          for r in $(seq 1 10); do for q in Q4_K_M Q8_0; do for s in 4 8 16 17 32 128; do for i in $(seq 0 $((k-1))); do
+            e=${names[$(( (i + r) % k ))]}
+            ../bfi-$e bench ../$q.gguf --pp $s --tg 1 2>&1 | grep -E '\| pp[0-9]' | sed "s/^/AB $e $q $s /"
+          done; done; done; done > ab.txt
+          python3 - <<'PY'
+          import collections,os,re,statistics as s
+          d=collections.defaultdict(lambda: collections.defaultdict(list))
+          for l in open('ab.txt'):
+              m=re.match(r'AB (\S+) (\S+) (\S+) .*\| *([^|]+?) *\| *([\d.]+) *\|\s*$',l)
+              if m: d[m.group(2,3,4)][m.group(1)].append(float(m.group(5)))
+          f=lambda v: f"{s.median(v):.1f} ({min(v):.1f}-{max(v):.1f})" if v else '-'
+          for k,v in d.items(): print('RES',*k,*(f"| {n.split(':')[0]} {f(v[n.split(':')[0]])}" for n in os.environ['REVS'].split()))
+          PY
