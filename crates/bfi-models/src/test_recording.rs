@@ -1,6 +1,6 @@
 //! Test [`Backend`]s that run every op on the CPU backend and record the name of each
 //! compute op called on them, in order: they pin the backend call sequence of a forward.
-//! Uploads, allocations and dequantizing (model loading) are not recorded.
+//! Uploads are recorded apart ([`Recording::take_uploads`]); allocations and dequantizing are not.
 //!
 //! What a recording does NOT show: steps the model runs on the host itself
 //! (`crate::host_ops`: GeGLU, the embedding and Q scales, cache slicing) and the ops'
@@ -18,11 +18,12 @@ pub(crate) struct Recording {
     inner: CpuBackend,
     ops: Mutex<Vec<&'static str>>,
     windows: Mutex<Vec<(usize, KeyWindow)>>,
+    uploads: Mutex<Vec<(&'static str, Vec<usize>)>>,
 }
 
 impl Recording {
     pub(crate) fn new() -> Self {
-        Self { inner: CpuBackend, ops: Mutex::default(), windows: Mutex::default() }
+        Self { inner: CpuBackend, ops: Mutex::default(), windows: Mutex::default(), uploads: Mutex::default() }
     }
 
     /// The ops recorded since the last call, cleared.
@@ -33,6 +34,18 @@ impl Recording {
     /// The (queries, window) of each windowed attention since the last call, cleared.
     pub(crate) fn take_windows(&self) -> Vec<(usize, KeyWindow)> {
         std::mem::take(&mut *self.windows.lock().unwrap())
+    }
+
+    /// The (method, shape) of each packed upload since the last call, sorted and cleared: a
+    /// file is read in the model's order or in its own.
+    pub(crate) fn take_uploads(&self) -> Vec<(&'static str, Vec<usize>)> {
+        let mut uploads = std::mem::take(&mut *self.uploads.lock().unwrap());
+        uploads.sort();
+        uploads
+    }
+
+    fn upload(&self, method: &'static str, shape: &[usize]) {
+        self.uploads.lock().unwrap().push((method, shape.to_vec()));
     }
 
     fn rec<T>(&self, op: &'static str, f: impl FnOnce(&CpuBackend) -> T) -> T {
@@ -49,6 +62,10 @@ impl NoWindow {
     fn rec<T>(&self, op: &'static str, f: impl FnOnce(&CpuBackend) -> T) -> T {
         self.0.rec(op, f)
     }
+
+    fn upload(&self, method: &'static str, shape: &[usize]) {
+        self.0.upload(method, shape);
+    }
 }
 
 /// Every [`Backend`] method both test backends share, forwarded through `self.rec`.
@@ -64,7 +81,12 @@ macro_rules! forwarded_ops {
             CpuBackend.upload_f32(shape, data)
         }
         fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
+            self.upload("upload_quant", shape);
             CpuBackend.upload_quant(shape, dtype, bytes)
+        }
+        fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
+            self.upload("upload_table", shape);
+            CpuBackend.upload_table(shape, dtype, bytes)
         }
         fn dequant(&self, t: &Tensor) -> R<Tensor> {
             CpuBackend.dequant(t)

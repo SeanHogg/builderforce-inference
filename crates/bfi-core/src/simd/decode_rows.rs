@@ -95,6 +95,7 @@ pub(crate) const Q8_0: Format = Format {
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeActs<'a> {
     /// For a K-quant's rows ([`super::Kernels::decode_streams`]); empty when no such type decodes.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub q8k: &'a [BlockQ8K],
     pub q8_0: &'a [BlockQ8_0],
     /// [`act_sums`] of `q8_0` when a [`Format::sums`] entry reads them, else empty.

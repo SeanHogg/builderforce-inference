@@ -14,6 +14,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/cpu-kernels.yml'
       - 'scripts/cargo-test-at-least.sh'
+      - 'scripts/cpuid-bits.sh'
       - 'scripts/retry-emulator-abort.sh'
       - 'scripts/test-runners.test.mjs'
   workflow_dispatch:
@@ -41,9 +42,17 @@ jobs:
       - name: CPU model and the features that pick the table
         run: |
           lscpu | grep 'Model name'
+          bash scripts/cpuid-bits.sh
           grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|fma|f16c|avx_vnni|avx512(f|bw|vl|_vnni|_vbmi)|amx_int8)$' | tr '\n' ' '
+      # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
-      - run: bash scripts/cargo-test-at-least.sh 552 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      - run: bash scripts/cargo-test-at-least.sh 590 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      # Most hosted x64 CPUs keep weights in GGUF rows by themselves, and the tests above then read
+      # no group. A CPU with no kernel for groups skips those that need one, and says so.
+      - name: The same with every weight that can be stored in groups
+        env:
+          BFI_WEIGHT_LAYOUT: groups
+        run: bash scripts/cargo-test-at-least.sh 530 -p bfi-core -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)
@@ -150,8 +159,9 @@ jobs:
         run: |
           lscpu | grep -E 'Vendor|Model name|Stepping|L[123]' || true
           grep -m1 -i '^features' /proc/cpuinfo
+      # bfi-models and bfi-prefix read weights and caches the CPU may store in its own order.
       # Prints every test that skipped itself, for want of a CPU feature, and counts them.
-      - run: bash scripts/cargo-test-at-least.sh 557 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
+      - run: bash scripts/cargo-test-at-least.sh 610 -p bfi-core -p bfi-gguf -p bfi-models -p bfi-prefix -p bfi-engine
       - name: Prefill kernels against the port limit (GMAC/s, one thread)
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)

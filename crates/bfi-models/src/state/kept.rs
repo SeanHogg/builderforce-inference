@@ -1,7 +1,7 @@
 //! [`Kept`]: the used rows of one K or V tensor, sliced out of its full-context capacity.
 
 use anyhow::{bail, Context};
-use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
+use bfi_core::{copied, Backend, CpuBackend, DType, Storage, Tensor};
 
 use crate::kv_cache;
 
@@ -70,7 +70,7 @@ impl Kept {
         match &t.storage {
             Storage::F32(data) if !t.shape.is_empty() => Some((n * Self::row_len(&t.shape)).min(data.len()) * 4),
             Storage::Quant { bytes, .. } => Self::packed_shape(t).map(|s| (n * (bytes.len() / s[0])).min(bytes.len())),
-            Storage::F32(_) => None,
+            Storage::F32(_) | Storage::Interleaved(_) => None,
         }
     }
 
@@ -128,15 +128,6 @@ impl Kept {
     }
 }
 
-/// A copy of `values`, or an error when its memory cannot be had (`to_vec` ends the process).
-fn copied<T: Copy>(values: &[T]) -> anyhow::Result<Vec<T>> {
-    let mut copy = Vec::new();
-    let refused = || format!("{} bytes could not be allocated", std::mem::size_of_val(values));
-    copy.try_reserve_exact(values.len()).with_context(refused)?;
-    copy.extend_from_slice(values);
-    Ok(copy)
-}
-
 /// [`copied`] for a whole tensor.
 fn copied_tensor(t: &Tensor) -> anyhow::Result<Tensor> {
     let storage = match &t.storage {
@@ -144,6 +135,7 @@ fn copied_tensor(t: &Tensor) -> anyhow::Result<Tensor> {
         Storage::Quant { ggml_id, pin, bytes } => {
             Storage::Quant { ggml_id: *ggml_id, pin: pin.clone(), bytes: copied(bytes)? }
         }
+        Storage::Interleaved(_) => bail!("an interleaved weight is not part of a state"),
     };
     Ok(Tensor { shape: t.shape.clone(), dtype: t.dtype, storage })
 }
@@ -166,10 +158,7 @@ fn laid_back<'a>(shape: &[usize], rows: impl IntoIterator<Item = &'a [f32]>) -> 
 }
 
 pub(super) fn tensor_bytes(t: &Tensor) -> usize {
-    match &t.storage {
-        Storage::F32(v) => v.len() * 4,
-        Storage::Quant { bytes, .. } => bytes.len(),
-    }
+    t.stored_bytes()
 }
 
 #[cfg(test)]

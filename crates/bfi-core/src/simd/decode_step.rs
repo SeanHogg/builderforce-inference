@@ -23,16 +23,25 @@ pub(crate) enum DecodeStep {
     Stream,
     /// [`DecodeStep::Stream`], hinting ahead.
     StreamAhead,
+    /// A weight stored as interleaved groups, on its layout's kernel (`super::layout`).
+    Groups,
+    /// [`DecodeStep::Groups`], hinting ahead (`super::ahead::StreamHint`).
+    GroupsAhead,
 }
 
+/// The candidates of a weight stored as interleaved groups, of any type.
+pub(crate) const GROUP_STEPS: &[DecodeStep] = &[DecodeStep::Groups, DecodeStep::GroupsAhead];
+
 impl DecodeStep {
-    pub(crate) const ALL: [DecodeStep; 6] = [
+    pub(crate) const ALL: [DecodeStep; 8] = [
         DecodeStep::Tile,
         DecodeStep::TileAhead,
         DecodeStep::Rows,
         DecodeStep::RowsAhead,
         DecodeStep::Stream,
         DecodeStep::StreamAhead,
+        DecodeStep::Groups,
+        DecodeStep::GroupsAhead,
     ];
 
     /// The name `BFI_DECODE_STEP` takes and the bench prints.
@@ -44,6 +53,8 @@ impl DecodeStep {
             DecodeStep::RowsAhead => "rows+prefetch",
             DecodeStep::Stream => "stream",
             DecodeStep::StreamAhead => "stream+prefetch",
+            DecodeStep::Groups => "groups",
+            DecodeStep::GroupsAhead => "groups+prefetch",
         }
     }
 }

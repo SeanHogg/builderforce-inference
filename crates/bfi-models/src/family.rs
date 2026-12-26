@@ -26,6 +26,13 @@ pub(crate) enum Fused {
     QkvAndGateUp,
 }
 
+impl Fused {
+    /// Whether the loader splits tensor `name` into several weights.
+    pub(crate) fn splits(self, name: &str) -> bool {
+        self == Fused::QkvAndGateUp && (name.ends_with(".attn_qkv.weight") || name.ends_with(".ffn_up.weight"))
+    }
+}
+
 /// Which layers attend over a sliding window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwaLayers {

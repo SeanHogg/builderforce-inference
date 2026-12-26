@@ -1,11 +1,22 @@
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::Arc;
+
 use crate::error::CoreError;
+use crate::interleaved::Interleaved;
+use crate::zeroed::zeroed_vec;
 use crate::DType;
 
 #[derive(Clone, Debug)]
 pub enum Storage {
     F32(Vec<f32>),
+    /// GGUF rows, as in the file.
     /// `pin` is declared before `bytes`, so a lock is released before its buffer is freed.
     Quant { ggml_id: u32, pin: Pin, bytes: Vec<u8> },
+    /// A packed weight in the CPU's own row order. Never a KV cache. Its GGUF rows come from
+    /// [`Tensor::packed_rows`]; there is no way to its stored bytes. Nothing writes it once it
+    /// is made, so a clone of the tensor shares it.
+    Interleaved(Arc<Interleaved>),
 }
 
 /// The page lock on a resident weight copy (`bfi_gguf::MlockGuard`, `BFI_MLOCK`), if
@@ -58,14 +69,54 @@ impl Tensor {
     pub fn as_f32(&self) -> anyhow::Result<&[f32]> {
         match &self.storage {
             Storage::F32(v) => Ok(v),
-            Storage::Quant { .. } => Err(CoreError::ExpectedF32(self.dtype).into()),
+            Storage::Quant { .. } | Storage::Interleaved(_) => Err(CoreError::ExpectedF32(self.dtype).into()),
+        }
+    }
+
+    /// The GGUF bytes of rows `rows` (of the last dimension) of a packed tensor, whatever
+    /// order it is stored in: borrowed, or put back in order when it is interleaved. An
+    /// error for F32.
+    pub fn packed_rows(&self, rows: Range<usize>) -> anyhow::Result<Cow<'_, [u8]>> {
+        let n_in = self.shape.last().copied().unwrap_or(0).max(1);
+        let n_rows = self.n_elems() / n_in;
+        anyhow::ensure!(rows.start <= rows.end && rows.end <= n_rows, "packed rows {rows:?} of {n_rows}");
+        match &self.storage {
+            Storage::F32(_) => anyhow::bail!("expected packed weights, got {:?}", self.dtype),
+            Storage::Quant { bytes, .. } => {
+                let row = bfi_gguf::lookup_type(self.dtype.ggml_id())
+                    .and_then(|ty| ty.bytes_for_elems(n_in as u64))
+                    .ok_or_else(|| anyhow::anyhow!("rows of {n_in} values are not whole {:?} blocks", self.dtype))? as usize;
+                Ok(Cow::Borrowed(&bytes[rows.start * row..rows.end * row]))
+            }
+            Storage::Interleaved(w) => {
+                let mut out = zeroed_vec(rows.len() * w.row_bytes())?;
+                w.copy_rows(rows, &mut out);
+                Ok(Cow::Owned(out))
+            }
+        }
+    }
+
+    /// All of a packed tensor's GGUF bytes ([`Tensor::packed_rows`]).
+    pub fn packed_bytes(&self) -> anyhow::Result<Cow<'_, [u8]>> {
+        match &self.storage {
+            Storage::Quant { bytes, .. } => Ok(Cow::Borrowed(bytes)),
+            _ => self.packed_rows(0..self.n_elems() / self.shape.last().copied().unwrap_or(0).max(1)),
+        }
+    }
+
+    /// Bytes the tensor's values take in memory, as stored.
+    pub fn stored_bytes(&self) -> usize {
+        match &self.storage {
+            Storage::F32(v) => 4 * v.len(),
+            Storage::Quant { bytes, .. } => bytes.len(),
+            Storage::Interleaved(w) => w.n_bytes(),
         }
     }
 
     pub fn as_f32_mut(&mut self) -> anyhow::Result<&mut [f32]> {
         match &mut self.storage {
             Storage::F32(v) => Ok(v),
-            Storage::Quant { .. } => Err(CoreError::ExpectedF32(self.dtype).into()),
+            Storage::Quant { .. } | Storage::Interleaved(_) => Err(CoreError::ExpectedF32(self.dtype).into()),
         }
     }
 }

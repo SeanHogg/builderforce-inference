@@ -7,6 +7,8 @@ use bfi_gguf::writer::TensorWrite;
 
 use crate::dense::Act;
 use crate::family::{Family, Fused, SwaLayers};
+use crate::test_fixtures::stream_session_onto;
+use crate::test_recording::Recording;
 
 /// qwen3's settings as a family entry (test-only: qwen3 keeps its own loader).
 static QWEN3_LIKE: Family = Family {
@@ -261,6 +263,33 @@ fn the_activation_and_norm_variants_change_the_logits() {
     assert_ne!(run(gemma.as_ref()), run(llama.as_ref()));
 }
 
+#[test]
+fn regression_a_matrix_read_only_by_row_is_not_reordered_for_matmuls() {
+    // regression: an untied token embedding, and a fused tensor about to be split, were
+    // uploaded in the CPU's matmul layout: rewritten for a kernel that never reads them.
+    use bfi_core::{Backend, DType, Storage};
+    use bfi_gguf::{synthetic_blocks, TYPE_Q8_0};
+    let data = synthetic_blocks(TYPE_Q8_0, 48, 5).unwrap();
+    let matrix = |name: &str| TensorWrite { name: name.into(), dims: vec![32, 48], ty: bfi_gguf::lookup_type(TYPE_Q8_0).unwrap(), data: data.clone() };
+    let in_groups = |t: &bfi_core::Tensor| matches!(t.storage, Storage::Interleaved(_));
+    let layout = in_groups(&CpuBackend.upload_quant(&[48, 32], DType::Q8_0, &data).unwrap());
+    if !layout {
+        bfi_core::skip_test("no weight is stored in groups here");
+    }
+    let embedding = |tensors: &[TensorWrite]| {
+        let (_d, file) = open(&toy_meta("llama", 1), tensors);
+        crate::weights::WeightSource::new(&file, None).load(&CpuBackend, "token_embd.weight").unwrap()
+    };
+    let tied = embedding(&[matrix("token_embd.weight")]);
+    let untied = embedding(&[matrix("token_embd.weight"), matrix("output.weight")]);
+    assert_eq!((in_groups(&tied), in_groups(&untied)), (layout, false));
+    assert_eq!(tied.packed_bytes().unwrap(), untied.packed_bytes().unwrap());
+
+    let (split, one) = (Fused::QkvAndGateUp, Fused::None);
+    assert!(split.splits("blk.3.attn_qkv.weight") && split.splits("blk.3.ffn_up.weight"));
+    assert!(!split.splits("blk.3.ffn_down.weight") && !one.splits("blk.3.ffn_up.weight"));
+}
+
 /// `BfiEngine`'s CPU load of a file: a session of 8 tokens.
 fn stream(meta: &BTreeMap<String, MetaValue>, tensors: &[TensorWrite]) -> anyhow::Result<crate::Session> {
     crate::test_fixtures::stream_session(&write_gguf(meta, tensors).unwrap(), None, 8)
@@ -284,6 +313,42 @@ fn regression_each_family_streams_to_the_file_loads_logits() {
         session.rewind(0);
         let steps: Vec<Vec<f32>> = [1, 2, 0, 3].iter().map(|&id| session.forward(&[id]).unwrap()).collect();
         assert_eq!((&steps[2], &steps[3]), (&want.0, &want.1), "{arch}");
+    }
+}
+
+#[test]
+fn regression_a_streamed_load_uploads_the_tables_the_file_load_does() {
+    // regression: the file load alone kept an untied embedding and a fused tensor as tables.
+    // A streamed one had the CPU reorder both for matmuls that never read them.
+    let packed = |t: &TensorWrite| {
+        let (name, dims) = (t.name.clone(), t.dims.clone());
+        if dims.len() < 2 {
+            return TensorWrite { name, dims, ty: t.ty, data: t.data.clone() };
+        }
+        let values = t.data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        let data = values.flat_map(|v| bfi_gguf::f32_to_f16(v).to_le_bytes()).collect();
+        TensorWrite { name, dims, ty: bfi_gguf::lookup_type(bfi_gguf::TYPE_F16).unwrap(), data }
+    };
+    for (arch, tensors) in family_toys() {
+        for untied in [false, true] {
+            let mut toy: Vec<TensorWrite> = tensors.iter().map(packed).collect();
+            if untied {
+                toy.push(packed(&f32_write("output.weight", vec![8, 4], 0.01)));
+            }
+            let (meta, backend) = (toy_meta(arch, 2), Arc::new(Recording::new()));
+            let (_d, file) = open(&meta, &toy);
+            load_model(&file, backend.clone()).unwrap();
+            let from_file = backend.take_uploads();
+            stream_session_onto(backend.clone(), &write_gguf(&meta, &toy).unwrap(), None, 8).unwrap();
+            assert_eq!(backend.take_uploads(), from_file, "{arch}, untied {untied}");
+
+            let tables: Vec<&[usize]> = from_file.iter().filter(|(how, _)| *how == "upload_table").map(|(_, shape)| &shape[..]).collect();
+            let mut want: Vec<&[usize]> = if untied { vec![&[4, 8][..]] } else { vec![] };
+            if arch == "phi3" {
+                want.extend([&[16, 8][..], &[16, 8], &[32, 8], &[32, 8]]);
+            }
+            assert_eq!(tables, want, "{arch}, untied {untied}");
+        }
     }
 }
 

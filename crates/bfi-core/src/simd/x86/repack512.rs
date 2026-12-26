@@ -17,7 +17,7 @@ use bfi_gguf::{unpack_scale_min_k4, BLOCK_Q1_0_BYTES, BLOCK_Q4_K_BYTES, BLOCK_Q5
 
 /// Bytes of a wide q8 group block: 16 f32 scales, then 8 steps of 64 code bytes.
 pub(super) const Q8_BYTES: usize = WIDE_ROWS * 4 + WIDE_ROWS * QK8_0;
-const K_BYTES: usize = k_bytes(WIDE_ROWS);
+pub(super) const K_BYTES: usize = k_bytes(WIDE_ROWS);
 
 /// The 16 rows' block `b`, each checked to lie inside its row.
 type Blocks = [*const u8; WIDE_ROWS];
@@ -39,7 +39,7 @@ fn each_block(rows: &[&[u8]], block_bytes: usize, out_bytes: usize, out: &mut [u
 /// SAFETY (caller): 4 readable bytes there in each.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn dwords(blocks: &Blocks, at: usize) -> __m512i {
+pub(super) unsafe fn dwords(blocks: &Blocks, at: usize) -> __m512i {
     // SAFETY: the caller's.
     let v: [u32; WIDE_ROWS] = core::array::from_fn(|r| unsafe { blocks[r].add(at).cast::<u32>().read_unaligned() });
     // SAFETY: `v` is 64 bytes.
@@ -60,7 +60,7 @@ unsafe fn f16s(blocks: &Blocks, at: usize) -> __m512 {
 /// dword `k`. SAFETY (caller): 32 readable bytes there in each block.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
+pub(super) unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
     // Rows r and r + 8 in one vector: an 8×8 transpose in each 256-bit half.
     let v: [__m512i; 8] = core::array::from_fn(|r| {
         // SAFETY: the caller's.
@@ -88,7 +88,7 @@ unsafe fn steps(blocks: &Blocks, at: usize) -> [__m512i; 8] {
 /// Store `v` at byte `at` of `g`.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-fn put(g: &mut [u8], at: usize, v: __m512i) {
+pub(super) fn put(g: &mut [u8], at: usize, v: __m512i) {
     // SAFETY: the 64 bytes are checked by the slice.
     unsafe { _mm512_storeu_si512(g[at..at + 64].as_mut_ptr().cast(), v) }
 }
@@ -149,8 +149,37 @@ fn pair(lo: __m512i, hi: __m512i) -> __m512i {
 /// Signed byte `i` of each lane.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
-fn byte(v: __m512i, i: usize) -> __m512i {
+pub(super) fn byte(v: __m512i, i: usize) -> __m512i {
     _mm512_srai_epi32::<24>(_mm512_sllv_epi32(v, _mm512_set1_epi32(24 - 8 * i as i32)))
+}
+
+/// `Q4_K` / `Q5_K` sub-block `j` of 32 weights: its scales and mins, one per lane.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn put_sub32(g: &mut [u8], j: usize, scale: __m512i, min: __m512i) {
+    let a = twice(scale);
+    put(g, k_a(WIDE_ROWS) + 128 * j, a);
+    put(g, k_a(WIDE_ROWS) + 128 * j + 64, a);
+    put(g, k_b(WIDE_ROWS) + 64 * j, twice(min));
+}
+
+/// `Q6_K` sub-blocks `2p` and `2p + 1` of 16 weights: their scales, one per lane, and the
+/// offsets, `−32 ·` the scales.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn put_subs16(g: &mut [u8], p: usize, a0: __m512i, a1: __m512i) {
+    put(g, k_a(WIDE_ROWS) + 128 * p, twice(a0));
+    put(g, k_a(WIDE_ROWS) + 128 * p + 64, twice(a1));
+    let offset = |a| _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_slli_epi32::<5>(a));
+    put(g, k_b(WIDE_ROWS) + 64 * p, pair(offset(a0), offset(a1)));
+}
+
+/// `d` and `−dmin` of a `Q4_K` / `Q5_K` block.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")]
+pub(super) fn put_d_dmin(g: &mut [u8], d: __m512, dmin: __m512) {
+    put(g, 0, _mm512_castps_si512(d));
+    put(g, k_m(WIDE_ROWS), _mm512_xor_si512(_mm512_castps_si512(dmin), _mm512_set1_epi32(i32::MIN)));
 }
 
 /// `Q4_K` / `Q5_K` share `d`, `−dmin` and 8 (scale, min) pairs of 32 weights.
@@ -161,17 +190,13 @@ unsafe fn head_q45(blk: &Blocks, g: &mut [u8]) {
     // SAFETY: both f16 and the 12 scale bytes are inside the block's first 16.
     let (d, m, packed): (__m512, __m512, ScalesMins) =
         unsafe { (f16s(blk, 0), f16s(blk, 2), core::array::from_fn(|r| unpack_scale_min_k4(core::slice::from_raw_parts(blk[r].add(4), 12)))) };
-    put(g, 0, _mm512_castps_si512(d));
-    put(g, k_m(WIDE_ROWS), _mm512_xor_si512(_mm512_castps_si512(m), _mm512_set1_epi32(i32::MIN)));
+    put_d_dmin(g, d, m);
     let sc: Blocks = core::array::from_fn(|r| packed[r].0.as_ptr());
     let mn: Blocks = core::array::from_fn(|r| packed[r].1.as_ptr());
     for j in 0..8 {
         // SAFETY: the 8 scales and 8 mins of each row.
         let (s, m) = unsafe { (dwords(&sc, j / 4 * 4), dwords(&mn, j / 4 * 4)) };
-        let a = twice(byte(s, j % 4));
-        put(g, k_a(WIDE_ROWS) + 128 * j, a);
-        put(g, k_a(WIDE_ROWS) + 128 * j + 64, a);
-        put(g, k_b(WIDE_ROWS) + 64 * j, twice(byte(m, j % 4)));
+        put_sub32(g, j, byte(s, j % 4), byte(m, j % 4));
     }
 }
 
@@ -235,11 +260,7 @@ pub(super) fn q6_k(rows: &[&[u8]], out: &mut [u8]) {
         put(g, k_m(WIDE_ROWS), d);
         for p in 0..8 {
             let v = unsafe { dwords(blk, 192 + p / 2 * 4) };
-            let (a0, a1) = (byte(v, p % 2 * 2), byte(v, p % 2 * 2 + 1));
-            put(g, k_a(WIDE_ROWS) + 128 * p, twice(a0));
-            put(g, k_a(WIDE_ROWS) + 128 * p + 64, twice(a1));
-            let offset = |a| _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_slli_epi32::<5>(a));
-            put(g, k_b(WIDE_ROWS) + 64 * p, pair(offset(a0), offset(a1)));
+            put_subs16(g, p, byte(v, p % 2 * 2), byte(v, p % 2 * 2 + 1));
         }
         for n in 0..2 {
             let (lo, hi, high) = unsafe { (steps(blk, 64 * n), steps(blk, 64 * n + 32), steps(blk, 128 + 32 * n)) };

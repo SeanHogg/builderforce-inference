@@ -9,7 +9,7 @@ use anyhow::Context;
 
 use crate::backend::{Backend, DeviceKind, GatedDeltaParams, RopeParams};
 use crate::cpu::CpuBackend;
-use crate::tensor::{matmul_dims, Storage, Tensor};
+use crate::tensor::{matmul_dims, Tensor};
 use crate::DType;
 
 #[cfg(any(
@@ -94,13 +94,6 @@ impl GpuBackend {
     }
 }
 
-fn quant_bytes(t: &Tensor) -> anyhow::Result<&[u8]> {
-    match &t.storage {
-        Storage::Quant { bytes, .. } => Ok(bytes),
-        Storage::F32(_) => anyhow::bail!("expected quantized weights"),
-    }
-}
-
 impl GpuBackend {
     fn fused_gemv_host(
         &self,
@@ -160,6 +153,10 @@ impl Backend for GpuBackend {
         self.cpu.upload_quant(shape, dtype, bytes)
     }
 
+    fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        self.cpu.upload_table(shape, dtype, bytes)
+    }
+
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {
         // CubeCL dequant kernel is not in the M1 GEMV drop; CPU reference.
         self.cpu.dequant(t)
@@ -170,8 +167,8 @@ impl Backend for GpuBackend {
         let fused = matches!(weights.dtype, DType::PQ2_0 | DType::PTQ1_0 | DType::Q1_0) && n_tokens == 1;
         if fused {
             let x_f = x.as_f32().context("matmul_q x")?;
-            let bytes = quant_bytes(weights)?;
-            let y = self.fused_gemv_host(weights.dtype, bytes, x_f, n_out, n_in)?;
+            let bytes = weights.packed_bytes()?;
+            let y = self.fused_gemv_host(weights.dtype, &bytes, x_f, n_out, n_in)?;
             return Ok(Tensor::f32(vec![n_tokens, n_out], y));
         }
         // Batched GEMM / Q4_K / Q6_K / Q8_0 CubeCL kernels are later M1 items.

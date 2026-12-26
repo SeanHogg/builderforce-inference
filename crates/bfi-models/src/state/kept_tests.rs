@@ -21,7 +21,7 @@ fn packed(n: usize, dtype: DType) -> Tensor {
 fn bytes(t: &Tensor) -> &[u8] {
     match &t.storage {
         Storage::Quant { bytes, .. } => bytes,
-        Storage::F32(_) => panic!("expected a packed tensor"),
+        Storage::F32(_) | Storage::Interleaved(_) => panic!("expected a packed tensor"),
     }
 }
 
@@ -65,4 +65,17 @@ fn regression_a_capacity_that_cannot_be_allocated_is_an_error() {
         assert!(packed.restore().is_err(), "{dtype:?}");
         assert!(Kept::join(&[&packed], Some(1)).is_err(), "packed rows are not paged");
     }
+}
+
+#[test]
+fn a_weight_stored_in_groups_is_not_copied_into_a_state() {
+    let (rows, n_in) = (16, 256);
+    let bytes = bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, rows, 3).unwrap();
+    let weight = CpuBackend.upload_quant(&[rows, n_in], DType::Q4_K, &bytes).unwrap();
+    // GGUF rows, on a CPU without the layout, are any other packed tensor: kept whole.
+    let in_groups = matches!(weight.storage, Storage::Interleaved(_));
+    if !in_groups {
+        bfi_core::skip_test("no weight is stored in groups here");
+    }
+    assert_eq!(Kept::from_borrowed(&weight, 1).is_err(), in_groups);
 }
