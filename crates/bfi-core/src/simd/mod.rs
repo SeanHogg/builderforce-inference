@@ -74,6 +74,8 @@ pub(crate) mod gmacs_tests;
 mod prefill_tests;
 #[cfg(test)]
 mod expand_tests;
+#[cfg(test)]
+mod panel_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]

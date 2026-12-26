@@ -24,9 +24,10 @@ use std::cell::Cell;
 use bfi_gguf::{dequant_tensor, GgmlType};
 
 #[cfg(test)]
-use super::attention_prefetch::PREFETCH_KEYS;
-use super::attention_blocks;
+use super::{attention_plan::UNIT_SCORES, attention_prefetch::PREFETCH_KEYS};
+use super::{attention_blocks, attention_panels};
 use super::attention_prefetch::{prefetch_ahead, PREFETCH_MIN_KEYS};
+pub(super) use super::attention_plan::{in_unit_order, Piece, Plan, IN_PLACE_UNITS_PER_THREAD, MAX_UNIT_TOKENS};
 use super::elementwise::softmax_row;
 use super::gemv::{Acts, Kernel};
 use crate::backend::KeyWindow;
@@ -45,16 +46,6 @@ thread_local! {
     /// One dequantized K row (keys whose kernel dequantizes whole rows: F16).
     static KROW: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
-
-/// Most scores a unit holds (its query rows × the keys they see): bounds how many
-/// query tokens one unit batches at a long context.
-const UNIT_SCORES: usize = 1 << 17;
-/// Most query tokens one unit batches.
-pub(super) const MAX_UNIT_TOKENS: usize = 16;
-/// Units per thread a multi-token step of K/V read in place (F32) is cut into. One
-/// unit per thread lost to the former per-token split at ctx 512, t = 5..8 (1.3-1.5x),
-/// because a single slow thread sets the step's time; 4 a thread matched it.
-pub(super) const IN_PLACE_UNITS_PER_THREAD: usize = 4;
 
 /// The V rows: F32 in place, or packed rows of one GGML type (F16 included).
 #[derive(Clone, Copy)]
@@ -80,42 +71,6 @@ impl Values<'_> {
     fn is_packed(&self) -> bool {
         matches!(self, Values::Packed { .. })
     }
-}
-
-/// How [`attend`] cuts its work: units of `tokens` consecutive query tokens × one K/V
-/// head × `rows` of that head's query heads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Plan {
-    pub tokens: usize,
-    pub rows: usize,
-}
-
-impl Plan {
-    /// The plan for `tq` queries of `reps` heads per K/V head over `tk` keys and `hkv`
-    /// K/V heads on `threads` threads: each group's heads split when the fewest units
-    /// ([`MAX_UNIT_TOKENS`] tokens each) are fewer than the threads, then as many tokens
-    /// per unit as [`UNIT_SCORES`] allows for the unit's own rows (blocks evened out),
-    /// then the token blocks made finer until each thread has `units_per_thread` units
-    /// (a one-token step keeps one).
-    pub(super) fn new((tq, reps, tk, hkv): (usize, usize, usize, usize), threads: usize, units_per_thread: usize) -> Self {
-        let (reps, hkv, tq) = (reps.max(1), hkv.max(1), tq.max(1));
-        let split = threads.div_ceil(tq.div_ceil(MAX_UNIT_TOKENS) * hkv).clamp(1, reps);
-        let rows = reps.div_ceil(split);
-        let most = (UNIT_SCORES / (rows * tk).max(1)).clamp(1, MAX_UNIT_TOKENS);
-        let mut blocks = tq.div_ceil(most);
-        // Slack: finer token blocks until there are `units_per_thread` units a thread.
-        blocks = blocks.max((threads * units_per_thread).div_ceil(reps.div_ceil(rows) * hkv)).min(tq);
-        Plan { tokens: tq.div_ceil(blocks), rows }
-    }
-}
-
-/// A unit's share of one (token, K/V head) group: query heads `r0..` of token `t`.
-pub(super) struct Piece<'o> {
-    /// (K/V head, token block, head chunk): the unit it belongs to.
-    pub(super) unit: (usize, usize, usize),
-    pub(super) t: usize,
-    pub(super) r0: usize,
-    pub(super) out: &'o mut [f32],
 }
 
 /// `q` `[tq, hq, d]` against `tk` key/value rows `[tk, hkv, d]` (shapes already
@@ -171,14 +126,11 @@ pub(super) fn attend_window(
     // dequantized per unit (F16, packed V); rows read in place (F32) take the slack.
     let in_place = keys.whole_row_dequant().is_none() && !values.is_packed();
     let upt = if in_place { IN_PLACE_UNITS_PER_THREAD } else { 1 };
-    let plan = Plan::new((tq, reps, tk, hkv), par::current_threads(), upt);
-    let mut pieces = Vec::with_capacity(tq * hkv * reps.div_ceil(plan.rows));
-    for (g, og) in out.chunks_mut(reps * d).enumerate() {
-        let (t, h) = (g / hkv, g % hkv);
-        for (c, ou) in og.chunks_mut(plan.rows * d).enumerate() {
-            pieces.push(Piece { unit: (h, t / plan.tokens, c), t, r0: c * plan.rows, out: ou });
-        }
+    let mut plan = Plan::new((tq, reps, tk, hkv), par::current_threads(), upt);
+    if in_place {
+        plan.tokens = attention_panels::whole_panels(plan, d);
     }
+    let mut pieces = in_unit_order(&mut out, plan, (tq, hkv, reps), d);
     let qpos = |t: usize| if tq == tk { t } else { tk.saturating_sub(tq) + t };
     // Row `t` sees keys `first(t)..visible(t)`.
     let visible = |t: usize| if causal { (qpos(t) + 1).min(tk) } else { tk };
@@ -195,9 +147,9 @@ pub(super) fn attend_window(
         });
         return out;
     }
-    pieces.sort_unstable_by_key(|p| (p.unit, p.t));
     let mut units: Vec<&mut [Piece<'_>]> = pieces.chunk_by_mut(|a, b| a.unit == b.unit).collect();
-    let per_task = par::task_len(units.len(), 1);
+    // A causal prefill's units grow with their tokens' positions, so each is a task of its own.
+    let per_task = if tq > MAX_UNIT_TOKENS { 1 } else { par::task_len(units.len(), 1) };
     let tasks: Vec<_> = units.chunks_mut(per_task).collect();
     par::for_each_task(par::Pool::for_tokens(n_tokens), tasks, |task| task.iter_mut().for_each(|unit| run(unit)));
     out
@@ -229,6 +181,9 @@ fn attend_unit(
                 rows[i] = (((p.t * hkv + h) * reps + p.r0 + r) * d, to, from);
                 i += 1;
             }
+        }
+        if let (Kernel::F32(k, _), Values::F32(v), Some(p)) = (keys, values, attention_panels::kernels(n_rows, d)) {
+            return attention_panels::attend(p, pieces, q, rows, (k, v), (h, hkv, d), scale);
         }
         let n_keys = rows.iter().map(|r| r.1).max().unwrap_or(0);
         let prefetch = n_keys >= PREFETCH_MIN_KEYS;
