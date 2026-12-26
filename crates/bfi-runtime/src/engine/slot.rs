@@ -29,6 +29,8 @@ pub(super) struct GenSlot {
     pub(super) constraint: Option<ReplyPrefix>,
     /// Prompt lookup's index of `all_ids`.
     pub(super) lookup: LookupIndex,
+    /// A checkpoint had no memory: the rest of the sequence is decoded without drafts.
+    pub(super) undrafted: bool,
     /// The request's one generator: every draw of the sequence moves it on.
     pub(super) rng: Rng,
 }

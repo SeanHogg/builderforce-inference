@@ -39,8 +39,11 @@ impl SeqStore for NoCopies {
     fn clear(&mut self) {}
 }
 
-/// Says 1 2 3 4 1 …, which prompt lookup drafts, and refuses a token out of its place.
-struct Counts;
+/// Says 1 2 3 4 1 …, which prompt lookup drafts, and refuses a token out of its place and
+/// those past `breaks_at`.
+struct Counts {
+    breaks_at: usize,
+}
 
 impl Model for Counts {
     fn architecture(&self) -> &'static str {
@@ -70,6 +73,7 @@ impl Model for Counts {
     fn forward(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> Result<Logits> {
         ensure!(pos[0] as usize == state.n, "token {} fed at {}", state.n, pos[0]);
         state.n += tokens.len();
+        ensure!(state.n <= self.breaks_at, "broken at {}", state.n);
         let mut values = vec![0.0; V];
         values[tokens[tokens.len() - 1] as usize % 4 + 1] = 10.0;
         Ok(Logits { values })
@@ -82,10 +86,13 @@ impl Model for Counts {
     }
 }
 
+fn counting(spec: Option<SpecLookup>, breaks_at: usize) -> Engine {
+    Engine { model: Box::new(Counts { breaks_at }), ..engine(true, spec) }
+}
+
 /// The reply, how the lookup went, and what is left to report before `finish`.
 fn decoded(spec: Option<SpecLookup>) -> (Vec<u32>, SpecStats, Option<String>) {
-    let mut e = engine(true, spec);
-    e.model = Box::new(Counts);
+    let mut e = counting(spec, CTX);
     let params = greedy(20);
     let mut slot = e.prefill_ids(PROMPT.to_vec(), &params, false).unwrap();
     while !slot.done {
@@ -102,6 +109,19 @@ fn regression_a_draft_without_memory_for_its_checkpoint_is_decoded_plainly() {
     let (fast, stats, refused) = decoded(Some(SpecLookup::default()));
     assert_eq!(plain.len(), 20);
     assert_eq!(fast, plain, "the same tokens");
-    assert!(stats.proposals > 1 && stats.verify_passes == 0 && stats.drafted == 0, "{stats:?}");
+    assert_eq!((stats.verify_passes, stats.drafted), (0, 0), "{stats:?}");
+    // regression: it drafted on, and threw a draft away at every token.
+    assert_eq!(stats.proposals, 1, "no draft after the refusal");
     assert_eq!((nothing, refused.as_deref()), (None, Some("no memory for it; decoding without drafts")), "said once");
+}
+
+#[test]
+fn regression_a_batch_that_fails_reports_its_refusal_and_leaves_none_behind() {
+    // regression: the next request reported it.
+    let mut e = counting(Some(SpecLookup::default()), PROMPT.len() + 3);
+    let text = e.tokenizer.decode(&PROMPT).unwrap();
+    let failed = e.generate_batch(&[&text], greedy(20)).unwrap_err().to_string();
+    assert!(failed.starts_with("broken at "), "{failed}");
+    assert_eq!((e.spec_stats.proposals, e.spec_stats.verify_passes), (1, 0), "a checkpoint was refused");
+    assert!(e.prefix_cache.take_refusal().is_none(), "already reported");
 }

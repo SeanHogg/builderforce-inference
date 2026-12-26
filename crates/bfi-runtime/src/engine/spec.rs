@@ -18,7 +18,7 @@
 //! A rejected suffix is rolled back ([`bfi_models::SeqState::roll_back`]): KV-only state rewinds;
 //! recurrent state is restored from a snapshot taken before the verify pass and the
 //! accepted tokens are re-forwarded (the cost of not being able to rewind a recurrence).
-//! Without the memory for that snapshot the step decodes its one token plainly.
+//! Without the memory for that snapshot the sequence is decoded plainly from there on.
 //! The draft model rolls itself back on its next proposal.
 
 use std::time::{Duration, Instant};
@@ -136,6 +136,7 @@ impl Engine {
         self.spec_stats.note_proposal(clock.elapsed());
         let before = if drafted.is_empty() { None } else { self.checkpoint(slot) };
         let Some(before) = before else {
+            slot.undrafted = !drafted.is_empty();
             slot.logits = self.model.forward(&[t0], &[n0 as i32], &mut slot.state)?;
             self.budget_spent(slot);
             return Ok(());

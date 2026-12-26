@@ -16,11 +16,9 @@ impl PrefixCache {
         (!refused.is_empty()).then(|| refused.join("; "))
     }
 
-    /// Keep `why` for [`Self::take_refusal`], unless it is there already.
+    /// Keep `why` for [`Self::take_refusal`], once and as the newest.
     pub fn note_refusal(&mut self, why: String) {
-        if self.refused.contains(&why) {
-            return;
-        }
+        self.refused.retain(|known| *known != why);
         if self.refused.len() == MOST_REASONS {
             self.refused.remove(0);
         }
