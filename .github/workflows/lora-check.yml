@@ -1,7 +1,8 @@
 # A published LoRA adapter per family, merged by bfi at load, against the same adapter merged before
 # conversion (scripts/lora-check.py): what a family needs before LORA_ARCHITECTURES
 # (crates/bfi-models/src/lora/names.rs) names it. Beside it a published fine-tune per family, merged
-# by its author, against llama.cpp (scripts/finetunes.mjs, bench/arch-parity.mjs).
+# by its author, against llama.cpp (scripts/finetunes.mjs, bench/arch-parity.mjs), and an adapter
+# over Bonsai 2's folded weights, which llama.cpp applies to them itself (scripts/lora-folded.mjs).
 name: LoRA adapters per family
 
 on:
@@ -15,6 +16,7 @@ on:
       - 'crates/bfi-models/examples/lora_parity.rs'
       - 'scripts/lora-check.py'
       - 'scripts/finetunes.mjs'
+      - 'scripts/lora-folded.mjs'
       - '.github/workflows/lora-check.yml'
 
 permissions:
@@ -51,7 +53,7 @@ jobs:
           python scripts/lora-check.py --llama-cpp llama.cpp --bfi target/release/examples/lora_parity
           --dir lora-work qwen3 llama gemma3 phi3 qwen35
 
-  finetunes:
+  against-llama-cpp:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -67,8 +69,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: lora-finetunes
-      - name: Build bfi's greedy_ids
-        run: cargo build --release -p bfi-runtime --example greedy_ids
+      - name: Build bfi's greedy_ids and the comparison
+        run: |
+          cargo build --release -p bfi-runtime --example greedy_ids
+          cargo build --release -p bfi-models --example lora_parity
       - name: Official prebuilt llama.cpp (CPU)
         run: |
           set -euo pipefail
@@ -77,15 +81,30 @@ jobs:
             "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
           echo "$LLAMA_SHA256  llama.tar.gz" | sha256sum -c --strict
           tar -xzf llama.tar.gz -C llama-prebuilt
+          echo "LLAMA_SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)" >> "$GITHUB_ENV"
+          echo "THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 1415ad311e29777b73230f78bbe674918d01bc28 # b13628
+          path: llama.cpp
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: The adapter converter's own requirements
+        run: pip install -r llama.cpp/requirements/requirements-convert_lora_to_gguf.txt
+      - name: An adapter over folded weights
+        run: >
+          node scripts/lora-folded.mjs --server "$LLAMA_SERVER" --llama-cpp llama.cpp
+          --bfi target/release/examples/lora_parity --threads "$THREADS" --dir folded-work
       - name: Fine-tunes against llama.cpp (32 tokens per prompt)
+        if: ${{ !cancelled() && env.LLAMA_SERVER }}
         run: |
           set -euo pipefail
           node scripts/finetunes.mjs models > finetunes.txt
-          SERVER=$(find "$PWD/llama-prebuilt" -name llama-server -type f | head -1)
-          THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
           # name=path pairs without spaces in the paths
           # shellcheck disable=SC2046
-          node bench/arch-parity.mjs --server "$SERVER" --bfi "$PWD/target/release/examples/greedy_ids" \
+          node bench/arch-parity.mjs --server "$LLAMA_SERVER" --bfi "$PWD/target/release/examples/greedy_ids" \
             --threads "$THREADS" --out parity-out --prompts "prose chat" $(sed 's/^/--model /' finetunes.txt)
       - name: Job summary
         if: always()
