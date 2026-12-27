@@ -68,6 +68,21 @@ index 5ad1283..87a3096 100644
 -				ShortDisplayName="Code - OSS" />
 +				ShortDisplayName="Synapse" />
  </Application>
+diff --git a/src/vs/workbench/api/common/extHostExtensionService.ts b/src/vs/workbench/api/common/extHostExtensionService.ts
+index 4200854..16ef62b 100644
+--- a/src/vs/workbench/api/common/extHostExtensionService.ts
++++ b/src/vs/workbench/api/common/extHostExtensionService.ts
+@@ -431,6 +431,10 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
+ 			const activationTimes = activatedExtension.activationTimes;
+ 			this._mainThreadExtensionsProxy.$onDidActivateExtension(extensionDescription.identifier, activationTimes.codeLoadingTime, activationTimes.activateCallTime, activationTimes.activateResolvedTime, reason);
+ 			this._logExtensionActivationTimes(extensionDescription, reason, 'success', activationTimes);
++			if (extensionDescription.identifier.value.toLowerCase() === 'builderforce.builderforce-ai') {
++				this._logService.info('Synapse BuilderForce activation completed');
++				this._logService.flush();
++			}
+ 			return activatedExtension;
+ 		}, (err) => {
+ 			this._logExtensionActivationTimes(extensionDescription, reason, 'failure');
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
 index 067580a..0e44b7a 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
@@ -108,10 +123,14 @@ index 067580a..0e44b7a 100644
  	}
  });
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
-index 322ec1a..9b1dcf3 100644
+index 322ec1a..f6781c0 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
 +++ b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
-@@ -46,7 +46,7 @@ import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+@@ -43,10 +43,11 @@ import { ILabelService, Verbosity } from '../../../../platform/label/common/labe
+ import { INotificationService } from '../../../../platform/notification/common/notification.js';
+ import { Link } from '../../../../platform/opener/browser/link.js';
+ import { IOpenerService } from '../../../../platform/opener/common/opener.js';
++import { ILogService } from '../../../../platform/log/common/log.js';
  import { IProductService } from '../../../../platform/product/common/productService.js';
  import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
  import { IStorageService, StorageScope, StorageTarget, WillSaveStateReason } from '../../../../platform/storage/common/storage.js';
@@ -120,7 +139,7 @@ index 322ec1a..9b1dcf3 100644
  import { getTelemetryLevel } from '../../../../platform/telemetry/common/telemetryUtils.js';
  import { defaultButtonStyles, defaultKeybindingLabelStyles, defaultToggleStyles } from '../../../../platform/theme/browser/defaultStyles.js';
  import { IWindowOpenable } from '../../../../platform/window/common/window.js';
-@@ -927,7 +927,7 @@ export class GettingStartedPage extends EditorPane {
+@@ -927,7 +928,7 @@ export class GettingStartedPage extends EditorPane {
  
  		const header = $('.header', {},
  			$('h1.product-name.caption', {}, this.productService.nameLong),
@@ -129,7 +148,7 @@ index 322ec1a..9b1dcf3 100644
  		);
  
  		const leftColumn = $('.categories-column.categories-column-left', {},);
-@@ -1015,22 +1015,6 @@ export class GettingStartedPage extends EditorPane {
+@@ -1015,25 +1016,13 @@ export class GettingStartedPage extends EditorPane {
  			const telemetryNotice = $('p.telemetry-notice');
  			this.buildTelemetryFooter(telemetryNotice);
  			footer.appendChild(telemetryNotice);
@@ -152,6 +171,13 @@ index 322ec1a..9b1dcf3 100644
  		}
  
  		this.setSlide('categories');
++		if (this.categoriesSlide.querySelector('h1.product-name')?.textContent === 'Synapse' &&
++			this.categoriesSlide.querySelector('button[x-dispatch="selectStartEntry:builderforce.newAiProject"]')) {
++			this.instantiationService.invokeFunction(accessor => accessor.get(ILogService).info('Synapse Welcome starter rendered'));
++		}
+ 	}
+ 
+ 	private buildRecentlyOpenedList(): GettingStartedIndexList<RecentEntry> {
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts
 index 777f3ad..4172f07 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts

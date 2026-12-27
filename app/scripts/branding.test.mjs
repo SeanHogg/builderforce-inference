@@ -56,6 +56,10 @@ test('regression: no account provider still completes startup and skips provider
   assert.match(account, /^\+\s*this\.initBarrier\.open\(\);/m);
   assert.match(account, /\+\s*if \(!productService\.defaultChatAgent\) \{\s*\+\s*return;/);
   const smoke = read('./check-shortcut.ps1');
-  assert.match(smoke, /Welcome\*Synapse/);
-  assert.match(smoke, /_doActivateExtension builderforce\.builderforce-ai/);
+  for (const signal of ['Synapse Welcome starter rendered', 'Synapse BuilderForce activation completed']) {
+    assert.ok(smoke.includes(signal));
+    assert.ok(additions.includes(signal));
+  }
+  assert.ok(additions.includes('selectStartEntry:builderforce.newAiProject'));
+  assert.ok(!smoke.includes('MainWindowTitle'));
 });

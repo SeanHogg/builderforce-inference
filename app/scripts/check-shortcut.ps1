@@ -29,17 +29,19 @@ try {
         Start-Sleep -Seconds 2
         $startup.Refresh()
         if ($startup.HasExited) { break }
-        $title = $startup.MainWindowTitle
-        $logs = Get-ChildItem -LiteralPath $profileDir -Filter 'exthost.log' -Recurse -File
-        $activation = $logs | Select-String -SimpleMatch 'ExtensionService#_doActivateExtension builderforce.builderforce-ai'
-        if ($title -like '*Welcome*Synapse*' -and $activation) {
-            Write-Output "Verified $title and the start of BuilderForce activation"
+        $logs = Get-ChildItem -LiteralPath $profileDir -Filter '*.log' -Recurse -File |
+            Where-Object { $_.Name -in 'renderer.log', 'exthost.log' }
+        $welcome = $logs | Select-String -Quiet -SimpleMatch 'Synapse Welcome starter rendered'
+        $activation = $logs | Select-String -Quiet -SimpleMatch 'Synapse BuilderForce activation completed'
+        if ($welcome -and $activation) {
+            Write-Output 'Verified Synapse Welcome starter and completed BuilderForce activation'
             return
         }
     } while ([DateTime]::UtcNow -lt $deadline)
-    Get-Content -LiteralPath $stderr, $stdout | Select-String 'Uncaught|TypeError|ReferenceError' |
-        Select-Object -Last 5 | ForEach-Object { Write-Output $_.Line }
-    throw "Synapse did not reach the Welcome editor and the start of BuilderForce activation. Window title was '$title'"
+    $logs | ForEach-Object { Write-Output $_.FullName }
+    Get-Content -LiteralPath $stderr, $stdout | Select-String 'Uncaught|TypeError|ReferenceError|ERROR:|activate extension' |
+        Select-Object -Last 10 | ForEach-Object { Write-Output $_.Line.Substring(0, [Math]::Min(350, $_.Line.Length)) }
+    throw "Welcome rendered: $welcome. BuilderForce activated: $activation. Exited: $($startup.HasExited)"
 } finally {
     if (!$startup.HasExited) { [void]$startup.CloseMainWindow() }
 }
