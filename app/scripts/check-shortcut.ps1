@@ -33,13 +33,13 @@ try {
         $logs = Get-ChildItem -LiteralPath $profileDir -Filter 'exthost.log' -Recurse -File
         $activation = $logs | Select-String -SimpleMatch 'ExtensionService#_doActivateExtension builderforce.builderforce-ai'
         if ($title -like '*Welcome*Synapse*' -and $activation) {
-            Write-Output "Verified $title and BuilderForce activation"
+            Write-Output "Verified $title and the start of BuilderForce activation"
             return
         }
     } while ([DateTime]::UtcNow -lt $deadline)
     Get-Content -LiteralPath $stderr, $stdout | Select-String 'Uncaught|TypeError|ReferenceError' |
         Select-Object -Last 5 | ForEach-Object { Write-Output $_.Line }
-    throw "Synapse did not reach the Welcome editor and BuilderForce activation. Window title was '$title'"
+    throw "Synapse did not reach the Welcome editor and the start of BuilderForce activation. Window title was '$title'"
 } finally {
     if (!$startup.HasExited) { [void]$startup.CloseMainWindow() }
 }
