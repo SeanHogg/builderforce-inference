@@ -23,3 +23,8 @@ dependency calculation and stops on an HTTP error before invoking Perl.
 the installer opt-out. The desktop opens the Synapse Welcome page with the bundled
 BuilderForce project starter. The upstream sign-in overlay requires a default chat agent,
 which Synapse deliberately omits. Keep its registration and startup dependency out together.
+
+`005-optional-account-provider.patch` lets the account service finish initializing without
+a default chat provider. Skip its provider registration, extension migration rules and
+terms prompt when absent. The Windows installer check launches a fresh profile to catch
+startup failures that inspecting the packaged files cannot detect.
