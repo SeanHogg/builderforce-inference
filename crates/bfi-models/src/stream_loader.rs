@@ -58,13 +58,12 @@ impl StreamLoader {
         self.shape
     }
 
-    /// Put one streamed tensor on the backend; its host bytes are dropped after.
+    /// Transfer a completed buffer so the CPU can retain packed rows in place.
     pub fn accept(&mut self, t: StreamedTensor) -> Result<()> {
         let info = t.info;
         self.params += info.n_elems();
         let adapter = self.merge.as_ref().map(StreamMerge::adapter);
-        let tensor = self.tables.place(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, &t.bytes, adapter)?;
-        drop(t.bytes);
+        let tensor = self.tables.place(self.backend.as_ref(), &info.name, info.ggml_type, &info.dims, t.bytes.into(), adapter)?;
         if let Some(merge) = &mut self.merge {
             merge.arrived(&info.name);
         }

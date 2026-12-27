@@ -78,6 +78,14 @@ pub trait Backend: Send + Sync {
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.upload_quant(shape, dtype, bytes)
     }
+    /// Like [`Self::upload_quant`], transferring a completed stream buffer.
+    fn upload_quant_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
+        self.upload_quant(shape, dtype, &bytes)
+    }
+    /// Like [`Self::upload_table`], transferring a completed stream buffer.
+    fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
+        self.upload_table(shape, dtype, &bytes)
+    }
     /// Dequantize to F32.
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor>;
     /// `weights`: `[n_out, n_in]` quantized or F32; `x`: `[n_tokens, n_in]` F32; out: `[n_tokens, n_out]` F32.

@@ -57,6 +57,31 @@ fn groups_start_on_a_line_and_give_back_any_rows_with_a_padded_last_group() {
 }
 
 #[test]
+fn regression_owned_uploads_preserve_layout_validation_and_exact_storage() {
+    let shape = [17, N_IN];
+    for dtype in TYPES {
+        let rows = gguf(dtype, shape[0], 4);
+        let owned = CpuBackend.upload_quant_vec(&shape, dtype, rows.clone()).unwrap();
+        assert_eq!(matches!(&owned.storage, Storage::Interleaved(_)), layout::of_type(dtype.ggml_id()).is_some());
+        assert_eq!(owned.packed_bytes().unwrap().as_ref(), rows.as_slice());
+        let start = rows.as_ptr();
+        let table = CpuBackend.upload_table_vec(&shape, dtype, rows).unwrap();
+        let Storage::Quant { bytes, .. } = &table.storage else { panic!("table was reordered") };
+        assert_eq!(bytes.as_ptr(), start);
+    }
+    // Retaining the whole allocation for a short slice would inflate resident memory.
+    let mut oversized = Vec::with_capacity(4096);
+    oversized.extend_from_slice(&[1, 2]);
+    let small = CpuBackend.upload_quant_vec(&[1, 1], DType::F16, oversized).unwrap();
+    let Storage::Quant { bytes, .. } = &small.storage else { unreachable!() };
+    assert_eq!(bytes.as_slice(), &[1, 2]);
+    assert_eq!(bytes.capacity(), 2);
+    assert!(CpuBackend.upload_quant_vec(&shape, DType::Q4_K, vec![0; 3]).is_err());
+    assert!(CpuBackend.upload_table_vec(&shape, DType::Q8_0, vec![0; 3]).is_err());
+    assert!(CpuBackend.upload_quant_vec(&[1], DType::F32, vec![0; 4]).is_err());
+}
+
+#[test]
 fn a_weight_is_interleaved_only_where_it_fills_a_group_of_whole_blocks() {
     note_without_groups();
     for dtype in TYPES {

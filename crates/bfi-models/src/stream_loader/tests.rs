@@ -51,6 +51,33 @@ fn file_logits(bytes: &[u8], prompt: &[u32], step: u32) -> (Vec<f32>, Vec<f32>) 
 }
 
 #[test]
+fn regression_streamed_bonsai_reuses_every_packed_matrix_buffer() {
+    // Two layers with seven Q1 matrices apiece, token embedding and optional output.
+    // Check ownership across the actual stream -> loader -> dyn Backend boundary.
+    for (tied, count, total) in [(true, 15, 50_976), (false, 16, 51_264)] {
+        let mut stream = TensorStream::new();
+        let mut done = stream.push(&bonsai_toy(tied)).unwrap();
+        done.extend(stream.flush_header().unwrap());
+        let mut loader = StreamLoader::new(cpu(), stream.header().unwrap()).unwrap();
+        stream.finish().unwrap();
+        let mut reused = (0, 0);
+        for t in done {
+            let name = t.info.name.clone();
+            let (ptr, len, ty) = (t.bytes.as_ptr(), t.bytes.len(), t.info.ggml_type);
+            loader.accept(t).unwrap();
+            if ty == bfi_gguf::TYPE_Q1_0 {
+                let bfi_core::Storage::Quant { bytes, .. } = &loader.tensors[&name].storage else { panic!("{name}") };
+                assert_eq!(bytes.as_ptr(), ptr, "{name} was copied");
+                assert_eq!(bytes.len(), len);
+                reused.0 += 1;
+                reused.1 += len;
+            }
+        }
+        assert_eq!(reused, (count, total));
+    }
+}
+
+#[test]
 fn streamed_cpu_load_matches_the_file_load_exactly() {
     for tied in [false, true] {
         let bytes = bonsai_toy(tied);

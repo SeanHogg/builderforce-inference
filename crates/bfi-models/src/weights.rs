@@ -1,6 +1,8 @@
 //! GGUF weights onto a backend and their shape checks: the one copy every
 //! architecture's loader (`qwen3`, `qwen35`, the streaming `qwen3`) uses.
 
+use std::borrow::Cow;
+
 use anyhow::{anyhow, bail, ensure, Context};
 use bfi_core::{Backend, DType, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
@@ -8,9 +10,6 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use crate::arch::{architecture_for, Architecture};
 use crate::lora::LoraAdapter;
 use crate::tutil;
-
-/// How a packed matrix goes to the backend: [`Backend::upload_quant`] or [`Backend::upload_table`].
-type UploadPacked = fn(&dyn Backend, &[usize], DType, &[u8]) -> anyhow::Result<Tensor>;
 
 /// The packed matrices of one file its model only reads by row, which go to the backend
 /// through [`Backend::upload_table`]: the choice the file load and the streamed one share.
@@ -33,20 +32,17 @@ impl Tables {
         (name == "token_embd.weight" && self.untied) || self.arch.is_some_and(|a| a.splits(name))
     }
 
-    /// One GGUF tensor onto `backend`: [`adapted_weight`], a table as one.
+    /// Place a borrowed file slice or an owned streamed tensor, preserving table layout.
     pub(crate) fn place(
         &self,
         backend: &dyn Backend,
         name: &str,
         ggml_type: u32,
         dims: &[u64],
-        bytes: &[u8],
+        bytes: Cow<'_, [u8]>,
         adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Tensor> {
-        if !self.has(name) {
-            return adapted_weight(backend, name, ggml_type, dims, bytes, adapter);
-        }
-        place_weight(backend, name, ggml_type, dims, bytes, adapter, |b, shape, dtype, bytes| b.upload_table(shape, dtype, bytes))
+        place_weight(backend, name, ggml_type, dims, bytes, adapter, self.has(name))
     }
 }
 
@@ -74,7 +70,7 @@ impl<'a> WeightSource<'a> {
             .file
             .tensor_info(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        self.tables.place(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?, self.adapter)
+        self.tables.place(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?.into(), self.adapter)
     }
 
     /// [`Self::load`], or `None` for a tensor the file does not carry.
@@ -91,7 +87,7 @@ pub(crate) fn load_weight(file: &GgufFile, backend: &dyn Backend, name: &str) ->
 
 /// One GGUF tensor onto `backend`: F32 as is, a 1-D vector (a norm) widened to F32 (the
 /// kernels read norms as F32), any other matrix uploaded PACKED (`Q1_0` stays 18 bytes
-/// per 128 weights). Every loader goes through [`adapted_weight`]; this is it with no adapter.
+/// per 128 weights). Every loader goes through [`place_weight`]; this is it with no adapter.
 #[cfg(test)]
 pub(crate) fn weight_from_bytes(
     backend: &dyn Backend,
@@ -103,11 +99,7 @@ pub(crate) fn weight_from_bytes(
     adapted_weight(backend, name, ggml_type, dims, bytes, None)
 }
 
-/// One GGUF tensor onto `backend` — the one seam the file loaders and the streaming one
-/// share. F32 as is, a 1-D vector widened to F32, any other matrix uploaded packed. A
-/// tensor `adapter` targets is dequantized, merged (`W += scale · B @ A`) and uploaded as
-/// F32 instead (see `crate::lora` for the memory cost); every other tensor, and a target
-/// whose delta is exactly zero, is placed exactly as without an adapter.
+#[cfg(test)]
 pub(crate) fn adapted_weight(
     backend: &dyn Backend,
     name: &str,
@@ -116,34 +108,43 @@ pub(crate) fn adapted_weight(
     bytes: &[u8],
     adapter: Option<&LoraAdapter>,
 ) -> anyhow::Result<Tensor> {
-    place_weight(backend, name, ggml_type, dims, bytes, adapter, |b, shape, dtype, bytes| b.upload_quant(shape, dtype, bytes))
+    place_weight(backend, name, ggml_type, dims, bytes.into(), adapter, false)
 }
 
-/// [`adapted_weight`], a packed matrix going to `backend` through `upload`.
+/// One GGUF tensor onto `backend` — the one seam the file loaders and the streaming one
+/// share. F32 as is, a 1-D vector widened to F32, any other matrix uploaded packed. A
+/// tensor `adapter` targets is dequantized, merged (`W += scale · B @ A`) and uploaded as
+/// F32 instead (see `crate::lora` for the memory cost); every other tensor, and a target
+/// whose delta is exactly zero, is placed exactly as without an adapter.
 fn place_weight(
     backend: &dyn Backend,
     name: &str,
     ggml_type: u32,
     dims: &[u64],
-    bytes: &[u8],
+    bytes: Cow<'_, [u8]>,
     adapter: Option<&LoraAdapter>,
-    upload: UploadPacked,
+    table: bool,
 ) -> anyhow::Result<Tensor> {
     let shape = tutil::logical_shape(dims);
-    if let Some(data) = adapter.map(|a| merged_values(name, ggml_type, dims, bytes, a)).transpose()?.flatten() {
+    if let Some(data) = adapter.map(|a| merged_values(name, ggml_type, dims, &bytes, a)).transpose()?.flatten() {
         return backend.upload_f32_vec(&shape, data);
     }
     if tutil::is_f32(ggml_type) || dims.len() <= 1 {
-        return backend.upload_f32_vec(&shape, dequantized(name, ggml_type, &shape, bytes)?);
+        return backend.upload_f32_vec(&shape, dequantized(name, ggml_type, &shape, &bytes)?);
     }
     let dtype = DType::from_ggml(ggml_type)
         .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;
-    upload(backend, &shape, dtype, bytes)
+    match (table, bytes) {
+        (true, Cow::Owned(v)) => backend.upload_table_vec(&shape, dtype, v),
+        (false, Cow::Owned(v)) => backend.upload_quant_vec(&shape, dtype, v),
+        (true, Cow::Borrowed(b)) => backend.upload_table(&shape, dtype, b),
+        (false, Cow::Borrowed(b)) => backend.upload_quant(&shape, dtype, b),
+    }
 }
 
 /// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added
 /// (`W += scale · B @ A`), or `None` when the adapter does not change it (not a target,
-/// or a delta that is exactly zero). [`adapted_weight`] uploads the result; the GPU path
+/// or a delta that is exactly zero). [`place_weight`] uploads the result; the GPU path
 /// (`crate::lora::StreamMerge::resident`) converts it for its upload.
 pub(crate) fn merged_values(
     name: &str,
