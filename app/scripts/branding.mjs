@@ -15,6 +15,7 @@ export function brandWorkbench(root, logo) {
   const welcome = 'contrib/welcomeGettingStarted';
   if (read('workbench.common.main.ts').includes('welcomeOnboarding.contribution.js') ||
       read(welcome + '/browser/startupPage.ts').includes('IOnboardingService') ||
+      read(welcome + '/browser/gettingStarted.ts').includes('experimentalOnboarding') ||
       !read(welcome + '/common/gettingStartedContent.ts').includes('command:builderforce.newAiProject')) {
     throw new Error('Expected the BuilderForce starter without the sign-in overlay');
   }

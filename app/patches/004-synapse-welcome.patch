@@ -60,9 +60,18 @@ index 067580a..0e44b7a 100644
  	}
  });
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
-index 322ec1a..c0184a1 100644
+index 322ec1a..9b1dcf3 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
 +++ b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
+@@ -46,7 +46,7 @@ import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+ import { IProductService } from '../../../../platform/product/common/productService.js';
+ import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+ import { IStorageService, StorageScope, StorageTarget, WillSaveStateReason } from '../../../../platform/storage/common/storage.js';
+-import { firstSessionDateStorageKey, ITelemetryService, TelemetryLevel } from '../../../../platform/telemetry/common/telemetry.js';
++import { ITelemetryService, TelemetryLevel } from '../../../../platform/telemetry/common/telemetry.js';
+ import { getTelemetryLevel } from '../../../../platform/telemetry/common/telemetryUtils.js';
+ import { defaultButtonStyles, defaultKeybindingLabelStyles, defaultToggleStyles } from '../../../../platform/theme/browser/defaultStyles.js';
+ import { IWindowOpenable } from '../../../../platform/window/common/window.js';
 @@ -927,7 +927,7 @@ export class GettingStartedPage extends EditorPane {
  
  		const header = $('.header', {},
@@ -72,6 +81,29 @@ index 322ec1a..c0184a1 100644
  		);
  
  		const leftColumn = $('.categories-column.categories-column-left', {},);
+@@ -1015,22 +1015,6 @@ export class GettingStartedPage extends EditorPane {
+ 			const telemetryNotice = $('p.telemetry-notice');
+ 			this.buildTelemetryFooter(telemetryNotice);
+ 			footer.appendChild(telemetryNotice);
+-		} else if (!this.productService.openToWelcomeMainPage && this.showFeaturedWalkthrough && this.storageService.isNew(StorageScope.APPLICATION) && !this.configurationService.getValue<boolean>('workbench.welcomePage.experimentalOnboarding')) {
+-			const firstSessionDateString = this.storageService.get(firstSessionDateStorageKey, StorageScope.APPLICATION) || new Date().toUTCString();
+-			const daysSinceFirstSession = ((+new Date()) - (+new Date(firstSessionDateString))) / 1000 / 60 / 60 / 24;
+-			const fistContentBehaviour = daysSinceFirstSession < 1 ? 'openToFirstCategory' : 'index';
+-
+-			if (fistContentBehaviour === 'openToFirstCategory') {
+-				const first = this.gettingStartedCategories.filter(c => !c.when || this.contextService.contextMatchesRules(c.when))[0];
+-				if (first && this.editorInput) {
+-					this.currentWalkthrough = first;
+-					this.editorInput.selectedCategory = this.currentWalkthrough?.id;
+-					this.editorInput.walkthroughPageTitle = this.currentWalkthrough.walkthroughPageTitle;
+-					this.buildCategorySlide(this.editorInput.selectedCategory, undefined, preserveFocus);
+-					this.setSlide('details', true /* firstLaunch */);
+-					return;
+-				}
+-			}
+ 		}
+ 
+ 		this.setSlide('categories');
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts
 index 777f3ad..4172f07 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/startupPage.ts

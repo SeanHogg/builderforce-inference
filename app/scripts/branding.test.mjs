@@ -23,3 +23,8 @@ test('regression: fresh Windows installs select the desktop shortcut and retain 
   assert.doesNotMatch(task, /unchecked/);
   assert.match(task, /CreateDesktopIcon/);
 });
+
+test('regression: first launch stays on the starter list instead of opening a featured walkthrough', () => {
+  assert.match(patch, /^-.*else if .*showFeaturedWalkthrough.*experimentalOnboarding/m);
+  assert.doesNotMatch(additions, /experimentalOnboarding/);
+});
