@@ -188,6 +188,37 @@ pub(super) fn assert_decode_rows_match_reference(k: &Kernels) {
     }
 }
 
+/// Every position in a 128-weight block gets a distinct activation. Toggle one bit
+/// per row, then run one extra row through the tail. A swapped byte changes the dot.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn avx2_q1_0_decode_rows_pair_every_bit_with_its_activation() {
+    use super::x86::{available, KERNELS};
+    if !available() {
+        crate::skip_test("AVX2+FMA+F16C not detected");
+        return;
+    }
+    let width = SUBS * QK8_0;
+    for fill in [0u8, 0xff] {
+        let mut w = vec![fill; (width + 1) * Q1_0.block_bytes];
+        for (bit, row) in w.chunks_exact_mut(Q1_0.block_bytes).enumerate() {
+            row[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // f16 scale 1
+            if bit < width {
+                row[Q1_0.codes + bit / 8] ^= 1 << (bit % 8);
+            }
+        }
+        // The scalar reference covers -128 too. The sign-based tile expects ±127.
+        for start in [0i32, -128] {
+            let xs: [BlockQ8_0; SUBS] = core::array::from_fn(|s| BlockQ8_0 {
+                d: 1.0,
+                qs: core::array::from_fn(|i| (start + (s * QK8_0 + i) as i32) as i8),
+            });
+            let case = format!("AVX2 Q1_0, fill {fill}, first activation {start}");
+            check(&KERNELS, &Q1_0, q1_code, &w, 1, &xs, (true, start == 0), &case);
+        }
+    }
+}
+
 /// `k`'s `Q8_0` decode kernel equals `k`'s own 1-row tile at width 1 (the prefill path)
 /// bit for bit on random and edge blocks (`±127` / `−128` codes and activations, zero /
 /// subnormal / max f16 scales) over row counts around the pass width, and equals the

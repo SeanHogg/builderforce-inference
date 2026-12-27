@@ -5,9 +5,9 @@
 //! dot of one 32-weight sub-block ([`RowsDot`]: [`Q1`], [`Q8`]), reduced by the shared
 //! `hadd` tree ([`row_totals!`]).
 //!
-//! - `Q1_0` ([`Q1`]): expand each row's 4 bit bytes to one byte per weight
-//!   (`super::q8::q1_lane_bits`, shared with the 1-row tile), `min(·, 1)` to a 0/1 byte,
-//!   and `maddubs` the 0/1 bytes with the activations: 16 pair sums of `S = Σ_set y`.
+//! - `Q1_0` ([`Q1`]): transpose the activation bytes once for eight rows. A broadcast
+//!   of each row's 32 bits, eight different right shifts and a byte mask give 0/1
+//!   bytes in the same order. `maddubs` gives 16 pair sums of `S = Σ_set y`.
 //!   The eight rows' pair sums reduce in one `hadd` tree to the rows' eight `S` (exact in
 //!   i16: `|S| ≤ 32 · 128`), and `Σ w·y = 2S − Σy` in i32.
 //! - `Q8_0` ([`Q8`]): the 1-row tile's own byte dot (`super::q8::pair_sums`: ggml's
@@ -39,7 +39,7 @@ use core::arch::x86_64::*;
 use core::marker::PhantomData;
 
 use super::load32;
-use super::q8::{pair_sums, q1_lane_bits};
+use super::q8::pair_sums;
 use crate::simd::ahead::Hint;
 use crate::simd::decode_rows::{self as dr, pass_features, Body, Format, On, PassArgs, PASS_ROWS};
 
@@ -140,16 +140,27 @@ impl RowsDot for Q1 {
     unsafe fn dots(ptr: &[*const u8; PASS_ROWS], off: usize, y: __m256i, ysum: i32) -> __m256i {
         // SAFETY: the caller guarantees AVX2 and each row's 4 bit bytes at `off`.
         unsafe {
+            // Group even dwords in the low half and odd ones in the high half,
+            // then transpose the 4x4 bytes of each half. Dword k now contains
+            // y[k], y[k+8], y[k+16], y[k+24]. All eight rows reuse this order.
+            let even_odd = _mm256_permutevar8x32_epi32(y, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+            let transposed = _mm256_shuffle_epi8(
+                even_odd,
+                _mm256_setr_epi8(
+                    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+                    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+                ),
+            );
+            let shifts = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
             let one = _mm256_set1_epi8(1);
-            // Row r's 0/1 bytes · y: the 16 i16 pair sums of its `S`. A macro, not a
-            // closure: the intrinsics must inline into the AVX2 body.
+            // Shifting dword k by k puts weight bit k+8*j at the low bit of
+            // byte j. Only the order of exact i16 additions changes.
             macro_rules! p {
-                ($r:expr) => {
-                    _mm256_maddubs_epi16(
-                        _mm256_min_epu8(q1_lane_bits(ptr[$r].add(off).cast::<u32>().read_unaligned()), one),
-                        y,
-                    )
-                };
+                ($r:expr) => {{
+                    let bits = ptr[$r].add(off).cast::<i32>().read_unaligned();
+                    let shifted = _mm256_srlv_epi32(_mm256_set1_epi32(bits), shifts);
+                    _mm256_maddubs_epi16(_mm256_and_si256(shifted, one), transposed)
+                }};
             }
             let h01 = _mm256_hadd_epi16(p!(0), p!(1));
             let h23 = _mm256_hadd_epi16(p!(2), p!(3));

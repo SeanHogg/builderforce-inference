@@ -109,11 +109,10 @@ impl Codes for Q8_0 {
 }
 
 /// The 32 bits `bits` (LSB first) one per byte, in place: byte `k` is nonzero exactly
-/// when bit `k` is set. The 1-row tile ([`q1_signs`]) and the decode pass
-/// (`super::decode_rows`) both expand `Q1_0` bits through it.
+/// when bit `k` is set. Used by the 1-row tile ([`q1_signs`]).
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) fn q1_lane_bits(bits: u32) -> __m256i {
+fn q1_lane_bits(bits: u32) -> __m256i {
     // Byte k of lane-half h holds source byte 2h + k/8 (`_mm256_shuffle_epi8` works per
     // 128-bit lane, and both lanes hold all four bytes).
     let spread = _mm256_shuffle_epi8(
