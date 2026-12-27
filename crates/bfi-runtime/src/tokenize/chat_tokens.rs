@@ -19,6 +19,6 @@ impl Tokenizer {
 
     /// The vocab text of `id`, control tokens included (`decode` drops SentencePiece's).
     fn token_text(&self, id: Option<u32>) -> &str {
-        id.and_then(|id| self.tokens.get(id as usize)).map_or("", String::as_str)
+        id.and_then(|id| self.tokens.get(id as usize)).map_or("", AsRef::as_ref)
     }
 }

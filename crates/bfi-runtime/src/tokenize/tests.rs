@@ -15,6 +15,16 @@ fn tiny() -> Tokenizer {
 }
 
 #[test]
+fn reverse_lookup_shares_the_first_token_text_and_keeps_duplicate_ids_decodable() {
+    let tok = Tokenizer::from_parts(vec!["猫".into(), "dog".into(), "猫".into()], vec![]);
+    let (key, &id) = tok.token_to_id.get_key_value("猫").unwrap();
+    assert_eq!(id, 0);
+    assert!(Arc::ptr_eq(key, &tok.tokens[0]));
+    assert_eq!(tok.n_vocab(), 3);
+    assert_eq!(tok.decode(&[2, 1, 0]).unwrap(), "猫dog猫");
+}
+
+#[test]
 fn roundtrip_hello() {
     let tok = tiny();
     let ids = tok.encode("hello", false).unwrap();

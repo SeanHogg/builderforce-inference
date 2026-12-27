@@ -179,7 +179,7 @@ impl<'a> Reference<'a> {
             } else {
                 piece.to_string()
             };
-            if let Some(&id) = tok.token_to_id.get(&whole) {
+            if let Some(&id) = tok.token_to_id.get(whole.as_str()) {
                 return Ok(vec![id]);
             }
         }
@@ -189,11 +189,11 @@ impl<'a> Reference<'a> {
         } else {
             for ch in piece.chars() {
                 let s = ch.to_string();
-                if tok.token_to_id.contains_key(&s) {
+                if tok.token_to_id.contains_key(s.as_str()) {
                     word.push(s);
                 } else {
                     for b in s.into_bytes() {
-                        word.push(tok.tokens[tok.byte_token_id(b)? as usize].clone());
+                        word.push(tok.tokens[tok.byte_token_id(b)? as usize].to_string());
                     }
                 }
             }
@@ -230,7 +230,7 @@ impl<'a> Reference<'a> {
             let mut best: Option<(f32, usize, String)> = None;
             for i in 1..word.len() {
                 let merged = format!("{}{}", word[i - 1], word[i]);
-                if let Some(&id) = self.tok.token_to_id.get(&merged) {
+                if let Some(&id) = self.tok.token_to_id.get(merged.as_str()) {
                     let score = self.scores[id as usize];
                     if best.as_ref().is_none_or(|b| score > b.0) {
                         best = Some((score, i, merged));
@@ -243,7 +243,7 @@ impl<'a> Reference<'a> {
         }
         let mut ids = Vec::new();
         for symbol in word {
-            match self.tok.token_to_id.get(&symbol) {
+            match self.tok.token_to_id.get(symbol.as_str()) {
                 Some(&id) => ids.push(id),
                 None => {
                     for b in symbol.into_bytes() {

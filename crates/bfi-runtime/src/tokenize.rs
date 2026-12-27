@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use bfi_gguf::ModelHeader;
@@ -43,8 +44,9 @@ const PHI3_KEEP_SPACE: [&str; 3] = ["<unk>", "<s>", "<|endoftext|>"];
 /// BPE (GPT-2 / Qwen / Llama 3) or SentencePiece tokenizer.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
-    tokens: Vec<String>,
-    token_to_id: HashMap<String, u32>,
+    // Share each piece between the ID table and the reverse lookup. Lookups still borrow &str.
+    tokens: Vec<Arc<str>>,
+    token_to_id: HashMap<Arc<str>, u32>,
     merges: Merges,
     bos_id: Option<u32>,
     eos_id: Option<u32>,
@@ -78,7 +80,7 @@ impl Tokenizer {
             .get("tokenizer.ggml.tokens")
             .and_then(|v| v.as_string_array())
             .ok_or_else(|| anyhow!("missing tokenizer.ggml.tokens"))?;
-        let tokens: Vec<String> = raw_tokens.into_iter().map(|s| s.to_string()).collect();
+        let tokens: Vec<_> = raw_tokens.into_iter().map(Arc::<str>::from).collect();
 
         // Borrow the GGUF pairs only while building the table. No owned copy of the input list.
         let merges = Merges::new(&h.get("tokenizer.ggml.merges").and_then(|v| v.as_string_array()).unwrap_or_default());
@@ -109,7 +111,7 @@ impl Tokenizer {
             .iter()
             .enumerate()
             .filter(|(_, t)| SPECIAL_TOKEN_TYPES.contains(*t))
-            .filter_map(|(i, _)| tokens.get(i).map(|t| (t.clone(), i as u32)))
+            .filter_map(|(i, _)| tokens.get(i).map(|t| (t.to_string(), i as u32)))
             .map(|(text, id)| {
                 let rstrip = phi3 && !PHI3_KEEP_SPACE.contains(&text.as_str());
                 Special { text, id, rstrip }
@@ -141,17 +143,17 @@ impl Tokenizer {
 
     /// Test / synthetic constructor. `merges` are `"left right"` pairs in rank order.
     pub fn from_parts(tokens: Vec<String>, merges: Vec<String>) -> Self {
-        Self::build(tokens, Merges::new(&merges))
+        Self::build(tokens.into_iter().map(Arc::<str>::from).collect(), Merges::new(&merges))
     }
 
     /// The vocab and merge tables, with no special ids, no BOS/EOS insertion, the Qwen
     /// pre-tokenizer and no chat template ([`Self::from_header`] overrides those).
-    fn build(tokens: Vec<String>, merges: Merges) -> Self {
+    fn build(tokens: Vec<Arc<str>>, merges: Merges) -> Self {
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut byte_id = [None; 256];
         for (i, t) in tokens.iter().enumerate() {
             let id = i as u32;
-            token_to_id.entry(t.clone()).or_insert(id);
+            token_to_id.entry(Arc::clone(t)).or_insert(id);
             if let Some(b) = parse_byte_token(t) {
                 byte_id[b as usize] = Some(id);
             } else if t.len() == 1 {

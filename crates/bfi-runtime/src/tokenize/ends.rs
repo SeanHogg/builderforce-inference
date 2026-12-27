@@ -1,6 +1,7 @@
 //! Which tokens end an answer, as ids, found once when the vocabulary is loaded.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::meta::CONTROL_TOKEN_TYPE;
 
@@ -36,7 +37,7 @@ pub(crate) struct EndTokens(Vec<u32>);
 impl EndTokens {
     /// `named` are the ids the metadata gives. `types` is each token's type, `None` for a
     /// vocabulary without types, where a piece counts by its text alone.
-    pub(super) fn new(vocab: &HashMap<String, u32>, types: Option<&[i64]>, named: impl IntoIterator<Item = u32>) -> Self {
+    pub(super) fn new(vocab: &HashMap<Arc<str>, u32>, types: Option<&[i64]>, named: impl IntoIterator<Item = u32>) -> Self {
         let mut ids: Vec<u32> = named.into_iter().collect();
         for (piece, required, _) in END_PIECES {
             let Some(&id) = vocab.get(*piece) else { continue };
