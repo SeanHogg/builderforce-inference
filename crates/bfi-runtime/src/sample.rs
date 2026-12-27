@@ -132,24 +132,19 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     if logits.is_empty() {
         return Target::Token(0);
     }
-    // Plain greedy (no penalty, no id mask): the argmax of the logits as they are, with
-    // no full-vocabulary copies (a decode step's sampling cost).
     let penalised = ((p.repeat_penalty - 1.0).abs() > f32::EPSILON || p.presence_penalty != 0.0) && !prev.is_empty();
-    // The id-union grammar, parsed once per token.
     let allowed = p.grammar.as_deref().and_then(parse_id_union);
-    // Without a grammar the ids are never tested, which would cost every token of a plain
-    // request a check per vocabulary entry.
-    let every = || logits.iter().enumerate().map(|(i, &v)| (i as u32, v));
-    // The logits, -inf for every id outside the grammar.
-    let within = |a: &HashSet<u32>| every().map(|(id, v)| (id, if a.contains(&id) { v } else { f32::NEG_INFINITY })).collect();
     let best = || match &allowed {
-        Some(a) => argmax(every().filter(|(id, _)| a.contains(id))),
+        Some(ids) => best_allowed(constraint::allowed_logits(logits, ids)),
         None => argmax_of(logits),
     };
     if p.temperature <= 0.0 && !penalised {
         return Target::Token(best());
     }
 
+    // Keep the vocabulary order for penalties, softmax and the sampling filters.
+    let every = || logits.iter().enumerate().map(|(i, &v)| (i as u32, v));
+    let within = |a: &HashSet<u32>| every().map(|(id, v)| (id, if a.contains(&id) { v } else { f32::NEG_INFINITY })).collect();
     let mut vals: Vec<(u32, f32)> = allowed.as_ref().map_or_else(|| every().collect(), within);
     if penalised {
         filter::penalise(&mut vals, prev, p);
@@ -161,23 +156,7 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
     if p.temperature <= 0.0 || !max.is_finite() {
         return Target::Token(argmax(vals.iter().copied()));
     }
-    let mut sum = 0.0f32;
-    for (_, l) in vals.iter_mut() {
-        *l = (*l / p.temperature - max).exp();
-        sum += *l;
-    }
-    // Only a NaN logit makes the sum NaN. It weighs nothing, as one at -inf does.
-    if sum.is_nan() {
-        vals.iter_mut().filter(|(_, l)| l.is_nan()).for_each(|(_, l)| *l = 0.0);
-        sum = vals.iter().map(|(_, l)| *l).sum();
-    }
-    // At least 1: the largest logit's own weight.
-    let mut total = 0.0f32;
-    for (_, l) in vals.iter_mut() {
-        *l /= sum;
-        total += *l;
-    }
-
+    let mut total = softmax(&mut vals, p.temperature, max);
     filter::top_k_top_p(&mut vals, p);
 
     if p.min_p > 0.0 {
@@ -194,6 +173,39 @@ pub(crate) fn target(logits: &[f32], prev: &[u32], p: &SampleParams) -> Target {
         total = weight(&vals);
     }
     Target::Weights(vals, total)
+}
+
+/// Normalise in vocabulary order and return the sum of the rounded weights.
+fn softmax(vals: &mut [(u32, f32)], temperature: f32, max: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for (_, l) in vals.iter_mut() {
+        *l = (*l / temperature - max).exp();
+        sum += *l;
+    }
+    // Only a NaN logit makes the sum NaN. It weighs nothing, as one at -inf does.
+    if sum.is_nan() {
+        vals.iter_mut().filter(|(_, l)| l.is_nan()).for_each(|(_, l)| *l = 0.0);
+        sum = vals.iter().map(|(_, l)| *l).sum();
+    }
+    // At least 1: the largest logit's own weight.
+    let mut total = 0.0f32;
+    for (_, l) in vals.iter_mut() {
+        *l /= sum;
+        total += *l;
+    }
+    total
+}
+
+/// Match the first maximum of a vocabulary scan in any traversal order.
+/// Starting at id zero keeps the fallback when all values are NaN or -inf.
+fn best_allowed(values: impl Iterator<Item = (u32, f32)>) -> u32 {
+    let (mut best_id, mut best) = (0, f32::NEG_INFINITY);
+    for (id, value) in values {
+        if value > best || (value == best && id < best_id) {
+            (best_id, best) = (id, value);
+        }
+    }
+    best_id
 }
 
 pub(crate) fn weight(vals: &[(u32, f32)]) -> f32 {

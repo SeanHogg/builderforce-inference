@@ -67,6 +67,50 @@ fn as_bits(t: Target) -> (Option<u32>, Vec<(u32, u32)>) {
 }
 
 #[test]
+fn regression_sparse_greedy_matches_the_vocabulary_scan_even_in_reverse_id_order() {
+    let p = SampleParams {
+        grammar: Some("root ::= id(3) | id(1) | id(3) | id(4294967295)".into()),
+        ..SampleParams::default()
+    };
+    let values = [f32::NAN, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f32::INFINITY];
+    for left in values {
+        for right in values {
+            let logits = [f32::INFINITY, left, 9.0, right];
+            let expected = reference::target(&logits, &[], &p);
+            assert_eq!(target(&logits, &[], &p), expected);
+            // Exercise descending ties regardless of the hash seed.
+            let reverse = [(3, right), (1, left)].into_iter();
+            assert_eq!(Target::Token(best_allowed(reverse)), expected);
+        }
+    }
+    for logits in [&[][..], &[10.0]] {
+        assert_eq!(target(logits, &[], &p), Target::Token(0));
+    }
+}
+
+#[test]
+fn regression_greedy_and_the_decode_mask_look_up_each_distinct_allowed_id_once() {
+    for size in [16, 151_936] {
+        let mut logits = vec![99.0; size];
+        logits[1] = -0.0;
+        logits[size - 1] = 7.0;
+        let p = SampleParams {
+            grammar: Some(format!("root ::= id(1) | id({}) | id(1)", size - 1)),
+            ..SampleParams::default()
+        };
+        let (choice, lookups) = count(Work::AllowedId, || target(&logits, &[1], &p));
+        assert_eq!(choice, Target::Token((size - 1) as u32));
+        assert_eq!(lookups, 2);
+
+        let (filtered, lookups) = count(Work::AllowedId, || masked(&logits, &[], &p, || unreachable!()));
+        assert_eq!(lookups, 2);
+        assert_eq!(filtered[1].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(filtered[size - 1], 7.0);
+        assert_eq!(filtered.iter().filter(|&&v| v != f32::NEG_INFINITY).count(), 2);
+    }
+}
+
+#[test]
 fn regression_the_target_is_bit_identical_to_full_sorts() {
     let mut g = Gen::new(0x5A3F);
     let (mut panics, mut replaced) = (0, 0);

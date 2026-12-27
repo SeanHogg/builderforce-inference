@@ -17,6 +17,8 @@ use crate::tokenize::Tokenizer;
 pub(crate) enum Work {
     /// Reply or piece bytes read by a constraint, tool-call or marker scan.
     Scanned,
+    /// Distinct token ids looked up in the logits for an id-union grammar.
+    AllowedId,
     /// Vocabulary pieces decoded.
     Decoded,
     /// Candidate comparisons by top-k / top-p.
@@ -33,7 +35,7 @@ pub(crate) enum Work {
     ModelName,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 
 thread_local! {
     static COUNTS: [Cell<u64>; KINDS] = const { [const { Cell::new(0) }; KINDS] };

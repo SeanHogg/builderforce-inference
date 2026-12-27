@@ -39,9 +39,16 @@ pub(crate) fn masked<'a, 'p>(
     if !constrains(p) {
         return Cow::Borrowed(logits);
     }
+    if let Some(allowed) = p.grammar.as_deref().and_then(parse_id_union) {
+        let mut values = vec![f32::NEG_INFINITY; logits.len()];
+        for (id, value) in allowed_logits(logits, &allowed) {
+            values[id as usize] = value;
+        }
+        return Cow::Owned(values);
+    }
     let pieces = LazyCell::new(pieces);
     let mut masked = logits.to_vec();
-    constrain(&mut masked, generated, p, |id| pieces.get(id as usize).map_or("", String::as_str));
+    constrain_text(&mut masked, generated, p, |id| pieces.get(id as usize).map_or("", String::as_str));
     Cow::Owned(masked)
 }
 
@@ -91,12 +98,6 @@ pub fn apply_constraint(
     p: &SampleParams,
     decode: impl Fn(u32) -> String,
 ) {
-    constrain(logits, generated, p, decode);
-}
-
-/// [`apply_constraint`] for pieces that may be borrowed. Reads the reply so far once and
-/// each vocabulary piece once.
-fn constrain<S: AsRef<str>>(logits: &mut [f32], generated: &[u32], p: &SampleParams, piece: impl Fn(u32) -> S) {
     if let Some(allowed) = p.grammar.as_deref().and_then(parse_id_union) {
         for (i, l) in logits.iter_mut().enumerate() {
             if !allowed.contains(&(i as u32)) {
@@ -105,6 +106,24 @@ fn constrain<S: AsRef<str>>(logits: &mut [f32], generated: &[u32], p: &SamplePar
         }
         return;
     }
+    constrain_text(logits, generated, p, decode);
+}
+
+/// Read the in-range logits in set order. A consumer that breaks ties by id
+/// must do so explicitly because this order is arbitrary.
+pub(super) fn allowed_logits<'a>(
+    logits: &'a [f32],
+    allowed: &'a HashSet<u32>,
+) -> impl Iterator<Item = (u32, f32)> + 'a {
+    allowed.iter().filter_map(|&id| {
+        #[cfg(test)]
+        crate::test_work::add(crate::test_work::Work::AllowedId, 1);
+        logits.get(id as usize).map(|&value| (id, value))
+    })
+}
+
+/// A text constraint reads the reply so far once and each vocabulary piece once.
+fn constrain_text<S: AsRef<str>>(logits: &mut [f32], generated: &[u32], p: &SampleParams, piece: impl Fn(u32) -> S) {
     let Some(mut so_far) = ReplyPrefix::new(p) else {
         return;
     };
