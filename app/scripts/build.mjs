@@ -90,6 +90,11 @@ function copyIcons(platform) {
   };
   const [from, to] = map[platform];
   cpSync(join(APP, 'icons', from), join(SRC, to));
+  if (platform === 'win32') {
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File',
+      join(APP, 'scripts', 'windows-artwork.ps1'), '-Resources', join(SRC, 'resources', 'win32')], { stdio: 'inherit' });
+    if (result.status !== 0) fail('Windows wizard and tile packaging failed');
+  }
   brandWorkbench(SRC, readFileSync(join(APP, 'icons', '128x128@2x.png')));
 }
 

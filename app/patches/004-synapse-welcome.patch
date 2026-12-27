@@ -1,7 +1,35 @@
+diff --git a/build/lib/electron.ts b/build/lib/electron.ts
+index 27151cc..7c69876 100644
+--- a/build/lib/electron.ts
++++ b/build/lib/electron.ts
+@@ -143,7 +143,7 @@ const electronAssetResolver = electronFeed
+ export const config = {
+ 	version: electronVersion,
+ 	productAppName: product.nameLong,
+-	companyName: 'Microsoft Corporation',
++	companyName: 'BuilderForce',
+ 	copyright: 'Copyright (C) 2026 Microsoft. All rights reserved',
+ 	darwinExecutable: product.nameShort,
+ 	darwinIcon: 'resources/darwin/code.icns',
 diff --git a/build/win32/code.iss b/build/win32/code.iss
-index 5b43061..463692d 100644
+index 5b43061..93d75a4 100644
 --- a/build/win32/code.iss
 +++ b/build/win32/code.iss
+@@ -8,10 +8,10 @@
+ AppId={#AppId}
+ AppName={#NameLong}
+ AppVerName={#NameVersion}
+-AppPublisher=Microsoft Corporation
+-AppPublisherURL=https://code.visualstudio.com/
+-AppSupportURL=https://code.visualstudio.com/
+-AppUpdatesURL=https://code.visualstudio.com/
++AppPublisher=BuilderForce
++AppPublisherURL=https://builderforce.ai/
++AppSupportURL=https://github.com/SeanHogg/builderforce-inference/issues
++AppUpdatesURL=https://github.com/SeanHogg/builderforce-inference/releases/latest
+ DefaultGroupName={#NameLong}
+ AllowNoIcons=yes
+ OutputDir={#OutputDir}
 @@ -83,7 +83,7 @@ Type: files; Name: "{app}\new_*"
  Type: files; Name: "{app}\updating_version"
  
@@ -20,6 +48,26 @@ index 5b43061..463692d 100644
          Result := False;
        end;
      end;
+@@ -1849,7 +1849,7 @@ begin
+       if not SessionEndFileExists() and not CancelFileExists() then begin
+         StopTunnelServiceIfNeeded();
+         Log('Invoking inno_updater for background update');
+-        Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"{app}\{#ExeBasename}.exe" ' + BoolToStr(LockFileExists()) + ' "{cm:UpdatingVisualStudioCode}"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
++        Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"{app}\{#ExeBasename}.exe" ' + BoolToStr(LockFileExists()) + ' "{#NameLong}"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
+         DeleteFile(ExpandConstant('{app}\updating_version'));
+         Log('inno_updater completed successfully');
+         #if "system" == InstallTarget
+diff --git a/resources/win32/VisualElementsManifest.xml b/resources/win32/VisualElementsManifest.xml
+index 5ad1283..87a3096 100644
+--- a/resources/win32/VisualElementsManifest.xml
++++ b/resources/win32/VisualElementsManifest.xml
+@@ -5,5 +5,5 @@
+ 				Square150x150Logo="@@VERSIONFOLDER@@resources\app\resources\win32\code_150x150.png"
+ 				Square70x70Logo="@@VERSIONFOLDER@@resources\app\resources\win32\code_70x70.png"
+ 				ForegroundText="light"
+-				ShortDisplayName="Code - OSS" />
++				ShortDisplayName="Synapse" />
+ </Application>
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
 index 067580a..0e44b7a 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts

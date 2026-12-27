@@ -41,3 +41,12 @@ test('regression: retry transient DNS failures fetching extension packages', () 
     assert.ok(workflow.includes(`curl -fsSL --retry 3 --retry-all-errors "${url}"`));
   }
 });
+
+test('regression: Windows Setup and the Start tile belong to Synapse', () => {
+  assert.match(additions, /AppPublisher=BuilderForce/);
+  assert.match(additions, /AppPublisherURL=https:\/\/builderforce\.ai\//);
+  assert.match(additions, /ShortDisplayName="Synapse"/);
+  assert.match(additions, /companyName: 'BuilderForce'/);
+  assert.doesNotMatch(additions, /code\.visualstudio\.com/);
+  assert.match(read('./build.mjs'), /windows-artwork\.ps1/);
+});
