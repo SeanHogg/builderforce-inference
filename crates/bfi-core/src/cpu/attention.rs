@@ -185,7 +185,8 @@ fn attend_unit(
         if let (Kernel::F32(k, _), Values::F32(v), Some(p)) = (keys, values, attention_panels::kernels(n_rows, d)) {
             return attention_panels::attend(p, pieces, q, rows, (k, v), (h, hkv, d), scale);
         }
-        let n_keys = rows.iter().map(|r| r.1).max().unwrap_or(0);
+        let base = rebase_window(rows) * hkv + h;
+        let n_keys = rows.last().map_or(0, |r| r.1);
         let prefetch = n_keys >= PREFETCH_MIN_KEYS;
         let qrow = |r: usize| &q[rows[r].0..rows[r].0 + d];
         scratch::with(&QUERIES, n_rows * n_qb, BlockQ8_0::ZERO, |qb| {
@@ -217,15 +218,15 @@ fn attend_unit(
                 };
                 match (keys, dequant_k, blocks) {
                     (Kernel::F32(w, _), _, Some(a)) => {
-                        attention_blocks::score(a, q, rows, (w, h, hkv, d), prefetch, |r, s, dot| scores[r * n_keys + s] = dot * scale);
+                        attention_blocks::score(a, q, rows, (w, base, hkv, d), prefetch, |r, s, dot| scores[r * n_keys + s] = dot * scale);
                     }
                     (Kernel::F32(w, n_in), _, None) => {
                         for (keys_seen, r0) in key_runs(rows) {
                             let end = keys_seen.end;
                             for s in keys_seen {
-                                let row = s * hkv + h;
+                                let row = s * hkv + base;
                                 if prefetch {
-                                    prefetch_ahead(w, (s, end, hkv, h), n_in);
+                                    prefetch_ahead(w, (s, end, hkv, base), n_in);
                                 }
                                 score_key(s, r0, &w[row * n_in..(row + 1) * n_in]);
                             }
@@ -235,9 +236,9 @@ fn attend_unit(
                         for (keys_seen, r0) in key_runs(rows) {
                             let end = keys_seen.end;
                             for s in keys_seen {
-                                let row = s * hkv + h;
+                                let row = s * hkv + base;
                                 if prefetch {
-                                    prefetch_ahead(w, (s, end, hkv, h), rb);
+                                    prefetch_ahead(w, (s, end, hkv, base), rb);
                                 }
                                 dequant_tensor(ty, &w[row * rb..(row + 1) * rb], krow).expect("whole blocks, checked by the caller");
                                 score_key(s, r0, krow);
@@ -251,54 +252,87 @@ fn attend_unit(
                         for (keys_seen, r0) in key_runs(rows) {
                             for s in keys_seen {
                                 for r in r0..n_rows {
-                                    scores[r * n_keys + s] = keys.dot(s * hkv + h, &query(r)) * scale;
+                                    scores[r * n_keys + s] = keys.dot(s * hkv + base, &query(r)) * scale;
                                 }
                             }
                         }
                     }
                 }
-                // A windowed row's keys from the unit's first window to its own were scored too
-                // (key runs share suffixes of rows); they weigh 0, and its window alone is softmaxed.
-                for (r, &(_, seen, from)) in rows.iter().enumerate() {
-                    let row = &mut scores[r * n_keys..r * n_keys + seen];
-                    row[..from].fill(0.0);
-                    if seen > from {
-                        softmax_row(&mut row[from..]);
-                    }
-                }
-                if let (Values::F32(v), Some(a)) = (values, blocks) {
-                    attention_blocks::accumulate::<{ attention_blocks::KEY_BLOCK }>(a, pieces, rows.first().map_or(0, |r| r.2), |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, h, hkv, d));
-                    return;
-                }
-                // The unit's output rows: one piece's slice as it is (every unit of a decode),
-                // else walked across its pieces.
-                let mut outs = match pieces {
-                    [p] => Outs::One(&mut *p.out),
-                    _ => Outs::Many(pieces),
-                };
-                scratch::with(&VROW, if values.is_packed() { d } else { 0 }, 0.0, |tmp| {
-                    for (keys_seen, r0) in key_runs(rows) {
-                        let end = keys_seen.end;
-                        for s in keys_seen {
-                            match values {
-                                Values::F32(v) if prefetch => prefetch_ahead(v, (s, end, hkv, h), d),
-                                Values::Packed { bytes, row_bytes, .. } if prefetch => prefetch_ahead(bytes, (s, end, hkv, h), row_bytes),
-                                _ => {}
-                            }
-                            if (r0..n_rows).all(|r| scores[r * n_keys + s] == 0.0) {
-                                continue;
-                            }
-                            let v = values.row(s * hkv + h, d, tmp);
-                            let w = |r: usize| scores[r * n_keys + s];
-                            match &mut outs {
-                                Outs::One(out) => add_value(out.chunks_mut(d), r0, w, v),
-                                Outs::Many(ps) => add_value(ps.iter_mut().flat_map(|p| p.out.chunks_mut(d)), r0, w, v),
-                            }
-                        }
-                    }
-                });
+                normalize_scores(scores, rows, n_keys);
+                accumulate_values(pieces, rows, scores, values, (base, hkv, d), n_keys, blocks);
             });
         });
+    });
+}
+
+/// Count scores from the first key this unit sees. Token order makes both ends
+/// nondecreasing. Fold the returned offset into the K/V row base once so key 0
+/// still starts the same accumulation block, including for packed rows.
+fn rebase_window(rows: &mut [(usize, usize, usize)]) -> usize {
+    let first = rows.first().map_or(0, |r| r.2);
+    if first != 0 {
+        for (_, end, start) in rows {
+            *end -= first;
+            *start -= first;
+        }
+    }
+    first
+}
+
+fn normalize_scores(scores: &mut [f32], rows: &[(usize, usize, usize)], n_keys: usize) {
+    // A windowed row's keys from the unit's first window to its own were scored too
+    // (key runs share suffixes of rows); they weigh 0, and its window alone is softmaxed.
+    for (r, &(_, seen, from)) in rows.iter().enumerate() {
+        let row = &mut scores[r * n_keys..r * n_keys + seen];
+        row[..from].fill(0.0);
+        if seen > from {
+            softmax_row(&mut row[from..]);
+        }
+    }
+}
+
+/// Key `s` lives at K/V row `base + s * hkv`. The weights start at key 0 of the unit.
+fn accumulate_values(
+    pieces: &mut [Piece<'_>],
+    rows: &[(usize, usize, usize)],
+    scores: &[f32],
+    values: Values<'_>,
+    (base, hkv, d): (usize, usize, usize),
+    n_keys: usize,
+    blocks: Option<crate::simd::prefill::AttnRows>,
+) {
+    let n_rows = rows.len();
+    let prefetch = n_keys >= PREFETCH_MIN_KEYS;
+    if let (Values::F32(v), Some(a)) = (values, blocks) {
+        attention_blocks::accumulate::<{ attention_blocks::KEY_BLOCK }>(a, pieces, 0, |r| &scores[r * n_keys..r * n_keys + rows[r].1], (v, base, hkv, d));
+        return;
+    }
+    // The unit's output rows: one piece's slice as it is (every unit of a decode),
+    // else walked across its pieces.
+    let mut outs = match pieces {
+        [p] => Outs::One(&mut *p.out),
+        _ => Outs::Many(pieces),
+    };
+    scratch::with(&VROW, if values.is_packed() { d } else { 0 }, 0.0, |tmp| {
+        for (keys_seen, r0) in key_runs(rows) {
+            let end = keys_seen.end;
+            for s in keys_seen {
+                match values {
+                    Values::F32(v) if prefetch => prefetch_ahead(v, (s, end, hkv, base), d),
+                    Values::Packed { bytes, row_bytes, .. } if prefetch => prefetch_ahead(bytes, (s, end, hkv, base), row_bytes),
+                    _ => {}
+                }
+                if (r0..n_rows).all(|r| scores[r * n_keys + s] == 0.0) {
+                    continue;
+                }
+                let v = values.row(s * hkv + base, d, tmp);
+                let w = |r: usize| scores[r * n_keys + s];
+                match &mut outs {
+                    Outs::One(out) => add_value(out.chunks_mut(d), r0, w, v),
+                    Outs::Many(ps) => add_value(ps.iter_mut().flat_map(|p| p.out.chunks_mut(d)), r0, w, v),
+                }
+            }
+        }
     });
 }
 

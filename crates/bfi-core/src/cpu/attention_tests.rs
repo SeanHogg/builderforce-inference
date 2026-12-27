@@ -239,6 +239,62 @@ fn regression_a_windowed_unit_scores_no_key_before_its_first_window() {
 }
 
 #[test]
+fn regression_score_scratch_and_masked_prefixes_are_local_to_the_unit() {
+    // Exercise the actual non-panel unit on this thread. A nonzero head, an unaligned
+    // first key and a window crossing a block boundary expose offset mistakes.
+    let (h, hkv, d) = (1, 2, 32);
+    for (tq, width) in [(1, 0), (3, 0), (1, 1), (3, attention_blocks::KEY_BLOCK + 1)] {
+        let q = synthetic_floats(tq * hkv * d, 41);
+        for first in [0, 3, 4099] {
+            let span = width + tq - 1;
+            let k = synthetic_floats((first + span) * hkv * d, 42);
+            let v = synthetic_floats(k.len(), 43);
+            let mut out = vec![0.0; tq * d];
+            let mut pieces: Vec<_> = out.chunks_mut(d).enumerate()
+                .map(|(t, out)| Piece { unit: (h, 0, 0), t, r0: 0, out }).collect();
+            attend_unit(&mut pieces, &q, d, Kernel::F32(&k, d), Values::F32(&v), (h, hkv, 1),
+                &|t| (first + t, first + t + width));
+            let rows = ROWS.with(Cell::take);
+            assert_eq!(SCORES.with(Cell::take).len(), tq * span, "first={first} width={width}");
+            assert_eq!(rows.iter().map(|r| r.2).sum::<usize>(), tq * (tq - 1) / 2);
+            for (t, got) in out.chunks_exact(d).enumerate() {
+                let at = (first + t) * hkv * d;
+                let end = at + width * hkv * d;
+                let want = reference(&q[t * hkv * d..], &k[at..end], &v[at..end], (1, hkv, d), (width, hkv));
+                let head = &want[h * d..(h + 1) * d];
+                assert!(got.iter().zip(head).all(|(a, b)| a.to_bits() == b.to_bits()), "first={first} t={t}");
+            }
+        }
+    }
+}
+
+#[test]
+fn regression_packed_window_offsets_match_individually_trimmed_queries() {
+    use crate::tensor::Storage;
+    let (tq, hq, d, tk, hkv) = (3, 4, 32, 173, 2);
+    let q = synthetic_floats(tq * hq * d, 51);
+    let window = Some(KeyWindow { keys: 9, n_tokens: tq });
+    for dtype in [DType::F16, DType::Q8_0] {
+        let cache = |seed| {
+            let mut c = CpuBackend.alloc(&[tk, hkv, d], dtype).unwrap();
+            kv::store(&mut c, 0, &Tensor::f32(vec![tk, hkv, d], synthetic_floats(tk * hkv * d, seed))).unwrap();
+            c
+        };
+        let (k, v) = (cache(52), cache(53));
+        let Storage::Quant { ggml_id, bytes, .. } = &k.storage else { unreachable!() };
+        let keys = Kernel::packed(*ggml_id, bytes, d).unwrap().unwrap();
+        let Storage::Quant { bytes, .. } = &v.storage else { unreachable!() };
+        let values = Values::Packed { ty: bfi_gguf::lookup_type(*ggml_id).unwrap(), bytes, row_bytes: bytes.len() / (tk * hkv) };
+        let got = attend_window(&q, keys, values, (tq, hq, d), (tk, hkv), true, window);
+        for (t, row) in got.chunks_exact(hq * d).enumerate() {
+            let one = Tensor::f32(vec![1, hq, d], q[t * hq * d..(t + 1) * hq * d].to_vec());
+            let want = kv::attention_windowed(&one, &k, &v, tk - tq + t + 1, window).unwrap();
+            assert!(row.iter().zip(want.as_f32().unwrap()).all(|(a, b)| a.to_bits() == b.to_bits()), "{dtype:?} t={t}");
+        }
+    }
+}
+
+#[test]
 fn regression_prefetching_ahead_stays_in_bounds_and_keeps_a_decodes_bits() {
     // regression: a decode's unit read one K/V head's rows a page apart, which the
     // hardware prefetcher does not follow; `prefetch_ahead` now hints the row
