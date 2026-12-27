@@ -51,6 +51,16 @@ impl TensorStream {
         self.header.as_ref()
     }
 
+    /// Release the parsed metadata (including vocabulary and merges) after the caller
+    /// has extracted everything it needs. Subsequent [`Self::header`] calls still expose
+    /// tensor descriptors, alignment and offsets, with an empty metadata map. This is
+    /// optional and has no effect before a header has been parsed.
+    pub fn discard_metadata(&mut self) {
+        if let Some(header) = &mut self.header {
+            header.metadata.clear();
+        }
+    }
+
     /// Bytes consumed so far (header + tensor data + padding).
     pub fn consumed(&self) -> u64 {
         self.pos + self.head.len() as u64
@@ -224,6 +234,34 @@ mod tests {
             assert_eq!(got[1].info.name, "b");
             assert_eq!(got[1].bytes.len(), 36);
             assert_eq!(got[1].bytes, file.tensor_bytes("b").unwrap());
+        }
+    }
+
+    #[test]
+    fn discarding_metadata_is_optional_and_keeps_the_tensor_index_and_partial_bytes() {
+        let bytes = sample();
+        let file = crate::GgufFile::from_bytes("m", bytes.clone()).unwrap();
+        let (start, end) = file.header().span(file.header().tensor("b").unwrap()).unwrap();
+        let split = start as usize + 1;
+        for discard in [false, true] {
+            let mut stream = TensorStream::new();
+            stream.discard_metadata(); // too early, no effect
+            let first = stream.push(&bytes[..split]).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(stream.header().unwrap().architecture(), Some("qwen3"));
+            if discard {
+                stream.discard_metadata();
+            }
+            assert!(stream.push(&bytes[split..end as usize - 1]).unwrap().is_empty());
+            assert!(matches!(stream.finish(), Err(GgufError::Truncated)));
+            let last = stream.push(&bytes[end as usize - 1..]).unwrap();
+            stream.finish().unwrap();
+            let header = stream.header().unwrap();
+            assert_eq!(header.metadata.is_empty(), discard);
+            assert_eq!(header.alignment, 64);
+            assert_eq!(header.span(header.tensor("b").unwrap()).unwrap(), (start, end));
+            assert_eq!(last.len(), 1);
+            assert_eq!(last[0].bytes, file.tensor_bytes("b").unwrap());
         }
     }
 
