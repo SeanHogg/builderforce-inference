@@ -181,7 +181,7 @@ jobs:
           if [[ "$VERIFY_ONLY" == true && -n "$BF_CI_TAG" ]]; then
             gh release download "$BF_CI_TAG" --pattern builderforce.vsix --dir "$RUNNER_TEMP/vsix"
           elif [[ -n "$BF_URL" ]]; then
-            curl -fsSL "$BF_URL" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
+            curl -fsSL --retry 3 --retry-all-errors "$BF_URL" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           else
             # No URL given: the newest builderforce.builderforce-ai on the Visual Studio Marketplace,
             # which Builderforce.ai's release workflow publishes after its own VSIX gates pass.
@@ -196,7 +196,7 @@ jobs:
             curl -fsSL --compressed --retry 3 "${src#* }" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           fi
           if [[ -n "$SPAWN_URL" ]]; then
-            curl -fsSL "$SPAWN_URL" -o "$RUNNER_TEMP/vsix/spawn.vsix"
+            curl -fsSL --retry 3 --retry-all-errors "$SPAWN_URL" -o "$RUNNER_TEMP/vsix/spawn.vsix"
           else
             spawn="$RUNNER_TEMP/spawn"
             git clone --filter=blob:none https://github.com/SeanHogg/builderforce-spawn.git "$spawn"

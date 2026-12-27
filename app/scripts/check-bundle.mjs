@@ -6,7 +6,7 @@
 //   node app/scripts/check-bundle.mjs --platform <p> --arch <a> --version <v>
 import { assertSynapseProduct } from './branding.mjs';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,7 +80,8 @@ function checkDmg(dmg, platform) {
  * scratch folder, without launching the app afterwards. The runner is thrown away after the job.
  */
 function checkSetup(setup, platform) {
-  const dir = mkdtempSync(join(tmpdir(), 'synapse-setup-'));
+  // Windows TEMP can use an 8.3 alias (RUNNER~1). WScript resolves the link to the long name.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'synapse-setup-')));
   const args = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', `/DIR=${dir}`, '/MERGETASKS=!runcode'];
   const r = spawnSync(setup, args, { stdio: 'inherit', timeout: 15 * 60_000 });
   if (r.status !== 0) fail(`${setup} ${args.join(' ')} failed (exit ${r.status ?? r.error?.message})`);

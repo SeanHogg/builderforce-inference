@@ -28,3 +28,16 @@ test('regression: first launch stays on the starter list instead of opening a fe
   assert.match(patch, /^-.*else if .*showFeaturedWalkthrough.*experimentalOnboarding/m);
   assert.doesNotMatch(additions, /experimentalOnboarding/);
 });
+
+test('regression: setup uses the long temporary path resolved by the Windows shell', () => {
+  const check = read('./check-bundle.mjs');
+  assert.match(check, /const dir = realpathSync\.native\(mkdtempSync\(join\(tmpdir\(\), 'synapse-setup-'/);
+  assert.ok(check.includes('/DIR=${dir}') && check.includes("'-InstallDir', dir"));
+});
+
+test('regression: retry transient DNS failures fetching extension packages', () => {
+  const workflow = read('../../.github/workflows/synapse.yml');
+  for (const url of ['$BF_URL', '$SPAWN_URL']) {
+    assert.ok(workflow.includes(`curl -fsSL --retry 3 --retry-all-errors "${url}"`));
+  }
+});
