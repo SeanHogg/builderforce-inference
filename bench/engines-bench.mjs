@@ -191,6 +191,10 @@ export function runOnce(name, exe, gguf, threads) {
     : ['-m', gguf, '-p', String(PP), '-n', String(TG), '-t', String(threads), '-r', '1'];
   const env = { ...process.env };
   if (isBfi) env.BFI_THREADS = String(threads);
+  return runWithLoad(exe, args, env);
+}
+
+export function runWithLoad(exe, args, env) {
   // Other load while the run is in flight: the machine's busy time minus the run's own.
   let during = null;
   let sampler;
