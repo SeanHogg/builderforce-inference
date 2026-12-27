@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use bfi_core::{Backend, CpuBackend, DType, Tensor};
 
@@ -9,7 +10,11 @@ use crate::state::StateLayout;
 const VOCAB: usize = 3;
 
 fn state(n_ctx: usize) -> SeqState {
-    SeqState::allocate(&StateLayout {
+    SeqState::allocate(&layout(n_ctx))
+}
+
+fn layout(n_ctx: usize) -> StateLayout {
+    StateLayout {
         n_layer: 0,
         n_ctx,
         n_head_kv: 1,
@@ -17,14 +22,15 @@ fn state(n_ctx: usize) -> SeqState {
         n_recurrent: 0,
         recurrent_shape: [0, 0, 0],
         kv_dtype: DType::F32,
-    })
+    }
 }
 
 /// A decoder whose hidden row is the token id, and whose head scores row `x` as
-/// `[x, 2x, 3x]`. It counts `hidden` calls, so a batched pass is visible.
+/// `[x, 2x, 3x]`. Count the layer and head calls separately.
 #[derive(Default)]
 struct Toy {
     hidden_calls: AtomicUsize,
+    head_calls: Arc<AtomicUsize>,
     batched: bool,
 }
 
@@ -37,6 +43,7 @@ impl Decoder for Toy {
         Ok(x)
     }
     fn head(&self, x: &Tensor) -> anyhow::Result<Vec<Logits>> {
+        self.head_calls.fetch_add(1, Ordering::Relaxed);
         let rows = tutil::as_f32(x)?;
         Ok(rows.iter().map(|&v| Logits { values: vec![v, 2.0 * v, 3.0 * v] }).collect())
     }
@@ -78,7 +85,30 @@ impl Model for Toy {
         }
     }
     fn state_layout(&self) -> StateLayout {
-        unreachable!("the tests allocate their own state")
+        layout(self.n_ctx())
+    }
+}
+
+#[test]
+fn regression_prefill_skips_only_a_decoder_head_and_checks_tokens_before_appending() {
+    for batched in [true, false] {
+        let toy = Toy { batched, ..Toy::default() };
+        let heads = toy.head_calls.clone();
+        let mut session = crate::Session::try_new(Box::new(toy), 0).unwrap();
+        session.prefill(&[1, 2, 0, 1]).unwrap();
+        let expected = usize::from(!batched);
+        assert_eq!(heads.load(Ordering::Relaxed), expected, "only the fallback runs forward");
+        assert_eq!(session.n_past(), 4);
+
+        for tokens in [&[][..], &[1, 3], &[0; 5]] {
+            let err = session.prefill(tokens).unwrap_err().to_string();
+            assert_eq!(err, session.forward(tokens).unwrap_err().to_string());
+            assert_eq!(session.n_past(), 4);
+            assert_eq!(heads.load(Ordering::Relaxed), expected);
+        }
+        assert_eq!(session.forward(&[0, 1, 0, 2]).unwrap(), [2.0, 4.0, 6.0]);
+        assert_eq!(session.n_past(), 8);
+        assert_eq!(heads.load(Ordering::Relaxed), expected + 1);
     }
 }
 

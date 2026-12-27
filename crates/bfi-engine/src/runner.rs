@@ -184,7 +184,7 @@ impl Runner {
                 m.gpu().drain().await.map_err(|e| gpu_error(Kind::Engine, &e))
             }
             Self::Cpu(s) => {
-                s.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+                s.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(())
             }

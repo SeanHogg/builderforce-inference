@@ -51,3 +51,35 @@ fn regression_a_header_says_what_a_loaded_sequence_keeps_in_every_family() {
         assert_eq!(state.snapshot_bytes(TOKENS) as u64, kept, "{arch}: the file load's sequence");
     }
 }
+
+#[test]
+fn regression_prefill_keeps_the_same_state_and_next_logits_for_every_cpu_family() {
+    fn state_bits(session: &Session) -> Vec<Vec<u32>> {
+        let host = session.state().host().unwrap();
+        host.k.iter().chain(&host.v).chain(host.recurrent.iter().flatten())
+            .map(|t| t.as_f32().unwrap().iter().map(|x| x.to_bits()).collect())
+            .collect()
+    }
+
+    for (arch, gguf) in toys() {
+        let load = || crate::test_fixtures::stream_session(&gguf, None, 8).unwrap();
+        let (mut scored, mut skipped) = (load(), load());
+        // Start from an existing prefix, then append a full group at nonzero positions.
+        scored.forward(&[1]).unwrap();
+        skipped.forward(&[1]).unwrap();
+        let group = [2, 3, 0, 1];
+        scored.forward(&group).unwrap();
+        skipped.prefill(&group).unwrap();
+        assert_eq!(skipped.n_past(), 5, "{arch}");
+        assert_eq!(state_bits(&skipped), state_bits(&scored), "{arch}: after prefill");
+
+        // Score the prompt tail and decode one more token.
+        for tokens in [&[2, 0][..], &[3]] {
+            let bits = |session: &mut Session| {
+                session.forward(tokens).unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&mut skipped), bits(&mut scored), "{arch}: logits");
+        }
+        assert_eq!(state_bits(&skipped), state_bits(&scored), "{arch}: after decode");
+    }
+}

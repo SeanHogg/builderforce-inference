@@ -1,6 +1,5 @@
-//! One sequence on a host-tensor [`Model`]: the model plus its [`SeqState`], with the
-//! two operations a chat loop needs between turns — append tokens and get the last
-//! token's logits, and rewind to a cached prefix.
+//! One sequence on a host-tensor [`Model`]: the model plus its [`SeqState`], with
+//! operations to append tokens with or without logits and rewind to a cached prefix.
 //!
 //! This is what `BfiEngine`'s CPU backend drives (`bfi-web` and `bfi-node`): the
 //! SAME `Model` / `Backend` path the native `bfi` runs, sized to a KV budget instead of
@@ -64,6 +63,19 @@ impl Session {
     /// recurrent layers restarts from empty when asked to rewind at all.
     pub fn rewind(&mut self, n: usize) {
         self.state.rewind_or_clear(n);
+    }
+
+    /// Append a leading prompt group and discard its output. A decoder commits all
+    /// sequence state in `hidden`, before the output norm and vocabulary projection.
+    /// The final group still needs [`Self::forward`] for the next-token logits.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        let pos = self.checked_positions(tokens)?;
+        if let Some(decoder) = self.model.decoder() {
+            decoder.hidden(tokens, &pos, &mut self.state)?;
+        } else {
+            self.model.forward(tokens, &pos, &mut self.state)?;
+        }
+        Ok(())
     }
 
     /// Append `tokens` and return the last token's logits (`n_vocab` floats). Errors
