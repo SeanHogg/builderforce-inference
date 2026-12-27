@@ -54,7 +54,9 @@ fn file_logits(bytes: &[u8], prompt: &[u32], step: u32) -> (Vec<f32>, Vec<f32>) 
 fn regression_streamed_bonsai_reuses_every_packed_matrix_buffer() {
     // Two layers with seven Q1 matrices apiece, token embedding and optional output.
     // Check ownership across the actual stream -> loader -> dyn Backend boundary.
-    for (tied, count, total) in [(true, 15, 50_976), (false, 16, 51_264)] {
+    let layer_blocks = 128 + 64 + 64 + 128 + 3 * 256;
+    for (tied, count, tables) in [(true, 15, 1), (false, 16, 2)] {
+        let total = (2 * layer_blocks + tables * 16) * bfi_gguf::BLOCK_Q1_0_BYTES;
         let mut stream = TensorStream::new();
         let mut done = stream.push(&bonsai_toy(tied)).unwrap();
         done.extend(stream.flush_header().unwrap());
