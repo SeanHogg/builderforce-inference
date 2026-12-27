@@ -4,8 +4,9 @@
 // (.deb listed with dpkg-deb; .dmg mounted read-only; the Windows setup .exe installed silently into a
 // scratch folder, as there is no Inno listing tool on the runner).
 //   node app/scripts/check-bundle.mjs --platform <p> --arch <a> --version <v>
+import { assertSynapseProduct } from './branding.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +43,7 @@ function requireBundle(where, platform, present) {
 function checkPackaged({ platform, arch }) {
   const appRoot = join(BUILD, ...appRootPath(platform, arch));
   requireBundle(`packaged app (${appRoot})`, platform, listBfiDir(appRoot));
+  assertSynapseProduct(JSON.parse(readFileSync(join(appRoot, 'product.json'), 'utf8')));
   const binary = join(appRoot, BFI_DIR, bfiBinaryName(platform));
   const r = spawnSync(binary, ['--version'], { encoding: 'utf8' });
   if (r.status !== 0) fail(`${binary} --version failed (exit ${r.status ?? r.error?.message}): ${r.stderr}`);
@@ -87,6 +89,9 @@ function checkSetup(setup, platform) {
   const appRoot = roots.find((p) => existsSync(p));
   if (!appRoot) fail(`${setup} installed no resources/app under ${dir}`);
   requireBundle(`${setup} (installed at ${appRoot})`, platform, listBfiDir(appRoot));
+  const check = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File',
+    join(APP, 'scripts', 'check-shortcut.ps1'), '-InstallDir', dir], { stdio: 'inherit' });
+  if (check.status !== 0) fail('Windows setup did not create a working Synapse desktop shortcut');
 }
 
 function main() {

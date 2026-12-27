@@ -19,9 +19,7 @@ generated dependency list in its Debian package.
 `003-download-debian-dependency-tool-once.patch` fetches the pinned Chromium scanner once per
 dependency calculation and stops on an HTTP error before invoking Perl.
 
-## First CI-time task
-
-Upstream hard-codes "Visual Studio Code" in the Welcome / walkthrough strings (and a few other UI strings).
-`product.json` cannot override those, and a patch cannot be authored without a checkout. So the first task, on
-the first real CI build, is to clone the pinned tag, grep for "Visual Studio Code" / "VS Code" in user-visible
-strings, and commit the minimal `0001-branding.patch` that renames them to "Synapse".
+`004-synapse-welcome.patch` enables the Windows desktop shortcut by default and keeps
+the installer opt-out. The desktop opens the Synapse Welcome page with the bundled
+BuilderForce project starter. The upstream sign-in overlay requires a default chat agent,
+which Synapse deliberately omits. Keep its registration and startup dependency out together.

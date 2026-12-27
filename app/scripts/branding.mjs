@@ -1,0 +1,30 @@
+import { accessSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export function assertSynapseProduct(product) {
+  if (product.nameShort !== 'Synapse' || product.nameLong !== 'Synapse' ||
+      product.applicationName !== 'synapse' || product.defaultChatAgent) {
+    throw new Error('Expected Synapse desktop identity without a default chat provider');
+  }
+}
+
+// Retain the upstream CSS paths and embed our shipped PNG without an external image dependency.
+export function brandWorkbench(root, logo) {
+  const workbench = join(root, 'src/vs/workbench');
+  const read = file => readFileSync(join(workbench, file), 'utf8');
+  const welcome = 'contrib/welcomeGettingStarted';
+  if (read('workbench.common.main.ts').includes('welcomeOnboarding.contribution.js') ||
+      read(welcome + '/browser/startupPage.ts').includes('IOnboardingService') ||
+      !read(welcome + '/common/gettingStartedContent.ts').includes('command:builderforce.newAiProject')) {
+    throw new Error('Expected the BuilderForce starter without the sign-in overlay');
+  }
+  const paths = ['media/code-icon.svg', ...['dark', 'light', 'hcDark', 'hcLight'].map(
+    theme => 'parts/editor/media/letterpress-' + theme + '.svg')];
+  for (const path of paths) {
+    const opacity = path.startsWith('media/') ? 1 : 0.28;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" width="256" height="256"><image width="256" height="256" opacity="${opacity}" xlink:href="data:image/png;base64,${logo.toString('base64')}"/></svg>`;
+    const target = join(workbench, 'browser', path);
+    accessSync(target);
+    writeFileSync(target, svg);
+  }
+}

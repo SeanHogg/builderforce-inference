@@ -5,6 +5,11 @@ the way VSCodium does. This repo does **not** contain the editor source: `script
 the pinned upstream tag into `app/.build/vscode` (gitignored), overlays Synapse's branding and
 extensions, and runs upstream's own packaging. Design: `Builderforce.ai/docs/specs/tasks/synapse-vscode-fork.md` section 1.
 
+Windows Setup selects **Create a desktop icon** on a fresh install. The shortcut targets
+Synapse.exe directly and uses its embedded BuilderForce logo. Clear the checkbox to opt out
+or pass `/MERGETASKS=!desktopicon` for unattended installs. Setup remembers earlier choices.
+The first-run Welcome page offers **New Project from Starter** without a Copilot login.
+
 ## Files
 
 | Path | Purpose |

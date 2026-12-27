@@ -12,6 +12,7 @@ import {
   appRootPath, BFI_DIR, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
 } from './lib.mjs';
 import { copyNotices } from '../../scripts/notices.mjs';
+import { brandWorkbench } from './branding.mjs';
 import { makeDmg } from './make-dmg.mjs';
 
 // Stages: `fetch` (clone upstream, so CI can read its .nvmrc), `package` (up to the packaged app with the
@@ -89,6 +90,7 @@ function copyIcons(platform) {
   };
   const [from, to] = map[platform];
   cpSync(join(APP, 'icons', from), join(SRC, to));
+  brandWorkbench(SRC, readFileSync(join(APP, 'icons', '128x128@2x.png')));
 }
 
 /**
