@@ -2,7 +2,7 @@
 # from main (COM-G040). The build job runs on any branch it is dispatched on: the default
 # artifact (pkg/), the threaded CPU artifact (pkg-threads/) and every file package.json ships.
 # The publish job runs on main only, on the files the build job made: it publishes and tags
-# bfi-web-v<version>. Needs the repository secret NPM_TOKEN.
+# bfi-web-v<version>. Only a new publish needs NPM_TOKEN.
 # scripts/publish-workflows.test.mjs holds the publish job to main.
 name: bfi-web
 
@@ -10,27 +10,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main, 'bench/bfi-web-*']
-    paths:
-      - 'crates/bfi-web/**'
-      - 'crates/bfi-engine/**'
-      - 'crates/bfi-core/**'
-      - 'crates/bfi-models/**'
-      - 'crates/bfi-runtime/**'
-      - 'crates/bfi-prefix/**'
-      - 'crates/bfi-gguf/**'
-      - 'scripts/npm-publish.mjs'
-      - 'scripts/npm-publish.test.mjs'
-      - 'scripts/notices.mjs'
-      - 'scripts/rust-std-notices.mjs'
-      - 'scripts/notices.test.mjs'
-      - 'scripts/crate-notices.test.mjs'
-      - 'scripts/crate-texts.test.mjs'
-      - 'scripts/rust-std-notices.test.mjs'
-      - 'scripts/publish-workflows.test.mjs'
-      - 'LICENSE'
-      - 'THIRD_PARTY_NOTICES'
-      - 'Cargo.lock'
-      - '.github/workflows/bfi-web.yml'
 
 permissions:
   contents: read
@@ -41,7 +20,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: detect
+        run: node scripts/npm-detect.mjs crates/bfi-web bfi-web-v
+
   build:
+    needs: detect
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

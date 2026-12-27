@@ -5,7 +5,7 @@
 //   node scripts/npm-publish.mjs <package-dir> <tag-prefix>
 //   e.g. node scripts/npm-publish.mjs crates/bfi-node bfi-node-v   → tag bfi-node-v2026.12.23
 //
-// Needs NODE_AUTH_TOKEN (the NPM_TOKEN secret) and, to tag, a checkout with push rights.
+// Only a new publish needs NODE_AUTH_TOKEN. Tagging needs a checkout with push rights.
 // NPM_PROVENANCE=false drops `--provenance` (e.g. a private fork).
 // A package dir may hold `platforms.json` ({"platforms":[…]}); a `files` glob such as
 // `bfi_node.*.node` is then expanded to one required file per platform.
@@ -18,21 +18,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { copyNotices, REPO_ROOT } from './notices.mjs';
 import { requireStd } from './rust-std-notices.mjs';
-
-/** `npm view <name>@<version> version` printed exactly this version ⇒ it is on npm. */
-export function isPublished(viewOutput, version) {
-  return String(viewOutput ?? '').trim() === version;
-}
-
-/** npm's "this package/version does not exist" — the expected first-publish answer. */
-export function isNotFound(text) {
-  return /E404|404 Not Found|is not in this registry/i.test(String(text ?? ''));
-}
-
-export function tagName(prefix, version) {
-  if (!prefix || !version) throw new Error('tagName needs a tag prefix and a version');
-  return `${prefix}${version}`;
-}
+import { npmView, tagName, runCaptured, versionPublished, remoteTagExists } from './npm-detect.mjs';
 
 /** Expand `*` entries into one path per platform; literal entries pass through. */
 export function expandPlatformGlobs(files, platforms) {
@@ -69,14 +55,6 @@ function run(cmd, args, opts = {}) {
   return r.stdout ?? '';
 }
 
-/** stdout of a command, with stderr captured (and echoed) so failures can be classified. */
-function runCaptured(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
-  if (r.error) throw r.error;
-  if (r.stderr) process.stderr.write(r.stderr);
-  return r;
-}
-
 /**
  * Which commit the release tag points at: the one being published now, or — when the version was
  * already on npm — the commit it was published from (`gitHead`). null ⇒ do not tag.
@@ -84,14 +62,6 @@ function runCaptured(cmd, args, opts = {}) {
 export function tagTarget({ alreadyPublished, gitHead, sha }) {
   if (!alreadyPublished) return sha || 'HEAD';
   return String(gitHead ?? '').trim() || null;
-}
-
-/** `npm view <spec> <field>`: '' when the version does not exist, throws on any other failure. */
-export function npmView(spec, field = 'version', exec = runCaptured) {
-  const r = exec('npm', ['view', spec, field]);
-  if (r.status === 0) return r.stdout;
-  if (isNotFound(`${r.stderr}${r.stdout}`)) return '';
-  throw new Error(`npm view ${spec} failed (exit ${r.status}): ${r.stderr}`);
 }
 
 /** A full lowercase commit sha: the only `gitHead` that may reach a git command line. */
@@ -143,15 +113,19 @@ function expectedFiles(dir, pkg) {
   return expandPlatformGlobs(pkg.files ?? [], platforms);
 }
 
+/** Recheck after the build. An intervening publish leaves only tag recovery. */
+export function publishIfMissing({ name, version }, dir, env, exec = runCaptured, publish = run) {
+  if (versionPublished({ name, version }, exec)) return false;
+  if (!env.NODE_AUTH_TOKEN?.trim()) throw new Error('NPM_TOKEN secret is empty. A new npm publish requires it.');
+  publish('npm', publishArgs(env), { cwd: dir, stdio: 'inherit' });
+  return true;
+}
+
 function main() {
   const [dirArg, prefix] = process.argv.slice(2);
   if (!dirArg || !prefix) {
     console.error('usage: node scripts/npm-publish.mjs <package-dir> <tag-prefix>');
     process.exit(2);
-  }
-  if (!process.env.NODE_AUTH_TOKEN) {
-    console.error('::error::NPM_TOKEN secret is empty — add the repository secret NPM_TOKEN (npm token with read-write on the @seanhogg scope).');
-    process.exit(1);
   }
   const dir = resolve(dirArg);
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -170,17 +144,16 @@ function main() {
   if (notPacked.length) throw new Error(`${name} publish aborted — npm pack would omit: ${notPacked.join(', ')}`);
 
   const spec = `${name}@${version}`;
-  const alreadyPublished = isPublished(npmView(spec), version);
+  const alreadyPublished = !publishIfMissing(pkg, dir, process.env);
   if (alreadyPublished) {
     console.log(`::warning::${name} version ${version} already published; bump the version to publish`);
   } else {
-    run('npm', publishArgs(process.env), { cwd: dir, stdio: 'inherit' });
     console.log(`published ${name}@${version}`);
   }
 
   // CI owns the release tag; skip only if it already exists on origin.
   const tag = tagName(prefix, version);
-  if (run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`]).trim()) {
+  if (remoteTagExists(tag)) {
     console.log(`${tag} already exists on origin — skipping tag`);
     return;
   }

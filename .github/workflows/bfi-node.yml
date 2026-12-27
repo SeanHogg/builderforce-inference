@@ -6,34 +6,13 @@
 #
 #   node scripts/vendor-bfi-node.mjs --run <run-id>
 #
-# By hand, or when the engine's crates change on main — never on every push.
+# Each main push checks npm and the release tag. Dispatch to force a build.
 name: bfi-node
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - 'crates/bfi-node/**'
-      - 'crates/bfi-engine/**'
-      - 'crates/bfi-core/**'
-      - 'crates/bfi-models/**'
-      - 'crates/bfi-runtime/**'
-      - 'crates/bfi-gguf/**'
-      - 'crates/bf-home/**'
-      - 'Cargo.lock'
-      - 'scripts/npm-publish.mjs'
-      - 'scripts/npm-publish.test.mjs'
-      - 'scripts/notices.mjs'
-      - 'scripts/rust-std-notices.mjs'
-      - 'scripts/notices.test.mjs'
-      - 'scripts/crate-notices.test.mjs'
-      - 'scripts/crate-texts.test.mjs'
-      - 'scripts/rust-std-notices.test.mjs'
-      - 'scripts/publish-workflows.test.mjs'
-      - 'LICENSE'
-      - 'THIRD_PARTY_NOTICES'
-      - '.github/workflows/bfi-node.yml'
 
 permissions:
   contents: read
@@ -45,7 +24,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: detect
+        run: node scripts/npm-detect.mjs crates/bfi-node bfi-node-v
+
   addon:
+    needs: detect
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +92,7 @@ jobs:
           if-no-files-found: error
 
   # Publish @seanhogg/bfi-node to npm from main (COM-G040): every platform's .node, one package.
-  # Needs the repository secret NPM_TOKEN. Skips when the version is already on npm.
+  # Only a new publish needs NPM_TOKEN. Missing tags can be recovered without it.
   publish:
     needs: addon
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

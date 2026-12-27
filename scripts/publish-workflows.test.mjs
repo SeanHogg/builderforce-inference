@@ -28,23 +28,35 @@ for (const [file, build] of [['bfi-web.yml', 'build'], ['bfi-node.yml', 'addon']
     // regression: bfi-web.yml was one job limited to main, so the first wasm build of an engine
     // change was the one that published.
     const { head, jobs } = parse(file);
-    assert.deepEqual(Object.keys(jobs).sort(), [build, 'publish'].sort());
+    assert.deepEqual(Object.keys(jobs).sort(), [build, 'detect', 'publish'].sort());
     assert.equal(jobKey(jobs.publish, 'if'), MAIN_ONLY);
     assert.equal(jobKey(jobs.publish, 'needs'), build);
     assert.match(jobs.publish, PUBLISHES);
-    assert.equal(jobKey(jobs[build], 'if'), undefined);
+    assert.equal(jobKey(jobs[build], 'needs'), 'detect');
+    assert.equal(jobKey(jobs[build], 'if'), "github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'");
     assert.doesNotMatch(jobs[build], PUBLISHES);
     assert.match(head, /^permissions:\s*\n {2}contents: read\s*$/m);
     assert.doesNotMatch(head, /write/);
     assert.match(head, /^ {2}workflow_dispatch:/m);
   });
 
-  test(`regression: ${file} runs when a test file it runs changes`, () => {
-    // regression: crate-texts.test.mjs and rust-std-notices.test.mjs were run but not in the path filter.
+  test(`regression: ${file} checks every main push with read-only permissions and no install`, () => {
     const { head, jobs } = parse(file);
-    const tests = Object.values(jobs).flatMap((job) => job.match(/scripts\/[\w-]+\.test\.mjs/g) ?? []);
-    assert.ok(tests.length > 0);
-    for (const name of tests) assert.ok(head.includes(`- '${name}'`), name);
+    const host = file.replace('.yml', '');
+    const args = 'crates/' + host + ' ' + host + '-v';
+    assert.ok(head.includes(host === 'bfi-web' ? "branches: [main, 'bench/bfi-web-*']" : 'branches: [main]'));
+    assert.doesNotMatch(head, /paths(-ignore)?:|branches-ignore:/);
+    assert.match(head, /cancel-in-progress: false/);
+    assert.doesNotMatch(jobs.detect, PUBLISHES);
+    assert.doesNotMatch(jobs.detect, /permissions:|secrets\.|install|cargo|rust-toolchain/);
+    assert.equal(releases(jobs.detect), false);
+    assert.deepEqual(unknownActions(jobs.detect), []);
+    assert.ok(jobs.detect.includes('build: ${{ steps.detect.outputs.build }}'));
+    assert.ok(jobs.detect.includes('run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs'));
+    assert.ok(jobs.detect.includes("- if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n        id: detect\n        run: node scripts/npm-detect.mjs " + args));
+    assert.ok(jobs.publish.includes('run: node scripts/npm-publish.mjs ' + args));
+    assert.match(jobs.publish, /id-token: write/);
+    assert.match(jobs.publish, /contents: write/);
   });
 }
 

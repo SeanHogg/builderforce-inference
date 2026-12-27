@@ -4,10 +4,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  isPublished, isNotFound, tagName, missingFiles, expandPlatformGlobs,
-  missingFromPack, strayGitignores, publishArgs, npmView, tagTarget,
+  publishIfMissing, missingFiles, expandPlatformGlobs,
+  missingFromPack, strayGitignores, publishArgs, tagTarget,
   isCommitSha, fetchCommit, resolveTagTarget, addNotices,
 } from './npm-publish.mjs';
+import { isPublished, isNotFound, tagName, npmView, needsBuild } from './npm-detect.mjs';
 import { BFI_NOTICES, copyNotices, REPO_ROOT } from './notices.mjs';
 import { STD_BEGIN, STD_END } from './rust-std-notices.mjs';
 
@@ -21,7 +22,7 @@ test('isPublished: exact version match only', () => {
 test('isNotFound: npm 404 spellings only', () => {
   assert.equal(isNotFound('npm error code E404'), true);
   assert.equal(isNotFound('npm ERR! 404 Not Found - GET https://registry.npmjs.org/@x%2fy'), true);
-  assert.equal(isNotFound("'@seanhogg/x@1' is not in this registry."), true);
+  assert.equal(isNotFound("'@seanhogg/x@1' is not in this registry."), false);
   assert.equal(isNotFound('npm error code ECONNRESET'), false);
   assert.equal(isNotFound('npm error code E401'), false);
   assert.equal(isNotFound(undefined), false);
@@ -180,3 +181,40 @@ for (const crate of ['bfi-node', 'bfi-web']) {
     }
   });
 }
+
+const pkg = { name: '@s/x', version: '1.0.0' };
+const missing = failed('npm error code E404');
+
+test('regression: the read-only gate skips only a published and tagged version', () => {
+  for (const [answer, tag, build] of [[missing, '', true], [ok(pkg.version), '', true], [ok(pkg.version), HEAD, false]]) {
+    const calls = [];
+    assert.equal(needsBuild(pkg, 'x-v', (cmd, args) => {
+      calls.push([cmd, ...args]);
+      return cmd === 'npm' ? answer : ok(tag);
+    }), build);
+    const expected = [['npm', 'view', '@s/x@1.0.0', 'version']];
+    if (answer !== missing) expected.push(['git', 'ls-remote', '--tags', '--refs', 'origin', 'refs/tags/x-v1.0.0']);
+    assert.deepEqual(calls, expected);
+  }
+  assert.throws(() => needsBuild(pkg, 'x-v', cmd => cmd === 'npm' ? ok(pkg.version) : failed('timeout')), /Cannot check release tag/);
+});
+
+test('regression: both gates fail closed on registry errors or an unexpected successful answer', () => {
+  for (const result of [failed('npm error code E401'), failed('npm error code E503\n404 Not Found'), failed('timeout'), ok(''), ok('1.0.1')]) {
+    const exec = () => result;
+    assert.throws(() => needsBuild(pkg, 'x-v', exec), /npm/);
+    assert.throws(() => publishIfMissing(pkg, '.', { NODE_AUTH_TOKEN: 'test' }, exec, assert.fail), /npm/);
+  }
+});
+
+test('regression: a second npm check skips an intervening publish without needing a token for tag recovery', () => {
+  const answers = [missing, ok(pkg.version)];
+  const exec = () => answers.shift();
+  assert.equal(needsBuild(pkg, 'x-v', exec), true);
+  assert.equal(publishIfMissing(pkg, '.', {}, exec, assert.fail), false);
+  assert.equal(answers.length, 0);
+  assert.throws(() => publishIfMissing(pkg, '.', {}, () => missing, assert.fail), /NPM_TOKEN/);
+  const calls = [];
+  assert.equal(publishIfMissing(pkg, '.', { NODE_AUTH_TOKEN: 'test' }, () => missing, (...args) => calls.push(args)), true);
+  assert.deepEqual(calls, [['npm', ['publish', '--access', 'public', '--provenance'], { cwd: '.', stdio: 'inherit' }]]);
+});

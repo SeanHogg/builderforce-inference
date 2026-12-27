@@ -248,6 +248,16 @@ Optional: `BFI_LLAMA_TOKENIZE` (llama-tokenize binary), `BFI_LLAMA_IDS` / `BFI_L
 
 History was extracted from `SeanHogg/Builderforce.ai` (`desktop/`).
 
+## npm releases
+
+Bump the versions in Cargo.toml, both npm manifests and the CLI release notes together.
+Every push to main checks each package on npm and its matching Git tag. A missing version
+or tag triggers that package’s build and tests. CI checks npm again before publishing with
+provenance. Only a new publication needs NPM_TOKEN. Tag recovery uses npm’s gitHead.
+
+Dispatch bfi-node or bfi-web to force a build. Only main can publish. Pushes to
+`bench/bfi-web-*` also build the web artifacts for testing.
+
 ## License
 
 MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
