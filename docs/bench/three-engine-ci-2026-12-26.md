@@ -4,7 +4,7 @@ This compares the CPU CLI built from release commit `194ced52` with the official
 
 - On Xeon 6975P-C with two threads, bfi’s fixed-token decode range was above all three references for four of five models. Qwen3-0.6B Q8_0 overlapped both llama.cpp builds.
 - On Neoverse N2 with four threads, bfi’s fixed-token range was above all three on all five models. On both machines, bfi’s minimum prompt rate exceeded each reference maximum in the main run.
-- The command requested pp512. The separate count check found **513 actual bfi tokens** on every model because the repeated text included a trailing space. The other builds read 512. Treat these as nominal-length results. Each engine uses its own synthetic input. The tables measure isolated throughput and do not predict the latency of a complete agent turn.
+- The command requested pp512. The separate count check found **513 actual bfi tokens** on every model because the repeated text included a trailing space. The other builds read 512. For equal token counts see the [512-token follow-up](#prompt-reading-at-exactly-512-tokens). Each engine uses its own synthetic input. The tables measure isolated throughput and do not predict the latency of a complete agent turn.
 
 [Run 52046840864](https://github.com/SeanHogg/builderforce-inference/actions/runs/52046840864) used interleaved rounds without speculative decoding. Each cell shows minimum / median / maximum tokens per second (sample count). A dash means insufficient samples.
 
@@ -78,3 +78,22 @@ The separate length sweep used Qwen3-0.6B. These rows show the requested 2,048-t
 At this length ik led on the Xeon and bfi led on the N2. Both machines used more peak memory for bfi than for ik. The next profiling target is long x64 prompts.
 
 The two main jobs each recorded 210 valid samples across six builds, including the older bfi control and a llama.cpp build with repacking disabled. The two control builds are omitted from the main tables. In the separate length sweep the older bfi control at `cd67a87` did not support `--metrics-json`, leaving 42 missing samples per machine for that control. No historical comparison is drawn from those missing rows.
+
+## Prompt reading at exactly 512 tokens
+
+[Run 52056710316](https://github.com/SeanHogg/builderforce-inference/actions/runs/52056710316) repeated the prompt comparison with the same engine versions and model files. With `--pp 511 --tg 1 --metrics-json`, bfi repeated the text 511 times and reported exactly 512 prompt tokens in all 70 measurements. All 210 llama-bench rows also reported 512 tokens. Each engine used its own synthetic input. Each cell shows minimum / median / maximum prompt tokens/s over seven clean interleaved rounds.
+
+The x64 runner changed from a Xeon 6975P-C to a Xeon Platinum 8573C, so the two runs cannot isolate the effect of one token. On the 8573C, bfi trailed ik on Qwen3-1.7B Q4_K_M. On Qwen3-0.6B Q4_K_M, the gap between bfi’s minimum and ik’s maximum was just 0.02 tokens/s (398.75 vs 398.73). On the N2, bfi’s minimum exceeded all three reference maxima on every model.
+
+| CPU (threads) | Model | bfi | Official | Source | ik |
+| --- | --- | --- | --- | --- | --- |
+| Xeon 8573C (2) | Qwen3-0.6B-Q4_K_M | 398.75 / 403.37 / 408.14 | 235.89 / 236.89 / 237.87 | 238.00 / 238.78 / 239.18 | 356.20 / 396.90 / 398.73 |
+| Xeon 8573C (2) | Qwen3-0.6B-Q8_0 | 476.81 / 482.22 / 490.11 | 148.99 / 150.31 / 150.52 | 150.34 / 151.29 / 151.84 | 463.19 / 463.85 / 466.05 |
+| Xeon 8573C (2) | Qwen3-1.7B-Q4_K_M | 160.25 / 162.46 / 164.35 | 90.08 / 90.29 / 90.42 | 88.76 / 89.72 / 89.83 | 168.44 / 168.78 / 170.01 |
+| Xeon 8573C (2) | Qwen3-4B-Q4_K_M | 69.49 / 69.80 / 70.38 | 34.91 / 34.97 / 35.00 | 34.63 / 34.76 / 34.79 | 65.78 / 66.16 / 66.64 |
+| Xeon 8573C (2) | Bonsai-1.7B-Q1_0 | 197.96 / 199.36 / 201.21 | 34.89 / 35.10 / 35.17 | 35.00 / 35.07 / 35.12 | 51.06 / 53.07 / 53.26 |
+| Neoverse N2 (4) | Qwen3-0.6B-Q4_K_M | 465.41 / 468.10 / 473.11 | 140.11 / 142.94 / 145.32 | 137.86 / 138.83 / 139.61 | 212.67 / 297.76 / 299.40 |
+| Neoverse N2 (4) | Qwen3-0.6B-Q8_0 | 471.94 / 475.84 / 482.50 | 166.89 / 169.85 / 170.70 | 158.71 / 160.54 / 161.39 | 320.76 / 322.97 / 324.22 |
+| Neoverse N2 (4) | Qwen3-1.7B-Q4_K_M | 191.58 / 194.97 / 197.45 | 77.67 / 78.24 / 78.84 | 77.37 / 77.82 / 78.19 | 114.84 / 115.83 / 116.49 |
+| Neoverse N2 (4) | Qwen3-4B-Q4_K_M | 74.59 / 75.35 / 76.61 | 30.26 / 30.33 / 30.64 | 30.11 / 30.20 / 30.26 | 44.79 / 45.20 / 45.25 |
+| Neoverse N2 (4) | Bonsai-1.7B-Q1_0 | 201.63 / 206.11 / 208.54 | 101.55 / 101.90 / 102.15 | 92.14 / 92.39 / 92.80 | 78.48 / 78.58 / 78.86 |
