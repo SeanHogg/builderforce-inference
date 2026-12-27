@@ -89,6 +89,5 @@ VSIX URL or let CI package the pinned Spawn source. This run uploads installers 
 
 - **No self-update.** `updateUrl` is deliberately unset: there is no Synapse update server yet, so an installed Synapse does not
   self-update until an update endpoint exists (users reinstall from the release page). Do not point it at a made-up URL.
-- Hard-coded "Visual Studio Code" walkthrough strings need upstream patches; see `patches/README.md`.
 - Product fields that need checking against the pinned tag on the first build: the `win32ContextMenu` shape (only the `clsid`s are
   overridden; `appx` names come from upstream) and whether the `win32Tunnel*Mutex` / `darwinProfile*UUID` keys exist upstream.
