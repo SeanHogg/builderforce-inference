@@ -80,11 +80,8 @@ impl Tokenizer {
             .ok_or_else(|| anyhow!("missing tokenizer.ggml.tokens"))?;
         let tokens: Vec<String> = raw_tokens.into_iter().map(|s| s.to_string()).collect();
 
-        let raw_merges = h
-            .get("tokenizer.ggml.merges")
-            .and_then(|v| v.as_string_array())
-            .unwrap_or_default();
-        let merges: Vec<String> = raw_merges.into_iter().map(|s| s.to_string()).collect();
+        // Borrow the GGUF pairs only while building the table. No owned copy of the input list.
+        let merges = Merges::new(&h.get("tokenizer.ggml.merges").and_then(|v| v.as_string_array()).unwrap_or_default());
 
         let model = h.get_str("tokenizer.ggml.model");
         let types = token_types(h, tokens.len());
@@ -121,7 +118,7 @@ impl Tokenizer {
 
         let turn_ends = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].map(|key| meta_u32(h, key));
         let typed = h.get("tokenizer.ggml.token_type").map(|_| types.as_slice());
-        let built = Self::build(tokens, &merges);
+        let built = Self::build(tokens, merges);
         Ok(Self {
             ends: EndTokens::new(&built.token_to_id, typed, eos_id.into_iter().chain(turn_ends.into_iter().flatten())),
             bos_id,
@@ -144,12 +141,12 @@ impl Tokenizer {
 
     /// Test / synthetic constructor. `merges` are `"left right"` pairs in rank order.
     pub fn from_parts(tokens: Vec<String>, merges: Vec<String>) -> Self {
-        Self::build(tokens, &merges)
+        Self::build(tokens, Merges::new(&merges))
     }
 
     /// The vocab and merge tables, with no special ids, no BOS/EOS insertion, the Qwen
     /// pre-tokenizer and no chat template ([`Self::from_header`] overrides those).
-    fn build(tokens: Vec<String>, merges: &[String]) -> Self {
+    fn build(tokens: Vec<String>, merges: Merges) -> Self {
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut byte_id = [None; 256];
         for (i, t) in tokens.iter().enumerate() {
@@ -169,7 +166,7 @@ impl Tokenizer {
             ends: EndTokens::new(&token_to_id, None, None),
             tokens,
             token_to_id,
-            merges: Merges::new(merges),
+            merges,
             bos_id: None,
             eos_id: None,
             pad_id: None,
