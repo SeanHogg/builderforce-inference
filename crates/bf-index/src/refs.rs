@@ -8,8 +8,9 @@
 //! are checked. `npm test`, `--flag` and plain words are never flagged.
 
 use serde::Serialize;
+use std::collections::HashSet;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RefKind {
     Path,
@@ -28,10 +29,12 @@ const SOURCE_EXTS: &[&str] = &[
 ];
 
 pub fn extract(text: &str) -> Vec<CodeRef> {
-    let mut out: Vec<CodeRef> = Vec::new();
-    let mut push = |r: CodeRef| {
-        if !out.contains(&r) {
-            out.push(r);
+    // Borrow the normalized spans for membership. The output keeps first-seen order across both passes.
+    let mut seen: HashSet<(&str, RefKind)> = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |(reference, kind)| {
+        if seen.insert((reference, kind)) {
+            out.push(CodeRef { reference: String::from(reference), kind });
         }
     };
     // Backticked spans first: the strongest signal that something is code.
@@ -56,7 +59,7 @@ pub fn extract(text: &str) -> Vec<CodeRef> {
     out
 }
 
-fn classify(span: &str) -> Option<CodeRef> {
+fn classify(span: &str) -> Option<(&str, RefKind)> {
     let s = span.trim();
     if s.is_empty() || s.len() > 200 || s.contains(char::is_whitespace) {
         return None;
@@ -69,7 +72,7 @@ fn classify(span: &str) -> Option<CodeRef> {
         if p.contains("..") || p.contains('*') || p.ends_with('/') && p.len() < 3 {
             return None;
         }
-        return (has_source_ext(p) || p.contains('/')).then(|| CodeRef { reference: p.to_string(), kind: RefKind::Path });
+        return (has_source_ext(p) || p.contains('/')).then_some((p, RefKind::Path));
     }
     let ident = s.trim_end_matches("()");
     let last = ident.rsplit(['.', ':']).next().unwrap_or(ident);
@@ -77,14 +80,13 @@ fn classify(span: &str) -> Option<CodeRef> {
     let valid = last.len() >= 4
         && last.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
         && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    (code_like && valid && !is_screaming_constant_word(last))
-        .then(|| CodeRef { reference: last.to_string(), kind: RefKind::Symbol })
+    (code_like && valid && !is_screaming_constant_word(last)).then_some((last, RefKind::Symbol))
 }
 
 fn has_source_ext(s: &str) -> bool {
     let base = strip_line_suffix(s);
     base.rsplit_once('.')
-        .map(|(stem, ext)| !stem.is_empty() && SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+        .map(|(stem, ext)| !stem.is_empty() && SOURCE_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
         .unwrap_or(false)
 }
 
@@ -124,6 +126,24 @@ mod tests {
         assert!(r.contains(&"frontend/src/lib/planLimits.ts".to_string()));
         assert!(r.contains(&"ONE_PORT".to_string()));
         assert!(!r.iter().any(|x| x.contains("npm") || x.contains("force") || x == "TODO" || x == "the"));
+    }
+
+    #[test]
+    fn first_normalized_occurrence_wins_across_both_passes() {
+        let text = "first/a.rs `Store::replaceFile()` `./src/猫.TS:3` `replaceFile` `src/猫.TS#L5` \
+                    src/猫.TS:12 first/a.rs. z/b.py; `foo_bar` `npm test` `./bad/../x.rs`";
+        let found = extract(text);
+        let pairs: Vec<_> = found.iter().map(|r| (r.reference.as_str(), r.kind)).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("replaceFile", RefKind::Symbol),
+                ("src/猫.TS", RefKind::Path),
+                ("foo_bar", RefKind::Symbol),
+                ("first/a.rs", RefKind::Path),
+                ("z/b.py", RefKind::Path),
+            ]
+        );
     }
 
     #[test]

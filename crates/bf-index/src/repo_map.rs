@@ -106,15 +106,14 @@ fn personalization(graph: &FileGraph, symbols: &[SymbolRow], opts: &RepoMapOptio
 fn named_files(query: &str, graph: &FileGraph, symbols: &[SymbolRow]) -> HashSet<usize> {
     let mut out = HashSet::new();
     let mut wanted_symbols: HashSet<&str> = HashSet::new();
+    let mut wanted_paths = HashSet::new();
+    let mut longest = 0;
     let found = refs::extract(query);
     for r in &found {
         match r.kind {
             RefKind::Path => {
-                for (i, p) in graph.paths().iter().enumerate() {
-                    if p == &r.reference || p.ends_with(&format!("/{}", r.reference)) {
-                        out.insert(i);
-                    }
-                }
+                longest = longest.max(r.reference.len());
+                wanted_paths.insert(r.reference.as_str());
             }
             RefKind::Symbol => {
                 wanted_symbols.insert(r.reference.as_str());
@@ -124,7 +123,7 @@ fn named_files(query: &str, graph: &FileGraph, symbols: &[SymbolRow]) -> HashSet
     let words: HashSet<String> =
         terms::identifiers(query, MIN_QUERY_STEM).map(|w| w.to_ascii_lowercase()).collect();
     for (i, p) in graph.paths().iter().enumerate() {
-        if words.contains(&module_name(p)) {
+        if words.contains(&module_name(p)) || matches_path(p, &wanted_paths, longest) {
             out.insert(i);
         }
     }
@@ -136,10 +135,40 @@ fn named_files(query: &str, graph: &FileGraph, symbols: &[SymbolRow]) -> HashSet
     out
 }
 
+/// Match a whole path or a suffix after a slash. Only inspect the final reference-length
+/// bytes and the preceding slash, even for deep paths. A slash always ends at a UTF-8 boundary.
+fn matches_path(path: &str, wanted: &HashSet<&str>, longest: usize) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+    if path.len() <= longest && wanted.contains(path) {
+        return true;
+    }
+    path.bytes().rev().take(longest + 1).enumerate().any(|(len, byte)| {
+        byte == b'/' && wanted.contains(&path[path.len() - len..])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::RefRow;
+
+    #[test]
+    fn path_matching_agrees_with_exact_or_slash_suffix() {
+        let deep = format!("{}src/猫.ts", "é/".repeat(300));
+        let paths = [
+            "src/猫.ts", "a/src/猫.ts", "asrc/猫.ts", "a/src/猫.tsx", "a/src/猫.ts/b", "SRC/猫.ts",
+            "b/c.rs", "ab/c.rs", "nested/b/c.rs", "c.rs", deep.as_str(),
+        ];
+        let graph = FileGraph::build(paths, &[], &[]);
+        // Short stems cannot independently match as query words.
+        let actual = named_files("`./src/猫.ts:10` b/c.rs b/c.rs", &graph, &[]);
+        for (i, path) in graph.paths().iter().enumerate() {
+            let expected = ["src/猫.ts", "b/c.rs"].iter().any(|&r| path == r || path.ends_with(&format!("/{r}")));
+            assert_eq!(actual.contains(&i), expected, "{path}");
+        }
+    }
 
     fn sym(name: &str, path: &str) -> SymbolRow {
         SymbolRow {
