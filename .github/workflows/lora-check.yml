@@ -50,7 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: lora-check
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: The converter's own requirements
@@ -97,7 +97,7 @@ jobs:
           repository: ggml-org/llama.cpp
           ref: 1415ad311e29777b73230f78bbe674918d01bc28 # b13628
           path: llama.cpp
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: The adapter converter's own requirements
