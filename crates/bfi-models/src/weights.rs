@@ -70,7 +70,9 @@ impl<'a> WeightSource<'a> {
             .file
             .tensor_info(name)
             .with_context(|| format!("missing tensor {name}"))?;
-        self.tables.place(backend, name, info.ggml_type, &info.dims, self.file.tensor_bytes(name)?.into(), self.adapter)
+        self.file.with_tensor_bytes(name, |bytes| {
+            self.tables.place(backend, name, info.ggml_type, &info.dims, bytes.into(), self.adapter)
+        })?
     }
 
     /// [`Self::load`], or `None` for a tensor the file does not carry.
@@ -156,6 +158,11 @@ pub(crate) fn merged_values(
     let Some(pair) = adapter.delta_for(name) else {
         return Ok(None);
     };
+    if let Some(ty) = bfi_gguf::lookup_type(ggml_type).filter(|ty| ty.block_elems > 1) {
+        if let Some(data) = pair.merge_packed(ty, bytes, adapter.scale()) {
+            return Ok(Some(data));
+        }
+    }
     let mut data = dequantized(name, ggml_type, &tutil::logical_shape(dims), bytes)?;
     pair.merge_into(&mut data, adapter.scale());
     Ok(Some(data))

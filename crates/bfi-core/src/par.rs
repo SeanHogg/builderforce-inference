@@ -85,7 +85,7 @@ pub fn for_each_chunk_indexed<T: Send>(
 
 /// [`for_each_chunk_indexed`] outside any forward step (placing weights at load), so on rayon
 /// and never on the spinning team.
-pub(crate) fn for_each_chunk_at_load<T: Send>(out: &mut [T], chunk: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+pub fn for_each_chunk_at_load<T: Send>(out: &mut [T], chunk: usize, f: impl Fn(usize, &mut [T]) + Sync + Send) {
     for_each_chunk_indexed(Pool { team: false }, out, chunk, f);
 }
 

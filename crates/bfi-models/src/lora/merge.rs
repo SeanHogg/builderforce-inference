@@ -21,10 +21,40 @@ impl LoraPair {
     /// element whose delta is exactly zero is not touched (so `-0.0` stays `-0.0`).
     pub fn merge_into(&self, w: &mut [f32], scale: f32) {
         debug_assert_eq!(w.len(), self.n_out * self.n_in, "merge target size");
+        self.merge_rows(0, w, scale);
+    }
+
+    /// Decode and merge complete rows while they are hot. Tiles own disjoint output
+    /// slices; every dot product keeps its original rank order. Small or non-row-
+    /// aligned inputs use the ordinary whole-matrix path, including its error handling.
+    pub(crate) fn merge_packed(&self, ty: &bfi_gguf::GgmlType, bytes: &[u8], scale: f32) -> Option<Vec<f32>> {
+        const TILE: usize = 32 * 1024; // 128 KiB of f32 output
+        let n = self.n_in.checked_mul(self.n_out)?;
+        if n < 2 * TILE || !self.n_in.is_multiple_of(ty.block_elems) {
+            return None;
+        }
+        let row_bytes = (self.n_in / ty.block_elems).checked_mul(ty.block_bytes)?;
+        if bytes.len() != row_bytes.checked_mul(self.n_out)? {
+            return None;
+        }
+        let tile_rows = (TILE / self.n_in).max(1);
+        let mut data = vec![0.0f32; n];
+        bfi_core::for_each_chunk_at_load(&mut data, tile_rows * self.n_in, |tile, out| {
+            let first = tile * tile_rows;
+            let start = first * row_bytes;
+            let end = start + (out.len() / self.n_in) * row_bytes;
+            bfi_gguf::dequant_tensor(ty, &bytes[start..end], out).expect("checked full rows of complete blocks");
+            self.merge_rows(first, out, scale);
+        });
+        Some(data)
+    }
+
+    fn merge_rows(&self, first: usize, w: &mut [f32], scale: f32) {
         let mut delta = vec![0.0f32; self.n_in];
         for (o, row) in w.chunks_exact_mut(self.n_in).enumerate() {
             delta.fill(0.0);
-            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
+            let start = (first + o) * self.rank;
+            let b_row = &self.b[start..start + self.rank];
             for (k, &bk) in b_row.iter().enumerate() {
                 if bk == 0.0 {
                     continue;

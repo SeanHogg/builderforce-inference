@@ -81,7 +81,11 @@ impl Engine {
             bail!("choose one speculative mode: prompt lookup or a draft model, not both");
         }
         let path = path.as_ref();
-        let gguf = GgufFile::open(path)?;
+        let gguf = if options.lora_adapter.is_some() {
+            GgufFile::open_windowed(path)?
+        } else {
+            GgufFile::open(path)?
+        };
         let backend: Arc<dyn Backend> = Arc::from(bfi_core::backend_from_env()?);
 
         let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?;
@@ -89,7 +93,9 @@ impl Engine {
         // Merged adapter targets are held as f32 instead of packed.
         let weight_bytes =
             gguf.header().weight_bytes()? + adapter.as_ref().map_or(0, |a| a.extra_bytes(gguf.header()));
+        drop(adapter);
         let tokenizer = Tokenizer::from_header(gguf.header())?;
+        drop(gguf);
         let draft = match &options.spec_draft {
             Some(d) => {
                 let target = DraftTarget { tokenizer: &tokenizer, n_vocab: model.n_vocab(), n_ctx: model.n_ctx() };

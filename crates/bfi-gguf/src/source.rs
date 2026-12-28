@@ -22,7 +22,18 @@ impl ByteSource {
     /// `FILE_SHARE_READ` is the default for `File::open`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn map(file: &std::fs::File) -> std::io::Result<Self> {
-        let mmap = unsafe { memmap2::Mmap::map(file)? };
+        Self::map_with(file, &memmap2::MmapOptions::new())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn map_range(file: &std::fs::File, offset: u64, len: usize) -> std::io::Result<Self> {
+        Self::map_with(file, memmap2::MmapOptions::new().offset(offset).len(len))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn map_with(file: &std::fs::File, options: &memmap2::MmapOptions) -> std::io::Result<Self> {
+        // SAFETY: same immutable file contract as map; ranges are checked before mapping.
+        let mmap = unsafe { options.map(file)? };
         Ok(Self::Mapped(mmap))
     }
 

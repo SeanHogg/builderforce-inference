@@ -223,6 +223,39 @@ fn a_zero_adapter_leaves_every_weight_bit_identical() {
 }
 
 #[test]
+fn regression_tiled_merge_matches_every_bit_of_the_serial_merge_including_the_tail() {
+    // Neither width nor height divides the tile budget. Exercise zeros, cancellation,
+    // and a rank that is not a SIMD width on both K-block types used by Q4_K_M.
+    let (rows, cols, rank) = (101, 768, 7);
+    let mut a = pattern(rank * cols, 5);
+    a[..cols].fill(1.0e12);
+    a[cols..2 * cols].fill(-1.0e12);
+    let mut b = pattern(rows * rank, 9);
+    for row in b.chunks_exact_mut(rank) {
+        row[1] = row[0];
+        row[3] = -0.0;
+    }
+    let adapter = q_adapter(rank, 13.0, (rows, cols), a, b);
+    let name = "blk.0.attn_q.weight";
+    let pair = adapter.delta_for(name).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    for id in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K, TYPE_Q8_0] {
+        let ty = bfi_gguf::lookup_type(id).unwrap();
+        let bytes = synthetic_blocks(id, rows * cols / ty.block_elems, 7).unwrap();
+        let mut reference = vec![0.0; rows * cols];
+        bfi_gguf::dequant_tensor(ty, &bytes, &mut reference).unwrap();
+        pair.merge_into(&mut reference, adapter.scale());
+        let check = || {
+            let actual = pair.merge_packed(ty, &bytes, adapter.scale()).unwrap();
+            assert!(actual.iter().zip(&reference).all(|(x, y)| x.to_bits() == y.to_bits()));
+        };
+        bfi_core::with_sequential(check);
+        pool.install(check);
+        assert!(pair.merge_packed(ty, &bytes[1..], adapter.scale()).is_none());
+    }
+}
+
+#[test]
 fn a_target_is_dequantized_merged_and_kept_f32() {
     let (n_out, n_in, r) = (2usize, 32usize, 1usize);
     let (a, b) = (pattern(n_in, 5), vec![0.25, -0.5]);

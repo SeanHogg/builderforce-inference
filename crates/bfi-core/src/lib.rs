@@ -36,7 +36,7 @@ pub use error::CoreError;
 pub use gpu::GpuBackend;
 pub use interleaved::Interleaved;
 pub use rope::RopePairs;
-pub use par::{choose_threads, current_threads, empty_region, init_global_pool, with_sequential, zip_map_step, MAX_OVERSUBSCRIBE};
+pub use par::{choose_threads, current_threads, empty_region, for_each_chunk_at_load, init_global_pool, with_sequential, zip_map_step, MAX_OVERSUBSCRIBE};
 pub use resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 pub use simd::prefill::prefill_groups;
 pub use simd::{level as simd_level, SimdLevel};
