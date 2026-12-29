@@ -1,7 +1,7 @@
 {
   "name": "@seanhogg/bfi-web",
   "version": "2026.12.29",
-  "description": "bfi in the browser: 1-bit Bonsai (GGUF Q1_0) on WebGPU, or on the CPU (wasm SIMD128) without a GPU. The BfiEngine class from Builderforce spec 34 §3.1.",
+  "description": "Run GGUF models in the browser: 1-bit Bonsai on WebGPU, and Qwen3, Llama, Gemma 3 and Phi-3 on the CPU (wasm SIMD128).",
   "license": "MIT",
   "repository": {
     "type": "git",

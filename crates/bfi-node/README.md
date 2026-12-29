@@ -1,9 +1,18 @@
-# bfi-node
+# @seanhogg/bfi-node
 
-bfi's own engine inside a Node process — the editor's extension host. Runs PrismML's
-1-bit **Bonsai** (`qwen3`, GGUF `Q1_0`) on **native wgpu** (Vulkan; Metal on macOS) or on
-**every CPU core**, exposed as the same `BfiEngine` class as `@seanhogg/bfi-web`
-(Builderforce spec 34 §3.1), so a host's `bfi` page engine takes either module.
+Run GGUF models inside a Node process, such as an editor's extension host, with no separate server.
+
+```sh
+npm install @seanhogg/bfi-node
+```
+
+- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` families on every core,
+  including PrismML's 1-bit **Bonsai**.
+- **GPU:** runs `qwen3` files in selected formats on **native wgpu** (Vulkan; Metal on macOS).
+- `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
+
+It exposes the same `BfiEngine` class as `@seanhogg/bfi-web` (Builderforce spec 34 §3.1), so a
+host's `bfi` page engine takes either module.
 
 The engine is `bfi-engine` — the state machine, load, chat and `contextFor` that
 `bfi-web` runs in a browser. This crate is its napi face: one engine thread per engine
@@ -15,16 +24,28 @@ select `backend: 'webgpu'` explicitly to try native GPU inference. Device buffer
 limits still apply. Auto keeps these files on CPU and reports `gpu_opt_in` when
 the GPU could accept them. The browser's GPU formats are unchanged.
 
-## Build
+## Performance
 
-```sh
-node crates/bfi-node/build.mjs                         # this machine → bfi_node.<platform>-<arch>.node
-node crates/bfi-node/build.mjs --target aarch64-apple-darwin
-node crates/bfi-node/smoke.mjs [model.gguf] [--backend webgpu|cpu|auto]
-```
+CPU load, Linux x64, AMD EPYC 9V45, 2 threads, median of 5, commit `d6183ba`. Download excluded
+and the OS file cache was not flushed. [Loading results](https://github.com/SeanHogg/builderforce-inference/blob/main/docs/bench/model-loading-2026-12-27.md)
 
-`bfi-node` is a workspace member but not a default one: it turns on bfi-core's `webgpu`
-feature, which must not unify into the native `bfi` binary in a bare `cargo build`.
+| File | Load | Peak memory |
+|---|---:|---:|
+| Bonsai-1.7B Q1_0 | 230.1 ms | 423.3 MiB |
+| Qwen3-0.6B Q8_0 | 411.1 ms | 807.4 MiB |
+| Qwen3-Embedding-0.6B Q8_0 | 388.3 ms | 801.2 MiB |
+
+Streamed chat decode on a Ryzen 7 7735HS with integrated Radeon graphics, 2026-12-28, median tokens/s
+of 3 requests. [Ryzen results](https://github.com/SeanHogg/builderforce-inference/blob/main/docs/bench/ryzen-2026-12-28.md)
+
+| Model | CPU | GPU (Vulkan) |
+|---|---:|---:|
+| Qwen3-0.6B Q4_K_M | 73.46 | 37.97 |
+| Qwen3-1.7B Q4_K_M | 28.87 | 15.61 |
+| Qwen3-4B Q4_K_M | 11.90 | 7.27 |
+
+The CPU was faster than this integrated GPU, so measure before choosing `webgpu`. The GPU and load
+figures come from test builds, not the published package. Discrete GPUs are not measured here.
 
 ## API
 
@@ -87,6 +108,17 @@ and try the GPU again later. Any other refusal is about the file. The other pref
 When the driver ends the device instead, the error is `webgpu_unavailable:`. The process has one
 native device and does not open another: until the app restarts, a new `webgpu` engine is refused
 with the same error, and a new `auto` engine runs on the CPU (`gpu_unavailable`).
+
+## Build
+
+```sh
+node crates/bfi-node/build.mjs                         # this machine → bfi_node.<platform>-<arch>.node
+node crates/bfi-node/build.mjs --target aarch64-apple-darwin
+node crates/bfi-node/smoke.mjs [model.gguf] [--backend webgpu|cpu|auto]
+```
+
+`bfi-node` is a workspace member but not a default one: it turns on bfi-core's `webgpu`
+feature, which must not unify into the native `bfi` binary in a bare `cargo build`.
 
 ## License
 

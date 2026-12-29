@@ -1,14 +1,34 @@
-# bfi-web
+# @seanhogg/bfi-web
 
-bfi's own engine in the browser. Runs PrismML's 1-bit **Bonsai** (`qwen3`
-architecture, GGUF `Q1_0`) on **WebGPU** — or, with no GPU, on the **CPU** —
-using the same crates as the native `bfi` binary (`bfi-gguf`, `bfi-core`,
-`bfi-models`, `bfi-runtime`), exposed as the `BfiEngine` class from Builderforce
-spec 34 §3.1. The same `.wasm` runs in a Node `worker_threads` worker (CPU only).
+Run GGUF models in the browser, with no server.
 
-Not published to npm yet: `package.json` names the package **`@seanhogg/bfi-web`**
-(it would ship the `pkg/` that `wasm-pack` writes), but no version is on the
-registry. Build it from source as below.
+```sh
+npm install @seanhogg/bfi-web
+```
+
+- **WebGPU:** runs `qwen3` files in selected formats, such as PrismML's 1-bit **Bonsai** (GGUF `Q1_0`).
+- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` families, and is the
+  fallback when there is no GPU.
+- `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
+
+It uses the same crates as the native `bfi` binary (`bfi-gguf`, `bfi-core`, `bfi-models`,
+`bfi-runtime`), exposed as the `BfiEngine` class from Builderforce spec 34 §3.1. The same `.wasm`
+runs in a Node `worker_threads` worker (CPU only).
+
+## Performance
+
+Bonsai 1.7B (1-bit, 248 MB) on the browser **CPU**, headless Chromium 156 on Windows, 2026-12-17,
+median of 3. [Recorded results](https://github.com/SeanHogg/builderforce-webcontainers/blob/main/DONE.md)
+
+| Metric | Result |
+|---|---:|
+| Warm load | 9.6 s |
+| Prompt reading | 2.81 tokens/s |
+| Time to first token | 498 s |
+| Decode | 1.79 tokens/s |
+
+The CPU path is a fallback for short prompts, not interactive agent use. WebGPU speed has not been
+measured: the test machine exposed no WebGPU adapter.
 
 ## Build
 

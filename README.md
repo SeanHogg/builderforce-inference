@@ -2,7 +2,19 @@
 
 > Part of [Builderforce open source](https://builderforce.ai/open-source): the MIT projects Builderforce.ai is built on.
 
-The Builderforce native inference engine (`bfi`) and local code-context service (`bf-context`). Run local models and give the Builderforce extension fast code search, repo maps, and prompt compression. The engine status and Ollama import details are in the [native engine specification](docs/PRD-native-engine.md).
+Run open models on your own machine, and give coding agents fast local code context. Rust, MIT.
+
+| What | Use it for | Start here |
+|---|---|---|
+| `bfi` | CLI and local server with OpenAI, Anthropic and Ollama APIs | [Install](#install) |
+| [`@seanhogg/bfi-node`](crates/bfi-node/README.md) | The engine inside a Node process, on CPU or native GPU | [README](crates/bfi-node/README.md) |
+| [`@seanhogg/bfi-web`](crates/bfi-web/README.md) | The engine in a browser, on WebGPU or CPU | [README](crates/bfi-web/README.md) |
+| `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
+| Synapse | Desktop app with the engine built in | [Synapse](#synapse-desktop-app) |
+
+The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` GGUF files. Llama 3.1+ and
+long-context Phi-3 RoPE scaling are refused for now. The engine status and Ollama import details are
+in the [native engine specification](docs/PRD-native-engine.md).
 
 ## Synapse desktop app
 
@@ -10,6 +22,53 @@ Synapse, the desktop app, is built from the Code-OSS build recipe in [`app/`](ap
 
 - Local models run with `bfi serve`, which the Builderforce extension starts and discovers through `~/.builderforce/bfi.json`. The extension can also run models in-process through `@seanhogg/bfi-node`.
 - The extension discovers the loopback code-context service through `~/.builderforce/desktop.json`, written by `bf-context serve`.
+
+## Performance
+
+Median tokens per second, CPU only, 7 interleaved rounds, 2026-12-26, bfi `194ced52` against the
+official llama.cpp b13628 build and ik_llama.cpp `4b410dc`. Decode is the fixed-token test (tg128).
+
+| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp |
+|---|---|---:|---:|---:|
+| Xeon 6975P-C (2) | Qwen3-0.6B Q4_K_M | 65.77 | 39.26 | 27.30 |
+| Xeon 6975P-C (2) | Qwen3-0.6B Q8_0 | 49.64 | 47.51 | 36.68 |
+| Xeon 6975P-C (2) | Qwen3-4B Q4_K_M | 11.28 | 7.89 | 4.98 |
+| Xeon 6975P-C (2) | Bonsai-1.7B Q1_0 | 51.53 | 19.25 | 18.27 |
+| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 107.16 | 81.43 | 62.12 |
+| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 20.19 | 16.60 | 10.96 |
+| Neoverse N2 (4) | Bonsai-1.7B Q1_0 | 45.97 | 35.37 | 31.68 |
+
+The bfi and llama.cpp ranges for Qwen3-0.6B Q8_0 overlap on the Xeon, so that row shows no clear winner
+between them.
+
+Prompt reading at exactly 512 tokens, in a separate run of 7 rounds with the same engine versions:
+
+| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp |
+|---|---|---:|---:|---:|
+| Xeon 8573C (2) | Qwen3-0.6B Q4_K_M | 403.37 | 236.89 | 396.90 |
+| Xeon 8573C (2) | Qwen3-1.7B Q4_K_M | 162.46 | 90.29 | 168.78 |
+| Xeon 8573C (2) | Qwen3-4B Q4_K_M | 69.80 | 34.97 | 66.16 |
+| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 468.10 | 142.94 | 297.76 |
+| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 75.35 | 30.33 | 45.20 |
+
+Ranges, the other models and the method: [CPU comparison](docs/bench/three-engine-ci-2026-12-26.md).
+
+**Where bfi is behind**
+
+- **Long prompts on x64:** at a requested 2,048 tokens on the Xeon 6975P-C, ik_llama.cpp read
+  Qwen3-0.6B Q4_K_M at 341.0 tokens/s against 317.0 for bfi.
+- **Memory:** in that test bfi peaked at 990 MiB against 709 MiB for ik_llama.cpp.
+- **Desktop Ryzen 7 7735HS (8 threads), Qwen3-4B Q4_K_M:** bfi decodes faster than llama.cpp on the CPU
+  (12.08 against 7.96 tokens/s, 3 rounds) but reads prompts slower (76.84 against 95.60). llama.cpp on
+  Vulkan is ahead on both (14.64 and 144.63). [Ryzen results](docs/bench/ryzen-2026-12-28.md)
+
+**Prefix reuse:** when an agent resends a 2,111-token prompt with 28 new tokens, bfi reads only the
+28. With Qwen3-0.6B Q4_K_M, median time to first token over 3 rounds was 72.6 s cold and 2.11 s with reuse, on a heavily loaded
+Ryzen 7 7735HS at commit `6731586`. In that older test llama.cpp (0.87 s) and ik_llama.cpp (0.40 s) were
+faster with their own caches. [Agent-loop results](docs/bench/workload-agent-loop-2026-12-23.md)
+
+Measure your own machine with `bfi bench <model>` and `bfi bench-agent <model>`.
+All reports: [docs/bench](docs/bench).
 
 ## Install
 
@@ -163,11 +222,15 @@ prints a generated one (it is also the `token` in `bfi.json`).
 | Path | What |
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
-| `crates/bfi-core` | Tensor + Backend trait; CPU reference kernels |
-| `crates/bfi-models` | Architecture registry (`qwen3` first, then `qwen35`); PEFT LoRA adapters merged at load |
+| `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
+| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`); PEFT LoRA adapters merged at load |
 | `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
+| `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
+| `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |
+| `crates/bfi-node` | The Node addon, `@seanhogg/bfi-node` |
+| `crates/bfi-web` | The browser build, `@seanhogg/bfi-web` |
 | `crates/bfi-server` | OpenAI / Anthropic / Ollama HTTP API |
-| `crates/bfi` | CLI: `pull`, `run`, `serve`, `ps`, `fit`, `ls`, `rm`, `bench`, `bench-agent`, `bench-kernel`, `import-ollama` |
+| `crates/bfi` | CLI: `pull`, `run`, `serve`, `ps`, `fit`, `ls`, `rm`, `bench`, `bench-agent`, `bench-kernel`, `tune`, `import-ollama` |
 | `crates/bf-context` | Loopback context service used by Synapse and the Builderforce extension |
 | `crates/bf-teach` | `bf-teach-helper`: records a program's UI actions and replays them, over JSON lines on stdin/stdout (Windows and macOS) |
 | `crates/bf-home` | The per-user `~/.builderforce` directory (paths with env overrides, user-only discovery-file writes) shared by bf-context, bfi-server and the model store |
