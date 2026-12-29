@@ -31,6 +31,7 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Rm { model } => cmd_rm(&model),
         Commands::Ls => cmd_ls(),
         Commands::Verify { model } => crate::verify::run(&model),
+        Commands::Tune { model } => crate::tune::run(&model),
         Commands::Bench { model, pp, tg, engine, metrics_json } => crate::bench::run(&model, pp, tg, &engine, metrics_json),
         Commands::BenchAgent { model, prefix_tokens, turns, gen, only, dump_prompts, engine } => {
             crate::bench_agent::run(crate::bench_agent::AgentBench {
@@ -109,6 +110,7 @@ pub(crate) fn load_error(path: &Path, e: anyhow::Error) -> anyhow::Error {
 
 fn cmd_run(model: &str, prompt: Option<&str>, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
     let local = resolve_local_model(model)?;
+    crate::tune::init_pool(&local, flags);
     let path = &local.path;
     let opts = local.options(flags);
     match &opts.lora_adapter {

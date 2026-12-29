@@ -275,6 +275,13 @@ pub fn choose_threads(
 /// `bfi-node` engine call this before any kernel runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn init_global_pool() -> usize {
+    init_global_pool_with_hint(None)
+}
+
+/// Like [`init_global_pool`], but a measured count can lower the automatic default.
+/// Both thread environment variables retain precedence, including their usual limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn init_global_pool_with_hint(hint: Option<usize>) -> usize {
     use std::sync::OnceLock;
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
@@ -282,7 +289,9 @@ pub fn init_global_pool() -> usize {
         let physical = sysinfo::System::physical_core_count();
         let bfi = std::env::var("BFI_THREADS").ok();
         let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
-        let want = choose_threads(bfi.as_deref(), rayon_env.as_deref(), physical, logical);
+        let default = choose_threads(None, None, physical, logical);
+        let automatic = hint.filter(|&n| n > 0 && n < default).unwrap_or(default);
+        let want = choose_threads(bfi.as_deref(), rayon_env.as_deref(), Some(automatic), logical);
         let asked = bfi.or(rayon_env).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
         if asked > want {
             eprintln!("bfi: {asked} threads requested; clamped to {want} ({MAX_OVERSUBSCRIBE}x the {logical} logical CPUs)");

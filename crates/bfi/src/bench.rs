@@ -37,6 +37,14 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
 
     if metrics_json {
         let mut extra = local.span_extra(model);
+        if std::env::var_os("BFI_TUNE_SAMPLE").is_some() {
+            use sha2::{Digest, Sha256};
+            extra.extend([
+                ("threads", json!(bfi_core::current_threads())),
+                ("device", json!(engine.device())),
+                ("outputHash", json!(hex::encode(Sha256::digest(tg_run.text.as_bytes())))),
+            ]);
+        }
         extra.extend([
             ("ppTokensPerSec", json!(r.pp_ts)),
             ("tgTokensPerSec", json!(r.tg_ts)),

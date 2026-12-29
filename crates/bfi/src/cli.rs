@@ -115,6 +115,11 @@ pub enum Commands {
         /// Tenant model name (`tenant/<artifactId>`) or artifact id.
         model: String,
     },
+    /// Compare CPU thread counts for a local GGUF. Save a verified gain for plain `bfi run`.
+    Tune {
+        /// Installed model name, path, or alias.
+        model: String,
+    },
     /// llama-bench metric names (`pp512`, `tg128`). With `--spec-lookup` (on a prompt that
     /// rewards copying) or `--draft-model` (on ordinary prompts), also times generation
     /// with and without speculative decoding and reports tok/s and the acceptance rate.

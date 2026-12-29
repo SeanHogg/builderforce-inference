@@ -69,6 +69,7 @@ bfi ps [--port N]                        # loaded models, device, memory, last t
 bfi fit <model> [--ctx N] [--json] [--draft-model M]
 bfi ls                                   # installed models, tenant models with provenance
 bfi rm <model>
+bfi tune <model>
 bfi bench <model> [--pp N] [--tg N] [--metrics-json]
 bfi bench-agent <model> [--prefix-tokens N] [--turns N] [--gen N] [--only reuse|cold] [--dump-prompts FILE]
 bfi bench-kernel [--gguf FILE | --dtype pq2|ptq1|q1_0|q8_0|q4_k|q5_k|q6_k --n-out N --n-in N] [--iters N] [--tokens N] [--prefill N]
@@ -184,6 +185,25 @@ The default build has no ONNX Runtime and downloads no model. LLMLingua-2 compre
 ```sh
 cargo build -p bf-context --features compress
 ```
+
+### Measure a CPU thread count for a model
+
+Run `bfi tune <model>` once on a quiet machine with a plain local GGUF. The command
+runs three rounds with fresh processes at the normal physical-core count, half
+that count rounded up, and one thread, skipping duplicate counts. Each trial
+requests 128 prompt tokens and 64 generated tokens. A count qualifies only if
+its lowest decode rate exceeds the default's highest and its median improves
+by more than 5%. Median prompt throughput, time to first token and resident
+model plus cache bytes must each stay within 5% of baseline or improve. Resident
+bytes exclude process overhead. Generated text must match across the trials.
+
+Later plain `bfi run` calls automatically reuse qualifying measurements from
+`cpu-tuning` under the BuilderForce home directory. Changing the executable or
+model file metadata, CPU identity, available core count or kernel settings
+invalidates the result. Explicit `BFI_THREADS` and `RAYON_NUM_THREADS` settings
+take precedence. Run calibration again after changing power settings. A build
+with GPU features requires `BFI_BACKEND=cpu` for tuning and reuse. The server,
+desktop addon and benchmark commands keep their own thread selection.
 
 ### `bfi` engine options
 

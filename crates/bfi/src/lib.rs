@@ -1,6 +1,6 @@
 //! Builderforce native inference CLI (`bfi`).
 //!
-//! Subcommands: `pull`, `run`, `serve`, `ps`, `fit`, `rm`, `ls`, `bench`, `bench-agent`,
+//! Subcommands: `pull`, `run`, `serve`, `ps`, `fit`, `rm`, `ls`, `tune`, `bench`, `bench-agent`,
 //! `bench-kernel`, `import-ollama`, `verify`. See PRD §5.6–5.7.
 
 pub mod bench;
@@ -14,6 +14,7 @@ pub mod licenses;
 pub mod ollama;
 pub mod ps;
 pub mod store;
+mod tune;
 pub mod verify;
 
 pub use cli::{Cli, Commands};
@@ -28,6 +29,9 @@ pub fn run() -> Result<()> {
         return licenses::print_licenses(&mut std::io::stdout().lock());
     }
     let cli = Cli::parse();
-    bfi_core::init_global_pool();
+    // Run waits for model resolution. Tune benchmarks in separate processes.
+    if !matches!(cli.cmd, Commands::Run { .. } | Commands::Tune { .. }) {
+        bfi_core::init_global_pool();
+    }
     commands::dispatch(cli.cmd)
 }
