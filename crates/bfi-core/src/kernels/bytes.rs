@@ -147,6 +147,33 @@ pub struct Q4KWords;
 #[cfg(not(target_family = "wasm"))]
 pub struct Q6KWords;
 
+/// Native one-token dot product for one of 64 lanes. K-quant rows contain
+/// complete 256-weight blocks (checked on upload). Each lane accumulates its
+/// four terms per block at offsets u, u+64, u+128, u+192, as in tiled prefill.
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+pub trait DecodeLane: 'static + Send + Sync {
+    fn dot(w: &Array<u32>, x: &Array<f32>, row: u32, n_in: u32) -> f32;
+}
+
+// a and b hold scale and minimum bits in their low byte. The first four
+// groups use the low six bits. The last four join the top two with a nibble.
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+fn q4_lower(d: f32, m: f32, a: u32, b: u32, q: u32) -> f32 {
+    let scale = d * f32::cast_from(a & 63u32);
+    let min = m * f32::cast_from(b & 63u32);
+    scale * f32::cast_from(q & 15u32) - min
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+fn q4_upper(d: f32, m: f32, a: u32, b: u32, c: u32, q: u32) -> f32 {
+    let scale = (c & 15u32) | ((a >> 2u32) & 48u32);
+    let min = ((c >> 4u32) & 15u32) | ((b >> 2u32) & 48u32);
+    q4_lower(d, m, scale, min, q)
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[cube]
 impl PackedRead for Q4KWords {
@@ -155,19 +182,59 @@ impl PackedRead for Q4KWords {
         let j = (e / 32u32) % 8u32;
         let a = byte_at(w, base + 4u32 + j % 4u32);
         let b = byte_at(w, base + 8u32 + j % 4u32);
-        let mut scale = a & 63u32;
-        let mut min_code = b & 63u32;
-        if j >= 4u32 {
-            let nibbles = byte_at(w, base + 8u32 + j);
-            scale = (nibbles & 15u32) | ((a >> 6u32) << 4u32);
-            min_code = (nibbles >> 4u32) | ((b >> 6u32) << 4u32);
-        }
         let packed = byte_at(w, base + 16u32 + (j / 2u32) * 32u32 + e % 32u32);
-        let q = (packed >> ((j % 2u32) * 4u32)) & 15u32;
-        let d = half_at(w, base) * f32::cast_from(scale);
-        let m = half_at(w, base + 2u32) * f32::cast_from(min_code);
-        d * f32::cast_from(q) - m
+        let q = packed >> ((j % 2u32) * 4u32);
+        let d = half_at(w, base);
+        let m = half_at(w, base + 2u32);
+        let mut value = 0.0f32;
+        if j < 4u32 {
+            value = q4_lower(d, m, a, b, q);
+        } else {
+            value = q4_upper(d, m, a, b, byte_at(w, base + 8u32 + j), q);
+        }
+        value
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+impl DecodeLane for Q4KWords {
+    fn dot(w: &Array<u32>, x: &Array<f32>, row: u32, n_in: u32) -> f32 {
+        let u = UNIT_POS;
+        let nibble = (u / 32u32) * 4u32;
+        let shift = (u / 32u32) * 8u32;
+        let blocks = n_in / 256u32;
+        let mut acc = 0.0f32;
+        for k in 0..blocks {
+            // 144 bytes per block, always word-aligned. The two half-warps
+            // take even and odd groups respectively from the same header.
+            let start = (row * blocks + k) * 36u32;
+            let i = usize::cast_from(start);
+            let dm = w[i];
+            let d = half_to_f32(dm & 65535u32);
+            let m = half_to_f32(dm >> 16u32);
+            let a = w[i + 1] >> shift;
+            let b = w[i + 2] >> shift;
+            let c = w[i + 3] >> shift;
+            let q = start * 4u32 + 16u32 + u % 32u32;
+            let e = usize::cast_from(k * 256u32 + u);
+            acc += q4_lower(d, m, a, b, byte_at(w, q) >> nibble) * x[e];
+            acc += q4_lower(d, m, a >> 16u32, b >> 16u32, byte_at(w, q + 32u32) >> nibble) * x[e + 64];
+            acc += q4_upper(d, m, a, b, c, byte_at(w, q + 64u32) >> nibble) * x[e + 128];
+            acc += q4_upper(d, m, a >> 16u32, b >> 16u32, c >> 16u32, byte_at(w, q + 96u32) >> nibble) * x[e + 192];
+        }
+        acc
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+fn q6_value(d: f32, s: u32, lo: u32, hi: u32, quad: u32) -> f32 {
+    let low_bits = (lo >> ((quad / 2u32) * 4u32)) & 15u32;
+    let high_bits = (hi >> (quad * 2u32)) & 3u32;
+    let q = f32::cast_from(low_bits | (high_bits << 4u32)) - 32.0f32;
+    let scale = f32::cast_from(s ^ 128u32) - 128.0f32;
+    d * scale * q
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -179,12 +246,33 @@ impl PackedRead for Q6KWords {
         let quad = (e / 32u32) % 4u32;
         let lo = byte_at(w, base + half * 64u32 + e % 64u32);
         let hi = byte_at(w, base + 128u32 + half * 32u32 + e % 32u32);
-        let low_bits = (lo >> ((quad / 2u32) * 4u32)) & 15u32;
-        let high_bits = (hi >> (quad * 2u32)) & 3u32;
-        let q = f32::cast_from(low_bits | (high_bits << 4u32)) - 32.0f32;
         let s = byte_at(w, base + 192u32 + (e / 16u32) % 16u32);
-        let scale = f32::cast_from(s ^ 128u32) - 128.0f32;
-        half_at(w, base + 208u32) * scale * q
+        q6_value(half_at(w, base + 208u32), s, lo, hi, quad)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+impl DecodeLane for Q6KWords {
+    fn dot(w: &Array<u32>, x: &Array<f32>, row: u32, n_in: u32) -> f32 {
+        let u = UNIT_POS;
+        let quad = u / 32u32;
+        let blocks = n_in / 256u32;
+        let mut acc = 0.0f32;
+        for k in 0..blocks {
+            let base = (row * blocks + k) * 210u32;
+            // 210-byte blocks alternate between low and high halves of a word.
+            let d = weight_f16(w, base / 2u32 + 104u32);
+            for h in 0..2u32 {
+                let lo = byte_at(w, base + h * 64u32 + u);
+                let hi = byte_at(w, base + 128u32 + h * 32u32 + u % 32u32);
+                let s = base + 192u32 + h * 8u32 + u / 16u32;
+                let e = usize::cast_from(k * 256u32 + h * 128u32 + u);
+                acc += q6_value(d, byte_at(w, s), lo, hi, quad) * x[e];
+                acc += q6_value(d, byte_at(w, s + 4u32), lo, hi, quad + 2u32) * x[e + 64];
+            }
+        }
+        acc
     }
 }
 
