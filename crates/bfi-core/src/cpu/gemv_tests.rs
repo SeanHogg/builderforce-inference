@@ -74,6 +74,21 @@ fn regression_fused_qkv_equals_one_matmul_per_weight_bit_for_bit() {
 }
 
 #[test]
+fn regression_projection_jobs_keep_all_outputs_across_the_inline_limit() {
+    let xs = synthetic_floats(256, 80);
+    let x = Tensor::f32(vec![1, 256], xs.clone());
+    let ws: Vec<_> = DTYPES.iter().enumerate().map(|(i, &d)| weight(d, 16 + i, 256, 81 + i as u32)).collect();
+    let refs: Vec<_> = ws.iter().collect();
+    for n in [0, 1, super::INLINE_JOBS, super::INLINE_JOBS + 1, refs.len()] {
+        let got = super::matmul_many(&refs[..n], &x).unwrap().expect("fused");
+        assert_eq!(got.len(), n);
+        for (g, w) in got.iter().zip(&ws) {
+            assert_eq!(bits(g), unfused(w, &xs), "{n} projections, {:?}", w.dtype);
+        }
+    }
+}
+
+#[test]
 fn regression_fused_swiglu_and_residual_add_equal_the_composed_ops_bit_for_bit() {
     // regression: gate, up, swiglu, down and the residual adds were separate ops; the
     // epilogue-fused versions must give the same bits.

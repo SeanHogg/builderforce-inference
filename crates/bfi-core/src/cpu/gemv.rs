@@ -56,13 +56,23 @@ const MIN_TASK_ROWS: usize = 16;
 /// straight into the output).
 const SWIGLU_CHUNK: usize = 64;
 
+/// A single projection, Q/K/V, or Q/K/V and a gate. Wider calls still use the heap.
+const INLINE_JOBS: usize = 4;
+
 /// Run `jobs` for the single activation row `x` (`n_in` floats). `Ok(false)` (nothing
 /// written) when a weight has no row kernel on this path; the caller then composes the
 /// unfused ops.
-pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<bool> {
-    let mut kernels = Vec::with_capacity(jobs.len());
-    for job in &jobs {
-        let mut ks = [None; 2];
+pub(crate) fn run<'a>(x: &[f32], n_in: usize, mut jobs: impl AsMut<[Job<'a>]>) -> anyhow::Result<bool> {
+    let jobs = jobs.as_mut();
+    let mut local = [[None; 2]; INLINE_JOBS];
+    let mut overflow;
+    let kernels = if jobs.len() <= INLINE_JOBS {
+        &mut local[..jobs.len()]
+    } else {
+        overflow = vec![[None; 2]; jobs.len()];
+        &mut overflow[..]
+    };
+    for (job, ks) in jobs.iter().zip(kernels.iter_mut()) {
         if job.weights.is_empty() || job.weights.len() > 2 {
             bail!("gemv: a job takes one or two weights, got {}", job.weights.len());
         }
@@ -72,7 +82,6 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
                 None => return Ok(false),
             }
         }
-        kernels.push(ks);
     }
     let n_steps = kernels.iter().flatten().flatten().map(Kernel::n_steps).max().unwrap_or(1);
     let parts = kernels.iter().enumerate().flat_map(|(job, ks)| ks.iter().flatten().map(move |k| Part { job, ..k.part() }));
@@ -99,7 +108,7 @@ pub(crate) fn run(x: &[f32], n_in: usize, jobs: Vec<Job<'_>>) -> anyhow::Result<
                     rows_decode::act_sums(q8_0, q8_0_sums);
                 }
                 let acts = Acts { x, q8k, q8_0, q8_0_sums };
-                run_tasks(&acts, &kernels, jobs)
+                run_tasks(&acts, kernels, jobs)
             })
         })
     });
@@ -138,13 +147,13 @@ impl Task {
 
 // SAFETY: a region's tasks write disjoint output ranges (`chunks_mut` of distinct jobs'
 // outputs), each task index runs exactly once (`par::for_each_index`), and the
-// residuals are only read; every pointer outlives the region (`jobs` is dropped after).
+// residuals are only read; the caller lends `jobs` for the entire region.
 unsafe impl Sync for Task {}
 
 /// Split every job's rows into tasks and run them all in one parallel region. The tasks
 /// (the same split and order as before) are descriptors in a reused per-thread buffer,
 /// each run by its index. Returns [`par::for_each_index`]'s answer.
-fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec<Job<'_>>) -> bool {
+fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], jobs: &mut [Job<'_>]) -> bool {
     let total: usize = jobs.iter().map(|j| j.out.len()).sum();
     let mut rows = par::task_len(total, MIN_TASK_ROWS);
     if kernels.iter().flatten().flatten().any(|k| matches!(k, Kernel::Group(..))) {
@@ -152,7 +161,7 @@ fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec
         rows = rows.next_multiple_of(LAYOUT_ROWS);
     }
     let n: usize = jobs.iter().map(|j| j.out.len().div_ceil(rows)).sum();
-    let clean = scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
+    scratch::with(&TASKS, n, Task::EMPTY, |tasks| {
         let mut i = 0;
         for (j, job) in jobs.iter_mut().enumerate() {
             let tail = match job.epilogue {
@@ -178,9 +187,7 @@ fn run_tasks(acts: &Acts<'_>, kernels: &[[Option<Kernel<'_>>; 2]], mut jobs: Vec
             };
             run_task(acts, &kernels[t.job], t.r0, epilogue, out);
         })
-    });
-    drop(jobs);
-    clean
+    })
 }
 
 /// One task: rows `r0..r0 + out.len()` of a job's dots, through its epilogue, into `out`.
@@ -228,12 +235,20 @@ fn out_rows(w: &Tensor) -> usize {
 pub(super) fn matmul_many(ws: &[&Tensor], x: &Tensor) -> anyhow::Result<Option<Vec<Tensor>>> {
     let Some(xf) = one_token(ws, x)? else { return Ok(None) };
     let mut outs: Vec<Vec<f32>> = ws.iter().map(|w| vec![0.0; out_rows(w)]).collect();
-    let jobs = ws
+    let mut jobs = ws
         .iter()
         .zip(outs.iter_mut())
-        .map(|(w, out)| Job { weights: std::slice::from_ref(w), epilogue: Epilogue::Store, out })
-        .collect();
-    if !run(xf, xf.len(), jobs)? {
+        .map(|(w, out)| Job { weights: std::slice::from_ref(w), epilogue: Epilogue::Store, out });
+    let fused = if ws.len() <= INLINE_JOBS {
+        // Only the initialized prefix enters the region. Padding borrows no output.
+        let mut local = std::array::from_fn::<_, INLINE_JOBS, _>(|_| {
+            jobs.next().unwrap_or(Job { weights: &[], epilogue: Epilogue::Store, out: &mut [] })
+        });
+        run(xf, xf.len(), &mut local[..ws.len()])?
+    } else {
+        run(xf, xf.len(), jobs.collect::<Vec<_>>())?
+    };
+    if !fused {
         return Ok(None);
     }
     Ok(Some(outs.into_iter().map(|o| Tensor::f32(vec![1, o.len()], o)).collect()))
@@ -248,7 +263,7 @@ pub(super) fn matmul_swiglu(gate: &Tensor, up: &Tensor, x: &Tensor) -> anyhow::R
     }
     let mut out = vec![0.0f32; n_out];
     let ws = [gate, up];
-    let jobs = vec![Job { weights: &ws, epilogue: Epilogue::SwiGlu, out: &mut out }];
+    let jobs = [Job { weights: &ws, epilogue: Epilogue::SwiGlu, out: &mut out }];
     Ok(run(xf, xf.len(), jobs)?.then(|| Tensor::f32(vec![1, n_out], out)))
 }
 
@@ -261,7 +276,7 @@ pub(super) fn matmul_add(w: &Tensor, x: &Tensor, residual: &Tensor) -> anyhow::R
     }
     let mut out = vec![0.0f32; r.len()];
     let ws = [w];
-    let jobs = vec![Job { weights: &ws, epilogue: Epilogue::Add(r), out: &mut out }];
+    let jobs = [Job { weights: &ws, epilogue: Epilogue::Add(r), out: &mut out }];
     Ok(run(xf, xf.len(), jobs)?.then(|| Tensor::f32(residual.shape.clone(), out)))
 }
 
@@ -277,7 +292,7 @@ pub fn row_gemv(ggml_id: u32, bytes: &[u8], x: &[f32], n_out: usize, n_in: usize
     let mut out = vec![0.0f32; n_out];
     let kernels = [[Some(Kernel::Row(RowKernel::new(ty), bytes, rb)), None]];
     let acts = Acts { x, q8k: &[], q8_0: &[], q8_0_sums: &[] };
-    run_tasks(&acts, &kernels, vec![Job { weights: &[], epilogue: Epilogue::Store, out: &mut out }]);
+    run_tasks(&acts, &kernels, &mut [Job { weights: &[], epilogue: Epilogue::Store, out: &mut out }]);
     Ok(out)
 }
 
