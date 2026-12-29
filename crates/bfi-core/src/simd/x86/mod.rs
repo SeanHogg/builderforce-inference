@@ -17,6 +17,8 @@
 //!   several query rows, [`panel512`] over panels of 16, [`exp512`] softmax / SwiGLU / activation
 //!   quantizer, [`vnni_wide`] 16-row groups, [`amx_wide`] the same on AMX int8 tiles ([`amx`]) for
 //!   long calls.
+//! - [`PREFILL_AVX2`] (every other CPU): [`attn256`] and [`exp256`], the same attention, softmax,
+//!   SwiGLU and quantizer on 8 lanes; no panels.
 //! - [`layout512`], [`layout_avx2`]: one-token kernels over interleaved weights.
 //!   [`layout_avx2_pack`] writes those weights and packs them for [`group`] on AVX2.
 //!   [`grouped`] chooses which types a CPU stores that way.
@@ -37,8 +39,10 @@ use bfi_gguf::{TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0};
 
 mod amx;
 mod amx_wide;
+mod attn256;
 mod attn512;
 mod decode_rows;
+mod exp256;
 mod exp512;
 mod expand512;
 mod float;
@@ -126,6 +130,14 @@ const AVX2_HALVES_MIN_TOKENS: usize = 8;
 // SAFETY (every closure): `prefill()` is called only after `available()` detected AVX2 + FMA +
 // F16C.
 static PREFILL_AVX2: Prefill = Prefill {
+    attn: Some(AttnRows {
+        dots: |k, q, out| unsafe { attn_rows::dots::<attn256::Avx2Rows>(k, q, out) },
+        add_rows: |outs, w, v, stride| unsafe { attn_rows::add_rows::<attn256::Avx2Rows>(outs, w, v, stride) },
+        min_rows: 2,
+    }),
+    softmax: Some(|row| unsafe { exp256::softmax(row) }),
+    swiglu: Some(|gate, up| unsafe { exp256::swiglu(gate, up) }),
+    quantize: Some(|x, qs| unsafe { exp256::quantize(x, qs) }),
     halves: &[
         (TYPE_Q4_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q4_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),
         (TYPE_Q6_K, Expand { expand: |g, o| unsafe { layout_avx2_pack::expand_q6_k(g, o) }, min_tokens: AVX2_HALVES_MIN_TOKENS }),

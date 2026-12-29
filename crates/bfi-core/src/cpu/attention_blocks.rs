@@ -13,7 +13,9 @@ use crate::simd::prefill::{self, AttnRows, ADD_ROWS};
 
 /// The level's kernels for a unit of `n_rows` query rows, if it has them and the unit has
 /// their `min_rows`, a decode step's rows (its query heads per K/V head) as a prefill's. That
-/// is 2 on both levels timed. One-token attention, 32 query heads of 128 on an F32 cache, µs per
+/// is 2 on every level timed. On AVX2, one Core Ultra 7 165H in one round under desktop load,
+/// ns per (query, key), per pair → here: 2 rows 16.0 → 11.6 at 512 keys and 28.3 → 21.5 at 2048,
+/// 4 rows 16.5 → 9.7 and 22.1 → 13.2 (`super::prefill_sizes_tests`). One-token attention, 32 query heads of 128 on an F32 cache, µs per
 /// pair → here (Attention A/B, run 51759116307, 4 threads, medians of 7 interleaved rounds):
 ///
 /// | rows | keys | Xeon 6975P-C | Neoverse N2 |
