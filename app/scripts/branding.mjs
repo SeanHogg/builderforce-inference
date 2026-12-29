@@ -1,10 +1,12 @@
 import { accessSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PRODUCT_NAME } from './lib.mjs';
 
-export function assertSynapseProduct(product) {
-  if (product.nameShort !== 'Synapse' || product.nameLong !== 'Synapse' ||
+export function assertDesktopProduct(product) {
+  // applicationName keeps its first value: the CLI, data folder and URL protocol of existing installs hang off it.
+  if (product.nameShort !== PRODUCT_NAME || product.nameLong !== PRODUCT_NAME ||
       product.applicationName !== 'synapse' || product.defaultChatAgent) {
-    throw new Error('Expected Synapse desktop identity without a default chat provider');
+    throw new Error(`Expected the ${PRODUCT_NAME} identity without a default chat provider`);
   }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Builds Synapse for one platform from the pinned Code-OSS tag. See app/README.md.
+// Builds BuilderForce Desktop for one platform from the pinned Code-OSS tag. See app/README.md.
 //   node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.11.27 \
 //        --builderforce-vsix <path> --spawn-vsix <path> --bfi <path to the built bfi binary>
 //        [--stage fetch|package|installer|all]
@@ -69,7 +69,7 @@ function fetchUpstream(tag) {
   run('git', ['clone', '--config', 'core.autocrlf=false', '--depth', '1', '--branch', tag, UPSTREAM_REPO, SRC], BUILD);
 }
 
-/** Step 2: Synapse's product.json merged over upstream's. */
+/** Step 2: our product.json merged over upstream's. */
 function writeProduct() {
   const upstream = readJson(join(SRC, 'product.json'));
   writeFileSync(join(SRC, 'product.json'), JSON.stringify(mergeProduct(upstream, readJson(join(APP, 'product.json'))), null, 2));
@@ -81,7 +81,7 @@ function applyPatches() {
   for (const p of readdirSync(dir).filter((f) => f.endsWith('.patch')).sort()) run('git', ['apply', '--whitespace=nowarn', join(dir, p)]);
 }
 
-/** Step 4: Synapse icons over upstream's (standard resources paths). */
+/** Step 4: our icons over upstream's (standard resources paths). */
 function copyIcons(platform) {
   const map = {
     win32: ['icon.ico', 'resources/win32/code.ico'],
@@ -170,7 +170,7 @@ function buildInstaller({ platform, arch }) {
 
 const find = (dir, pred) => (existsSync(dir) ? readdirSync(dir).find(pred) : undefined);
 
-/** Step 8: rename upstream's outputs to Synapse's installer names in app/.build/out. */
+/** Step 8: rename upstream's outputs to our installer names in app/.build/out. */
 function collectOutputs({ platform, arch, version }) {
   mkdirSync(OUT, { recursive: true });
   const target = `${platform}-${arch}`;

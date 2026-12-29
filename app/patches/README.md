@@ -10,21 +10,24 @@ made against the upstream checkout pinned in `../upstream.json`.
 - A patch that no longer applies after a tag bump fails the build; regenerate it.
 
 `001-skip-unconfigured-copilot-shim.patch` skips the bundled Copilot extension and its ripgrep
-shim when the product has no default Copilot agent. Synapse ships its own agent extension.
+shim when the product has no default Copilot agent. BuilderForce Desktop ships its own agent extension.
 
 `002-linux-generated-dependencies.patch` calculates package dependencies from the files
-Synapse ships. The desktop build omits the separately packaged tunnel CLI and uses the
+BuilderForce Desktop ships. The desktop build omits the separately packaged tunnel CLI and uses the
 generated dependency list in its Debian package.
 
 `003-download-debian-dependency-tool-once.patch` fetches the pinned Chromium scanner once per
 dependency calculation and stops on an HTTP error before invoking Perl.
 
 `004-synapse-welcome.patch` enables the Windows desktop shortcut by default and keeps
-the installer opt-out. The desktop opens the Synapse Welcome page with the bundled
+the installer opt-out. The desktop opens the BuilderForce Desktop Welcome page with the bundled
 BuilderForce project starter. The upstream sign-in overlay requires a default chat agent,
-which Synapse deliberately omits. Keep its registration and startup dependency out together.
+which BuilderForce Desktop deliberately omits. Keep its registration and startup dependency out together.
 
 `005-optional-account-provider.patch` lets the account service finish initializing without
 a default chat provider. Skip its provider registration, extension migration rules and
 terms prompt when absent. The Windows installer check launches a fresh profile to catch
 startup failures that inspecting the packaged files cannot detect.
+
+`006-keep-user-data-folder.patch` keeps user data in the `Synapse` folder. Upstream names the
+folder after `nameShort`, so renaming the product would hide existing settings and sign-ins.

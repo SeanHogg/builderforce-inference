@@ -1,6 +1,9 @@
 // Pure helpers for build.mjs (no IO, so they are unit-tested in lib.test.mjs).
 import { BFI_NOTICES } from '../../scripts/notices.mjs';
 
+/** The app's display name: product.json's nameShort and nameLong, and so the .exe and .app names. */
+export const PRODUCT_NAME = 'BuilderForce Desktop';
+
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /**
@@ -20,11 +23,11 @@ export function mergeProduct(upstream, overrides) {
 
 /**
  * Installer file names. The suffixes must keep matching the site's download resolver
- * (Builderforce.ai/api/src/application/desktop/synapseInstallers.ts).
+ * (Builderforce.ai/packages/desktop-installers/src/index.ts).
  * `kind`: 'setup' (win32), 'dmg' (darwin), 'deb' (linux; no AppImage: Electron's sandbox aborts there).
  */
 export function installerName(version, platform, arch, kind) {
-  const base = `Synapse_${version}`;
+  const base = `BuilderForce-Desktop_${version}`;
   const key = `${platform}/${arch}/${kind}`;
   switch (key) {
     case 'win32/x64/setup': return `${base}_x64-setup.exe`;
@@ -71,7 +74,7 @@ export function gulpTask(platform, arch) {
 export function appRootPath(platform, arch) {
   const root = `VSCode-${platform}-${arch}`;
   return platform === 'darwin'
-    ? [root, 'Synapse.app', 'Contents', 'Resources', 'app']
+    ? [root, `${PRODUCT_NAME}.app`, 'Contents', 'Resources', 'app']
     : [root, 'resources', 'app'];
 }
 

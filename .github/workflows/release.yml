@@ -326,7 +326,7 @@ jobs:
           cd dist
           # Never an installer-looking name: the site's resolver must not mistake this for Synapse.
           if ls | grep -E '(_x64-setup\.exe|_x64_en-US\.msi|_aarch64\.dmg|_x64\.dmg|_amd64\.deb)$'; then
-            echo "::error::a CLI asset has a Synapse installer suffix"
+            echo "::error::a CLI asset has a desktop installer suffix"
             exit 1
           fi
           for t in x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do

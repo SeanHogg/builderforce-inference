@@ -31,7 +31,7 @@ const MAX_ATTR_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
 const PERMISSION: &str =
-    "Synapse needs Accessibility permission (System Settings → Privacy & Security → Accessibility); grant it and try again";
+    "BuilderForce Desktop needs Accessibility permission (System Settings → Privacy & Security → Accessibility); grant it and try again";
 
 /// Whether this process may drive the UI; prompts for permission the first time.
 pub(super) fn ensure_trusted() -> Result<()> {

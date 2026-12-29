@@ -1,4 +1,4 @@
-# Builds the Synapse desktop installers from app/ (see app/README.md) and attaches them to
+# Builds the BuilderForce Desktop installers from app/ (see app/README.md) and attaches them to
 # the v<version> release. The release is created as a DRAFT and is only published (and marked
 # latest) when every expected installer is attached, so releases/latest never points at a
 # partial release (release.yml publishes the headless bfi / bf-context binaries with
@@ -19,7 +19,7 @@
 #
 # Tags: synapse-v<version> starts this workflow; the release it publishes is v<version> (the
 # site's download resolver reads `v*` releases with installers). The CLI release uses bfi-v<version>.
-name: Synapse desktop
+name: BuilderForce Desktop
 
 on:
   workflow_dispatch:
@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.v.outputs.tag }}"
-          title="Synapse ${{ steps.v.outputs.version }}"
+          title="BuilderForce Desktop ${{ steps.v.outputs.version }}"
           if existing=$(gh release view "$tag" --json isDraft,name 2>/dev/null); then
             if ! jq -e --arg title "$title" '.isDraft and .name == $title' <<< "$existing" >/dev/null; then
               echo "::error::$tag already belongs to a different or published release"
@@ -93,7 +93,7 @@ jobs:
           else
             gh release create "$tag" --draft --latest=false --target "${{ github.sha }}" \
               --title "$title" \
-              --notes "Synapse desktop installers for Windows, macOS and Linux."
+              --notes "BuilderForce Desktop (formerly Synapse) installers for Windows, macOS and Linux. On macOS, delete the old Synapse.app from Applications after you install this version."
           fi
 
   build:
@@ -223,7 +223,7 @@ jobs:
         if: matrix.platform == 'win32'
         shell: pwsh
         run: |
-          '{"productName":"Synapse","bundle":{}}' | Set-Content "$env:RUNNER_TEMP/sign.json"
+          '{"productName":"BuilderForce Desktop","bundle":{}}' | Set-Content "$env:RUNNER_TEMP/sign.json"
       - name: Put the Windows SDK on PATH
         if: matrix.platform == 'win32'
         shell: pwsh
@@ -246,7 +246,7 @@ jobs:
 
       # Stage 1: the packaged app, with the built-in extensions inside it (on Windows this includes
       # inno_updater.exe, so the signing step below covers it).
-      - name: Package Synapse
+      - name: Package BuilderForce Desktop
         shell: bash
         env:
           # @vscode/ripgrep's npm installer reads this when fetching the pinned GitHub release.
@@ -265,7 +265,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          app="$SYNAPSE_BUILD_DIR/VSCode-darwin-${{ matrix.arch }}/Synapse.app"
+          app="$SYNAPSE_BUILD_DIR/VSCode-darwin-${{ matrix.arch }}/BuilderForce Desktop.app"
           node app/scripts/sign-macos.mjs --app "$app" --identity "$APPLE_SIGNING_IDENTITY" \
             --entitlements app/build/darwin/entitlements.plist
       - name: Sign the Windows binaries
@@ -360,7 +360,7 @@ jobs:
           fi
           status=$(gh api "repos/SeanHogg/Builderforce.ai/compare/${required}...${live}" --jq .status)
           if [[ "$status" != identical && "$status" != ahead ]]; then
-            echo "::error::The production API must include the Spawn and runtime ID migration before Synapse ships."
+            echo "::error::The production API must include the Roblox builder and runtime ID migration before BuilderForce Desktop ships."
             exit 1
           fi
           tag="${{ needs.version.outputs.tag }}"

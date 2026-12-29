@@ -1,10 +1,10 @@
 # The CI runner performs a fresh per-user installation without specifying desktopicon.
 param([Parameter(Mandatory)][string]$InstallDir)
 $ErrorActionPreference = 'Stop'
-$link = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Synapse.lnk'
-$exe = Join-Path $InstallDir 'Synapse.exe'
+$link = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'BuilderForce Desktop.lnk'
+$exe = Join-Path $InstallDir 'BuilderForce Desktop.exe'
 if (!(Test-Path -LiteralPath $link -PathType Leaf) -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
-    throw 'Expected Synapse.exe and its desktop shortcut'
+    throw 'Expected BuilderForce Desktop.exe and its desktop shortcut'
 }
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 if ($shortcut.TargetPath -ne $exe -or $shortcut.Arguments) {
@@ -31,10 +31,10 @@ try {
         if ($startup.HasExited) { break }
         $logs = Get-ChildItem -LiteralPath $profileDir -Filter '*.log' -Recurse -File |
             Where-Object { $_.Name -in 'renderer.log', 'exthost.log' }
-        $welcome = $logs | Select-String -Quiet -SimpleMatch 'Synapse Welcome starter rendered'
-        $activation = $logs | Select-String -Quiet -SimpleMatch 'Synapse BuilderForce activation completed'
+        $welcome = $logs | Select-String -Quiet -SimpleMatch 'BuilderForce Desktop Welcome starter rendered'
+        $activation = $logs | Select-String -Quiet -SimpleMatch 'BuilderForce Desktop activation completed'
         if ($welcome -and $activation) {
-            Write-Output 'Verified Synapse Welcome starter and completed BuilderForce activation'
+            Write-Output 'Verified BuilderForce Desktop Welcome starter and completed BuilderForce activation'
             return
         }
     } while ([DateTime]::UtcNow -lt $deadline)

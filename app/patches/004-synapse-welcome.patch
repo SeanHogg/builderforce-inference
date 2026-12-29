@@ -12,7 +12,7 @@ index 27151cc..7c69876 100644
  	darwinExecutable: product.nameShort,
  	darwinIcon: 'resources/darwin/code.icns',
 diff --git a/build/win32/code.iss b/build/win32/code.iss
-index 5b43061..93d75a4 100644
+index 5b43061..529c28a 100644
 --- a/build/win32/code.iss
 +++ b/build/win32/code.iss
 @@ -8,10 +8,10 @@
@@ -30,7 +30,18 @@ index 5b43061..93d75a4 100644
  DefaultGroupName={#NameLong}
  AllowNoIcons=yes
  OutputDir={#OutputDir}
-@@ -83,7 +83,7 @@ Type: files; Name: "{app}\new_*"
+@@ -74,6 +74,10 @@ Type: filesandordirs; Name: "{app}\{#VersionedResourcesFolder}\resources\app\nod
+ Type: filesandordirs; Name: "{app}\{#VersionedResourcesFolder}\resources\app\node_modules.asar.unpacked"; Check: IsNotBackgroundUpdate
+ Type: files; Name: "{app}\{#VersionedResourcesFolder}\resources\app\node_modules.asar"; Check: IsNotBackgroundUpdate
+ Type: files; Name: "{app}\{#VersionedResourcesFolder}\resources\app\Credits_45.0.2454.85.html"; Check: IsNotBackgroundUpdate
++Type: files; Name: "{app}\Synapse.exe"; Check: IsNotBackgroundUpdate
++Type: files; Name: "{app}\Synapse.VisualElementsManifest.xml"; Check: IsNotBackgroundUpdate
++Type: files; Name: "{group}\Synapse.lnk"; Check: IsNotBackgroundUpdate
++Type: files; Name: "{autodesktop}\Synapse.lnk"; Check: IsNotBackgroundUpdate
+ 
+ [UninstallDelete]
+ Type: filesandordirs; Name: "{app}\_"
+@@ -83,7 +87,7 @@ Type: files; Name: "{app}\new_*"
  Type: files; Name: "{app}\updating_version"
  
  [Tasks]
@@ -39,16 +50,16 @@ index 5b43061..93d75a4 100644
  Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 0,6.1
  Name: "addcontextmenufiles"; Description: "{cm:AddContextMenuFiles,{#NameShort}}"; GroupDescription: "{cm:Other}"; Flags: unchecked
  Name: "addcontextmenufolders"; Description: "{cm:AddContextMenuFolders,{#NameShort}}"; GroupDescription: "{cm:Other}"; Flags: unchecked
-@@ -1382,7 +1382,7 @@ begin
+@@ -1382,7 +1386,7 @@ begin
  
    #if "user" == InstallTarget
      if not WizardSilent() and IsAdmin() then begin
 -      if MsgBox('This User Installer is not meant to be run as an Administrator. If you would like to install VS Code for all users in this system, download the System Installer instead from https://code.visualstudio.com. Are you sure you want to continue?', mbError, MB_OKCANCEL) = IDCANCEL then begin
-+      if MsgBox('Synapse installs for your user account. Run Setup without administrator privileges. Continue anyway?', mbError, MB_OKCANCEL) = IDCANCEL then begin
++      if MsgBox('BuilderForce Desktop installs for your user account. Run Setup without administrator privileges. Continue anyway?', mbError, MB_OKCANCEL) = IDCANCEL then begin
          Result := False;
        end;
      end;
-@@ -1849,7 +1849,7 @@ begin
+@@ -1849,7 +1853,7 @@ begin
        if not SessionEndFileExists() and not CancelFileExists() then begin
          StopTunnelServiceIfNeeded();
          Log('Invoking inno_updater for background update');
@@ -58,7 +69,7 @@ index 5b43061..93d75a4 100644
          Log('inno_updater completed successfully');
          #if "system" == InstallTarget
 diff --git a/resources/win32/VisualElementsManifest.xml b/resources/win32/VisualElementsManifest.xml
-index 5ad1283..87a3096 100644
+index 5ad1283..8c6a7a2 100644
 --- a/resources/win32/VisualElementsManifest.xml
 +++ b/resources/win32/VisualElementsManifest.xml
 @@ -5,5 +5,5 @@
@@ -66,10 +77,10 @@ index 5ad1283..87a3096 100644
  				Square70x70Logo="@@VERSIONFOLDER@@resources\app\resources\win32\code_70x70.png"
  				ForegroundText="light"
 -				ShortDisplayName="Code - OSS" />
-+				ShortDisplayName="Synapse" />
++				ShortDisplayName="BuilderForce Desktop" />
  </Application>
 diff --git a/src/vs/workbench/api/common/extHostExtensionService.ts b/src/vs/workbench/api/common/extHostExtensionService.ts
-index 4200854..16ef62b 100644
+index 4200854..ca65023 100644
 --- a/src/vs/workbench/api/common/extHostExtensionService.ts
 +++ b/src/vs/workbench/api/common/extHostExtensionService.ts
 @@ -431,6 +431,10 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
@@ -77,14 +88,14 @@ index 4200854..16ef62b 100644
  			this._mainThreadExtensionsProxy.$onDidActivateExtension(extensionDescription.identifier, activationTimes.codeLoadingTime, activationTimes.activateCallTime, activationTimes.activateResolvedTime, reason);
  			this._logExtensionActivationTimes(extensionDescription, reason, 'success', activationTimes);
 +			if (extensionDescription.identifier.value.toLowerCase() === 'builderforce.builderforce-ai') {
-+				this._logService.info('Synapse BuilderForce activation completed');
++				this._logService.info('BuilderForce Desktop activation completed');
 +				this._logService.flush();
 +			}
  			return activatedExtension;
  		}, (err) => {
  			this._logExtensionActivationTimes(extensionDescription, reason, 'failure');
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
-index 067580a..0e44b7a 100644
+index 067580a..82eeff2 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
 +++ b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.contribution.ts
 @@ -50,7 +50,7 @@ registerAction2(class extends Action2 {
@@ -92,7 +103,7 @@ index 067580a..0e44b7a 100644
  			},
  			metadata: {
 -				description: localize2('minWelcomeDescription', 'Opens a Walkthrough to help you get started in VS Code.')
-+				description: localize2('minWelcomeDescription', 'Opens a Walkthrough to help you get started in Synapse.')
++				description: localize2('minWelcomeDescription', 'Opens a Walkthrough to help you get started in BuilderForce Desktop.')
  			}
  		});
  	}
@@ -101,7 +112,7 @@ index 067580a..0e44b7a 100644
  			'enumDescriptions': [
  				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.none' }, "Start without an editor."),
 -				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.welcomePage' }, "Open the Welcome page, with content to aid in getting started with VS Code and extensions."),
-+				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.welcomePage' }, "Open the Welcome page, with content to aid in getting started with Synapse and extensions."),
++				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.welcomePage' }, "Open the Welcome page, with content to aid in getting started with BuilderForce Desktop and extensions."),
  				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.readme' }, "Open the README when opening a folder that contains one, fallback to 'welcomePage' otherwise. Note: This is only observed as a global configuration, it will be ignored if set in a workspace or folder configuration."),
  				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.newUntitledFile' }, "Open a new untitled text file (only applies when opening an empty window)."),
  				localize({ comment: ['This is the description for a setting. Values surrounded by single quotes are not to be translated.'], key: 'workbench.startupEditor.welcomePageInEmptyWorkbench' }, "Open the Welcome page when opening an empty workbench."),
@@ -123,7 +134,7 @@ index 067580a..0e44b7a 100644
  	}
  });
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
-index 322ec1a..f6781c0 100644
+index 322ec1a..72c74a0 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
 +++ b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
 @@ -43,10 +43,11 @@ import { ILabelService, Verbosity } from '../../../../platform/label/common/labe
@@ -171,9 +182,9 @@ index 322ec1a..f6781c0 100644
  		}
  
  		this.setSlide('categories');
-+		if (this.categoriesSlide.querySelector('h1.product-name')?.textContent === 'Synapse' &&
++		if (this.categoriesSlide.querySelector('h1.product-name')?.textContent === 'BuilderForce Desktop' &&
 +			this.categoriesSlide.querySelector('button[x-dispatch="selectStartEntry:builderforce.newAiProject"]')) {
-+			this.instantiationService.invokeFunction(accessor => accessor.get(ILogService).info('Synapse Welcome starter rendered'));
++			this.instantiationService.invokeFunction(accessor => accessor.get(ILogService).info('BuilderForce Desktop Welcome starter rendered'));
 +		}
  	}
  
@@ -248,7 +259,7 @@ index 777f3ad..4172f07 100644
  
  function isStartupPageEnabled(configurationService: IConfigurationService, contextService: IWorkspaceContextService, environmentService: IWorkbenchEnvironmentService) {
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent.ts b/src/vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent.ts
-index 168a3d0..e021e0c 100644
+index 168a3d0..cc8538b 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent.ts
 +++ b/src/vs/workbench/contrib/welcomeGettingStarted/common/gettingStartedContent.ts
 @@ -112,6 +112,14 @@ type GettingStartedWalkthroughContent = BuiltinGettingStartedCategory[];
@@ -313,13 +324,13 @@ index 168a3d0..e021e0c 100644
  	{
  		id: 'Setup',
 -		title: localize('gettingStarted.setup.title', "Get started with VS Code"),
-+		title: localize('gettingStarted.setup.title', "Get started with Synapse"),
++		title: localize('gettingStarted.setup.title', "Get started with BuilderForce Desktop"),
  		description: localize('gettingStarted.setup.description', "Customize your editor, learn the basics, and start coding"),
  		isFeatured: true,
  		icon: setupIcon,
  		when: '!isWeb',
 -		walkthroughPageTitle: localize('gettingStarted.setup.walkthroughPageTitle', 'Setup VS Code'),
-+		walkthroughPageTitle: localize('gettingStarted.setup.walkthroughPageTitle', 'Setup Synapse'),
++		walkthroughPageTitle: localize('gettingStarted.setup.walkthroughPageTitle', 'Setup BuilderForce Desktop'),
  		next: 'Beginner',
  		content: {
  			type: 'steps',
@@ -348,14 +359,14 @@ index 168a3d0..e021e0c 100644
  	{
  		id: 'SetupWeb',
 -		title: localize('gettingStarted.setupWeb.title', "Get Started with VS Code for the Web"),
-+		title: localize('gettingStarted.setupWeb.title', "Get Started with Synapse for the Web"),
++		title: localize('gettingStarted.setupWeb.title', "Get Started with BuilderForce Desktop for the Web"),
  		description: localize('gettingStarted.setupWeb.description', "Customize your editor, learn the basics, and start coding"),
  		isFeatured: true,
  		icon: setupIcon,
  		when: 'isWeb',
  		next: 'Beginner',
 -		walkthroughPageTitle: localize('gettingStarted.setupWeb.walkthroughPageTitle', 'Setup VS Code Web'),
-+		walkthroughPageTitle: localize('gettingStarted.setupWeb.walkthroughPageTitle', 'Setup Synapse Web'),
++		walkthroughPageTitle: localize('gettingStarted.setupWeb.walkthroughPageTitle', 'Setup BuilderForce Desktop Web'),
  		content: {
  			type: 'steps',
  			steps: [
@@ -364,11 +375,11 @@ index 168a3d0..e021e0c 100644
  					id: 'extensionsWebWeb',
  					title: localize('gettingStarted.extensions.title', "Code with extensions"),
 -					description: localize('gettingStarted.extensionsWeb.description.interpolated', "Extensions are VS Code's power-ups. A growing number are becoming available in the web.\n{0}", Button(localize('browsePopularWeb', "Browse Popular Web Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
-+					description: localize('gettingStarted.extensionsWeb.description.interpolated', "Extensions are Synapse's power-ups. A growing number are becoming available in the web.\n{0}", Button(localize('browsePopularWeb', "Browse Popular Web Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
++					description: localize('gettingStarted.extensionsWeb.description.interpolated', "Extensions are BuilderForce Desktop's power-ups. A growing number are becoming available in the web.\n{0}", Button(localize('browsePopularWeb', "Browse Popular Web Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
  					when: 'workspacePlatform == \'webworker\'',
  					media: {
 -						type: 'svg', altText: 'VS Code extension marketplace with featured language extensions', path: 'extensions-web.svg'
-+						type: 'svg', altText: 'Synapse extension marketplace with featured language extensions', path: 'extensions-web.svg'
++						type: 'svg', altText: 'BuilderForce Desktop extension marketplace with featured language extensions', path: 'extensions-web.svg'
  					},
  				},
  				{
@@ -377,14 +388,14 @@ index 168a3d0..e021e0c 100644
  					id: 'commandPaletteTaskWeb',
  					title: localize('gettingStarted.commandPalette.title', "Unlock productivity with the Command Palette "),
 -					description: localize('gettingStarted.commandPalette.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in VS Code.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
-+					description: localize('gettingStarted.commandPalette.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in Synapse.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
++					description: localize('gettingStarted.commandPalette.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in BuilderForce Desktop.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
  					media: { type: 'svg', altText: 'Command Palette overlay for searching and executing commands.', path: 'commandPalette.svg' },
  				},
  				{
  					id: 'pickAFolderTask-WebWeb',
  					title: localize('gettingStarted.setup.OpenFolder.title', "Open up your code"),
 -					description: localize('gettingStarted.setup.OpenFolderWeb.description.interpolated', "You're all set to start coding. You can open a local project or a remote repository to get your files into VS Code.\n{0}\n{1}", Button(localize('openFolder', "Open Folder"), 'command:workbench.action.addRootFolder'), Button(localize('openRepository', "Open Repository"), 'command:remoteHub.openRepository')),
-+					description: localize('gettingStarted.setup.OpenFolderWeb.description.interpolated', "You're all set to start coding. You can open a local project or a remote repository to get your files into Synapse.\n{0}\n{1}", Button(localize('openFolder', "Open Folder"), 'command:workbench.action.addRootFolder'), Button(localize('openRepository', "Open Repository"), 'command:remoteHub.openRepository')),
++					description: localize('gettingStarted.setup.OpenFolderWeb.description.interpolated', "You're all set to start coding. You can open a local project or a remote repository to get your files into BuilderForce Desktop.\n{0}\n{1}", Button(localize('openFolder', "Open Folder"), 'command:workbench.action.addRootFolder'), Button(localize('openRepository', "Open Repository"), 'command:remoteHub.openRepository')),
  					when: 'workspaceFolderCount == 0',
  					media: {
  						type: 'svg', altText: 'Explorer view showing buttons for opening folder and cloning repository.', path: 'openFolder.svg'
@@ -393,13 +404,13 @@ index 168a3d0..e021e0c 100644
  		id: 'SetupAccessibility',
  		title: localize('gettingStarted.setupAccessibility.title', "Get Started with Accessibility Features"),
 -		description: localize('gettingStarted.setupAccessibility.description', "Learn the tools and shortcuts that make VS Code accessible. Note that some actions are not actionable from within the context of the walkthrough."),
-+		description: localize('gettingStarted.setupAccessibility.description', "Learn the tools and shortcuts that make Synapse accessible. Note that some actions are not actionable from within the context of the walkthrough."),
++		description: localize('gettingStarted.setupAccessibility.description', "Learn the tools and shortcuts that make BuilderForce Desktop accessible. Note that some actions are not actionable from within the context of the walkthrough."),
  		isFeatured: true,
  		icon: setupIcon,
  		when: CONTEXT_ACCESSIBILITY_MODE_ENABLED.key,
  		next: 'Setup',
 -		walkthroughPageTitle: localize('gettingStarted.setupAccessibility.walkthroughPageTitle', 'Setup VS Code Accessibility'),
-+		walkthroughPageTitle: localize('gettingStarted.setupAccessibility.walkthroughPageTitle', 'Setup Synapse Accessibility'),
++		walkthroughPageTitle: localize('gettingStarted.setupAccessibility.walkthroughPageTitle', 'Setup BuilderForce Desktop Accessibility'),
  		content: {
  			type: 'steps',
  			steps: [
@@ -408,7 +419,7 @@ index 168a3d0..e021e0c 100644
  					id: 'commandPaletteTaskAccessibility',
  					title: localize('gettingStarted.commandPaletteAccessibility.title', "Unlock productivity with the Command Palette "),
 -					description: localize('gettingStarted.commandPaletteAccessibility.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in VS Code.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
-+					description: localize('gettingStarted.commandPaletteAccessibility.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in Synapse.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
++					description: localize('gettingStarted.commandPaletteAccessibility.description.interpolated', "Run commands without reaching for your mouse to accomplish any task in BuilderForce Desktop.\n{0}", Button(localize('commandPalette', "Open Command Palette"), 'command:workbench.action.showCommands')),
  					media: { type: 'markdown', path: 'empty' },
  				},
  				{
@@ -417,23 +428,23 @@ index 168a3d0..e021e0c 100644
  					id: 'settingsAndSync',
  					title: localize('gettingStarted.settings.title', "Tune your settings"),
 -					description: localize('gettingStarted.settingsAndSync.description.interpolated', "Customize every aspect of VS Code and [sync](command:workbench.userDataSync.actions.turnOn) customizations across devices.\n{0}", Button(localize('tweakSettings', "Open Settings"), 'command:toSide:workbench.action.openSettings')),
-+					description: localize('gettingStarted.settingsAndSync.description.interpolated', "Customize every aspect of Synapse and [sync](command:workbench.userDataSync.actions.turnOn) customizations across devices.\n{0}", Button(localize('tweakSettings', "Open Settings"), 'command:toSide:workbench.action.openSettings')),
++					description: localize('gettingStarted.settingsAndSync.description.interpolated', "Customize every aspect of BuilderForce Desktop and [sync](command:workbench.userDataSync.actions.turnOn) customizations across devices.\n{0}", Button(localize('tweakSettings', "Open Settings"), 'command:toSide:workbench.action.openSettings')),
  					when: 'workspacePlatform != \'webworker\' && syncStatus != uninitialized',
  					completionEvents: ['onEvent:sync-enabled'],
  					media: {
 -						type: 'svg', altText: 'VS Code Settings', path: 'settings.svg'
-+						type: 'svg', altText: 'Synapse Settings', path: 'settings.svg'
++						type: 'svg', altText: 'BuilderForce Desktop Settings', path: 'settings.svg'
  					},
  				},
  				{
  					id: 'extensions',
  					title: localize('gettingStarted.extensions.title', "Code with extensions"),
 -					description: localize('gettingStarted.extensions.description.interpolated', "Extensions are VS Code's power-ups. They range from handy productivity hacks, expanding out-of-the-box features, to adding completely new capabilities.\n{0}", Button(localize('browsePopular', "Browse Popular Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
-+					description: localize('gettingStarted.extensions.description.interpolated', "Extensions are Synapse's power-ups. They range from handy productivity hacks, expanding out-of-the-box features, to adding completely new capabilities.\n{0}", Button(localize('browsePopular', "Browse Popular Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
++					description: localize('gettingStarted.extensions.description.interpolated', "Extensions are BuilderForce Desktop's power-ups. They range from handy productivity hacks, expanding out-of-the-box features, to adding completely new capabilities.\n{0}", Button(localize('browsePopular', "Browse Popular Extensions"), 'command:workbench.extensions.action.showPopularExtensions')),
  					when: 'workspacePlatform != \'webworker\'',
  					media: {
 -						type: 'svg', altText: 'VS Code extension marketplace with featured language extensions', path: 'extensions.svg'
-+						type: 'svg', altText: 'Synapse extension marketplace with featured language extensions', path: 'extensions.svg'
++						type: 'svg', altText: 'BuilderForce Desktop extension marketplace with featured language extensions', path: 'extensions.svg'
  					},
  				},
  				{

@@ -3,7 +3,7 @@
 // Contents/Resources (`*.node`, `rg`, native code inside bundled extensions), so they are found by magic
 // bytes and signed inside-out: every Mach-O file (deepest first), then nested bundles (helper .apps and
 // frameworks, deepest first), then the main bundle, then `codesign --verify --deep --strict`.
-//   node app/scripts/sign-macos.mjs --app <Synapse.app> --identity <id> --entitlements <plist>
+//   node app/scripts/sign-macos.mjs --app <BuilderForce Desktop.app> --identity <id> --entitlements <plist>
 import { spawnSync } from 'node:child_process';
 import { closeSync, openSync, readSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';

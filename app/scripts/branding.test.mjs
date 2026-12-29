@@ -1,18 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { assertSynapseProduct } from './branding.mjs';
+import { assertDesktopProduct } from './branding.mjs';
 import { mergeProduct } from './lib.mjs';
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const patch = read('../patches/004-synapse-welcome.patch');
 const additions = patch.split(/\r?\n/).filter(line => line.startsWith('+')).join('\n');
 
-test('regression: Synapse replaces the sign-in overlay with the project starter', () => {
+test('regression: BuilderForce Desktop replaces the sign-in overlay with the project starter', () => {
   const product = mergeProduct({ defaultChatAgent: { provider: {} } }, JSON.parse(read('../product.json')));
-  assertSynapseProduct(product);
-  assert.throws(() => assertSynapseProduct({ ...product, defaultChatAgent: {} }));
-  assert.throws(() => assertSynapseProduct({ ...product, nameLong: 'Code' }));
+  assertDesktopProduct(product);
+  assert.throws(() => assertDesktopProduct({ ...product, defaultChatAgent: {} }));
+  assert.throws(() => assertDesktopProduct({ ...product, nameLong: 'Code' }));
   assert.match(additions, /command:builderforce\.newAiProject/);
   assert.doesNotMatch(additions, /VS Code|Visual Studio Code|Copilot/);
 });
@@ -42,13 +42,26 @@ test('regression: retry transient DNS failures fetching extension packages', () 
   }
 });
 
-test('regression: Windows Setup and the Start tile belong to Synapse', () => {
+test('regression: Windows Setup and the Start tile belong to BuilderForce Desktop', () => {
   assert.match(additions, /AppPublisher=BuilderForce/);
   assert.match(additions, /AppPublisherURL=https:\/\/builderforce\.ai\//);
-  assert.match(additions, /ShortDisplayName="Synapse"/);
+  assert.match(additions, /ShortDisplayName="BuilderForce Desktop"/);
   assert.match(additions, /companyName: 'BuilderForce'/);
   assert.doesNotMatch(additions, /code\.visualstudio\.com/);
   assert.match(read('./build.mjs'), /windows-artwork\.ps1/);
+});
+
+test('regression: the renamed app keeps reading the user data folder of existing installs', () => {
+  const userData = read('../patches/006-keep-user-data-folder.patch');
+  assert.match(userData, /^\+const USER_DATA_FOLDER = 'Synapse';/m);
+  assert.match(userData, /^\+\t\tproductName = USER_DATA_FOLDER;/m);
+});
+
+test('regression: an upgrade removes the files and shortcuts installed under the old name', () => {
+  const installDelete = patch.slice(patch.indexOf('resources\\app\\Credits_'), patch.indexOf('[UninstallDelete]'));
+  for (const old of ['{app}\\Synapse.exe', '{app}\\Synapse.VisualElementsManifest.xml', '{group}\\Synapse.lnk', '{autodesktop}\\Synapse.lnk']) {
+    assert.ok(installDelete.includes(`+Type: files; Name: "${old}"`), old);
+  }
 });
 
 test('regression: no account provider still completes startup and skips provider registration', () => {
@@ -56,7 +69,7 @@ test('regression: no account provider still completes startup and skips provider
   assert.match(account, /^\+\s*this\.initBarrier\.open\(\);/m);
   assert.match(account, /\+\s*if \(!productService\.defaultChatAgent\) \{\s*\+\s*return;/);
   const smoke = read('./check-shortcut.ps1');
-  for (const signal of ['Synapse Welcome starter rendered', 'Synapse BuilderForce activation completed']) {
+  for (const signal of ['BuilderForce Desktop Welcome starter rendered', 'BuilderForce Desktop activation completed']) {
     assert.ok(smoke.includes(signal));
     assert.ok(additions.includes(signal));
   }

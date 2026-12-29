@@ -10,8 +10,8 @@ const endsWithAny = (name, suffixes) => suffixes.some((s) => name.endsWith(s));
 
 test('mergeProduct deep-merges objects and replaces arrays', () => {
   const upstream = { nameShort: 'Code', gallery: { serviceUrl: 'a', cacheUrl: 'c' }, list: [1, 2], keep: true };
-  const merged = mergeProduct(upstream, { nameShort: 'Synapse', gallery: { serviceUrl: 'b' }, list: [3] });
-  assert.deepEqual(merged, { nameShort: 'Synapse', gallery: { serviceUrl: 'b', cacheUrl: 'c' }, list: [3], keep: true });
+  const merged = mergeProduct(upstream, { nameShort: 'BuilderForce Desktop', gallery: { serviceUrl: 'b' }, list: [3] });
+  assert.deepEqual(merged, { nameShort: 'BuilderForce Desktop', gallery: { serviceUrl: 'b', cacheUrl: 'c' }, list: [3], keep: true });
   assert.equal(upstream.nameShort, 'Code', 'upstream is not mutated');
 });
 
@@ -29,10 +29,10 @@ test('mergeProduct: an explicit empty array wins and a null key is deleted', () 
 
 test('installerName produces the resolver-matched names', () => {
   const v = '2026.11.27';
-  assert.equal(installerName(v, 'win32', 'x64', 'setup'), `Synapse_${v}_x64-setup.exe`);
-  assert.equal(installerName(v, 'darwin', 'arm64', 'dmg'), `Synapse_${v}_aarch64.dmg`);
-  assert.equal(installerName(v, 'darwin', 'x64', 'dmg'), `Synapse_${v}_x64.dmg`);
-  assert.equal(installerName(v, 'linux', 'x64', 'deb'), `Synapse_${v}_amd64.deb`);
+  assert.equal(installerName(v, 'win32', 'x64', 'setup'), `BuilderForce-Desktop_${v}_x64-setup.exe`);
+  assert.equal(installerName(v, 'darwin', 'arm64', 'dmg'), `BuilderForce-Desktop_${v}_aarch64.dmg`);
+  assert.equal(installerName(v, 'darwin', 'x64', 'dmg'), `BuilderForce-Desktop_${v}_x64.dmg`);
+  assert.equal(installerName(v, 'linux', 'x64', 'deb'), `BuilderForce-Desktop_${v}_amd64.deb`);
   assert.throws(() => installerName(v, 'linux', 'x64', 'appimage'));
 });
 
@@ -65,14 +65,14 @@ test('gulpTask returns the upstream task names, installer tasks in run order', (
 test('builtinExtensionsPath points into the packaged app, never the source tree', () => {
   assert.deepEqual(builtinExtensionsPath('win32', 'x64'), ['VSCode-win32-x64', 'resources', 'app', 'extensions']);
   assert.deepEqual(builtinExtensionsPath('linux', 'x64'), ['VSCode-linux-x64', 'resources', 'app', 'extensions']);
-  assert.deepEqual(builtinExtensionsPath('darwin', 'arm64'), ['VSCode-darwin-arm64', 'Synapse.app', 'Contents', 'Resources', 'app', 'extensions']);
+  assert.deepEqual(builtinExtensionsPath('darwin', 'arm64'), ['VSCode-darwin-arm64', 'BuilderForce Desktop.app', 'Contents', 'Resources', 'app', 'extensions']);
 });
 
 test('expectedInstallers lists one installer per matrix leg', () => {
   assert.deepEqual(expectedInstallers('1.2.3'), [
-    'Synapse_1.2.3_x64-setup.exe',
-    'Synapse_1.2.3_aarch64.dmg',
-    'Synapse_1.2.3_x64.dmg',
-    'Synapse_1.2.3_amd64.deb',
+    'BuilderForce-Desktop_1.2.3_x64-setup.exe',
+    'BuilderForce-Desktop_1.2.3_aarch64.dmg',
+    'BuilderForce-Desktop_1.2.3_x64.dmg',
+    'BuilderForce-Desktop_1.2.3_amd64.deb',
   ]);
 });

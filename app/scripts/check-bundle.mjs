@@ -4,13 +4,13 @@
 // (.deb listed with dpkg-deb; .dmg mounted read-only; the Windows setup .exe installed silently into a
 // scratch folder, as there is no Inno listing tool on the runner).
 //   node app/scripts/check-bundle.mjs --platform <p> --arch <a> --version <v>
-import { assertSynapseProduct } from './branding.mjs';
+import { assertDesktopProduct } from './branding.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appRootPath, BFI_DIR, bfiBinaryName, installerName, missingBfiFiles } from './lib.mjs';
+import { appRootPath, BFI_DIR, bfiBinaryName, installerName, missingBfiFiles, PRODUCT_NAME } from './lib.mjs';
 
 const APP = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BUILD = resolve(process.env.SYNAPSE_BUILD_DIR || join(APP, '.build'));
@@ -43,7 +43,7 @@ function requireBundle(where, platform, present) {
 function checkPackaged({ platform, arch }) {
   const appRoot = join(BUILD, ...appRootPath(platform, arch));
   requireBundle(`packaged app (${appRoot})`, platform, listBfiDir(appRoot));
-  assertSynapseProduct(JSON.parse(readFileSync(join(appRoot, 'product.json'), 'utf8')));
+  assertDesktopProduct(JSON.parse(readFileSync(join(appRoot, 'product.json'), 'utf8')));
   const binary = join(appRoot, BFI_DIR, bfiBinaryName(platform));
   const r = spawnSync(binary, ['--version'], { encoding: 'utf8' });
   if (r.status !== 0) fail(`${binary} --version failed (exit ${r.status ?? r.error?.message}): ${r.stderr}`);
@@ -67,7 +67,7 @@ function checkDmg(dmg, platform) {
   if (attach.status !== 0) fail(`hdiutil attach ${dmg} failed: ${attach.stderr}`);
   let present;
   try {
-    present = listBfiDir(join(mount, 'Synapse.app', 'Contents', 'Resources', 'app'));
+    present = listBfiDir(join(mount, `${PRODUCT_NAME}.app`, 'Contents', 'Resources', 'app'));
   } finally {
     spawnSync('hdiutil', ['detach', mount, '-force'], { stdio: 'inherit' });
     rmSync(mount, { recursive: true, force: true });
@@ -92,7 +92,7 @@ function checkSetup(setup, platform) {
   requireBundle(`${setup} (installed at ${appRoot})`, platform, listBfiDir(appRoot));
   const check = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File',
     join(APP, 'scripts', 'check-shortcut.ps1'), '-InstallDir', dir], { stdio: 'inherit' });
-  if (check.status !== 0) fail('Windows setup did not create a working Synapse desktop shortcut');
+  if (check.status !== 0) fail(`Windows setup did not create a working ${PRODUCT_NAME} desktop shortcut`);
 }
 
 function main() {

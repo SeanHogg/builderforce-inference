@@ -36,15 +36,15 @@ test('isMachO rejects scripts, short and missing files', () => {
 
 test('findMachO and findBundles walk the tree', () => {
   withTmp((dir) => {
-    const res = join(dir, 'Synapse.app', 'Contents', 'Resources', 'app', 'node_modules');
-    const helper = join(dir, 'Synapse.app', 'Contents', 'Frameworks', 'Helper.app', 'Contents', 'MacOS');
+    const res = join(dir, 'BuilderForce Desktop.app', 'Contents', 'Resources', 'app', 'node_modules');
+    const helper = join(dir, 'BuilderForce Desktop.app', 'Contents', 'Frameworks', 'Helper.app', 'Contents', 'MacOS');
     mkdirSync(res, { recursive: true });
     mkdirSync(helper, { recursive: true });
     const macho = Buffer.from('cffaedfe00000000', 'hex');
     writeFileSync(join(res, 'a.node'), macho);
     writeFileSync(join(res, 'readme.txt'), 'text');
     writeFileSync(join(helper, 'Helper'), macho);
-    const app = join(dir, 'Synapse.app');
+    const app = join(dir, 'BuilderForce Desktop.app');
     assert.deepEqual(findMachO(app).sort(), [join(helper, 'Helper'), join(res, 'a.node')].sort());
     assert.deepEqual(findBundles(app), [join(app, 'Contents', 'Frameworks', 'Helper.app')]);
   });
@@ -56,17 +56,17 @@ test('signingOrder signs the deepest paths first', () => {
 });
 
 test('planSigning: Mach-O files, then nested bundles, then the main bundle last', () => {
-  const app = '/x/Synapse.app';
+  const app = '/x/BuilderForce Desktop.app';
   const plan = planSigning(
     app,
-    ['/x/Synapse.app/Contents/Resources/a.node', '/x/Synapse.app/Contents/Frameworks/H.app/Contents/MacOS/H'],
-    ['/x/Synapse.app/Contents/Frameworks/H.app', '/x/Synapse.app/Contents/Frameworks/E.framework', app],
+    ['/x/BuilderForce Desktop.app/Contents/Resources/a.node', '/x/BuilderForce Desktop.app/Contents/Frameworks/H.app/Contents/MacOS/H'],
+    ['/x/BuilderForce Desktop.app/Contents/Frameworks/H.app', '/x/BuilderForce Desktop.app/Contents/Frameworks/E.framework', app],
   );
   assert.deepEqual(plan, [
-    '/x/Synapse.app/Contents/Frameworks/H.app/Contents/MacOS/H',
-    '/x/Synapse.app/Contents/Resources/a.node',
-    '/x/Synapse.app/Contents/Frameworks/E.framework',
-    '/x/Synapse.app/Contents/Frameworks/H.app',
+    '/x/BuilderForce Desktop.app/Contents/Frameworks/H.app/Contents/MacOS/H',
+    '/x/BuilderForce Desktop.app/Contents/Resources/a.node',
+    '/x/BuilderForce Desktop.app/Contents/Frameworks/E.framework',
+    '/x/BuilderForce Desktop.app/Contents/Frameworks/H.app',
     app,
   ]);
 });

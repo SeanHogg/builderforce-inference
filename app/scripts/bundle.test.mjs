@@ -5,7 +5,7 @@ import { appRootPath, bfiBinaryName, bfiBundleFiles, builtinExtensionsPath, miss
 test('appRootPath is resources/app, the parent of the built-in extensions folder', () => {
   assert.deepEqual(appRootPath('win32', 'x64'), ['VSCode-win32-x64', 'resources', 'app']);
   assert.deepEqual(appRootPath('linux', 'x64'), ['VSCode-linux-x64', 'resources', 'app']);
-  assert.deepEqual(appRootPath('darwin', 'x64'), ['VSCode-darwin-x64', 'Synapse.app', 'Contents', 'Resources', 'app']);
+  assert.deepEqual(appRootPath('darwin', 'x64'), ['VSCode-darwin-x64', 'BuilderForce Desktop.app', 'Contents', 'Resources', 'app']);
   for (const [p, a] of [['win32', 'x64'], ['linux', 'x64'], ['darwin', 'arm64']]) {
     assert.deepEqual(builtinExtensionsPath(p, a), [...appRootPath(p, a), 'extensions']);
   }

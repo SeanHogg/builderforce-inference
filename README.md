@@ -10,15 +10,15 @@ Run open models on your own machine, and give coding agents fast local code cont
 | [`@seanhogg/bfi-node`](crates/bfi-node/README.md) | The engine inside a Node process, on CPU or native GPU | [README](crates/bfi-node/README.md) |
 | [`@seanhogg/bfi-web`](crates/bfi-web/README.md) | The engine in a browser, on WebGPU or CPU | [README](crates/bfi-web/README.md) |
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
-| Synapse | Desktop app with the engine built in | [Synapse](#synapse-desktop-app) |
+| BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
 The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` GGUF files. Llama 3.1+ and
 long-context Phi-3 RoPE scaling are refused for now. The engine status and Ollama import details are
 in the [native engine specification](docs/PRD-native-engine.md).
 
-## Synapse desktop app
+## BuilderForce Desktop
 
-Synapse, the desktop app, is built from the Code-OSS build recipe in [`app/`](app/). It ships the Builderforce extension unchanged, plus the `bfi` binary. The [build and release instructions](app/README.md) cover the desktop package.
+BuilderForce Desktop is built from the Code-OSS build recipe in [`app/`](app/). It ships the Builderforce extension unchanged, plus the `bfi` binary. The [build and release instructions](app/README.md) cover the desktop package.
 
 - Local models run with `bfi serve`, which the Builderforce extension starts and discovers through `~/.builderforce/bfi.json`. The extension can also run models in-process through `@seanhogg/bfi-node`.
 - The extension discovers the loopback code-context service through `~/.builderforce/desktop.json`, written by `bf-context serve`.
@@ -72,11 +72,11 @@ All reports: [docs/bench](docs/bench).
 
 ## Install
 
-### Synapse, the desktop app (recommended)
+### BuilderForce Desktop (recommended)
 
-Download Synapse for Windows, macOS (Apple silicon or Intel) or Linux (.deb) from the
+Download BuilderForce Desktop for Windows, macOS (Apple silicon or Intel) or Linux (.deb) from the
 [latest release](https://github.com/SeanHogg/builderforce-inference/releases/latest), or from
-[builderforce.ai](https://builderforce.ai). Synapse is Builderforce in one desktop app, with local models
+[builderforce.ai](https://builderforce.ai). BuilderForce Desktop is Builderforce in one desktop app, with local models
 built in: every installer carries the `bfi` engine, so there is nothing else to install.
 
 ### The `bfi` CLI on its own
@@ -231,7 +231,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 | `crates/bfi-web` | The browser build, `@seanhogg/bfi-web` |
 | `crates/bfi-server` | OpenAI / Anthropic / Ollama HTTP API |
 | `crates/bfi` | CLI: `pull`, `run`, `serve`, `ps`, `fit`, `ls`, `rm`, `bench`, `bench-agent`, `bench-kernel`, `tune`, `import-ollama` |
-| `crates/bf-context` | Loopback context service used by Synapse and the Builderforce extension |
+| `crates/bf-context` | Loopback context service used by BuilderForce Desktop and the Builderforce extension |
 | `crates/bf-teach` | `bf-teach-helper`: records a program's UI actions and replays them, over JSON lines on stdin/stdout (Windows and macOS) |
 | `crates/bf-home` | The per-user `~/.builderforce` directory (paths with env overrides, user-only discovery-file writes) shared by bf-context, bfi-server and the model store |
 | `crates/bf-index` | Code index (tree-sitter, BM25, local embeddings, reference-ranked repo map) |

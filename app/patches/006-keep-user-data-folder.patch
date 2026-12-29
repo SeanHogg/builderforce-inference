@@ -1,0 +1,24 @@
+diff --git a/src/vs/platform/environment/node/userDataPath.ts b/src/vs/platform/environment/node/userDataPath.ts
+index 98b4411..a45607a 100644
+--- a/src/vs/platform/environment/node/userDataPath.ts
++++ b/src/vs/platform/environment/node/userDataPath.ts
+@@ -41,11 +41,19 @@ export function getUserDataPath(cliArgs: NativeParsedArgs, productName: string):
+ 	return resolve(...pathsToResolve);
+ }
+ 
++/**
++ * The folder of the first releases. BuilderForce Desktop was called Synapse, and existing
++ * settings, sign-ins and chats live there, so it does not follow the product name.
++ */
++const USER_DATA_FOLDER = 'Synapse';
++
+ function doGetUserDataPath(cliArgs: NativeParsedArgs, productName: string): string {
+ 
+ 	// 0. Running out of sources has a fixed productName
+ 	if (process.env['VSCODE_DEV']) {
+ 		productName = 'code-oss-dev';
++	} else {
++		productName = USER_DATA_FOLDER;
+ 	}
+ 
+ 	// 1. Support portable mode
