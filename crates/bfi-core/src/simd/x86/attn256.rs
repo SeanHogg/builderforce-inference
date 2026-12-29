@@ -34,6 +34,10 @@ impl RowKernels for Avx2Rows {
     }
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn strip<const R: usize, const N: usize, const ZEROS: bool>(po: [*mut f32; R], pw: ([*const f32; R], usize), pv: *const f32, stride: usize, keys: usize) {
+        // With no keys the caller need not provide a value row to offset.
+        if keys == 0 {
+            return;
+        }
         // Four rows of four registers would spill, so a strip goes two registers at a time.
         let mut n = 0;
         // SAFETY (both calls): the caller's bounds; n + the columns taken <= N.

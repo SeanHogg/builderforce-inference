@@ -66,7 +66,8 @@ pub(super) unsafe fn add_rows<K: RowKernels>(outs: &mut [&mut [f32]], weights: &
     if most == 0 || d == 0 {
         return;
     }
-    assert!(outs.iter().all(|o| o.len() == d) && (most - 1) * stride + d <= values.len(), "add_rows: {most} keys of {d}, stride {stride}");
+    let end = (most - 1).saturating_mul(stride).saturating_add(d);
+    assert!(outs.iter().all(|o| o.len() == d) && end <= values.len(), "add_rows: {most} keys of {d}, stride {stride}");
     let common = weights.iter().map(|w| w.len()).min().unwrap_or(0);
     // SAFETY: the caller's; the slices were checked above.
     let done = unsafe {

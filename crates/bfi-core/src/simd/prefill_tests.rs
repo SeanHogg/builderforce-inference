@@ -69,6 +69,15 @@ fn add_rows_equal_the_levels_axpy_per_key_with_zero_weights_skipped() {
 }
 
 #[test]
+fn add_rows_refuses_a_stride_that_overflows_the_value_bounds() {
+    let Some(a) = active().attn else { return skip_test("no multi-row attention at this level") };
+    // Overflow the last row's end, then its start. Zero weights need no value loads.
+    for (keys, stride) in [(2, usize::MAX), (3, usize::MAX / 2 + 1)] {
+        assert_refused(|| (a.add_rows)(&mut [&mut [0.0]], &[&[0.0; 3][..keys]], &[0.0], stride), "add_rows:");
+    }
+}
+
+#[test]
 fn regression_the_quantizer_equals_the_scalar_one_on_every_block() {
     // regression: activations were quantized by the scalar loop at every level.
     let Some(f) = active().quantize else { return skip_test("no vector quantizer at this level") };

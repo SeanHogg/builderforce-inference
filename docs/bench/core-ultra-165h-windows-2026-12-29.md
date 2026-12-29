@@ -11,15 +11,17 @@ llama.cpp's on every model.
 - **BFI rows:** before the change to `crates/bfi-core/src/simd/x86/grouped.rs`.
 - **BFI groups:** Q4_K and Q6_K weights stored in groups.
 - **BFI groups + AVX2 kernels:** also `attn256.rs` and `exp256.rs` in the same folder: attention
-  over several query rows, softmax, SwiGLU and the activation quantizer on 8 lanes. The bits are
-  the scalar loops'; two greedy generations on 0.6B matched BFI rows byte for byte.
+  over several query rows, softmax, SwiGLU and the activation quantizer on 8 lanes. The tests
+  compare attention with the per-pair AVX2 kernels and the other operations with scalar loops.
+  Two greedy generations on 0.6B matched BFI rows byte for byte.
 - **llama.cpp:** the official Windows build 13628 (1415ad311), on the CPU.
 
 All models are Q4_K_M; 16 threads; `pp512` and `tg128`. Cells are minimum / median / maximum
-tokens/s. BFI decode uses the llama-bench method. A run started once other load was at most 20%, or
-after 240 one-second waits; a run with more than 25% other load before or after it was redone, and
-left out if it never got a quiet attempt. 0.6B is one run of 5 rounds; 1.7B and 4B pool two runs of
-3 rounds each, all engines in both.
+tokens/s. BFI decode uses the llama-bench method. The script waited for other load to fall to
+20% or less, with a limit of 241 one-second waits shared across attempts. If load exceeded 25%
+before or after an attempt, the script retried up to six attempts in total, then excluded the
+sample if load was still high. 0.6B has one run of 5 rounds. For 1.7B and 4B the tables pool
+two runs of 3 rounds each, with all four engines in both.
 
 ## Qwen3-0.6B
 
@@ -67,8 +69,8 @@ within spread.
 - **AVX2 kernels: kept.** Never slower than BFI groups, and the median prompt speed is higher on all
   three models.
 - **Group layout: kept.** Against BFI rows, prompt reading is within spread on every model, and the
-  decode median is higher on 1.7B and 4B. An earlier single-round 4B run (88 and 80 against
-  121 tokens/s) had suggested groups read prompts more slowly; these rounds do not confirm it.
+  decode median is higher on 1.7B and 4B. An earlier, incomplete 4B run recorded 88 and 80
+  tokens/s for groups in rounds 1 and 2 and 121 for rows in round 1. It is outside the pool.
 
 ## Open
 
@@ -76,5 +78,5 @@ within spread.
   security software (CrowdStrike) was then reported to be stopping it. It was not run again.
 - `weight_layout`, `weight_lock` and `weight_out_of_memory` tests: Windows refused to start them
   ("Access is denied"), so they are left to CI.
-- The AVX2 kernels also run on every other AVX2 CPU without AVX-512, such as the EPYC 7763. Their
-  speed there is not measured.
+- The new kernels also run on CPUs with AVX2, FMA and F16C that lack the AVX-512 VNNI path,
+  such as the EPYC 7763. Their speed there is not measured.

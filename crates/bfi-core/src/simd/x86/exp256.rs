@@ -107,11 +107,13 @@ pub(super) fn softmax(row: &mut [f32]) {
             sum += e;
         }
     }
-    let mut last = [0.0; LANES];
-    store(&mut last, weight(load(&padded(tail)), max));
-    for (t, &e) in tail.iter_mut().zip(&last) {
-        *t = e;
-        sum += e;
+    if !tail.is_empty() {
+        let mut last = [0.0; LANES];
+        store(&mut last, weight(load(&padded(tail)), max));
+        for (t, &e) in tail.iter_mut().zip(&last) {
+            *t = e;
+            sum += e;
+        }
     }
     if sum > 0.0 {
         for s in row.iter_mut() {
@@ -140,9 +142,11 @@ pub(super) fn swiglu(gate: &mut [f32], up: &[f32]) {
     for (g, u) in gates.iter_mut().zip(ups) {
         store(g, gated(load(g), load(u)));
     }
-    let mut last = [0.0; LANES];
-    store(&mut last, gated(load(&padded(gate_tail)), load(&padded(up_tail))));
-    gate_tail.copy_from_slice(&last[..gate_tail.len()]);
+    if !gate_tail.is_empty() {
+        let mut last = [0.0; LANES];
+        store(&mut last, gated(load(&padded(gate_tail)), load(&padded(up_tail))));
+        gate_tail.copy_from_slice(&last[..gate_tail.len()]);
+    }
 }
 
 /// `act::quantize_into`: the same scale and, per element, `nearest_int`'s own bit

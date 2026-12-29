@@ -34,8 +34,8 @@ enum Units {
     Other,
 }
 
-/// The types each kind stores in groups, and what that rests on. All speeds behind it, decode
-/// included, are historical: measured before the attention changes (`0640727`, `2764907`).
+/// The types each kind stores in groups, and what that rests on. All measurements except
+/// `IntelAvxVnni` predate the attention changes (`0640727`, `2764907`).
 ///
 /// - `Half`: whole models on the EPYC 9V74 (runs 51854093930 and 51873562723) and no other CPU.
 ///   Unmeasured: all others that report it, such as a Zen 5 part that has, or is set to, half
