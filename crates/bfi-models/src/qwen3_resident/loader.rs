@@ -64,6 +64,15 @@ impl Qwen3ResidentLoader {
         Ok(())
     }
 
+    /// The first native K-quant matrix that would stay packed after applying the adapter.
+    /// Keep these GPU kernels opt-in while their performance is being evaluated.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn explicit_gpu_only<'a>(header: &'a ModelHeader, adapter: Option<&'a LoraAdapter>) -> Option<&'a TensorInfo> {
+        matrices(header, adapter).find_map(|(t, merged)| {
+            (!merged && matches!(t.ggml_type, bfi_gguf::TYPE_Q4_K | bfi_gguf::TYPE_Q6_K)).then_some(t)
+        })
+    }
+
     /// Every matrix fits one buffer of a device whose largest is `max_buffer_bytes`. A merged
     /// adapter target is not in the file as it is uploaded: [`LoraAdapter::largest_merged`].
     pub fn check_buffers(header: &ModelHeader, adapter: Option<&LoraAdapter>, max_buffer_bytes: u64) -> Result<(), ResidentError> {

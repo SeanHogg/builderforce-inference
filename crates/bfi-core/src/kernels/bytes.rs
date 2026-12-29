@@ -138,6 +138,56 @@ impl PackedRead for Q1_0Words {
     }
 }
 
+// Native K-quant reads mirror bfi-gguf's dequant_q4_k and dequant_q6_k.
+// GGML block layouts (MIT, Copyright (c) 2023-2026 The ggml authors),
+// see THIRD_PARTY_NOTICES. Offsets count bytes, including half-word starts
+// for every other 210-byte Q6_K block.
+#[cfg(not(target_family = "wasm"))]
+pub struct Q4KWords;
+#[cfg(not(target_family = "wasm"))]
+pub struct Q6KWords;
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+impl PackedRead for Q4KWords {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        let base = (row * (n_in / 256u32) + e / 256u32) * 144u32;
+        let j = (e / 32u32) % 8u32;
+        let a = byte_at(w, base + 4u32 + j % 4u32);
+        let b = byte_at(w, base + 8u32 + j % 4u32);
+        let mut scale = a & 63u32;
+        let mut min_code = b & 63u32;
+        if j >= 4u32 {
+            let nibbles = byte_at(w, base + 8u32 + j);
+            scale = (nibbles & 15u32) | ((a >> 6u32) << 4u32);
+            min_code = (nibbles >> 4u32) | ((b >> 6u32) << 4u32);
+        }
+        let packed = byte_at(w, base + 16u32 + (j / 2u32) * 32u32 + e % 32u32);
+        let q = (packed >> ((j % 2u32) * 4u32)) & 15u32;
+        let d = half_at(w, base) * f32::cast_from(scale);
+        let m = half_at(w, base + 2u32) * f32::cast_from(min_code);
+        d * f32::cast_from(q) - m
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+impl PackedRead for Q6KWords {
+    fn at(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {
+        let base = (row * (n_in / 256u32) + e / 256u32) * 210u32;
+        let half = (e / 128u32) % 2u32;
+        let quad = (e / 32u32) % 4u32;
+        let lo = byte_at(w, base + half * 64u32 + e % 64u32);
+        let hi = byte_at(w, base + 128u32 + half * 32u32 + e % 32u32);
+        let low_bits = (lo >> ((quad / 2u32) * 4u32)) & 15u32;
+        let high_bits = (hi >> (quad * 2u32)) & 3u32;
+        let q = f32::cast_from(low_bits | (high_bits << 4u32)) - 32.0f32;
+        let s = byte_at(w, base + 192u32 + (e / 16u32) % 16u32);
+        let scale = f32::cast_from(s ^ 128u32) - 128.0f32;
+        half_at(w, base + 208u32) * scale * q
+    }
+}
+
 /// `Q8_0` element `(row, e)`: `block_q8_0 { f16 d; i8 qs[32]; }` (34 B).
 #[cube]
 pub fn weight_q8_0(w: &Array<u32>, row: u32, e: u32, n_in: u32) -> f32 {

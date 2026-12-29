@@ -10,6 +10,11 @@ The engine is `bfi-engine` — the state machine, load, chat and `contextFor` th
 (the JS thread never decodes), a native support probe (a wgpu adapter, the machine's
 RAM) and the pushed-chunk byte source that keeps one GGUF chunk in flight.
 
+For dense Qwen3 files containing packed Q4_K or Q6_K matrices, including Q4_K_M,
+select `backend: 'webgpu'` explicitly to try native GPU inference. Device buffer
+limits still apply. Auto keeps these files on CPU and reports `gpu_opt_in` when
+the GPU could accept them. The browser's GPU formats are unchanged.
+
 ## Build
 
 ```sh

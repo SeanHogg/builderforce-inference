@@ -51,6 +51,17 @@ impl<'a> GpuSink<'a> {
         Self { gpu, adapter, lora, advice, pending: None }
     }
 
+    /// The native K-quant kernels are available by explicit request only.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn opt_in(&self, header: &ModelHeader) -> Option<Fallback> {
+        let t = Qwen3ResidentLoader::explicit_gpu_only(header, self.lora.as_deref())?;
+        let ty = bfi_gguf::lookup_type(t.ggml_type)?.name;
+        Some(Fallback {
+            code: crate::fallback::GPU_OPT_IN,
+            detail: format!("tensor {} uses {ty}, select backend 'webgpu' explicitly to use the GPU", t.name),
+        })
+    }
+
     /// Why this device would refuse the file `header` opens, by the checks the load itself
     /// makes and nothing placed: the family, the adapter, every matrix's type and size.
     pub(crate) fn refusal(&self, header: &ModelHeader) -> Option<Fallback> {

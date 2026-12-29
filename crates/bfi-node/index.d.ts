@@ -27,6 +27,7 @@ export interface BfiModelInfo {
    *  this build offers none, or a driver is missing or cannot be loaded: wgpu does not tell them
    *  apart) or `gpu_unavailable` (there is one, and it did not open; `detail` is the error).
    *  About the file, which the GPU loader refuses by its header: `unsupported_architecture`,
+   *  `gpu_opt_in` (native Q4_K/Q6_K require explicit GPU selection),
    *  `unsupported_type`, `gpu_buffer_limit` (a matrix over the device's largest buffer),
    *  `adapter_refused` (a merged target over it), or another error prefix. A GPU that runs out
    *  of memory during the load is not a fallback: see `load`. */

@@ -13,6 +13,8 @@ use bfi_gguf::{TYPE_F16, TYPE_F32, TYPE_Q1_0, TYPE_Q8_0};
 use super::{DeviceTensor, Gpu, KvBuffer, Weight};
 use crate::RopeParams;
 use crate::kernels::bytes::{F16Words, F32Words, Q1_0Words, Q8_0Words};
+#[cfg(not(target_family = "wasm"))]
+use crate::kernels::bytes::{Q4KWords, Q6KWords};
 use crate::kernels::{elementwise_cubes, gemm, gemm_cubes, lanes, ops, rows};
 
 type R = WgpuRuntime;
@@ -83,6 +85,10 @@ impl Gpu {
             }
             match w.ggml_type {
                 TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>),
+                #[cfg(not(target_family = "wasm"))]
+                bfi_gguf::TYPE_Q4_K => launch!(gemm::gemm_elems::launch_unchecked::<Q4KWords, R>),
+                #[cfg(not(target_family = "wasm"))]
+                bfi_gguf::TYPE_Q6_K => launch!(gemm::gemm_elems::launch_unchecked::<Q6KWords, R>),
                 TYPE_Q8_0 => launch!(gemm::gemm_elems::launch_unchecked::<Q8_0Words, R>),
                 TYPE_F16 => launch!(gemm::gemm_elems::launch_unchecked::<F16Words, R>),
                 TYPE_F32 => launch!(gemm::gemm_elems::launch_unchecked::<F32Words, R>),
@@ -106,6 +112,10 @@ impl Gpu {
             }
             match w.ggml_type {
                 TYPE_Q1_0 => launch!(rows::get_rows::launch_unchecked::<Q1_0Words, R>),
+                #[cfg(not(target_family = "wasm"))]
+                bfi_gguf::TYPE_Q4_K => launch!(rows::get_rows::launch_unchecked::<Q4KWords, R>),
+                #[cfg(not(target_family = "wasm"))]
+                bfi_gguf::TYPE_Q6_K => launch!(rows::get_rows::launch_unchecked::<Q6KWords, R>),
                 TYPE_Q8_0 => launch!(rows::get_rows::launch_unchecked::<Q8_0Words, R>),
                 TYPE_F16 => launch!(rows::get_rows::launch_unchecked::<F16Words, R>),
                 TYPE_F32 => launch!(rows::get_rows::launch_unchecked::<F32Words, R>),

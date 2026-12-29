@@ -22,11 +22,15 @@ fn regression_support_lists_the_architectures_of_each_backend() {
     // regression: a host had to keep its own list of the model families it may download.
     let gpu = AdapterInfo { supported: true, reason: None, max_buffer_bytes: 8.0, max_binding_bytes: 4.0, f16: true };
     let backends = &support(gpu)["backends"];
+    #[cfg(not(target_family = "wasm"))]
+    let weights = ["F32", "F16", "Q8_0", "Q4_K", "Q6_K", "Q1_0"];
+    #[cfg(target_family = "wasm")]
+    let weights = ["F32", "F16", "Q8_0", "Q1_0"];
     assert_eq!(
         backends["webgpu"],
         json!({
             "supported": true, "maxBufferBytes": 8.0, "maxStorageBufferBindingSizeBytes": 4.0, "f16": true,
-            "architectures": ["qwen3"], "weightTypes": ["F32", "F16", "Q8_0", "Q1_0"],
+            "architectures": ["qwen3"], "weightTypes": weights,
         })
     );
     assert_eq!(

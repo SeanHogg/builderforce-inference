@@ -130,12 +130,9 @@ impl Device {
     /// Where the draft of a target running on `backend` loads: beside it. An `auto` engine
     /// does not run a CPU draft under a GPU target; the GPU refuses that draft by name.
     pub(crate) fn for_draft(&self, backend: &str) -> Self {
-        match self {
-            _ if backend == Self::Cpu.name() => Self::Cpu,
-            #[cfg(feature = "webgpu")]
-            Self::Auto { gpu, adapter } => Self::Gpu { gpu: gpu.clone(), adapter: adapter.clone() },
-            other => other.clone(),
-        }
+        // Retain Auto's opt-in policy for a GPU draft. Its sink still requires the
+        // target's backend and never redirects the draft to a different device.
+        if backend == Self::Cpu.name() { Self::Cpu } else { self.clone() }
     }
 
     /// `"webgpu"` or `"cpu"`: what the engine opened (a loaded model has its own answer).

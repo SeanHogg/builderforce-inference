@@ -22,6 +22,8 @@ struct AutoSink<'a> {
     /// Has the file once its `instead` is set.
     cpu: CpuSink,
     decided: bool,
+    /// A draft follows a GPU target here. No CPU redirect is permitted.
+    is_draft: bool,
 }
 
 impl AutoSink<'_> {
@@ -34,7 +36,18 @@ impl TensorSink for AutoSink<'_> {
     async fn accept(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
         if !self.decided {
             self.decided = true;
-            self.cpu.instead = self.gpu.refusal(header);
+            if !self.is_draft {
+                self.cpu.instead = self.gpu.refusal(header);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if !self.on_cpu() {
+                if let Some(reason) = self.gpu.opt_in(header) {
+                    if self.is_draft {
+                        return Err(crate::errors::error(crate::errors::Kind::UnsupportedType, reason.detail));
+                    }
+                    self.cpu.instead = Some(reason);
+                }
+            }
         }
         if self.on_cpu() {
             self.cpu.accept(header, done).await
@@ -57,6 +70,7 @@ pub async fn load(
         gpu: GpuSink::new(gpu, adapter, &opts, lora.clone()),
         cpu: CpuSink::new(profile, &opts, lora),
         decided: false,
+        is_draft: opts.is_draft,
     };
     let read = pump(source, total_bytes, on_progress, &mut sink).await;
     if sink.on_cpu() {

@@ -137,7 +137,7 @@ pub fn gemm_q1_0(
 }
 
 /// Every format read one weight at a time (`W` = [`F32Words`](super::bytes::F32Words),
-/// `F16Words`, `Q8_0Words`): lanes stride the row element by element.
+/// `F16Words`, `Q8_0Words`, native `Q4KWords` and `Q6KWords`): lanes stride the row element by element.
 #[cube(launch_unchecked)]
 pub fn gemm_elems<W: PackedRead>(
     w: &Array<u32>,
