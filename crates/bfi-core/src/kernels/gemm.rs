@@ -13,6 +13,8 @@ use cubecl::prelude::*;
 use super::bytes::{byte_at, half_at, PackedRead};
 #[cfg(not(target_family = "wasm"))]
 use super::ops::reduce_sum64;
+#[cfg(not(target_family = "wasm"))]
+use super::bytes::{DecodeLane, F16Words, F32Words, Q8_0Words};
 
 /// Tokens in this workgroup's tile.
 #[cube]
@@ -151,11 +153,32 @@ fn lane_dot<W: PackedRead>(w: &Array<u32>, x: &Array<f32>, row: u32, xb: u32, n_
     acc
 }
 
+// Only K-quants share scale words across four terms per lane. The other
+// element-wise formats use prefill's scalar dot product unchanged.
+#[cfg(not(target_family = "wasm"))]
+macro_rules! scalar_decode {
+    ($format:ident) => {
+        #[cube]
+        impl DecodeLane for $format {
+            fn dot(w: &Array<u32>, x: &Array<f32>, row: u32, n_in: u32) -> f32 {
+                lane_dot::<$format>(w, x, row, 0u32, n_in)
+            }
+        }
+    };
+}
+
+#[cfg(not(target_family = "wasm"))]
+scalar_decode!(F16Words);
+#[cfg(not(target_family = "wasm"))]
+scalar_decode!(F32Words);
+#[cfg(not(target_family = "wasm"))]
+scalar_decode!(Q8_0Words);
+
 /// Native one-token decode. Only the first slot of the prefill tile contributes,
 /// so keep its 64 partials and the identical 32,16,8,4,2,1 reduction tree.
 #[cfg(not(target_family = "wasm"))]
 #[cube(launch_unchecked)]
-pub fn gemv_elems<W: PackedRead>(
+pub fn gemv_elems<W: DecodeLane>(
     w: &Array<u32>,
     x: &Array<f32>,
     y: &mut Array<f32>,
@@ -168,7 +191,7 @@ pub fn gemv_elems<W: PackedRead>(
     let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
     let mut acc = 0.0f32;
     if row < n_out {
-        acc = lane_dot::<W>(w, x, row, 0u32, n_in);
+        acc = W::dot(w, x, row, n_in);
     }
     smem[usize::cast_from(u)] = acc;
     sync_cube();

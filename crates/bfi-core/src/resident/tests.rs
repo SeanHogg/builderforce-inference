@@ -137,17 +137,34 @@ fn regression_single_token_gemv_matches_tiled_prefill_bits() {
         (bfi_gguf::TYPE_Q4_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, 15, 3).unwrap()),
         (bfi_gguf::TYPE_Q6_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q6_K, 15, 5).unwrap()),
     ] {
-        let w = g.upload_weight("w", id, &[width as u64, 5], &bytes).unwrap();
-        let xs = pattern(9 * width, 7);
-        let prefill = read(&g, &g.matmul(&w, &g.upload_f32(&xs), 9));
-        for token in [0, 7, 8] {
-            let x = &xs[token * width..(token + 1) * width];
-            let decode = read(&g, &g.matmul(&w, &g.upload_f32(x), 1));
-            assert_eq!(decode.len(), 5);
-            for (i, v) in decode.iter().enumerate() {
-                assert!(v.is_finite());
-                assert_eq!(v.to_bits(), prefill[token * 5 + i].to_bits(), "type {id}, token {token}, row {i}");
-            }
+        check_gemv_bits(&g, id, width, &bytes);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn regression_packed_lane_reuse_keeps_the_scalar_fold_across_blocks() {
+    let Some(g) = gpu() else { return };
+    for id in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K] {
+        for blocks in [1, 4, 38] {
+            let bytes = bfi_gguf::synthetic_blocks(id, 5 * blocks, 79).unwrap();
+            check_gemv_bits(&g, id, blocks * bfi_gguf::QK_K, &bytes);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn check_gemv_bits(g: &Gpu, id: u32, width: usize, bytes: &[u8]) {
+    let w = g.upload_weight("w", id, &[width as u64, 5], bytes).unwrap();
+    let xs = pattern(9 * width, 7);
+    let prefill = read(g, &g.matmul(&w, &g.upload_f32(&xs), 9));
+    for token in [0, 7, 8] {
+        let x = &xs[token * width..(token + 1) * width];
+        let decode = read(g, &g.matmul(&w, &g.upload_f32(x), 1));
+        assert_eq!(decode.len(), 5);
+        for (i, v) in decode.iter().enumerate() {
+            assert!(v.is_finite());
+            assert_eq!(v.to_bits(), prefill[token * 5 + i].to_bits(), "type {id}, width {width}, token {token}, row {i}");
         }
     }
 }
