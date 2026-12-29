@@ -36,17 +36,22 @@ impl TensorSink for AutoSink<'_> {
     async fn accept(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
         if !self.decided {
             self.decided = true;
-            if !self.is_draft {
-                self.cpu.instead = self.gpu.refusal(header);
-            }
+            let refusal = self.gpu.refusal(header);
             #[cfg(not(target_family = "wasm"))]
-            if !self.on_cpu() {
-                if let Some(reason) = self.gpu.opt_in(header) {
-                    if self.is_draft {
-                        return Err(crate::errors::error(crate::errors::Kind::UnsupportedType, reason.detail));
+            let refusal = match refusal {
+                Some(reason) => Some(reason),
+                None => {
+                    let opt_in = self.gpu.opt_in(header);
+                    if let (true, Some(reason)) = (self.is_draft, &opt_in) {
+                        return Err(crate::errors::error(crate::errors::Kind::UnsupportedType, &reason.detail));
                     }
-                    self.cpu.instead = Some(reason);
+                    opt_in
                 }
+            };
+            // A refused draft still visits the GPU loader to report its original
+            // error and device-specific advice. Only targets may fall back to CPU.
+            if !self.is_draft {
+                self.cpu.instead = refusal;
             }
         }
         if self.on_cpu() {
