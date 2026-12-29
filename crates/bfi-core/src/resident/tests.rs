@@ -7,6 +7,9 @@ use crate::max_rel_err;
 use crate::{Backend, CpuBackend, DType, RopeParams};
 use bfi_gguf::{f32_to_f16, quantize_row_q1_0};
 
+#[cfg(not(target_family = "wasm"))]
+mod prefill;
+
 fn gpu() -> Option<Gpu> {
     crate::gpu_or_skip(open_native(), "the resident kernel tests")
 }
