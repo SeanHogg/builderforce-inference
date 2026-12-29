@@ -1,8 +1,8 @@
 //! Dequant + GEMM/GEMV over packed weights: `y[t, row] = Σ_e W[row, e] · x[t, e]`.
 //!
 //! Geometry (see [`super::gemm_cubes`]): one 64-lane workgroup per output row,
-//! up to [`super::TOKEN_TILE`] tokens per workgroup, so a weight row is read once
-//! per 8 tokens during prefill and once per token at decode. Lanes stride the row
+//! up to [`super::TOKEN_TILE`] tokens per workgroup. Native element-wise prefill
+//! reads a weight once for the active slots in its tile. Lanes stride the row
 //! so neighbouring lanes read neighbouring bytes; a shared-memory tree sums lanes.
 //!
 //! Barriers sit only in uniform control flow (top level of the kernel), which
@@ -201,6 +201,56 @@ pub fn gemv_elems<W: DecodeLane>(
     }
 }
 
+/// The browser keeps the scalar loop over the active token slots.
+#[cfg(target_family = "wasm")]
+#[cube]
+fn tile_partials<W: PackedRead>(
+    w: &Array<u32>, x: &Array<f32>, smem: &mut SharedMemory<f32>,
+    row: u32, n_in: u32, tok0: u32, ntile: u32,
+) {
+    for t in 0..8u32 {
+        let mut acc = 0.0f32;
+        if t < ntile {
+            acc = lane_dot::<W>(w, x, row, (tok0 + t) * n_in, n_in);
+        }
+        smem[usize::cast_from(t * 64u32 + UNIT_POS)] = acc;
+    }
+}
+
+/// Share the unpacked weight across tokens. Each accumulator still visits
+/// u, u+64, u+128, ... in order. Unroll only the eight fixed slot indices.
+#[cfg(not(target_family = "wasm"))]
+#[cube]
+fn tile_partials<W: PackedRead>(
+    w: &Array<u32>, x: &Array<f32>, smem: &mut SharedMemory<f32>,
+    row: u32, n_in: u32, tok0: u32, ntile: u32,
+) {
+    let u = UNIT_POS;
+    let mut acc = Array::<f32>::new(8usize);
+    #[unroll]
+    for slot in 0..8usize {
+        acc[slot] = 0.0f32;
+    }
+    if ntile > 0u32 {
+        let iters = (n_in + 63u32 - u) / 64u32;
+        for k in 0..iters {
+            let e = u + k * 64u32;
+            let weight = W::at(w, row, e, n_in);
+            #[unroll]
+            for slot in 0..8usize {
+                let t = u32::cast_from(slot);
+                if t < ntile {
+                    acc[slot] += weight * x[usize::cast_from((tok0 + t) * n_in + e)];
+                }
+            }
+        }
+    }
+    #[unroll]
+    for slot in 0..8usize {
+        smem[slot * 64usize + usize::cast_from(u)] = acc[slot];
+    }
+}
+
 /// Every format read one weight at a time (`W` = [`F32Words`](super::bytes::F32Words),
 /// `F16Words`, `Q8_0Words`, native `Q4KWords` and `Q6KWords`): lanes stride the row element by element.
 #[cube(launch_unchecked)]
@@ -217,14 +267,11 @@ pub fn gemm_elems<W: PackedRead>(
     let u = UNIT_POS;
     let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
     let tok0 = CUBE_POS_Y * 8u32;
-    let ntile = tile_len(tok0, n_tokens);
-    for t in 0..8u32 {
-        let mut acc = 0.0f32;
-        if row < n_out && t < ntile {
-            acc = lane_dot::<W>(w, x, row, (tok0 + t) * n_in, n_in);
-        }
-        smem[usize::cast_from(t * 64u32 + u)] = acc;
+    let mut ntile = 0u32;
+    if row < n_out {
+        ntile = tile_len(tok0, n_tokens);
     }
+    tile_partials::<W>(w, x, &mut smem, row, n_in, tok0, ntile);
     sync_cube();
     reduce_tile(&mut smem, u);
     write_tile(&smem, y, u, row, n_out, tok0, ntile);
