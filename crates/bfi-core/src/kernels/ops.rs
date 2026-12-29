@@ -14,7 +14,7 @@ use super::bytes::{f32_to_half, FlatRead};
 // exactly 0 without inf arithmetic (some WebGPU compilers fold -inf badly).
 
 #[cube]
-fn reduce_sum64(smem: &mut SharedMemory<f32>, u: u32) {
+pub fn reduce_sum64(smem: &mut SharedMemory<f32>, u: u32) {
     let i = usize::cast_from(u);
     if u < 32u32 {
         smem[i] += smem[i + 32];

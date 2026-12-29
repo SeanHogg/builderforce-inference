@@ -66,7 +66,7 @@ impl Gpu {
         let (w, x, out) = (w.clone(), x.clone(), y.clone());
         self.launch(move |c| {
             macro_rules! launch {
-                ($k:path) => {
+                ($k:path $(, $tokens:expr)?) => {
                     unsafe {
                         $k(
                             c,
@@ -77,21 +77,31 @@ impl Gpu {
                             arr(&out),
                             w.n_out,
                             w.n_in,
-                            n_tokens as u32,
+                            $($tokens,)?
                             row_stride,
                         )
                     }
                 };
             }
+            macro_rules! elems {
+                ($format:ty) => {{
+                    #[cfg(not(target_family = "wasm"))]
+                    if n_tokens == 1 {
+                        launch!(gemm::gemv_elems::launch_unchecked::<$format, R>);
+                        return;
+                    }
+                    launch!(gemm::gemm_elems::launch_unchecked::<$format, R>, n_tokens as u32)
+                }};
+            }
             match w.ggml_type {
-                TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>),
+                TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>, n_tokens as u32),
                 #[cfg(not(target_family = "wasm"))]
-                bfi_gguf::TYPE_Q4_K => launch!(gemm::gemm_elems::launch_unchecked::<Q4KWords, R>),
+                bfi_gguf::TYPE_Q4_K => elems!(Q4KWords),
                 #[cfg(not(target_family = "wasm"))]
-                bfi_gguf::TYPE_Q6_K => launch!(gemm::gemm_elems::launch_unchecked::<Q6KWords, R>),
-                TYPE_Q8_0 => launch!(gemm::gemm_elems::launch_unchecked::<Q8_0Words, R>),
-                TYPE_F16 => launch!(gemm::gemm_elems::launch_unchecked::<F16Words, R>),
-                TYPE_F32 => launch!(gemm::gemm_elems::launch_unchecked::<F32Words, R>),
+                bfi_gguf::TYPE_Q6_K => elems!(Q6KWords),
+                TYPE_Q8_0 => elems!(Q8_0Words),
+                TYPE_F16 => elems!(F16Words),
+                TYPE_F32 => elems!(F32Words),
                 other => unreachable!("upload_weight rejects GGML type {other}"),
             };
         });

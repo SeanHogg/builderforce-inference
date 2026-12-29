@@ -11,6 +11,8 @@
 use cubecl::prelude::*;
 
 use super::bytes::{byte_at, half_at, PackedRead};
+#[cfg(not(target_family = "wasm"))]
+use super::ops::reduce_sum64;
 
 /// Tokens in this workgroup's tile.
 #[cube]
@@ -136,6 +138,46 @@ pub fn gemm_q1_0(
     write_tile(&smem, y, u, row, n_out, tok0, ntile);
 }
 
+/// Each lane adds the same elements in the same order in prefill and decode.
+#[cube]
+fn lane_dot<W: PackedRead>(w: &Array<u32>, x: &Array<f32>, row: u32, xb: u32, n_in: u32) -> f32 {
+    let u = UNIT_POS;
+    let iters = (n_in + 63u32 - u) / 64u32;
+    let mut acc = 0.0f32;
+    for k in 0..iters {
+        let e = u + k * 64u32;
+        acc += W::at(w, row, e, n_in) * x[usize::cast_from(xb + e)];
+    }
+    acc
+}
+
+/// Native one-token decode. Only the first slot of the prefill tile contributes,
+/// so keep its 64 partials and the identical 32,16,8,4,2,1 reduction tree.
+#[cfg(not(target_family = "wasm"))]
+#[cube(launch_unchecked)]
+pub fn gemv_elems<W: PackedRead>(
+    w: &Array<u32>,
+    x: &Array<f32>,
+    y: &mut Array<f32>,
+    n_out: u32,
+    n_in: u32,
+    row_stride: u32,
+) {
+    let mut smem = SharedMemory::<f32>::new(64usize);
+    let u = UNIT_POS;
+    let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
+    let mut acc = 0.0f32;
+    if row < n_out {
+        acc = lane_dot::<W>(w, x, row, 0u32, n_in);
+    }
+    smem[usize::cast_from(u)] = acc;
+    sync_cube();
+    reduce_sum64(&mut smem, u);
+    if u == 0u32 && row < n_out {
+        y[usize::cast_from(row)] = smem[0];
+    }
+}
+
 /// Every format read one weight at a time (`W` = [`F32Words`](super::bytes::F32Words),
 /// `F16Words`, `Q8_0Words`, native `Q4KWords` and `Q6KWords`): lanes stride the row element by element.
 #[cube(launch_unchecked)]
@@ -153,15 +195,10 @@ pub fn gemm_elems<W: PackedRead>(
     let row = CUBE_POS_Z * row_stride + CUBE_POS_X;
     let tok0 = CUBE_POS_Y * 8u32;
     let ntile = tile_len(tok0, n_tokens);
-    let iters = (n_in + 63u32 - u) / 64u32;
     for t in 0..8u32 {
         let mut acc = 0.0f32;
         if row < n_out && t < ntile {
-            let xb = (tok0 + t) * n_in;
-            for k in 0..iters {
-                let e = u + k * 64u32;
-                acc += W::at(w, row, e, n_in) * x[usize::cast_from(xb + e)];
-            }
+            acc = lane_dot::<W>(w, x, row, (tok0 + t) * n_in, n_in);
         }
         smem[usize::cast_from(t * 64u32 + u)] = acc;
     }

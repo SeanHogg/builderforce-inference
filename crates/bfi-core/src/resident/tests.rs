@@ -125,6 +125,33 @@ fn regression_packed_k_rows_and_decode_and_prefill_match_cpu_dequantization() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn regression_single_token_gemv_matches_tiled_prefill_bits() {
+    let Some(g) = gpu() else { return };
+    // The short F16/F32 rows have a tail. The K rows span three blocks each.
+    for (id, width, bytes) in [
+        (bfi_gguf::TYPE_F32, 130, f32_bytes(5 * 130)),
+        (bfi_gguf::TYPE_F16, 130, f16_bytes(5 * 130)),
+        (bfi_gguf::TYPE_Q8_0, 160, q8_bytes(5, 160)),
+        (bfi_gguf::TYPE_Q4_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, 15, 3).unwrap()),
+        (bfi_gguf::TYPE_Q6_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q6_K, 15, 5).unwrap()),
+    ] {
+        let w = g.upload_weight("w", id, &[width as u64, 5], &bytes).unwrap();
+        let xs = pattern(9 * width, 7);
+        let prefill = read(&g, &g.matmul(&w, &g.upload_f32(&xs), 9));
+        for token in [0, 7, 8] {
+            let x = &xs[token * width..(token + 1) * width];
+            let decode = read(&g, &g.matmul(&w, &g.upload_f32(x), 1));
+            assert_eq!(decode.len(), 5);
+            for (i, v) in decode.iter().enumerate() {
+                assert!(v.is_finite());
+                assert_eq!(v.to_bits(), prefill[token * 5 + i].to_bits(), "type {id}, token {token}, row {i}");
+            }
+        }
+    }
+}
+
 #[test]
 fn unsupported_type_names_the_tensor() {
     let Some(g) = gpu() else { return };
