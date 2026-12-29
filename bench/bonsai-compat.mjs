@@ -1,5 +1,5 @@
 // Whether this revision embeds with Bonsai 4B (1-bit) as BASE_SHA did, so that vectors stored
-// under the r2 recipe stay usable (.github/workflows/bonsai-compat.yml).
+// under the r4 recipe stay usable (.github/workflows/bonsai-compat.yml).
 //
 //   node bench/bonsai-compat.mjs --current EXE --base EXE --models DIR --threads N --out DIR
 //       --current-sha SHA --base-sha SHA

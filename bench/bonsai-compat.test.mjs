@@ -206,3 +206,11 @@ test('a download that fails still leaves a summary', async (t) => {
   assert.equal(summary.least, null);
   assert.equal(JSON.parse(readFileSync(join(dir, 'out', 'summary.json'), 'utf8')).failures[0], 'no network');
 });
+
+test('regression: the released r4 recipe remains the baseline on both CPU architectures', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/bonsai-compat.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /BASE_SHA: 194ced52da6f76f2fc5f475ddb7391bc64fd34e3\s/);
+  for (const arch of ['x64', 'arm64']) assert.ok(workflow.includes('arch: ' + arch + ','));
+  assert.ok(workflow.includes('ref: ${{ env.BASE_SHA }}'));
+  assert.ok(workflow.includes('--base base/target/release/examples/bonsai_compat'));
+});

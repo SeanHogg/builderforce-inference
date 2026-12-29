@@ -1,8 +1,8 @@
-# The Bonsai r2 compatibility gate: whether this commit embeds with Bonsai 4B (1-bit) as BASE_SHA
-# did, on x86_64 and on ARM64, so that stored r2 vectors stay usable. Both revisions are built on
+# The Bonsai r4 compatibility gate: whether this commit embeds with Bonsai 4B (1-bit) as BASE_SHA
+# did, on x86_64 and on ARM64, so that stored r4 vectors stay usable. Both revisions are built on
 # the same runner and embed the same texts (bench/bonsai-compat.mjs holds the model pin and the
 # limit). It publishes nothing.
-name: Bonsai r2 compatibility
+name: Bonsai r4 compatibility
 
 on:
   workflow_dispatch:
@@ -28,7 +28,8 @@ jobs:
           - { arch: x64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     env:
-      BASE_SHA: 6205b6ceff7be7a1e435c74746d8a63ce2cb5fc9
+      # First native r4 release, bfi-v2026.12.26. The incompatible r2 indexes stay separate.
+      BASE_SHA: 194ced52da6f76f2fc5f475ddb7391bc64fd34e3
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

@@ -167,3 +167,16 @@ test('regression: the CLI draft explains refused and folded prompts and matches 
   assert.match(notes, /HTTP 400 with `prompt_refused`/);
   assert.match(notes, /"prompt_folded": true/);
 });
+
+test('regression: every workspace package in Cargo.lock matches the CLI release version', () => {
+  const manifest = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8');
+  const lock = readFileSync(new URL('../Cargo.lock', import.meta.url), 'utf8').replaceAll('\r', '');
+  const version = manifest.match(/^\[workspace\.package\]\s+version = "([^"]+)"/m)[1];
+  const members = manifest.match(/^members = \[([^\]]+)\]/m)[1];
+  const expected = [...members.matchAll(/"crates\/([^"]+)"/g)].map(([, name]) => [name, version]);
+  const local = lock.split('[[package]]\n').slice(1)
+    .filter(section => !/^source = /m.test(section))
+    .map(section => [/^name = "([^"]+)"/m.exec(section)[1], /^version = "([^"]+)"/m.exec(section)[1]]);
+  assert.ok(expected.length > 0);
+  assert.deepEqual(local.sort(), expected.sort());
+});
