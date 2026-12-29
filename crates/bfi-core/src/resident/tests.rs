@@ -96,14 +96,71 @@ fn matmul_q8_f16_f32() {
 }
 
 #[test]
+fn regression_packed_k_rows_and_decode_and_prefill_match_cpu_dequantization() {
+    let Some(g) = gpu() else { return };
+    // An odd number of blocks per row crosses both half-word alignments of Q6_K.
+    let (rows, width) = (5, 3 * bfi_gguf::QK_K);
+    for id in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K] {
+        let ty = bfi_gguf::lookup_type(id).unwrap();
+        let bytes = bfi_gguf::synthetic_blocks(id, rows * 3, 27).unwrap();
+        let mut reference = vec![0.0; rows * width];
+        bfi_gguf::dequant_tensor(ty, &bytes, &mut reference).unwrap();
+        let w = g.upload_weight("w", id, &[width as u64, rows as u64], &bytes).unwrap();
+        let got = read(&g, &g.get_rows(&w, &g.upload_u32(&[0, 1, 2, 3, 4])));
+        assert_eq!(got, reference, "{} gather", ty.name);
+        // The shader multiplies unquantized activations. Compare it to dequantized
+        // weights multiplied on the CPU without the CPU's Q8 activation conversion.
+        for tokens in [1, 9] {
+            let x = pattern(tokens * width, 9);
+            let want: Vec<f32> = x.chunks_exact(width).flat_map(|activation| {
+                reference.chunks_exact(width).map(move |row| {
+                    row.iter().zip(activation).map(|(a, b)| a * b).sum()
+                })
+            }).collect();
+            let got = read(&g, &g.matmul(&w, &g.upload_f32(&x), tokens));
+            assert!(got.iter().all(|v| v.is_finite()));
+            let err = max_rel_err(&got, &want);
+            assert!(err <= 1e-3, "{} {tokens} tokens, rel err {err}", ty.name);
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn regression_single_token_gemv_matches_tiled_prefill_bits() {
+    let Some(g) = gpu() else { return };
+    // The short F16/F32 rows have a tail. The K rows span three blocks each.
+    for (id, width, bytes) in [
+        (bfi_gguf::TYPE_F32, 130, f32_bytes(5 * 130)),
+        (bfi_gguf::TYPE_F16, 130, f16_bytes(5 * 130)),
+        (bfi_gguf::TYPE_Q8_0, 160, q8_bytes(5, 160)),
+        (bfi_gguf::TYPE_Q4_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q4_K, 15, 3).unwrap()),
+        (bfi_gguf::TYPE_Q6_K, 768, bfi_gguf::synthetic_blocks(bfi_gguf::TYPE_Q6_K, 15, 5).unwrap()),
+    ] {
+        let w = g.upload_weight("w", id, &[width as u64, 5], &bytes).unwrap();
+        let xs = pattern(9 * width, 7);
+        let prefill = read(&g, &g.matmul(&w, &g.upload_f32(&xs), 9));
+        for token in [0, 7, 8] {
+            let x = &xs[token * width..(token + 1) * width];
+            let decode = read(&g, &g.matmul(&w, &g.upload_f32(x), 1));
+            assert_eq!(decode.len(), 5);
+            for (i, v) in decode.iter().enumerate() {
+                assert!(v.is_finite());
+                assert_eq!(v.to_bits(), prefill[token * 5 + i].to_bits(), "type {id}, token {token}, row {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn unsupported_type_names_the_tensor() {
     let Some(g) = gpu() else { return };
     let err = g
-        .upload_weight("blk.3.ffn_up.weight", bfi_gguf::TYPE_Q4_K, &[256, 1], &[0u8; 144])
+        .upload_weight("blk.3.ffn_up.weight", bfi_gguf::TYPE_Q5_K, &[256, 1], &[0u8; bfi_gguf::BLOCK_Q5_K_BYTES])
         .err()
-        .expect("Q4_K is not resident");
+        .expect("Q5_K is not resident");
     let msg = err.to_string();
-    assert!(msg.contains("blk.3.ffn_up.weight") && msg.contains("Q4_K"), "{msg}");
+    assert!(msg.contains("blk.3.ffn_up.weight") && msg.contains("Q5_K"), "{msg}");
 }
 
 #[test]

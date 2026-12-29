@@ -53,6 +53,50 @@ fn regression_a_type_the_gpu_refuses_loads_on_the_cpu_under_auto_and_fails_under
 }
 
 #[test]
+fn regression_native_packed_k_requires_an_explicit_gpu_for_targets_and_drafts() {
+    let Some(gpu) = gpu() else { return };
+    for ty in [bfi_gguf::TYPE_Q4_K, bfi_gguf::TYPE_Q6_K] {
+        let file = toy::gguf_of("qwen3", ty);
+        let mut explicit = engine(BackendChoice::Webgpu, gpu.clone());
+        let info = load(&mut explicit, &PROFILE, &[&file], json!({})).0.unwrap().to_json();
+        assert_eq!(info["backend"], "webgpu");
+        assert!(info.get("fallback").is_none());
+        assert_eq!(chat(&mut explicit).unwrap()["usage"]["completion_tokens"], 4);
+
+        let mut auto = engine(BackendChoice::Auto, gpu.clone());
+        let info = load(&mut auto, &PROFILE, &[&file], json!({})).0.unwrap().to_json();
+        assert_eq!(info["backend"], "cpu");
+        assert_eq!(info["fallback"]["code"], "gpu_opt_in");
+        let why = info["fallback"]["detail"].as_str().unwrap();
+        assert!(why.contains(bfi_gguf::lookup_type(ty).unwrap().name), "{why}");
+
+        let opts = json!({ "draftModel": { "totalBytes": file.len() } });
+        let info = load(&mut auto, &PROFILE, &[&toy::gguf(), &file], opts).0.unwrap().to_json();
+        assert_eq!(info["backend"], "webgpu");
+        assert!(info["draftModel"]["refused"].as_str().unwrap().contains("explicitly"), "{info}");
+    }
+}
+
+#[test]
+fn regression_auto_reports_gpu_draft_refusals_before_packed_k_policy() {
+    let Some((gpu, facts)) = gpu() else { return };
+    let target = toy::gguf_of("qwen3", TYPE_Q8_0);
+    for (arch, limit, expected) in [
+        ("nosuch", facts.max_buffer_bytes, "not supported"),
+        ("qwen3", 131071.0, "gpu_buffer_limit:"),
+    ] {
+        let draft = toy::gguf_of(arch, bfi_gguf::TYPE_Q4_K);
+        let adapter = AdapterInfo { max_buffer_bytes: limit, ..facts.clone() };
+        let mut auto = engine(BackendChoice::Auto, (gpu.clone(), adapter));
+        let opts = json!({ "draftModel": { "totalBytes": draft.len() } });
+        let info = load(&mut auto, &PROFILE, &[&target, &draft], opts).0.unwrap().to_json();
+        assert_eq!(info["backend"], "webgpu");
+        let refusal = info["draftModel"]["refused"].as_str().unwrap();
+        assert!(refusal.contains(expected) && !refusal.contains("explicitly"), "{refusal}");
+    }
+}
+
+#[test]
 fn unload_gives_the_opened_backend_again() {
     let Some(gpu) = gpu() else { return };
     let mut auto = engine(BackendChoice::Auto, gpu);

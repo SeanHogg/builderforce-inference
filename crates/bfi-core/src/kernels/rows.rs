@@ -1,6 +1,6 @@
 //! `get_rows`: embedding lookup straight from packed weights.
 //! `out[t, e] = W[ids[t], e]`, one lane per output element, for every weight format
-//! (`W` = [`super::bytes::Q1_0Words`], `Q8_0Words`, `F16Words`, `F32Words`).
+//! (`W` = [`super::bytes::Q1_0Words`], `Q8_0Words`, `F16Words`, `F32Words`, native `Q4KWords` and `Q6KWords`).
 
 use cubecl::prelude::*;
 

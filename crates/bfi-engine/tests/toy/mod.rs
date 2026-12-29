@@ -40,7 +40,8 @@ pub fn gguf() -> Vec<u8> {
 }
 
 /// The toy as a file of family `arch`, its matrices of GGML type `matrix` (F32, or a packed
-/// type whose blocks divide 64 values).
+/// type). A row narrower than a block stays F32, so K-quants pack the 256-wide
+/// down projections and leave the other matrices untouched.
 pub fn gguf_of(arch: &str, matrix: u32) -> Vec<u8> {
     let text = |v: &str| MetaValue::String(v.into());
     let meta: BTreeMap<String, MetaValue> = [
@@ -85,6 +86,9 @@ pub fn gguf_of(arch: &str, matrix: u32) -> Vec<u8> {
     if matrix != TYPE_F32 {
         let ty = lookup_type(matrix).unwrap();
         for (seed, t) in tensors.iter_mut().filter(|t| t.dims.len() > 1).enumerate() {
+            if !t.dims[0].is_multiple_of(ty.block_elems as u64) {
+                continue;
+            }
             let blocks = t.dims.iter().product::<u64>() as usize / ty.block_elems;
             t.data = synthetic_blocks(matrix, blocks, seed as u32).unwrap();
             t.ty = ty;

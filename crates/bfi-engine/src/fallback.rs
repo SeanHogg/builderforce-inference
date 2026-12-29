@@ -8,7 +8,7 @@ use crate::errors::EngineError;
 /// the file's header, as a code a host can translate and the detail behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fallback {
-    /// [`NO_GPU`], [`GPU_UNAVAILABLE`], `unsupported_architecture`, else the prefix the refusal has under `webgpu`
+    /// `gpu_opt_in`, [`NO_GPU`], [`GPU_UNAVAILABLE`], `unsupported_architecture`, else the prefix the refusal has under `webgpu`
     /// (`unsupported_type`, `adapter_refused`, …).
     pub code: &'static str,
     pub detail: String,
@@ -20,6 +20,9 @@ pub const NO_GPU: &str = "no_gpu";
 
 /// There is a GPU, and it did not open: the detail is its error.
 pub const GPU_UNAVAILABLE: &str = "gpu_unavailable";
+
+/// Native K-quant weights retain CPU placement unless the GPU was requested.
+pub(crate) const GPU_OPT_IN: &str = "gpu_opt_in";
 
 /// The code of a file whose family the GPU loader does not list.
 #[cfg(feature = "webgpu")]
@@ -37,6 +40,7 @@ impl Fallback {
             NO_GPU => return cpu,
             _ if cpu.detail() == self.detail => return cpu,
             GPU_UNAVAILABLE => "the GPU did not open",
+            GPU_OPT_IN => "auto selected the CPU",
             _ => "the GPU does not take this file",
         };
         cpu.noting(format_args!("{gpu}: {}", self.detail))
