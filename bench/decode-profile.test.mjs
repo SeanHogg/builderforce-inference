@@ -137,7 +137,7 @@ test('regression: a bench that exits 0 without a tg128 row is a failed pair, and
 test('regression: the load helpers the profile reuses are exported from engines-bench', async () => {
   assert.deepEqual(kv('a=b=c'), ['a', 'b=c']);
   const busy = await machineBusyPct(10);
-  assert.ok(busy === null || (busy >= 0 && busy <= 100), 'null off Linux, a percentage on it');
+  assert.ok(busy === null || (busy >= 0 && busy <= 100), 'null without a reading, else a percentage');
   const la = loadavg();
   assert.ok(la === null || la >= 0);
   assert.equal(shouldRetry({ failed: false, loaded: true }, 1), true, 'a loaded profile run is redone');

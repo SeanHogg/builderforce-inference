@@ -22,11 +22,13 @@
 //     --model Qwen3-0.6B-Q4_K_M=/m/a.gguf --model Qwen3-0.6B-Q8_0=/m/b.gguf \
 //     --pair bfi_b:bfi_a --pair bfi_a:llamacpp_prebuilt --meta runner=ubuntu-24.04
 //
-// No third-party dependencies. Linux only for the load sampling (/proc); elsewhere the load
-// fields are null.
+// No third-party dependencies. On Linux (/proc) other load is sampled before, during and after a
+// run. Elsewhere it is checked before and after a run only: `during` is null, because the
+// machine-wide CPU times there cannot be split between the engine and everything else.
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 
 export const PP = 512;
@@ -156,9 +158,20 @@ function childTicks(pid) {
   }
 }
 
-/// A /proc/stat sample plus `pid`'s own ticks (none without a pid): the input of otherBusyPct.
+/// Without /proc: whole-machine CPU times. irq is left out: Windows already counts it in sys.
+function osStat() {
+  const sum = { total: 0, idle: 0 };
+  for (const { times: t } of cpus()) {
+    sum.total += t.user + t.nice + t.sys + t.idle;
+    sum.idle += t.idle;
+  }
+  return sum.total > 0 ? sum : null;
+}
+
+/// A machine sample plus `pid`'s own ticks (none without a pid): the input of otherBusyPct.
+/// Null for a measured process without /proc: its own CPU use would count as other load.
 function loadSample(pid) {
-  const s = readStat();
+  const s = readStat() ?? (pid === undefined ? osStat() : null);
   return s ? { ...s, child: childTicks(pid) } : null;
 }
 
@@ -348,7 +361,7 @@ async function main() {
   try {
     meta.lscpu = execFileSync('lscpu', { encoding: 'utf8' }).split('\n').filter((l) => /Model name|^CPU\(s\)|Thread|Core|Socket|Flags|Architecture/.test(l)).map((l) => l.trim()).join(' | ');
   } catch {
-    meta.lscpu = 'n/a';
+    meta.lscpu = `${process.arch}; ${cpus().length} x ${cpus()[0]?.model.trim() ?? 'unknown'}`;
   }
 
   const samples = [];

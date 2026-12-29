@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { median, stats, verdict, parseBenchOutput, parseArgs, buildReport } from './engines-bench.mjs';
-import { classifyRun, shouldRetry, roundOrder, otherBusyPct, DEFAULT_MIN_SAMPLES, toMarkdown } from './engines-bench.mjs';
+import { classifyRun, shouldRetry, roundOrder, otherBusyPct, machineBusyPct, DEFAULT_MIN_SAMPLES, toMarkdown } from './engines-bench.mjs';
 
 test('median handles odd and even counts', () => {
   assert.equal(median([3, 1, 2]), 2);
@@ -196,4 +196,9 @@ test('regression: without a tg128_lb sample the verdict list is the old pp512 + 
   const s = (engine, tg) => ({ model: 'm', engine, pp: 1, tg, failed: false, flagged_loaded: false });
   const r = buildReport({}, ['x', 'y'], ['m'], [s('x', 1), s('y', 2)], [['x', 'y']]);
   assert.deepEqual(r.verdicts.map((v) => v.metric), ['pp512', 'tg128']);
+});
+
+test('regression: the machine load is a percentage on every platform, not null off Linux', async () => {
+  const busy = await machineBusyPct(100);
+  assert.ok(busy !== null && busy >= 0 && busy <= 100, `got ${busy}`);
 });
