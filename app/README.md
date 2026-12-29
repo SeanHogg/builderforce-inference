@@ -79,7 +79,7 @@ VSIX URL or let CI package the pinned Roblox extension source. This run uploads 
    to bundle a different Roblox extension build. Otherwise CI packages the pinned Roblox extension source. Every leg builds `bfi` from the checkout and
    bundles it at `<appRoot>/bfi/`; `check-bundle.mjs` fails the leg if it is missing.
    On macOS, people who installed Synapse must delete the old `Synapse.app` from Applications: a `.dmg` cannot replace an app that has a
-   different name. The Windows installer removes the old program and shortcuts itself. Settings and extensions carry over on both.
+   different name. The Windows installer removes the old program and shortcuts itself. Settings, sign-ins and extensions carry over on both (patches 006 and 007).
 3. The workflow builds all four targets, signs them with the composite actions in `.github/actions/`, and attaches the installers to
    the release `v<version>`, which it creates as a DRAFT (at the workflow's commit). The `publish` job checks that every expected
    installer is attached (`expectedInstallers` in `lib.mjs`) and only then runs `gh release edit v<version> --draft=false --latest`; if any

@@ -57,6 +57,12 @@ test('regression: the renamed app keeps reading the user data folder of existing
   assert.match(userData, /^\+\t\tproductName = USER_DATA_FOLDER;/m);
 });
 
+test('regression: the renamed app keeps the key name that decrypts existing sign-ins on macOS and Linux', () => {
+  const signIns = read('../patches/007-keep-sign-in-key-name.patch');
+  assert.match(signIns, /^-\t\tconst name = product\.nameShort;/m);
+  assert.match(signIns, /^\+\t\tconst name = 'Synapse';/m);
+});
+
 test('regression: an upgrade removes the files and shortcuts installed under the old name', () => {
   const installDelete = patch.slice(patch.indexOf('resources\\app\\Credits_'), patch.indexOf('[UninstallDelete]'));
   for (const old of ['{app}\\Synapse.exe', '{app}\\Synapse.VisualElementsManifest.xml', '{group}\\Synapse.lnk', '{autodesktop}\\Synapse.lnk']) {
