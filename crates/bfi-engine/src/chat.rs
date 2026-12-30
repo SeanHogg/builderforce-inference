@@ -168,28 +168,7 @@ async fn begin(
     }
     let logits = match cached_logits {
         Some(l) => l,
-        None => {
-            let mut from = reused;
-            // Chat templates can change the assistant preamble when a reply
-            // becomes history. Save a complete recurrent boundary just before
-            // that suffix. Keep the same group boundaries as ordinary prefill.
-            if model.is_recurrent() && model.cheap_snapshot() && prefix.fits(1)
-                && ids.len() - reused >= bfi_prefix::BLOCK + 32
-            {
-                let group = model.prefill_group();
-                let cut = reused + (ids.len() - reused - 32) / group * group;
-                if cut > reused {
-                    let boundary = prefill(model, &ids[reused..cut], host, stop).await?;
-                    if let Runner::Cpu(s, ..) = &*model {
-                        if prefix.spare_checkpoint(s.state(), boundary.len()) {
-                            model.snapshot(prefix, &ids[..cut], &boundary).await?;
-                        }
-                    }
-                    from = cut;
-                }
-            }
-            prefill(model, &ids[from..], host, stop).await?
-        }
+        None => prefill_turn(model, prefix, ids, reused, host, stop).await?,
     };
     // Cache the prompt state too (the native engine does), so an aborted or regenerated
     // request and a recurrent model — which only resumes at an entry's end — can reuse
@@ -199,6 +178,38 @@ async fn begin(
         model.snapshot(prefix, ids, &logits).await?;
     }
     Ok(Prefilled { reused, logits })
+}
+
+/// A chat template can change the assistant preamble when a reply becomes
+/// history. Keep a complete recurrent checkpoint before that suffix. Split on
+/// an existing group boundary so token grouping is identical to cold prefill.
+async fn prefill_turn(
+    model: &mut Runner,
+    prefix: &mut PrefixCache,
+    ids: &[u32],
+    reused: usize,
+    host: &impl Host,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<f32>, EngineError> {
+    const TAIL: usize = 32;
+    let group = model.prefill_group();
+    let lead = (ids.len() - reused).saturating_sub(TAIL) / group * group;
+    if lead < bfi_prefix::BLOCK || !model.is_recurrent() || !model.cheap_snapshot() || !prefix.fits(1) {
+        return prefill(model, &ids[reused..], host, stop).await;
+    }
+    let cut = reused + lead;
+    let boundary = prefill(model, &ids[reused..cut], host, stop).await?;
+    let spare = match &*model {
+        Runner::Cpu(s, ..) => prefix.spare_checkpoint(s.state(), boundary.len()),
+        #[cfg(feature = "webgpu")]
+        Runner::Gpu(_) => false,
+    };
+    if spare {
+        model.snapshot(prefix, &ids[..cut], &boundary).await?;
+    }
+    drop(boundary);
+    host.yield_now().await;
+    prefill(model, &ids[cut..], host, stop).await
 }
 
 /// Feed `prompt` and return its last token's logits. All but the final group are fed
