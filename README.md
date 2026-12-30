@@ -12,7 +12,9 @@ Run open models on your own machine, and give coding agents fast local code cont
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
 | BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
-The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` and `deepseek2` are compared with llama.cpp on the first three blocks of real models). Llama 3.1+ and
+See [prompt processing and recurrent state](docs/design/prompt-state.md) for native Mamba-1 support, prefix reuse and CPU chat measurements.
+
+The CPU engine loads `mamba` (native file loading only), `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` and `deepseek2` are compared with llama.cpp on the first three blocks of real models). Llama 3.1+ and
 long-context Phi-3 RoPE scaling are refused for now. It reads tensors in `F32`, `F16`, `BF16`, `Q4_0`,
 `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the 1-bit and ternary Bonsai types, which covers the
 `Q4_K_M` files of these families whose headers were checked.
@@ -277,7 +279,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
-| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`); PEFT LoRA adapters merged at load |
+| `crates/bfi-models` | Architecture registry (`mamba`, `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`); PEFT LoRA adapters merged at load |
 | `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
 | `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |
