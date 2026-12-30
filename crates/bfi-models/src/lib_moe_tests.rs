@@ -255,19 +255,33 @@ fn a_rope_no_family_runs_is_refused_by_key() {
 }
 
 #[test]
-fn a_streamed_load_refuses_both_families() {
-    toys().iter().for_each(assert_not_streamed);
+fn a_streamed_load_takes_qwen3moe_on_the_cpu_alone_and_refuses_glm4moe() {
+    let toy = MoeToy::qwen3moe();
+    let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
+    let mut session = crate::test_fixtures::stream_session(&bytes, None, 8).unwrap();
+    assert_eq!(session.architecture(), "qwen3moe");
+    assert!(session.forward(&TOKENS).unwrap().iter().all(|v| v.is_finite()));
+    assert_not_on_a_gpu(&toy);
+    assert_not_streamed(&MoeToy::glm4moe());
 }
 
 /// A browser loads the family neither for its CPU nor for its GPU, and says its name.
 pub(super) fn assert_not_streamed(toy: &MoeToy) {
     let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
     let cpu = crate::test_fixtures::stream_session(&bytes, None, 8).err().expect("a streamed load");
-    let header = bfi_gguf::ModelHeader::from_bytes(&bytes).unwrap();
+    assert_refused_by_name(toy, &cpu);
+    assert_not_on_a_gpu(toy);
+}
+
+fn assert_not_on_a_gpu(toy: &MoeToy) {
+    let header = bfi_gguf::ModelHeader::from_bytes(&write_gguf(&toy.meta, &toy.tensors).unwrap()).unwrap();
     let gpu = crate::qwen3::streamed_dense_config(&header, "WebGPU engine").err().expect("a load onto a GPU");
-    for err in [cpu.to_string(), gpu.to_string()] {
-        assert!(err.starts_with(&format!("architecture '{}' is not supported", toy.family.name)), "{err}");
-    }
+    assert_refused_by_name(toy, &gpu);
+}
+
+fn assert_refused_by_name(toy: &MoeToy, refused: &anyhow::Error) {
+    let refused = refused.to_string();
+    assert!(refused.starts_with(&format!("architecture '{}' is not supported", toy.family.name)), "{refused}");
 }
 
 #[test]

@@ -10,6 +10,8 @@ use super::*;
 use crate::kv_plan::KvShape;
 use crate::session::CONTEXT_EXCEEDED;
 use crate::test_fixtures::{bonsai_toy, bonsai_toy_yarn, bonsai_toy_yarn_from};
+#[cfg(target_pointer_width = "64")]
+use crate::kv_rows;
 use crate::{load_model, SeqState};
 
 fn cpu() -> Arc<dyn Backend> {
@@ -216,10 +218,23 @@ fn rejects_out_of_vocab_tokens_and_other_architectures() {
 
 #[test]
 #[cfg(target_pointer_width = "64")]
-fn regression_a_context_that_cannot_be_allocated_ends_the_load_in_an_error() {
-    // No header may name such a context; a real one is refused by a machine with less memory.
-    let mut loader = streamed(&bonsai_toy(false), 4096);
-    loader.cfg.attention().n_ctx = 1 << 48;
-    let err = loader.finish(usize::MAX, DType::F32).err().expect("refused").to_string();
-    assert!(err.contains("bytes of sequence state, which cannot be allocated"), "{err}");
+fn regression_a_load_and_a_prompt_do_not_need_the_memory_of_the_whole_context() {
+    // regression: a load was refused for a context that no request had asked for. No header may
+    // name one of 2^48 tokens, which no machine has the memory for: `lib_state_tests` has the
+    // refusal of a state that long, and `state::room` that of a sequence that grows to it.
+    let bytes = bonsai_toy(false);
+    // More tokens than a sequence starts with rows for.
+    let prompt: Vec<u32> = (0..300).map(|i| i % 16).collect();
+    let run = |n_ctx: usize| {
+        let mut loader = streamed(&bytes, 4096);
+        loader.cfg.attention().n_ctx = n_ctx;
+        let mut session = loader.finish(usize::MAX, DType::F32).unwrap();
+        assert_eq!(session.n_ctx(), n_ctx);
+        let first = session.forward(&prompt[..5]).unwrap();
+        assert_eq!(session.state().host().unwrap().k[0].shape[0], kv_rows(0, n_ctx), "{n_ctx}");
+        let last = session.forward(&prompt[5..]).unwrap();
+        assert_eq!(session.state().host().unwrap().k[0].shape[0], kv_rows(300, n_ctx), "{n_ctx}");
+        [first, last]
+    };
+    assert_eq!(run(1 << 48), run(512), "the logits do not depend on the limit");
 }
