@@ -44,7 +44,10 @@ impl Holdback {
         }
         let mut markers: Vec<&str> = stop.iter().map(String::as_str).collect();
         if tools_on {
-            markers.extend(openings());
+            // Not `extend`: the tags are `&'static`, and it would ask the same of `stop`.
+            for tag in openings() {
+                markers.push(tag);
+            }
         }
         end -= partial_marker_suffix(&text[..end], &markers);
         // A trailing U+FFFD is usually half a multi-byte character; the next token completes it.
