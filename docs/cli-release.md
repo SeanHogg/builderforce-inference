@@ -6,7 +6,7 @@ This release includes the standalone CPU CLI, the bf-context local code search s
 
 On supported x86 CPUs, BFI now uses AVX2 for multi-row attention, softmax, SwiGLU and activation quantization. Eligible Intel AVX-VNNI processors can use grouped K-quant weights. Multi-row attention checks the full stride range before reading a value. See the [Core Ultra 7 165H measurements](https://github.com/SeanHogg/builderforce-inference/blob/bfi-v2026.12.30/docs/bench/core-ultra-165h-windows-2026-12-29.md) for the tested models and limits.
 
-The release includes NOTICE.md. The native GPU backend remains opt-in for packed Qwen3. On Windows, Qwen3 models with at least three billion parameters and Q4_K or Q6_K layer weights now yield to the host after at most eight prompt tokens to limit queued GPU work. The context limit is unchanged. No embedding revision changes in this release.
+The release includes NOTICE.md. The native GPU backend remains opt-in for packed Qwen3. During native GPU chat on Windows, Qwen3 models with at least three billion parameters and Q4_K or Q6_K layer weights now yield to the host after at most eight prompt tokens to limit queued GPU work. The context limit is unchanged. No embedding revision changes in this release.
 
 ## Tune CPU threads for a local model
 
