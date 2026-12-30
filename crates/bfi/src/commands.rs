@@ -12,9 +12,9 @@ use bfi_server::ServerConfig;
 
 use crate::cli::{Commands, EngineFlags};
 use crate::fit::{self, cpu_budget_bytes, ESTIMATE_DEVICE};
-use crate::hf::{self, dest_path, download_resumable, parse_spec};
+use crate::hf::{self, parse_spec};
 use crate::ollama::{self, ollama_models_dir};
-use crate::store::{ls_line, ls_refusal_line, remove_from_store, resolve_local_model};
+use crate::store::{ls_lines, ls_refusal_line, remove_from_store, resolve_local_model};
 
 pub fn dispatch(cmd: Commands) -> Result<()> {
     if let Commands::Run { engine, .. }
@@ -77,13 +77,7 @@ fn cmd_pull(spec_raw: &str) -> Result<()> {
     if hf::looks_like_path(&spec.repo) {
         bail!("pull expects a Hugging Face repo[:quant] or alias, got {}", spec.repo);
     }
-    let remote = hf::resolve_remote(&spec)?;
-    let filename = Path::new(&remote.path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model.gguf");
-    let dest = dest_path(&models_dir(), &spec, filename);
-    let path = download_resumable(&remote, &dest)?;
+    let path = hf::pull_into(&models_dir(), &spec, &hf::resolve_remote(&spec)?)?;
     println!("pulled {}", path.display());
     Ok(())
 }
@@ -264,8 +258,8 @@ fn cmd_fit(model: &str, ctx: usize, json: bool, draft: Option<&str>) -> Result<(
 
 fn cmd_ls() -> Result<()> {
     let scan = scan_store(&models_dir())?;
-    for m in &scan.models {
-        println!("{}", ls_line(m));
+    for line in ls_lines(&scan) {
+        println!("{line}");
     }
     // A directory the store cannot serve is named with the reason, never silently skipped.
     for r in &scan.refused {

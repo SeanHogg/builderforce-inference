@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+use bfi_gguf::model_files;
+
 use super::root::StoreRoot;
 use super::{model_path, models_dir, options_with_adapter, store_path, InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::{EngineOptions, LoraDir};
@@ -128,15 +131,22 @@ impl StoreScan {
 /// out of the store: an import that fell back to a symlink (`bfi import ollama`) is a store
 /// model, and its canonical path is the target. A folder route out (a symlinked subfolder,
 /// `..`, an absolute name, an alias pointing elsewhere) is not.
+///
+/// Each part of a model in several is held to the same. Its other parts are looked for beside
+/// the path returned, so where links lead to files that are not named as its parts side by
+/// side, that is the first link itself, in its canonical folder.
 fn in_store(path: &Path, store: &Path) -> anyhow::Result<Option<PathBuf>> {
     let root = StoreRoot::of(store)?;
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => bf_home::canonicalize(parent)?,
         _ => return Ok(None),
     };
-    let real = bf_home::canonicalize(path)?;
-    let inside = root.holds(&folder) && !root.is_tenants(&folder) && !root.is_tenants(&real);
-    Ok(inside.then_some(real))
+    let canonical = |file: &PathBuf| bf_home::canonicalize(file).with_context(|| format!("read {}", file.display()));
+    let real = model_files(path).iter().map(canonical).collect::<anyhow::Result<Vec<_>>>()?;
+    let inside = root.holds(&folder) && !root.is_tenants(&folder) && !real.iter().any(|file| root.is_tenants(file));
+    let first_leads_to_all = real.len() == 1 || model_files(&real[0]) == real;
+    let opened = if first_leads_to_all { real[0].clone() } else { folder.join(path.file_name().unwrap_or_default()) };
+    Ok(inside.then_some(opened))
 }
 
 #[cfg(test)]

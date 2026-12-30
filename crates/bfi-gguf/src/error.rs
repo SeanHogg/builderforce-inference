@@ -32,6 +32,17 @@ pub enum GgufError {
         block_bytes: usize,
         len: usize,
     },
+    /// A file of a model in several parts, and why the model does not open with it.
+    #[error("{file}: {why}")]
+    Part { file: String, why: String },
+    /// A stream of one file of a model in several: the rest would never arrive.
+    #[error("the model is in {count} files, and a model can be streamed from one file only: merge them first")]
+    StreamOfPart { count: u16 },
+    /// Bytes asked for that `tensor` does not have, or that do not fill the buffer given.
+    #[error("tensor {tensor} has {len} bytes; asked for {start}..{end} into a buffer of {room}")]
+    TensorRange { tensor: String, len: u64, start: u64, end: u64, room: usize },
+    #[error("{file}: tensor {tensor}: {source}")]
+    TensorRead { file: String, tensor: String, source: io::Error },
     #[error("io: {0}")]
     Io(#[from] io::Error),
 }

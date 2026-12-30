@@ -14,6 +14,10 @@ use serde_json::{json, Value};
 use crate::cli::EngineFlags;
 use crate::commands::engine_options;
 
+mod named;
+pub(crate) use named::ls_lines;
+use named::Named;
+
 /// One installed model: the runtime's store entry (one store walk for `bfi ls`, `bfi rm`,
 /// model resolution and `GET /v1/models`).
 pub type StoreEntry = bfi_runtime::InstalledModel;
@@ -23,43 +27,42 @@ pub fn list_store(dir: &Path) -> Result<Vec<StoreEntry>> {
     bfi_runtime::list_models_in(dir)
 }
 
-/// Delete a model by name, file stem, file name, or path fragment. A tenant artifact is
-/// removed as its whole directory — the one its provenance records (never the folder its
-/// GGUF happens to sit in); for an adapter that is the adapter, never its base.
+/// Delete a model by its name, or the stem, name or path of any of its files. A model in
+/// several parts is removed whole, and one with a part missing as what is left of it. When
+/// more than one model has the name, none is removed: the error lists a path for each, and a
+/// path is always one model's.
+///
+/// A tenant artifact is removed as its whole directory — the one its provenance records (never
+/// the folder its GGUF happens to sit in), served or refused; for an adapter that is the
+/// adapter, never its base. It is selected only by its `tenant/<id>` name, never by a file.
 pub fn remove_from_store(dir: &Path, name: &str) -> Result<PathBuf> {
     let scan = scan_store(dir)?;
-    let entries = &scan.models;
-    // A tenant model (an adapter's `path` is even its base's file) is selected only by its
-    // `tenant/<id>` name, never by a file stem, name or path.
-    let hit = entries.iter().find(|e| {
-        let by_path = || {
-            e.path.file_name().and_then(|s| s.to_str()) == Some(name)
-                || e.path.to_string_lossy() == name
-                || e.path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
-        };
-        e.name == name || (e.provenance.is_none() && e.adapter.is_none() && by_path())
-    });
-    let Some(hit) = hit else {
-        // A tenant artifact the store refused (its base missing, its manifest unreadable)
-        // is still removable, as its whole directory.
-        if let Some(refusal) = scan.refusal_of(name) {
-            let artifact = &refusal.path;
-            fs::remove_dir_all(artifact).with_context(|| format!("remove {}", artifact.display()))?;
-            return Ok(artifact.clone());
-        }
-        bail!("model not found in store: {name}");
-    };
-    if let Some(provenance) = &hit.provenance {
-        let artifact = &provenance.dir;
+    if let Some(artifact) = scan.artifact_dir(name) {
         fs::remove_dir_all(artifact).with_context(|| format!("remove {}", artifact.display()))?;
-        return Ok(artifact.clone());
+        return Ok(artifact.to_path_buf());
     }
-    let path = hit.path.clone();
-    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-    Ok(path)
+    let mut found: Vec<Named> = Named::all(&scan).into_iter().filter(|model| model.answers_to(name)).collect();
+    if let Some(place) = found.iter().position(|model| model.is_at(name)) {
+        return remove_files(&found.swap_remove(place).files);
+    }
+    match found.as_slice() {
+        [] => bail!("model not found in store: {name}"),
+        [model] => remove_files(&model.files),
+        several => {
+            let first = several.iter().filter_map(|model| model.files.first());
+            let paths: String = first.map(|file| format!("\n  {}", file.display())).collect();
+            bail!("{} models in the store are named {name}, and none is removed; bfi rm the path of one:{paths}", several.len())
+        }
+    }
+}
+
+/// Remove `files`, in their order: the first of them. The first part goes first, so a removal
+/// that stops leaves a model that is not whole, and is listed as that.
+fn remove_files(files: &[PathBuf]) -> Result<PathBuf> {
+    for file in files {
+        fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
+    }
+    files.first().cloned().context("the model's files are gone")
 }
 
 pub fn format_bytes(n: u64) -> String {
@@ -144,6 +147,8 @@ fn resolve_in_store(dir: &Path, model: &str) -> Result<LocalModel> {
     }
 }
 
+#[cfg(test)]
+mod same_name_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

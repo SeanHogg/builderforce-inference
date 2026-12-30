@@ -1,8 +1,9 @@
 //! What the loaded engine was loaded from, so a request that names the same file another
 //! way (its alias, its stem) keeps the engine instead of loading gigabytes again.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use bfi_gguf::{model_files, model_name};
 use bfi_runtime::{EngineOptions, LoraDir, OnceReport, SpecDraft};
 
 use super::freshness::{adapter_files, Artifact, Origin, StampedFile};
@@ -20,10 +21,12 @@ struct Identity {
     tenant_name: Option<String>,
     /// The artifacts a tenant model is made of, each with its tenant.
     artifacts: Vec<Artifact>,
-    model: StampedFile,
+    /// Every file of the model, the one it is opened by first ([`model_files`]).
+    model: Vec<StampedFile>,
     adapter: Option<LoraDir>,
     adapter_files: Vec<StampedFile>,
-    draft: Option<StampedFile>,
+    /// Every file of the draft model; none without one.
+    draft: Vec<StampedFile>,
 }
 
 /// The identity of a loaded engine, and the last other name found to have it.
@@ -39,33 +42,38 @@ pub(crate) struct Source {
 impl Source {
     /// The source of the model `name`, whose GGUF is `path`: read BEFORE the load, so a file
     /// replaced during it never passes for what was loaded. `None` for a GGUF that is not
-    /// there or cannot be read, which is then not loaded.
+    /// there or cannot be read, which is then not loaded. One whose first part alone is there
+    /// has a source: the load names the part that is missing.
     pub(super) fn of(name: &str, path: &Path, adapter: Option<&LoraDir>) -> Option<Self> {
         // A path with no canonical form (some virtual drives) stands for itself.
-        let real = bf_home::canonicalize(path).unwrap_or_else(|e| {
-            eprintln!("bfi serve: {}: {e}", path.display());
-            path.to_path_buf()
-        });
-        let model = StampedFile::now(real);
+        let real = |file: PathBuf| {
+            bf_home::canonicalize(&file).unwrap_or_else(|e| {
+                eprintln!("bfi serve: {}: {e}", file.display());
+                file
+            })
+        };
+        let model: Vec<_> = model_files(path).into_iter().map(|file| StampedFile::now(real(file))).collect();
         let adapter_files = adapter.map(adapter_files).unwrap_or_default();
         let tenant_name = reaches_tenant(name).then(|| name.to_string());
         let identity =
-            Identity { tenant_name, artifacts: Vec::new(), model, adapter: adapter.cloned(), adapter_files, draft: None };
+            Identity { tenant_name, artifacts: Vec::new(), model, adapter: adapter.cloned(), adapter_files, draft: Vec::new() };
         let source = Self { identity, resolved_by: Vec::new(), other_name: None };
-        source.identity.model.was_there().then_some(source)
+        source.identity.model.first().is_some_and(StampedFile::was_there).then_some(source)
     }
 
     /// This source with the draft model it speculates by (`--draft-model`).
     fn drafted_by(mut self, draft: Option<&SpecDraft>) -> Self {
-        self.identity.draft = draft.map(|d| StampedFile::now(d.path.clone()));
+        let files = draft.map(|d| model_files(&d.path)).unwrap_or_default();
+        self.identity.draft = files.into_iter().map(StampedFile::now).collect();
         self
     }
 
-    /// This source, found as `origin` says: by the files it was resolved by, and by a path
-    /// that still leads to the model file (a link may be pointed at another).
+    /// This source, found as `origin` says: by the files it was resolved by, and by paths
+    /// that still lead to the model's files (a link may be pointed at another).
     fn resolved_by(mut self, origin: &Origin) -> Self {
-        let model = &self.identity.model;
-        let via = (origin.via != model.path()).then(|| model.reached_by(&origin.via));
+        let paths = model_files(&origin.via);
+        let reached = paths.iter().zip(&self.identity.model);
+        let via = reached.filter(|(path, file)| path.as_path() != file.path()).map(|(path, file)| file.reached_by(path));
         self.resolved_by = origin.resolved_by.iter().cloned().chain(via).collect();
         self.identity.artifacts = origin.artifacts.clone();
         self
@@ -74,7 +82,7 @@ impl Source {
     /// Whether every file it was loaded from is still the one on disk: a stat of each.
     fn files_unchanged(&self) -> bool {
         let Identity { model, adapter_files, draft, .. } = &self.identity;
-        std::iter::once(model).chain(adapter_files).chain(draft).all(StampedFile::is_unchanged)
+        model.iter().chain(adapter_files).chain(draft).all(StampedFile::is_unchanged)
     }
 
     /// [`Self::files_unchanged`], and each of `resolved_by` is unchanged too.
@@ -88,10 +96,10 @@ impl Source {
     }
 }
 
-/// The name a model loaded from `path` is reported under: the one asked for, else its stem.
+/// The name a model loaded from `path` is reported under: the one asked for, else the one
+/// its file has ([`model_name`]).
 fn reported_name(asked: &str, path: &Path) -> String {
-    let stem = || path.file_stem().and_then(|s| s.to_str()).unwrap_or("default");
-    if asked.is_empty() { stem() } else { asked }.to_string()
+    if asked.is_empty() { model_name(path).unwrap_or_else(|| "default".to_string()) } else { asked.to_string() }
 }
 
 /// [`super::ensure_loaded`] over `resolve` ([`super::resolve_model`]) and `load`

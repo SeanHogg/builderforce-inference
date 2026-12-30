@@ -14,6 +14,7 @@ pub use crate::artifact_path::MANIFEST_FILE;
 use crate::digest::DigestAlg;
 
 mod adapter;
+mod gguf;
 mod numbers;
 mod path;
 pub(crate) mod tally;

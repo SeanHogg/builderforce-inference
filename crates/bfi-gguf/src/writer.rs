@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use crate::header::{align_up, MetaValue, DEFAULT_ALIGNMENT, GGUF_MAGIC};
+use crate::split::split_keys;
 use crate::types::GgmlType;
 
 pub struct TensorWrite {
@@ -60,6 +61,26 @@ pub fn write_gguf(
         body.extend_from_slice(&t.data);
     }
     Ok(body)
+}
+
+/// The files of one model in several parts, as `llama-gguf-split` writes them: each has its
+/// own tensors and says which part it is; only the first has `metadata`. A reader finds them
+/// by the names [`crate::PartName`] gives.
+pub fn write_split_gguf(
+    metadata: &BTreeMap<String, MetaValue>,
+    parts: &[&[TensorWrite]],
+) -> io::Result<Vec<Vec<u8>>> {
+    let too_many = |e: std::num::TryFromIntError| io::Error::new(io::ErrorKind::InvalidInput, e);
+    let count = u16::try_from(parts.len()).map_err(too_many)?;
+    let tensors = i32::try_from(parts.iter().map(|part| part.len()).sum::<usize>()).map_err(too_many)?;
+    let mut metadata = metadata.clone();
+    let mut files = Vec::with_capacity(parts.len());
+    for (no, part) in (0..count).zip(parts) {
+        metadata.extend(split_keys(no, count, tensors));
+        files.push(write_gguf(&metadata, part)?);
+        metadata.clear();
+    }
+    Ok(files)
 }
 
 fn write_string(w: &mut Vec<u8>, s: &str) {

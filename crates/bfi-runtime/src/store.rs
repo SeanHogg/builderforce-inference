@@ -13,6 +13,7 @@ use bfi_models::LoraError;
 use crate::engine::{EngineOptions, LoraDir};
 use crate::manifest::{is_tenant_dir_name, tally, tenant_artifact_id, Provenance, MANIFEST_FILE, TENANT_DIR};
 
+mod parts;
 mod resolve;
 mod root;
 mod tenant;
@@ -100,11 +101,13 @@ fn store_path_with(name: &str, store: &Path, alias: impl FnOnce(&str) -> Option<
 /// An installed model entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstalledModel {
-    /// Model name: the file stem, or `tenant/<artifactId>` for a tenant artifact.
+    /// Model name: the file stem ([`bfi_gguf::model_name`]), or `tenant/<artifactId>` for a
+    /// tenant artifact.
     pub name: String,
-    /// Full path to the GGUF file (an adapter's base GGUF for a `lora-adapter` artifact).
+    /// Full path to the GGUF file, the first of a model in several
+    /// ([`bfi_gguf::model_files`]); an adapter's base GGUF for a `lora-adapter` artifact.
     pub path: PathBuf,
-    /// File size in bytes (the base plus the adapter weights for an adapter).
+    /// Size in bytes of all its files (the base plus the adapter weights for an adapter).
     pub size: u64,
     /// The artifact's manifest, when the model is a tenant artifact.
     pub provenance: Option<Provenance>,

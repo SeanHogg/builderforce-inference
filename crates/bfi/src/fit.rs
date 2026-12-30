@@ -4,6 +4,8 @@
 //! CLI JSON shape, local/remote header fetch (HTTP Range, no weights), and
 //! human/JSON printers.
 
+use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -122,10 +124,19 @@ pub fn header_from_local(path: &Path) -> Result<ModelHeader> {
     ModelHeader::open(path).with_context(|| format!("GGUF header {}", path.display()))
 }
 
-/// The header alone, by HTTP ranges of [`HEADER_HINT_BYTES`], so fit works before `pull`.
-pub fn header_from_remote(remote: &RemoteFile) -> Result<ModelHeader> {
-    let ranges = hf::ranged_reader(&remote.url, remote.size, HEADER_HINT_BYTES);
-    ModelHeader::from_reader(ranges).with_context(|| format!("GGUF header from {}", remote.url))
+/// The header alone, by HTTP ranges of [`HEADER_HINT_BYTES`], so fit works before `pull`. It
+/// is that of all `files`, one model's ([`hf::resolve_remote`]).
+pub fn header_from_remote(files: &[RemoteFile]) -> Result<ModelHeader> {
+    let read = |file: &RemoteFile| ModelHeader::from_reader(hf::ranged_reader(&file.url, file.size, HEADER_HINT_BYTES));
+    let first = files.first().context("the model has no files")?;
+    let by_path: HashMap<&Path, &RemoteFile> = files.iter().map(|file| (Path::new(&file.path), file)).collect();
+    let part = |path: &Path| match by_path.get(path) {
+        Some(file) => read(file),
+        None => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+    };
+    read(first)
+        .and_then(|header| header.with_parts(Path::new(&first.path), part))
+        .with_context(|| format!("GGUF header from {}", first.url))
 }
 
 pub fn resolve_header(model: &str) -> Result<ModelHeader> {
@@ -141,8 +152,7 @@ pub fn resolve_header(model: &str) -> Result<ModelHeader> {
     if looks_like_path(&spec.repo) {
         return header_from_local(Path::new(&spec.repo));
     }
-    let remote = hf::resolve_remote(&spec)?;
-    header_from_remote(&remote)
+    header_from_remote(&hf::resolve_remote(&spec)?)
 }
 
 pub fn print_fit(report: &FitJson, json: bool) -> Result<()> {

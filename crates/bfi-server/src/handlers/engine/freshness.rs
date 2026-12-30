@@ -205,7 +205,7 @@ fn manifest_of(p: &Provenance) -> StampedFile {
 /// path in the artifact's folder, which may be a link; and those listed before it.
 fn listed_gguf(p: &Provenance) -> (Vec<StampedFile>, Option<PathBuf>) {
     let mut absent = Vec::new();
-    for listed in p.manifest.files.iter().filter(|f| f.is_gguf()) {
+    for listed in p.manifest.model_ggufs() {
         let path = p.dir.join(&listed.path);
         let file = StampedFile::now(path.clone());
         if path.is_file() {

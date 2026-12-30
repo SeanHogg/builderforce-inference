@@ -115,6 +115,12 @@ impl TensorStream {
     }
 
     fn start(&mut self, h: ModelHeader) -> Result<()> {
+        // Never left to be noticed by a missing tensor: a model without `output.weight` is
+        // taken for one whose output is its token embedding, and answers wrongly.
+        let count = h.file_count().map_err(GgufError::Corrupt)?;
+        if count > 1 {
+            return Err(GgufError::StreamOfPart { count });
+        }
         // Every type and place must be known, and sound, before any byte is placed.
         let mut order = Vec::with_capacity(h.tensors.len());
         for (tensor, info) in h.tensors.iter().enumerate() {
@@ -263,6 +269,31 @@ mod tests {
             assert_eq!(last.len(), 1);
             assert_eq!(last[0].bytes, file.tensor_bytes("b").unwrap());
         }
+    }
+
+    #[test]
+    fn regression_one_file_of_a_model_in_several_is_refused_before_any_tensor() {
+        // regression: the first part streamed to its end as a whole model. One whose later
+        // part has only `output.weight` then loaded, with the embedding as its output.
+        let tensor = |name: &str| TensorWrite {
+            name: name.into(),
+            dims: vec![2],
+            ty: lookup_type(TYPE_F32).unwrap(),
+            data: vec![0; 8],
+        };
+        let (embedding, output) = ([tensor("token_embd.weight"), tensor("output_norm.weight")], [tensor("output.weight")]);
+        let parts = crate::writer::write_split_gguf(&BTreeMap::new(), &[&embedding, &output]).unwrap();
+        for part in &parts {
+            for chunk in [1, 50, part.len()] {
+                let mut s = TensorStream::new();
+                let refused = part.chunks(chunk).find_map(|c| s.push(c).err()).or_else(|| s.flush_header().err());
+                assert!(matches!(refused, Some(GgufError::StreamOfPart { count: 2 })), "{refused:?}");
+                assert!(s.finish().is_err(), "nothing was placed");
+            }
+        }
+        // `split.count` of 1 is a whole model.
+        let whole = crate::writer::write_split_gguf(&BTreeMap::new(), &[&embedding]).unwrap();
+        assert_eq!(run(&whole[0], 50).len(), 2);
     }
 
     #[test]

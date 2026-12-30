@@ -81,6 +81,69 @@ fn regression_a_resume_at_another_place_is_refused_and_writes_nothing() {
     }
 }
 
+const PAST_THE_END: Reply = ("416 Range Not Satisfiable\r\nContent-Length: 0", b"");
+
+/// [`pull`] of a file the Hub lists without a size, and with `sha256`.
+fn pull_unsized(held: &[u8], sha256: Option<String>, replies: Vec<Reply>) -> Pulled {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("m.gguf");
+    let server = TestServer::replying(replies);
+    let remote = RemoteFile { size: None, sha256, ..remote(&server.url) };
+    let partial = partial_path(&remote, &dest);
+    fs::write(&partial, held).unwrap();
+    let outcome = download_resumable(&remote, &dest);
+    (outcome, server.ranges(), fs::read(partial).ok(), fs::read(dest).ok())
+}
+
+#[test]
+fn regression_a_finished_partial_of_a_file_of_unknown_size_is_not_asked_for_past_its_end() {
+    // regression: the server answered 416 to every later pull, and each failed.
+    let (outcome, ranges, partial, file) = pull_unsized(BODY, Some(sha(BODY)), vec![]);
+    outcome.unwrap();
+    assert_eq!((ranges, partial, file.as_deref()), (vec![], None, Some(BODY)), "known by its sha256");
+}
+
+#[test]
+fn regression_a_range_past_the_end_starts_the_file_over_once() {
+    let asked = [Some("bytes=33-".to_string()), None];
+    for (held, sha256) in [(BODY, None), ([b'x'; 33].as_slice(), Some(sha(BODY)))] {
+        let (outcome, ranges, partial, file) = pull_unsized(held, sha256.clone(), vec![PAST_THE_END, WHOLE]);
+        outcome.unwrap();
+        assert_eq!((ranges.as_slice(), partial, file.as_deref()), (asked.as_slice(), None, Some(BODY)));
+
+        // A server that always says so is asked twice, not for ever.
+        let (outcome, ranges, partial, file) = pull_unsized(held, sha256, vec![PAST_THE_END, PAST_THE_END]);
+        let err = error(outcome);
+        assert!(err.contains("416"), "{err}");
+        assert_eq!((ranges.as_slice(), partial.as_deref(), file), (asked.as_slice(), Some(held), None));
+    }
+}
+
+#[test]
+fn regression_a_finished_partial_of_a_file_nothing_is_known_of_is_whole_when_the_server_says_its_length() {
+    // regression: with neither a size nor a sha256, it was downloaded again at each pull.
+    let long_33: Reply = ("416 X\r\nContent-Range: bytes */33\r\nContent-Length: 0", b"");
+    let long_40: Reply = ("416 X\r\nContent-Range: bytes */40\r\nContent-Length: 0", b"");
+    let resumed = Some("bytes=33-".to_string());
+    let (outcome, ranges, partial, file) = pull_unsized(BODY, None, vec![long_33]);
+    outcome.unwrap();
+    assert_eq!((ranges, partial, file.as_deref()), (vec![resumed.clone()], None, Some(BODY)));
+
+    // Another length is another file's, and a sha256 that does not match decides over the length.
+    for (sha256, reply) in [(None, long_40), (Some(sha(BODY)), long_33)] {
+        let (outcome, ranges, partial, file) = pull_unsized(&[b'x'; 33], sha256, vec![reply, WHOLE]);
+        outcome.unwrap();
+        assert_eq!((ranges, partial, file.as_deref()), (vec![resumed.clone(), None], None, Some(BODY)));
+    }
+}
+
+#[test]
+fn a_file_long_enough_to_wait_for_is_named_before_it_is_checked() {
+    let file = Path::new("m.gguf");
+    assert_eq!(checking_line(file, PROGRESS_BYTES).as_deref(), Some("checking m.gguf ..."));
+    assert_eq!(checking_line(file, PROGRESS_BYTES - 1), None);
+}
+
 #[test]
 fn a_short_body_is_kept_to_resume_whether_or_not_its_length_was_promised() {
     for head in ["200 OK", "200 OK\r\nContent-Length: 33"] {

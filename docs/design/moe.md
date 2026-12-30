@@ -43,6 +43,20 @@ Rules:
 - `expert_group_count > 1`, a gating function other than the two, and any bias a family does not declare are refused by name from the header.
 - The router stays in the precision the file has. LoRA targets on expert tensors are refused by name.
 
+## DeepSeek's attention (MLA)
+
+`deepseek2` compresses keys and values. For a normed row `h`:
+
+1. `q = Wq_b · norm(Wq_a · h)`, or `Wq · h` in files without the two-step form (no `attention.q_lora_rank`, or a lite model). Per head it splits into `q_nope` and `q_pe`, and only `q_pe` is rotated.
+2. `[c, k_pe] = Wkv_a · h`; `c = norm(c)`; `k_pe` is rotated. One `c` and one `k_pe` serve every head.
+3. Each head asks in the compressed space: `q' = [Wk_b[head] · q_nope, q_pe]`, scored against `[c, k_pe]`. The weighted sum of `c` then goes through `Wv_b[head]`, and all heads through `Wo`.
+
+**The cache holds `[c, k_pe]` once per position**, in one key/value head. The values are the first `kv_lora_rank` numbers of the same row, so they are not stored again. DeepSeek V3 at F16 (**computed**): 70 KB per position, 0.54 GiB at 8,192 positions. Storing every head's keys and values would take 5.0 MB and 38 GiB. This is what lets it fit beside the experts.
+
+- The score scale is `mscale² / sqrt(key_length_mla)` with llama.cpp's YaRN rule for this architecture, not `1 / sqrt(row length)`.
+- Older files that hold `attn_kv_b` unsplit are split per head at load and then run the same way. Their weights are converted, so the load reports it. If a type cannot be split without loss, the file is refused by name.
+- KV planning, `bfi fit` and `/api/ps` count the real row, not `2 · n_head_kv · head_dim`.
+
 ## Where experts live
 
 `ExpertStore` is the only way the layer reaches expert weights:

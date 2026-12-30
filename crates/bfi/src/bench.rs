@@ -73,7 +73,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
 
     let row = Row {
         model: path.display().to_string(),
-        size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)),
+        size: format_bytes(bfi_gguf::model_files(&path).iter().filter_map(|file| file.metadata().ok()).map(|m| m.len()).sum()),
         backend: engine.device_report().device.clone(),
     };
     println!("| model | size | backend | test | t/s |");

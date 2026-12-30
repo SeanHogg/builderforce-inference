@@ -104,6 +104,13 @@ impl TensorInfo {
             len: self.n_elems() as usize,
         })
     }
+
+    /// Where its bytes start and end in the file whose tensor data starts at `data_offset`.
+    pub(crate) fn span_from(&self, data_offset: u64) -> Result<(u64, u64)> {
+        let start = data_offset.checked_add(self.offset);
+        let end = start.zip(Some(self.nbytes()?)).and_then(|(start, n)| start.checked_add(n));
+        start.zip(end).ok_or_else(|| GgufError::Corrupt(format!("tensor {} is at offset {}", self.name, self.offset)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -119,9 +126,12 @@ pub struct ModelHeader {
 }
 
 impl ModelHeader {
+    /// The header of the model at `path`; of all its parts, when that is the first of several
+    /// ([`Self::with_parts`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        Self::from_reader(file)
+        let path = path.as_ref();
+        let read = |file: &Path| -> Result<Self> { Self::from_reader(std::fs::File::open(file)?) };
+        read(path)?.with_parts(path, read)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -211,11 +221,9 @@ impl ModelHeader {
         total.ok_or_else(|| GgufError::Corrupt("the tensors' sizes do not add up in 64 bits".into()))
     }
 
-    /// Where `tensor`'s bytes start and end in the file.
+    /// Where `tensor`'s bytes start and end in the one file this header was read from.
     pub(crate) fn span(&self, tensor: &TensorInfo) -> Result<(u64, u64)> {
-        let start = self.tensor_data_offset.checked_add(tensor.offset);
-        let end = start.zip(Some(tensor.nbytes()?)).and_then(|(start, n)| start.checked_add(n));
-        start.zip(end).ok_or_else(|| GgufError::Corrupt(format!("tensor {} is at offset {}", tensor.name, tensor.offset)))
+        tensor.span_from(self.tensor_data_offset)
     }
 
     /// The first tensor named `name`; without a scan in the header a [`crate::GgufFile`] or a

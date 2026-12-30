@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use bfi_gguf::{model_files, PartName};
 use bfi_models::LoraError;
 
 use super::{InstalledModel, StoreRefusal, StoreScan};
@@ -120,16 +121,39 @@ fn listed_on_disk(dir: &ArtifactDir, f: &ArtifactFile) -> Result<Option<(PathBuf
 
 /// The artifact's GGUF: the first file its manifest lists with a `.gguf` extension (any
 /// case) that is on disk, at any depth inside `dir` and never outside it, at its listed size
-/// ([`listed_on_disk`]). A `.gguf` the manifest does not list is never loaded. Else the
+/// ([`listed_on_disk`]). A `.gguf` the manifest does not list is never loaded. A model in
+/// several parts is its first one, with the size of them all ([`later_parts`]). Else the
 /// refusal reason.
 fn gguf_in(dir: &Path, m: &ArtifactManifest) -> Result<(PathBuf, u64), String> {
     let artifact = ArtifactDir::open(dir)?;
-    for f in m.files.iter().filter(|f| f.is_gguf()) {
-        if let Some(found) = listed_on_disk(&artifact, f)? {
-            return Ok(found);
+    for f in m.model_ggufs() {
+        if let Some((path, size)) = listed_on_disk(&artifact, f)? {
+            let others = later_parts(&artifact, m, f, &path)?;
+            return Ok((path, size + others));
         }
     }
     Err("gguf artifact has no listed .gguf file on disk".into())
+}
+
+/// The size of the parts after `first`, which is at `path`; 0 for a model in one file. Each
+/// must be held to the manifest as `first` was, and be where opening `path` will look for it.
+fn later_parts(dir: &ArtifactDir, m: &ArtifactManifest, first: &ArtifactFile, path: &Path) -> Result<u64, String> {
+    let Some(name) = PartName::parse(&first.path) else { return Ok(0) };
+    let looked_for = model_files(path);
+    if looked_for.len() != usize::from(name.count()) {
+        return Err(format!("{}: leads to {}, which is not named as the first part", first.path, path.display()));
+    }
+    let listed: HashMap<&str, &ArtifactFile> = m.files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut size = 0;
+    for (part, looked_for) in name.names().iter().zip(looked_for).skip(1) {
+        let file = listed.get(part.as_str()).ok_or_else(|| format!("{part}: not listed, and the model needs all its parts"))?;
+        let (real, bytes) = listed_on_disk(dir, file)?.ok_or_else(|| format!("{part}: not on disk, and the model needs all its parts"))?;
+        if real != looked_for {
+            return Err(format!("{part}: leads to {}, which is not beside the first part", real.display()));
+        }
+        size += bytes;
+    }
+    Ok(size)
 }
 
 /// A GGUF an adapter applies over.

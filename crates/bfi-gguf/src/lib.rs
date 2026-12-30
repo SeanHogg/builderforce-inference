@@ -17,7 +17,15 @@ mod header_cursor;
 mod hostile_tests;
 mod le;
 mod mlock;
+mod parsed_size;
+mod part_name;
+mod parts;
+#[cfg(not(target_arch = "wasm32"))]
+mod read_at;
 mod source;
+mod split;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod split_tests;
 mod stream;
 mod tensor_index;
 mod types;
@@ -32,6 +40,7 @@ pub use le::{f32s_from_le, le_bytes_of, LeWord};
 pub use mlock::{
     lock_if_requested, lock_resident, mlock_report, mlock_requested, set_mlock, MlockGuard, MlockReport,
 };
+pub use part_name::{model_files, model_name, PartName};
 pub use source::ByteSource;
 pub use stream::{StreamedTensor, TensorStream};
 pub use tensor_index::TensorIndex;

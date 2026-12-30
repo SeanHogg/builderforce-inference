@@ -79,7 +79,9 @@ impl<'de> Deserialize<'de> for DigestAlg {
 }
 
 /// A streaming digest under one [`DigestAlg`]: [`update`](Self::update) with the bytes in
-/// any chunking, then [`finish`](Self::finish) for the lowercase hex digest.
+/// any chunking, then [`finish`](Self::finish) for the lowercase hex digest. A clone is
+/// finished to know the digest so far.
+#[derive(Clone)]
 pub struct Digester {
     /// `sha256-parts-32MiB` (else plain `sha256`).
     in_parts: bool,

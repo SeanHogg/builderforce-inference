@@ -1,20 +1,24 @@
-//! Hugging Face resolve. The resumable, hashed download is [`download`]; reading part of a
-//! remote file is [`range`]; the repo listing (tree pages and their types) is [`tree`];
-//! `Link` header paging and its origin check are [`link`].
+//! Hugging Face resolve. The resumable, hashed download of a file is [`download`], and of a
+//! model in one file or several [`parts`]; reading part of a remote file is [`range`]; the
+//! repo listing (tree pages and their types) is [`tree`]; `Link` header paging and its
+//! origin check are [`link`].
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
+use bfi_gguf::PartName;
 use bfi_runtime::AliasMap;
 
 mod download;
 mod link;
+mod parts;
 mod range;
 #[cfg(test)]
 mod test_server;
 mod tree;
 
 pub use download::download_resumable;
+pub use parts::pull_into;
 pub(crate) use range::ranged_reader;
 pub use tree::{list_repo_files, RemoteFile};
 
@@ -87,13 +91,15 @@ fn apply_auth(mut req: ureq::Request) -> ureq::Request {
     req
 }
 
-/// Pick a GGUF in the repo matching `quant` (case-insensitive substring).
+/// Pick a GGUF in the repo matching `quant` (case-insensitive substring); the first part of
+/// one in several.
 pub fn match_quant_file<'a>(paths: &'a [String], quant: Option<&str>) -> Option<&'a str> {
     // No quant is the empty string, which every name contains.
     let quant = quant.unwrap_or_default().to_ascii_lowercase();
     let matches = |path: &&str| {
+        let is_later_part = PartName::parse(path).is_some_and(|name| name.no() > 1);
         let path = path.to_ascii_lowercase();
-        path.ends_with(".gguf") && path.contains(&quant)
+        path.ends_with(".gguf") && path.contains(&quant) && !is_later_part
     };
     paths.iter().map(String::as_str).filter(matches).min_by_key(|path| path.len())
 }
@@ -121,7 +127,8 @@ fn hf_err(repo: &str, e: ureq::Error) -> anyhow::Error {
     }
 }
 
-pub fn resolve_remote(spec: &ModelSpec) -> Result<RemoteFile> {
+/// Every file of the model `spec` names, the first one first.
+pub fn resolve_remote(spec: &ModelSpec) -> Result<Vec<RemoteFile>> {
     let files = list_repo_files(&spec.repo)?;
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let picked = match_quant_file(&paths, spec.quant.as_deref())
@@ -132,10 +139,7 @@ pub fn resolve_remote(spec: &ModelSpec) -> Result<RemoteFile> {
                 spec.repo
             )
         })?;
-    files
-        .into_iter()
-        .find(|f| f.path == picked)
-        .ok_or_else(|| anyhow!("internal: lost picked file"))
+    parts::all_files(picked, files, &spec.repo)
 }
 
 #[cfg(test)]

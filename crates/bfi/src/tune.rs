@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
+use bfi_gguf::model_files;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sysinfo::System;
@@ -117,6 +118,11 @@ fn file_stamp(path: &Path) -> Result<String> {
     Ok(format!("{path:?} {} {:?} {:?}", m.len(), m.modified()?, m.created().ok()))
 }
 
+/// The stamps of every file of the model at `path`: a model of one file has that file's.
+fn model_stamp(path: &Path) -> Result<String> {
+    model_files(path).iter().map(|file| file_stamp(file)).collect()
+}
+
 fn identity(model: &Path, exe: &Path) -> Result<(String, usize)> {
     let logical = std::thread::available_parallelism()?.get();
     let physical = System::physical_core_count();
@@ -125,7 +131,7 @@ fn identity(model: &Path, exe: &Path) -> Result<(String, usize)> {
     let mut hash = Sha256::new();
     hash.update(format!("v1 {cpu:?} {physical:?} {logical} {:?}", bfi_core::simd_level()));
     hash.update(file_stamp(exe)?);
-    hash.update(file_stamp(model)?);
+    hash.update(model_stamp(model)?);
     for key in ["BFI_KV_TYPE", "BFI_MLOCK", "BFI_WEIGHT_LAYOUT", "BFI_DECODE_STEP", "BFI_TILE_TOKENS",
                 "BFI_GROUP_MIN_TOKENS", "BFI_AMX"] {
         hash.update(format!("{key}={:?}", env::var_os(key)));
@@ -163,7 +169,7 @@ fn directory() -> PathBuf {
 }
 
 fn model_dir(model: &Path) -> Result<PathBuf> {
-    Ok(directory().join(hex::encode(Sha256::digest(file_stamp(model)?.as_bytes()))))
+    Ok(directory().join(hex::encode(Sha256::digest(model_stamp(model)?.as_bytes()))))
 }
 
 fn saved(model: &Path) -> Result<Option<usize>> {
@@ -203,7 +209,9 @@ fn trial(exe: &Path, model: &Path, threads: usize) -> Result<Sample> {
 pub(super) fn run(model: &str) -> Result<()> {
     let local = resolve_local_model(model)?;
     ensure!(eligible(&local, &EngineFlags::default()), requirements());
-    let path = bf_home::canonicalize(&local.path)?;
+    // Not canonical: a link to a model's first part may lead to a file of another name, beside
+    // which the other parts are not found. The stamps are of the files the links lead to.
+    let path = std::path::absolute(&local.path)?;
     let exe = env::current_exe()?;
     let (key, default) = identity(&path, &exe)?;
     ensure!(default > 1, "only one CPU thread available");

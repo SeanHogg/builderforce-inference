@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use bfi_runtime::digest::{digest_file, DigestAlg, Digester};
 
-use super::range::check_partial;
+use super::range::{check_partial, length_past_end};
 use super::{apply_auth, RemoteFile};
 
 /// How much of a body one read takes.
@@ -23,28 +23,43 @@ const PARTIAL_SHA_DIGITS: usize = 16;
 /// Resumable download into `dest`. Uses a partial file + `Range`, and verifies the length
 /// and the sha256 when they are known.
 pub fn download_resumable(remote: &RemoteFile, dest: &Path) -> Result<PathBuf> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    create_folder_of(dest)?;
     let _running = lock(dest)?;
     // Asked under the lock: a pull that just ended may have put it there.
     if is_present(remote, dest)? {
         eprintln!("already present {}", dest.display());
         return Ok(dest.to_path_buf());
     }
+    fetched(remote, dest)?.promote(dest, remote.sha256.as_deref())?;
+    Ok(dest.to_path_buf())
+}
+
+pub(super) fn create_folder_of(dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// The whole of `remote`, not yet checked, in the partial of `dest`; under the lock of the
+/// pull. What an earlier pull left there is gone on from.
+pub(super) fn fetched(remote: &RemoteFile, dest: &Path) -> Result<Partial> {
     // What is already on disk is hashed before the request, so the server never waits on it.
     let mut partial = Partial::open(partial_path(remote, dest), remote.size)?;
-    if partial.held == 0 || remote.size != Some(partial.held) {
+    if partial.held == 0 || !partial.is_whole(remote) {
         partial.fetch(remote)?;
     }
-    partial.promote(dest, remote.sha256.as_deref())?;
-    Ok(dest.to_path_buf())
+    Ok(partial)
+}
+
+pub(super) fn rename(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).with_context(|| format!("rename {} to {}", from.display(), to.display()))
 }
 
 /// The exclusive lock of a pull into `dest`, held until it is dropped (or the process
 /// ends). It is on a file beside `dest` that stays there: removing it would let a third
 /// pull lock a new file while a second still waits on the old one.
-fn lock(dest: &Path) -> Result<File> {
+pub(super) fn lock(dest: &Path) -> Result<File> {
     let mut path = dest.as_os_str().to_owned();
     path.push(".lock");
     let path = PathBuf::from(path);
@@ -58,19 +73,32 @@ fn lock(dest: &Path) -> Result<File> {
 }
 
 /// Whether `dest` already holds the remote file: its size, then its sha256 when known.
-fn is_present(remote: &RemoteFile, dest: &Path) -> Result<bool> {
+pub(super) fn is_present(remote: &RemoteFile, dest: &Path) -> Result<bool> {
     let Some(size) = remote.size else { return Ok(false) };
     if !dest.exists() || dest.metadata()?.len() != size {
         return Ok(false);
     }
     let Some(want) = remote.sha256.as_deref() else { return Ok(true) };
+    say_checking(dest, size);
     let got = digest_file(dest, &DigestAlg::Sha256).with_context(|| format!("sha256 {}", dest.display()))?;
     Ok(hashes_equal(&got, want))
 }
 
+/// Say that `bytes` of `file` are about to be hashed, which nothing shows the progress of.
+fn say_checking(file: &Path, bytes: u64) {
+    if let Some(line) = checking_line(file, bytes) {
+        eprintln!("{line}");
+    }
+}
+
+/// None for fewer bytes than a download passes without a word.
+fn checking_line(file: &Path, bytes: u64) -> Option<String> {
+    (bytes >= PROGRESS_BYTES).then(|| format!("checking {} ...", file.display()))
+}
+
 /// Where the unfinished download sits. The start of the sha256, when known, is in its name:
 /// a file replaced on the server under the same name never resumes the old one's bytes.
-fn partial_path(remote: &RemoteFile, dest: &Path) -> PathBuf {
+pub(super) fn partial_path(remote: &RemoteFile, dest: &Path) -> PathBuf {
     let sha = remote.sha256.as_deref().map(bare_hex).unwrap_or_default();
     let digits: String = sha.chars().filter(char::is_ascii_hexdigit).take(PARTIAL_SHA_DIGITS).collect();
     let dot = if digits.is_empty() { "" } else { "." };
@@ -78,7 +106,7 @@ fn partial_path(remote: &RemoteFile, dest: &Path) -> PathBuf {
 }
 
 /// An unfinished download: its open file, and the running sha256 of what it holds.
-struct Partial {
+pub(super) struct Partial {
     path: PathBuf,
     file: File,
     /// Its bytes from the start that are hashed; what is behind them is not part of it.
@@ -100,6 +128,7 @@ impl Partial {
     /// `file`, at its start, with its first `held` bytes hashed.
     fn hashed(path: PathBuf, file: File, held: u64) -> Result<Self> {
         let mut sha = Digester::new(&DigestAlg::Sha256)?;
+        say_checking(&path, held);
         let read = sha.update_from((&file).take(held)).with_context(|| format!("sha256 {}", path.display()))?;
         if read != held {
             bail!("{} held {held} bytes and now {read}: another program is changing it", path.display());
@@ -107,8 +136,24 @@ impl Partial {
         Ok(Self { path, file, held, sha })
     }
 
-    /// Download the rest of `remote`.
-    fn fetch(&mut self, remote: &RemoteFile) -> Result<()> {
+    /// Whether nothing of `remote` is left to ask for: by its size, else by its sha256.
+    fn is_whole(&self, remote: &RemoteFile) -> bool {
+        match (remote.size, &remote.sha256) {
+            (Some(size), _) => self.held == size,
+            (None, Some(want)) => hashes_equal(&self.sha.clone().finish(), want),
+            (None, None) => false,
+        }
+    }
+
+    /// Hold nothing: what comes next is the file from its start.
+    fn restart(&mut self) -> Result<()> {
+        self.held = 0;
+        self.sha = Digester::new(&DigestAlg::Sha256)?;
+        Ok(())
+    }
+
+    /// Ask for `remote` from where the partial ends.
+    fn ask(&self, remote: &RemoteFile) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
         let mut req = apply_auth(ureq::get(&remote.url));
         if self.held > 0 {
             req = req.set("Range", &format!("bytes={}-", self.held));
@@ -116,11 +161,35 @@ impl Partial {
         } else {
             eprintln!("downloading {}", remote.path);
         }
-        let resp = req.call().map_err(|e| anyhow!("download {}: {e}", remote.url))?;
+        req.call().map_err(Box::new)
+    }
+
+    /// Download the rest of `remote`.
+    fn fetch(&mut self, remote: &RemoteFile) -> Result<()> {
+        let mut reply = self.ask(remote);
+        // Nothing of the file is behind what is held. That is all of the file when the server
+        // says it is that long and the listing says nothing of it; a listed size or sha256 has
+        // already said that it is not ([`Self::is_whole`]).
+        let refused = match &reply {
+            Err(e) => match &**e {
+                ureq::Error::Status(416, resp) if self.held > 0 => Some(length_past_end(resp)),
+                _ => None,
+            },
+            Ok(_) => None,
+        };
+        if let Some(length) = refused {
+            if length == Some(self.held) && remote.size.is_none() && remote.sha256.is_none() {
+                return Ok(());
+            }
+            // Else it is not the start of the file: asked for once more, from the start, which
+            // no server can refuse as a range.
+            self.restart()?;
+            reply = self.ask(remote);
+        }
+        let resp = reply.map_err(|e| anyhow!("download {}: {e}", remote.url))?;
         if self.held > 0 && resp.status() == 200 {
             // Server ignored Range: this is the file from its start.
-            self.held = 0;
-            self.sha = Digester::new(&DigestAlg::Sha256)?;
+            self.restart()?;
         } else if self.held > 0 {
             check_partial(&resp, self.held).with_context(|| format!("resume {}", remote.url))?;
         }
@@ -160,10 +229,16 @@ impl Partial {
         Ok(())
     }
 
-    /// Give the finished file its name, `dest`, when it is the file wanted. One with another
-    /// sha256 is removed: resuming it could only fail the same way at every pull. The rename
-    /// replaces an older `dest`, which stays as it is when anything here fails.
+    /// Give the finished file its name, `dest`, when it is the file wanted ([`Self::checked`]).
+    /// The rename replaces an older `dest`, which stays as it is when anything here fails.
     fn promote(self, dest: &Path, want: Option<&str>) -> Result<()> {
+        rename(&self.checked(dest, want)?, dest)
+    }
+
+    /// Close the finished file, on disk for certain, when it is the file wanted as `dest`:
+    /// where it is, still under the partial's name. One with another sha256 is removed:
+    /// resuming it could only fail the same way at every pull.
+    pub(super) fn checked(self, dest: &Path, want: Option<&str>) -> Result<PathBuf> {
         let Self { path, file, held, sha } = self;
         let len = file.metadata()?.len();
         if len != held {
@@ -176,8 +251,7 @@ impl Partial {
             bail!("sha256 mismatch for {}: got {got}, expected {want}; pull again to restart it", dest.display());
         }
         file.sync_all().with_context(|| format!("sync {}", path.display()))?;
-        drop(file);
-        fs::rename(&path, dest).with_context(|| format!("rename {} to {}", path.display(), dest.display()))
+        Ok(path)
     }
 }
 

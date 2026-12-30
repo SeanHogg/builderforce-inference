@@ -199,6 +199,20 @@ fn regression_a_local_header_past_the_first_range_is_read_whole() {
 }
 
 #[test]
+fn regression_a_local_estimate_has_the_weights_of_every_part() {
+    // regression: only the first file's tensors were counted.
+    let meta = BTreeMap::from([("general.architecture".to_string(), MetaValue::String("qwen3".into()))]);
+    let parts = [[f32_tensor("token_embd.weight", 8)], [f32_tensor("output.weight", 24)]];
+    let files = bfi_gguf::writer::write_split_gguf(&meta, &[&parts[0], &parts[1]]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [1, 2].map(|no| dir.path().join(format!("t-0000{no}-of-00002.gguf")));
+    for (path, bytes) in paths.iter().zip(&files) {
+        std::fs::write(path, bytes).unwrap();
+    }
+    assert_eq!(header_from_local(&paths[0]).unwrap().weight_bytes().unwrap(), (8 + 24) * 4);
+}
+
+#[test]
 fn header_from_local_prefix() {
     let h = tiny_header();
     let dir = tempfile::tempdir().unwrap();

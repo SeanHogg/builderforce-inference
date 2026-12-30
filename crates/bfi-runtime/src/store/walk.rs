@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::root::StoreRoot;
-use super::{InstalledModel, StoreRefusal};
+use super::{parts, InstalledModel, StoreRefusal};
 use crate::manifest::{is_tenant_dir_name, tally, TENANT_DIR};
 
 /// Why a symlinked folder in the store is reported, never walked.
@@ -41,6 +41,8 @@ pub(super) struct Walked {
 /// - A symlinked `.gguf` (an import that fell back to a symlink, e.g. `bfi import ollama`)
 ///   is followed: listed when it resolves to a file, refused when it is dangling, resolves
 ///   to a folder, or resolves under the store's tenant folder ([`StoreRoot::is_tenants`]).
+/// - The parts of a model in several files are one model, refused while one is missing
+///   ([`parts::joined`]).
 /// - An entry removed while the walk runs (`NotFound`) is skipped; any other failure to
 ///   read one is reported, and the walk goes on ([`readable`]).
 pub(super) fn plain_models(store: &Path) -> Result<Walked> {
@@ -48,7 +50,7 @@ pub(super) fn plain_models(store: &Path) -> Result<Walked> {
     let mut walk = Walk { own_link: store.join(TENANT_DIR), tenant_in: root.tenant_in(store), root, found: Walked::default() };
     let entries = std::fs::read_dir(store).with_context(|| format!("read {}", store.display()))?;
     walk.entries(store, entries, true)?;
-    Ok(walk.found)
+    Ok(parts::joined(walk.found))
 }
 
 struct Walk {
@@ -167,9 +169,9 @@ pub(super) fn readable<T>(read: std::io::Result<T>, path: &Path, refused: &mut V
     }
 }
 
-/// A plain model's name: its file stem.
+/// A plain model's name: its file stem, without the numbers of a part.
 fn stem(path: &Path) -> String {
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string()
+    bfi_gguf::model_name(path).unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Whether a folder's name is reserved for tenant artifacts ([`is_tenant_dir_name`]).

@@ -15,6 +15,7 @@ use crate::{AppState, ServerConfig};
 
 mod artifacts;
 mod names;
+mod parts;
 mod swaps;
 
 type Hook = RefCell<Option<Box<dyn FnOnce()>>>;

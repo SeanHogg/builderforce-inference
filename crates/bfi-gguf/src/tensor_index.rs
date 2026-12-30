@@ -38,14 +38,19 @@ impl ModelHeader {
 
     /// The first tensor named `name`: by the index when there is one, else by a scan.
     pub(crate) fn find_tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.find_place(name).map(|place| &self.tensors[place])
+    }
+
+    /// Where [`Self::find_tensor`]'s answer is in `tensors`.
+    pub(crate) fn find_place(&self, name: &str) -> Option<usize> {
         if let Some(by_name) = &self.index.0 {
-            return by_name.get(name).map(|place| &self.tensors[*place]);
+            return by_name.get(name).copied();
         }
         let looked_at = |_: &&TensorInfo| {
             #[cfg(test)]
             tests::SCANNED.set(tests::SCANNED.get() + 1);
         };
-        self.tensors.iter().inspect(looked_at).find(|t| t.name == name)
+        self.tensors.iter().inspect(looked_at).position(|t| t.name == name)
     }
 }
 

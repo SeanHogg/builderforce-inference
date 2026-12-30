@@ -1,47 +1,40 @@
+use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::error::{GgufError, Result};
 use crate::header::{ModelHeader, TensorInfo};
-use crate::source::ByteSource;
+use crate::parts::{Part, Parts};
 use crate::types::{dequant_tensor, require_type, GgmlType};
 
-/// A parsed GGUF over a [`ByteSource`]. The header is parsed once; tensor bytes
-/// are borrowed from the source (a memory map natively, an owned buffer on wasm32).
+/// A parsed GGUF over one [`crate::ByteSource`], or one for each part of the model. The
+/// header is parsed once; tensor bytes are borrowed from the source (a memory map natively,
+/// an owned buffer on wasm32).
 pub struct GgufFile {
     pub path: PathBuf,
     header: ModelHeader,
-    bytes: std::sync::OnceLock<ByteSource>,
-    #[cfg(not(target_arch = "wasm32"))]
-    window: Option<(std::fs::File, usize)>,
+    bytes: Parts,
 }
 
 impl GgufFile {
     /// Open a file. Native: zero-copy `mmap`. wasm32: there is no filesystem in
     /// the browser, so this only works under WASI-like hosts; browser callers use
     /// [`GgufFile::from_bytes`] or [`crate::TensorStream`].
+    ///
+    /// A model in several parts is opened by its first (`<name>-00001-of-0000N.gguf`); the
+    /// others must be beside it. Its header and tensors then read as those of one file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        #[cfg(not(target_arch = "wasm32"))]
-        let bytes = ByteSource::map(&std::fs::File::open(&path)?)?;
-        #[cfg(target_arch = "wasm32")]
-        let bytes = ByteSource::Owned(std::fs::read(&path)?);
-        Self::from_source(path, bytes)
+        Self::of_files(path.as_ref(), true)
     }
 
-    /// Parse GGUF bytes the caller already holds (any target).
+    /// Parse GGUF bytes the caller already holds (any target): a whole model's, since there is
+    /// nowhere to look for the other parts of one.
     pub fn from_bytes(name: impl Into<PathBuf>, bytes: Vec<u8>) -> Result<Self> {
-        Self::from_source(name.into(), ByteSource::Owned(bytes))
-    }
-
-    fn from_source(path: PathBuf, bytes: ByteSource) -> Result<Self> {
-        let header = ModelHeader::from_bytes(&bytes)?.sealed();
-        Ok(Self {
-            path,
-            header,
-            bytes: bytes.into(),
-            #[cfg(not(target_arch = "wasm32"))]
-            window: None,
-        })
+        let path = name.into();
+        let mut parts = Parts::default();
+        let no_other = |_: &Path| -> Result<ModelHeader> { Err(io::Error::from(io::ErrorKind::NotFound).into()) };
+        let header = parts.own(&path, bytes)?.with_parts(&path, no_other)?.sealed();
+        Ok(Self { path, header, bytes: parts })
     }
 
     /// Open for one-pass weight placement. Keep the original file handle, never re-open
@@ -49,18 +42,19 @@ impl GgufFile {
     /// accumulate beside a model expanded to f32. Use [`Self::with_tensor_bytes`] to
     /// bound each view's lifetime. A persistent borrow still works via a lazy full map.
     pub fn open_windowed(path: impl AsRef<Path>) -> Result<Self> {
-        #[cfg(target_arch = "wasm32")]
-        return Self::open(path);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let path = path.as_ref().to_path_buf();
-            let file = std::fs::File::open(&path)?;
-            let bytes = ByteSource::map(&file)?;
-            let header = ModelHeader::from_bytes(&bytes)?.sealed();
-            Ok(Self { path, header, bytes: Default::default(), window: Some((file, bytes.len())) })
-        }
+        Self::of_files(path.as_ref(), false)
     }
 
+    /// The model whose only or first file is at `path`.
+    fn of_files(path: &Path, keep_map: bool) -> Result<Self> {
+        let mut bytes = Parts::default();
+        let mut read = |file: &Path| bytes.open(file, keep_map);
+        let header = read(path)?.with_parts(path, read)?.sealed();
+        Ok(Self { path: path.to_path_buf(), header, bytes })
+    }
+
+    /// Every tensor of the model. In a model in several parts, a tensor's `offset` counts from
+    /// the tensor data of its own file, which only this reader knows.
     pub fn header(&self) -> &ModelHeader {
         &self.header
     }
@@ -74,41 +68,44 @@ impl GgufFile {
         require_type(t.ggml_type, name)
     }
 
-    fn range(&self, name: &str, len: usize) -> Result<std::ops::Range<usize>> {
-        let (start, end) = self.header.span(self.header.tensor(name)?)?;
-        if end > len as u64 {
-            return Err(GgufError::Truncated);
-        }
-        Ok(start as usize..end as usize)
+    /// The file with the tensor `name`, and where in it the tensor's bytes start and end.
+    fn locate(&self, name: &str) -> Result<(&Part, (u64, u64))> {
+        let place = self.header.find_place(name).ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        let part = self.bytes.with_tensor(place);
+        Ok((part, self.header.tensors[place].span_from(part.data_offset)?))
     }
 
     /// A scoped borrow. If a range cannot be mapped, fall back to the original full map.
     pub fn with_tensor_bytes<T>(&self, name: &str, place: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        let (part, span) = self.locate(name)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((file, len)) = &self.window {
-            let range = self.range(name, *len)?;
-            if range.is_empty() {
-                return Ok(place(&[]));
-            }
-            if self.bytes.get().is_none() {
-                if let Ok(view) = ByteSource::map_range(file, range.start as u64, range.len()) {
-                    return Ok(place(&view));
-                }
-            }
+        if let Some(view) = part.view(span)? {
+            return Ok(place(&view));
         }
-        Ok(place(self.tensor_bytes(name)?))
+        Ok(place(part.slice(span)?))
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some((file, _)) = &self.window {
-            if self.bytes.get().is_none() {
-                // A concurrent full-map request may have installed the same file first.
-                let _ = self.bytes.set(ByteSource::map(file)?);
-            }
+        let (part, span) = self.locate(name)?;
+        part.slice(span)
+    }
+
+    /// Fill `out` with the bytes at `range` of the tensor `name`, counted from the tensor's
+    /// start. This is a read of the file that was opened, not of a memory map: it leaves no
+    /// pages of the model in this process, and any number of threads may read at once. Bytes
+    /// the caller gave ([`Self::from_bytes`]) are copied.
+    pub fn read_tensor_range(&self, name: &str, range: Range<u64>, out: &mut [u8]) -> Result<()> {
+        let (part, (start, end)) = self.locate(name)?;
+        let len = end - start;
+        if range.end > len || range.end.checked_sub(range.start) != Some(out.len() as u64) {
+            let tensor = name.to_string();
+            return Err(GgufError::TensorRange { tensor, len, start: range.start, end: range.end, room: out.len() });
         }
-        let bytes = self.bytes.get().expect("owned bytes or a mapped file");
-        Ok(&bytes[self.range(name, bytes.len())?])
+        part.read_exact(start + range.start, out).map_err(|source| GgufError::TensorRead {
+            file: part.path.display().to_string(),
+            tensor: name.to_string(),
+            source,
+        })
     }
 
     pub fn dequant_f32(&self, name: &str) -> Result<Vec<f32>> {
@@ -157,6 +154,17 @@ mod tests {
         std::fs::write(&short, &bytes[..bytes.len() - 1]).unwrap();
         let short = GgufFile::open_windowed(short).unwrap();
         assert!(matches!(short.with_tensor_bytes("tail", |_| ()), Err(GgufError::Truncated)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_positioned_read_maps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.gguf");
+        std::fs::write(&path, crate::hostile_tests::floats(3).1).unwrap();
+        let file = GgufFile::open_windowed(&path).unwrap();
+        file.read_tensor_range("blk.1.w", 0..4, &mut [0xff; 4]).unwrap();
+        assert!(file.bytes.get().is_none());
     }
 
     #[test]

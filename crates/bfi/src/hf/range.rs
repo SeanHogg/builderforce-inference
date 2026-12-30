@@ -21,6 +21,12 @@ pub(super) fn check_partial(resp: &ureq::Response, start: u64) -> Result<()> {
     Ok(())
 }
 
+/// How long the file is by a reply that refuses a range of it (HTTP 416), when that says so:
+/// `Content-Range: bytes */N`.
+pub(super) fn length_past_end(resp: &ureq::Response) -> Option<u64> {
+    resp.header("Content-Range")?.trim().strip_prefix("bytes */")?.parse().ok()
+}
+
 /// GET `Range: bytes=start-end` (inclusive). Returns body bytes, never more than asked for:
 /// a server that ignores the range (HTTP 200) is read only as far as `end`, and refused
 /// past the first range, whose bytes it would send again.

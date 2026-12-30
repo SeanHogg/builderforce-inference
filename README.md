@@ -12,7 +12,7 @@ Run open models on your own machine, and give coding agents fast local code cont
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
 | BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
-The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` GGUF files. Llama 3.1+ and
+The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` GGUF files (the last two are not yet compared with llama.cpp on a real model). Llama 3.1+ and
 long-context Phi-3 RoPE scaling are refused for now. The engine status and Ollama import details are
 in the [native engine specification](docs/PRD-native-engine.md).
 
@@ -145,6 +145,12 @@ Ollama). The port it actually bound is printed and written to `~/.builderforce/b
 (`{port, pid, version, token}`); tools should read it from there rather than assume 11434.
 `bfi ls` lists installed models; `GET /v1/models` names them as the API expects.
 
+A large model may come in several files (`name-00001-of-00003.gguf` and so on). It is one model
+everywhere: `bfi pull` downloads and checks every part, `bfi ls` lists it as `name` at its whole size,
+and `bfi rm name` removes all of them. To open one by path, give the first part. When several models
+have the same name, `bfi ls` shows the path of each and which one `bfi run name` loads, and
+`bfi rm name` removes none: `bfi run` or `bfi rm` the path of one.
+
 ### CLI
 
 ```sh
@@ -252,7 +258,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
-| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`); PEFT LoRA adapters merged at load |
+| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`); PEFT LoRA adapters merged at load |
 | `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
 | `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |

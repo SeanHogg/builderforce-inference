@@ -85,6 +85,23 @@ fn regression_profile_identity_tracks_file_path_and_replacement() {
 }
 
 #[test]
+fn regression_profile_identity_tracks_every_part_of_a_model() {
+    // regression: a profile stayed valid when a later part was replaced.
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("m-00001-of-00002.gguf");
+    let second = dir.path().join("m-00002-of-00002.gguf");
+    fs::write(&first, b"first").unwrap();
+    assert!(model_dir(&first).is_err(), "a part is missing");
+    fs::write(&second, b"second").unwrap();
+    let before = model_dir(&first).unwrap();
+    assert_eq!(before, model_dir(&first).unwrap());
+    fs::write(&second, b"another second").unwrap();
+    assert_ne!(before, model_dir(&first).unwrap());
+    // The profiles saved for models of one file keep their names.
+    assert_eq!(model_stamp(&second).unwrap(), file_stamp(&second).unwrap());
+}
+
+#[test]
 fn regression_publish_preserves_an_existing_temporary_file_and_the_previous_profile() {
     let dir = tempfile::tempdir().unwrap();
     let temporary = dir.path().join("profile.tmp");
