@@ -177,3 +177,66 @@ jobs:
         run: cargo test --release -p bfi-core time_prefill_gmacs -- --ignored --nocapture --test-threads=1
       - name: Group-threshold bench (median of 5 interleaved rounds)
         run: bash bench/group-thresholds.sh
+
+  # Ephemeral branch only. The other jobs run unmodified against the production candidate.
+  chat-groups:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 125
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      BASE: 6ebc3d5064663f4fe6d84d84d7a4bbe392d9b76f
+      TEST: 79b288dcccc7e7b86bd078e1ce2c750b6efdb14f
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - name: Exercise the candidate before instrumenting either revision
+        run: |
+          set -euo pipefail
+          lscpu
+          echo "BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
+          bash scripts/cargo-test-at-least.sh 4 -p bfi-engine --lib -- regression_ --nocapture
+          cargo check --locked -p bfi-engine --target wasm32-unknown-unknown
+          cargo check --locked -p bfi-engine --features webgpu --tests
+      - name: Build CPU-only Node addons with matching prompt timing and logit hashes
+        run: |
+          set -euo pipefail
+          mkdir ../base ../candidate
+          git archive "$BASE" | tar -x -C ../base
+          git archive "$TEST" | tar -x -C ../candidate
+          for rev in base candidate; do
+            node scripts/chat-groups.mjs instrument "../$rev" "$rev"
+            cargo build --release --locked --no-default-features -p bfi-node --manifest-path "../$rev/Cargo.toml"
+            cp "../$rev/target/release/libbfi_node.so" "../$rev/chat.node"
+          done
+      - name: Interleave actual CPU chats across four group sizes
+        run: |
+          set -euo pipefail
+          echo "BFI_THREADS=$BFI_THREADS"
+          run_case() {
+            local label="$1" repo="$2" rev="$3" sha="$4"
+            curl -fsSL --retry 5 -o model.gguf "https://huggingface.co/$repo/Qwen3-$label-GGUF/resolve/$rev/Qwen3-$label-Q4_K_M.gguf"
+            echo "$sha  model.gguf" | sha256sum -c -
+            node scripts/chat-groups.mjs collect . "$label"
+          }
+          run_case 0.6B unsloth 50968a4468ef4233ed78cd7c3de230dd1d61a56b ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a
+          run_case 1.7B unsloth d7f544eead698dbd1f15126ef60b45a1e1933222 b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897
+          run_case 4B Qwen bc640142c66e1fdd12af0bd68f40445458f3869b 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cpu-chat-${{ matrix.runner }}
+          path: '*B.jsonl'
+          if-no-files-found: error
