@@ -34,6 +34,17 @@ pub const PREFILL_CHUNK: usize = 64;
 pub const PREFILL_YIELD_CHUNKS: usize = 4;
 
 
+/// A long queue of packed-weight dispatches lost the device on a Windows Radeon
+/// at 4B. Drain after at most one eight-token tile without shrinking context.
+/// Smaller chunks imposed by the binding limit still take precedence.
+fn prefill_yield_limit(chunk: usize, windows: bool, params: u64, mut types: impl Iterator<Item = u32>) -> usize {
+    let normal = chunk * PREFILL_YIELD_CHUNKS;
+    if windows && params >= 3_000_000_000 && types.any(|ty| matches!(ty, bfi_gguf::TYPE_Q4_K | bfi_gguf::TYPE_Q6_K)) {
+        return normal.min(8);
+    }
+    normal
+}
+
 struct Layer {
     attn_norm: DeviceTensor,
     wq: Weight,
@@ -125,9 +136,13 @@ impl Qwen3Resident {
     }
 
     /// Prompt tokens to enqueue between host yields during prefill
-    /// ([`PREFILL_YIELD_CHUNKS`] chunks).
+    /// (normally [`PREFILL_YIELD_CHUNKS`] chunks, capped for large Windows K-quant models).
     pub fn prefill_yield_tokens(&self) -> usize {
-        self.prefill_chunk * PREFILL_YIELD_CHUNKS
+        let types = self.layers.iter().flat_map(|layer| {
+            [&layer.wq, &layer.wk, &layer.wv, &layer.wo, &layer.gate, &layer.up, &layer.down]
+                .map(|weight| weight.ggml_type)
+        });
+        prefill_yield_limit(self.prefill_chunk, cfg!(target_os = "windows"), self.params, types)
     }
 
     /// Keep only the first `n` cached tokens (prompt-prefix reuse across turns).

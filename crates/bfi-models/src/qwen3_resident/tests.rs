@@ -12,6 +12,27 @@ use crate::test_fixtures::{bonsai_toy, bonsai_toy_f32, bonsai_toy_yarn, norm, st
 use crate::SeqState;
 
 #[test]
+fn regression_windows_large_k_prefill_yields_after_at_most_eight_tokens() {
+    use bfi_gguf::{TYPE_F16, TYPE_Q1_0, TYPE_Q4_K, TYPE_Q6_K, TYPE_Q8_0};
+
+    let threshold = 3_000_000_000;
+    let default = PREFILL_CHUNK * PREFILL_YIELD_CHUNKS;
+    for ty in [TYPE_Q4_K, TYPE_Q6_K] {
+        let limit = |chunk, windows, params| {
+            // Mixed models can have unquantized matrices before the first K weight.
+            prefill_yield_limit(chunk, windows, params, [TYPE_F16, TYPE_Q8_0, ty].into_iter())
+        };
+        assert_eq!(limit(PREFILL_CHUNK, true, threshold), 8);
+        assert_eq!(limit(PREFILL_CHUNK, true, 4_000_000_000), 8);
+        assert_eq!(limit(1, true, threshold), PREFILL_YIELD_CHUNKS);
+        assert_eq!(limit(PREFILL_CHUNK, true, threshold - 1), default);
+        assert_eq!(limit(PREFILL_CHUNK, false, threshold), default);
+    }
+    let others = [TYPE_F16, TYPE_Q8_0, TYPE_Q1_0];
+    assert_eq!(prefill_yield_limit(PREFILL_CHUNK, true, threshold, others.into_iter()), default);
+}
+
+#[test]
 fn regression_import_kv_takes_only_export_kv_shaped_layers() {
     // regression: import_kv checked only the dtype and the word count, so an F32 CPU
     // cache ([cap, hkv, d]) or another model's rows were read as this cache's words.
