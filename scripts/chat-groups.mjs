@@ -9,7 +9,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const [mode, root, size, length] = process.argv.slice(2);
-const targets = { '0.6B': 32, '1.7B': 16 };
+const targets = { '0.6B': 16 };
 function edit(file, from, to) {
   const path = resolve(root, 'crates/bfi-engine/src', file);
   const src = readFileSync(path, 'utf8');
@@ -47,6 +47,7 @@ async function sample() {
     const stream = Readable.toWeb(createReadStream(model, { highWaterMark: 4 << 20 }));
     const info = await engine.load(stream, statSync(model).size, () => {}, { prefixCacheBudgetBytes: 0, kvBudgetBytes: 512 << 20 });
     const load = performance.now() - started;
+    const afterLoad = process.memoryUsage.rss() / (1 << 20);
     assert.equal(engine.backend, 'cpu');
     const request = repeats => JSON.stringify({
       stream: true, max_tokens: 16, temperature: 0,
@@ -67,6 +68,7 @@ async function sample() {
       text.push([delta.reasoning_content ?? '', delta.content ?? '']);
     }, new AbortController().signal));
     const rss = process.resourceUsage().maxRSS / 1024;
+    const afterChat = process.memoryUsage.rss() / (1 << 20);
     const tokens = completion.usage.prompt_tokens;
     assert(tokens >= 2048 && tokens + 16 <= info.contextTokens);
     assert.equal(completion.usage.completion_tokens, 16);
@@ -85,7 +87,7 @@ async function sample() {
     const abort_ms = performance.now() - issued;
     assert(abort_ms >= 0);
     return { size, length, ctx: info.contextTokens, load, tokens, ttft: first - start,
-      decode: (chunks - 1) * 1000 / (last - first), output, rss, abort_ms };
+      decode: (chunks - 1) * 1000 / (last - first), output, rss, abort_ms, afterLoad, afterChat };
   } finally { engine.dispose(); }
 }
 
@@ -94,10 +96,10 @@ function collect() {
   assert(target);
   const rows = [];
   for (let round = 1; round <= 7; round++) for (const length of ['2k']) {
-    const groups = [4, target];
+    const groups = [4, 8, target];
     if (round % 2 === 0) groups.reverse();
     for (const group of groups) {
-      const tree = group === 4 ? '../base' : '../candidate';
+      const tree = group === 4 ? '../base' : group === 8 ? '../small' : '../candidate';
       const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'sample', tree, size, length],
         { encoding: 'utf8', timeout: 420_000 });
       assert.equal(result.status, 0, String(result.error ?? result.stderr));
@@ -126,12 +128,12 @@ function report(rows) {
   };
   for (const length of ['2k']) {
     const group = rows.filter(r => r.length === length);
-    assert.equal(group.length, 14);
+    assert.equal(group.length, 21);
     const control = group.filter(r => r.group === 4);
-    for (const width of [4, targets[size]]) {
+    for (const width of [4, 8, targets[size]]) {
       const samples = group.filter(r => r.group === width);
       const parity = samples.every(r => ['tokens', 'ctx', 'output', 'logits'].every(k => r[k] === control[0][k]));
-      const metrics = samples => Object.fromEntries(['ttft', 'pp', 'decode', 'rss', 'load', 'abort_ms'].map(k => [k, stats(samples, k)]));
+      const metrics = samples => Object.fromEntries(['ttft', 'pp', 'decode', 'rss', 'load', 'abort_ms', 'afterLoad', 'afterChat'].map(k => [k, stats(samples, k)]));
       assert(parity, 'prompt logits or output differ');
       const a = metrics(control), b = metrics(samples);
       const safe = parity && b.ttft.median <= 1.03 * a.ttft.median && b.decode.median >= 0.97 * a.decode.median
