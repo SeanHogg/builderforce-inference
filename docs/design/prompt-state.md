@@ -29,6 +29,21 @@ Rust callers that accessed the fields on `Loaded` should use `model()`, `prefix(
 
 Larger groups delay cancellation. The 4B model on EPYC reached a maximum delay of 248 ms with eight tokens after an abort requested 75 ms into a separate chat. The median limit was 250 ms. Larger groups exceeded the cancellation target. The loader reserves space for the prefix cache and temporary work. WebAssembly, drafts, adapters and expert models retain four-token polls. These results cover native CPU chat. They do not measure llama.cpp, WebLLM or GPU inference.
 
+## Long prompts and memory
+
+[The first 2,050-token test](https://github.com/SeanHogg/builderforce-inference/actions/runs/52821926723) found that Qwen3 0.6B with 32-token groups increased median peak RSS by 55 MiB on x64 and 82 MiB on ARM64. [Smaller groups](https://github.com/SeanHogg/builderforce-inference/actions/runs/52824722026) also exceeded the 32 MiB allowance on at least one host. [Reserving the entire prompt immediately](https://github.com/SeanHogg/builderforce-inference/actions/runs/52827228260) improved completed chat memory but increased early cancellation memory.
+
+The small model now fills the initial 256 rows first. After polling for cancellation it reserves the remaining prompt and up to 16 more rows for decode, within the model context. Longer replies grow normally. This applies to fresh native CPU chat prompts on the smallest eligible tier. A resumed sequence keeps its usual allocation policy.
+
+[Seven interleaved comparisons](https://github.com/SeanHogg/builderforce-inference/actions/runs/52829191182) measured the delayed reservation against four-token groups and immediate reservation. For Qwen3 0.6B Q4_K_M, the table compares baseline and delayed reservation at 2,050 prompt tokens with 16 greedy output tokens. Final prompt logits matched bit for bit and streamed answers matched. Median peak RSS on a separate early abort increased by less than 5 MiB on both hosts. The peak RSS ranges for completed requests overlap. Windows commit and GPU memory were outside this test.
+
+| CPU and threads | First text ms, median (range) | Prompt t/s | Decode t/s | Median peak RSS MiB |
+| --- | --- | --- | --- | --- |
+| Xeon 6975P-C × 2 | 22123 (21961–22848) → 10104 (10005–10180) | 92.68 → 202.96 | 23.33 → 23.01 | 1026.5 → 997.2 |
+| Neoverse N2 × 4 | 16562 (16447–17010) → 10141 (10051–10171) | 123.82 → 202.27 | 27.55 → 28.38 | 1007.2 → 978.4 |
+
+Qwen3 1.7B at 16 tokens per group passed the initial 2,050-token test without a reservation change. On EPYC 9V74 with two threads, median prompt and decode rates moved from 38.31 and 15.26 to 57.83 and 15.44 tokens/s. On Neoverse N2 with four threads, rates moved from 69.74 and 20.34 to 108.32 and 20.44 tokens/s. There is no 2,050-token result for 4B.
+
 ## Repeated work
 
 The [live-cache comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/52817587094) alternated seven pairs on an EPYC 7763 with two threads. For Qwen3 0.6B Q8, first text on a 2,013-token replay fell from 185 ms to 97 ms. Its 2,038-token follow-up fell from 767 ms to 720 ms. Initial chat timings and peak RSS ranges overlapped. All six sampler-logit hashes matched. Qwen3.5 restored the replay from cache and recomputed the entire follow-up.
