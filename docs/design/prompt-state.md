@@ -64,3 +64,12 @@ This is a gain for a follow-up with an unchanged long prefix. A different initia
 The [first control pass](https://github.com/SeanHogg/builderforce-inference/actions/runs/52818115045) pinned Qwen3.5 0.8B Q8 and SmolLM2 135M Instruct Q8. Both x64 and ARM64 returned the same exact-match scores. Qwen3.5 passed configuration recall and a JavaScript edit but missed a one-word constraint. SmolLM2 was faster and smaller, and missed all three strict checks. It included the correct port in a longer sentence. These checks do not establish a general model ranking.
 
 The [second pass](https://github.com/SeanHogg/builderforce-inference/actions/runs/52822343856) adds Mamba-1 independently. On x64, the F16 reference matched llama.cpp b13628 on all prompt IDs and all 96 greedy tokens across prose, code and multibyte inputs. The maximum absolute difference across 960 compared log probabilities was 0.000283 or less. This measures agreement between implementations on the same weights.
+
+The [replay scripts and fixture pins](https://github.com/SeanHogg/builderforce-inference/tree/754566d/scripts/hybrid-p1) compare `dc8f043` and `0f6ebaa` within each second-pass job. Later checkpoint and reservation changes have separate comparisons above. Across seven rounds per host, the Qwen3.5 prompt and decode ranges overlapped. Both controls returned their original scores. The Mamba file passed bitwise single-token, batched, split and checkpoint-restore tests on both hosts.
+
+| CPU and threads | Qwen3.5 prompt t/s before → after | Qwen3.5 decode t/s before → after | Mamba prompt t/s | Mamba decode t/s | Mamba load ms | Mamba peak RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| EPYC 9V74 × 2 | 213.07 → 216.17 | 39.85 → 39.74 | 49.84 | 34.07 | 172 | 522 |
+| Neoverse N2 × 4 | 281.39 → 278.43 | 74.83 → 74.31 | 94.64 | 69.63 | 130 | 520 |
+
+Prompt rates use 2,048 tokens. Greedy decode uses 64 tokens after a separate short input. The native baseline could not load Mamba. Its F16 weights and the Q8 instruction models serve different tasks, so the table supplies a starting measurement for Mamba and a regression check for Qwen3.5.
