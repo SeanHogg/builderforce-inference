@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runEngine } from './probe-engine.mjs';
-import { KINDS, parseProbeArgs, probe, sourceCommit, toMarkdown } from './release-probe.mjs';
+import { KINDS, parseProbeArgs, probe, runFlags, sourceCommit, toMarkdown } from './release-probe.mjs';
 
 test('arguments: a known kind, known models, and required ones among them', () => {
   const o = parseProbeArgs(['--kind', 'cli', '--bin', 'x', '--models', 'qwen3  llama', '--required', 'llama']);
@@ -21,6 +21,24 @@ test('a model runs only when it exits 0 with text, whatever the kind of build', 
     const as = async (r) => (await probe({ kind, bin: 'b' }, 'a', '/m/a.gguf', async () => ({ err: '', seconds: 1, ...r }))).ran;
     assert.deepEqual([await as({ code: 0, out: ' Paris' }), await as({ code: 0, out: '\n' }), await as({ code: 1, out: 'x' }), await as({ code: null, out: 'x' })], [true, false, false, false], kind);
   }
+});
+
+test('regression: a CLI is run with --raw when its help lists it, an older one and the other kinds without', async () => {
+  const argsWith = async (kind, help) => {
+    const calls = [];
+    const run = async (_exe, args) => {
+      calls.push(args);
+      return { code: 0, out: help, err: '', seconds: 1 };
+    };
+    const flags = await runFlags({ kind, bin: 'b' }, run);
+    await probe({ kind, bin: 'b', flags }, 'a', 'a.gguf', run);
+    return calls.map((args) => args.slice(kind === 'cli' ? 0 : 1));
+  };
+  const text = 'The capital of France is';
+  const asked = ['run', '--help'];
+  assert.deepEqual(await argsWith('cli', 'Options:\n      --metrics-json\n          Time it\n\n      --raw\n          As it is\n'), [asked, ['run', 'a.gguf', text, '--raw']]);
+  assert.deepEqual(await argsWith('cli', 'Options:\n      --metrics-json\n          Raw numbers, --raw or not\n      --raw-size\n'), [asked, ['run', 'a.gguf', text]]);
+  assert.deepEqual(await argsWith('node', '      --raw\n'), [['b', 'a.gguf', text]]);
 });
 
 test('a vendored build is refused when its SOURCE.json lists another hash', () => {

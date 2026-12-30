@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use crate::openai::DEFAULT_TEMPERATURE;
 use crate::prompt_error::PromptError;
 use crate::tools::ToolChoice;
 
@@ -48,6 +49,12 @@ pub struct SampleParams {
 }
 
 impl SampleParams {
+    /// The sampling of a chat that asks for none: what `bfi serve` fills a request's gaps
+    /// with, and what `bfi run` chats with.
+    pub fn unasked(seed: u64) -> Self {
+        Self { temperature: DEFAULT_TEMPERATURE, seed, ..Self::default() }
+    }
+
     /// How many tokens the answer to a prompt of `prompt_len` may have in a context of
     /// `n_ctx`: `max_tokens`, at most the room the prompt left. A prompt that leaves none
     /// is refused.

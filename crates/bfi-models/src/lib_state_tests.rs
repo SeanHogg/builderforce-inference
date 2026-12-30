@@ -148,7 +148,11 @@ impl Model for Endless {
 
 #[test]
 #[cfg(target_pointer_width = "64")]
-fn regression_a_session_whose_state_cannot_be_allocated_is_an_error() {
-    let err = Session::try_new(Box::new(Endless), 0).err().expect("refused").to_string();
+fn regression_a_session_does_not_need_the_memory_of_its_whole_context() {
+    // regression: it was refused for a context that no request had asked for.
+    let session = Session::try_new(Box::new(Endless), 0).unwrap();
+    assert_eq!(session.n_ctx(), 1 << 48);
+    assert_eq!(session.state().host().unwrap().k[0].shape, [kv_rows(0, 1 << 48), 1, 32]);
+    let err = Endless.new_state(1 << 48).err().expect("refused").to_string();
     assert!(err.starts_with("a context of 281474976710656 tokens needs 72057594037927936 bytes"), "{err}");
 }

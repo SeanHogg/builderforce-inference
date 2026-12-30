@@ -100,6 +100,13 @@ pub fn bonsai_toy_f32(tied: bool) -> Vec<u8> {
     f32_twin(bonsai_toy_parts(tied))
 }
 
+/// The tied F32 twin, trained on `n_ctx` tokens.
+pub fn bonsai_toy_f32_of(n_ctx: u32) -> Vec<u8> {
+    let (mut meta, t) = bonsai_toy_parts(true);
+    meta.insert("qwen3.context_length".into(), MetaValue::U32(n_ctx));
+    f32_twin((meta, t))
+}
+
 /// The tied toy with a context stretched 4 times by YaRN, as the published Bonsai files
 /// are, and its F32 twin. Of its 32 pairs, 3 to 10 have a blend of the two frequencies.
 pub fn bonsai_toy_yarn() -> [Vec<u8>; 2] {

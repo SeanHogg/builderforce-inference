@@ -27,7 +27,7 @@ use crate::support;
 
 type Sink = ThreadsafeFunction<(String, String), ErrorStrategy::Fatal>;
 
-/// `(kind, payload)` to the JS side: `progress` / `chunk`, then one answer: `ready` /
+/// `(kind, payload)` to the JS side: `progress` / `chunk` / `skip`, then one answer: `ready` /
 /// `done` / `error` / `trap`. The last clone dropped without one answers `error`.
 #[derive(Clone)]
 pub struct Events(Arc<Unanswered>);
@@ -61,7 +61,7 @@ fn send(sink: &Sink, kind: &str, payload: String) {
 }
 
 pub fn emit(events: &Events, kind: &str, payload: String) {
-    if !matches!(kind, "progress" | "chunk") {
+    if !matches!(kind, "progress" | "chunk" | "skip") {
         events.settled();
     }
     send(&events.0.sink, kind, payload);

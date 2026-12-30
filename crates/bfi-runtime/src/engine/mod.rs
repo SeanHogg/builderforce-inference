@@ -28,6 +28,8 @@ use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
 pub use self::device::{DeviceReport, DeviceUsage, FeatureState};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use self::device::known_for_discrete_gpu;
 use self::device::{place, Placed, Placement};
 use self::draft::{DraftModel, DraftTarget};
 pub use self::forward_only::ForwardOnlyRun;
@@ -202,6 +204,13 @@ impl Engine {
         self.prefix_cache.used_bytes()
     }
 
+    /// Bytes that dropping this engine gives back between two requests: its weights, the prefix
+    /// cache, which then holds all of its K/V, and the draft model with its own.
+    pub fn held_bytes(&self) -> u64 {
+        let draft = self.draft.as_ref().map_or(0, DraftModel::held_bytes);
+        self.weight_bytes() + self.prefix_cache_bytes() as u64 + draft
+    }
+
     /// One decode step, speculative when a draft model or prompt lookup is on.
     fn step(&mut self, slot: &mut GenSlot, params: &SampleParams) -> Result<()> {
         self.step_as(slot, params, self.proposer())
@@ -297,11 +306,14 @@ impl Engine {
     }
 
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to
-    /// the model's whole context.
+    /// the model's whole context, and a long one grows by the pass as a prompt's does.
     fn embed_ids(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.leave_room(ids.len(), ids.len());
-        let mut state = self.model.new_state(ids.len())?;
-        bfi_models::embed_ids(self.model.as_ref(), ids, &mut state)
+        let mut state = match ids.len() {
+            whole if whole <= self.pass_tokens() => self.model.new_state(whole)?,
+            _ => self.model.start_state(self.pass_tokens())?,
+        };
+        let room = |kept, pass| self.leave_room(kept, pass);
+        bfi_models::embed_in_passes(self.model.as_ref(), ids, &mut state, self.pass_tokens(), room)
     }
 
     /// Access the tokenizer.
@@ -340,6 +352,8 @@ mod draft_tests;
 mod end_tests;
 #[cfg(test)]
 mod event_tests;
+#[cfg(test)]
+mod failed_pass_tests;
 #[cfg(test)]
 mod prompt_error_tests;
 #[cfg(test)]

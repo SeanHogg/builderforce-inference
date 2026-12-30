@@ -22,6 +22,8 @@ pub(crate) trait ServeEngine: Send {
     fn outlived_its_gpu(&self) -> bool;
     /// [`Engine::is_on_gpu`]: it goes before another model is loaded.
     fn is_on_gpu(&self) -> bool;
+    /// [`Engine::held_bytes`]: what dropping it leaves for another model.
+    fn held_bytes(&self) -> u64;
     /// [`Engine::generate_events`].
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String>;
     /// [`Engine::generate_text_events_marked`]: `on_token` at every token, `on` with the text.
@@ -86,6 +88,10 @@ impl ServeEngine for Engine {
 
     fn is_on_gpu(&self) -> bool {
         Engine::is_on_gpu(self)
+    }
+
+    fn held_bytes(&self) -> u64 {
+        Engine::held_bytes(self)
     }
 
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {
@@ -173,6 +179,8 @@ pub(crate) mod scripted {
         pub gpu_lost: bool,
         /// Whether its model is on a GPU.
         pub on_gpu: bool,
+        /// The memory it gives back.
+        pub held_bytes: u64,
         /// Held as long as it lives, as its memory is.
         pub memory: Option<Arc<()>>,
     }
@@ -267,6 +275,10 @@ pub(crate) mod scripted {
 
         fn is_on_gpu(&self) -> bool {
             self.on_gpu
+        }
+
+        fn held_bytes(&self) -> u64 {
+            self.held_bytes
         }
 
         fn generate_events(&mut self, _: &str, _: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {

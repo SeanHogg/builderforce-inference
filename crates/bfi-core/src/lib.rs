@@ -33,7 +33,7 @@ pub use backend::{
     device_available, open_backend, select_backend_from, Backend, DeviceKind, GatedDeltaParams, KeyWindow, RopeParams,
     DEVICE_PROBE_ORDER,
 };
-pub use cpu::{decode_step_report, row_gemv, CpuBackend};
+pub use cpu::{activation_block, decode_step_report, row_gemv, unpacked_kv_bytes, CpuBackend};
 pub use dtype::DType;
 pub use error::CoreError;
 pub use gpu::GpuBackend;
@@ -53,7 +53,7 @@ pub use scratch::reused;
 pub use simd::prefill::prefill_groups;
 pub use simd::{level as simd_level, SimdLevel};
 pub use tensor::{Pin, Storage, Tensor};
-pub use zeroed::copied;
+pub use zeroed::{copied, zeroed_vec, NoMemory};
 
 /// `max_i |got - ref| / max(1e-6, max_i |ref|)` (`INFINITY` for mismatched or empty
 /// slices): how the GPU GEMVs are held to the CPU (PRD M1: ≤ 1e-3).

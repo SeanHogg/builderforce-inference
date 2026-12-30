@@ -33,6 +33,42 @@ export interface BfiModelInfo {
    *  `adapter_refused` (a merged target over it), or another error prefix. A GPU that runs out
    *  of memory during the load is not a fallback: see `load`. */
   fallback?: { code: string; detail: string };
+  /** Present for a mixture-of-experts model on the CPU: where its experts were when it was loaded. */
+  experts?: BfiExpertsInfo;
+}
+
+/** The experts of a model: all in memory, or read from its file when a token needs them, through
+ *  `budgetBytes` of memory. `fileBytes` is their size in the file, `bytesPerToken` what one token
+ *  uses of them, `heldBytes` what is in memory now, and `hitRate` (0 to 1) how often an expert
+ *  already was; null before the first was asked for. `times` are totals since the load. */
+export type BfiExpertsInfo =
+  | { memory: 'resident'; fileBytes: number; bytesPerToken: number }
+  | {
+      memory: 'paged';
+      fileBytes: number;
+      bytesPerToken: number;
+      budgetBytes: number;
+      heldBytes: number;
+      hitRate: number | null;
+      bytesRead: number;
+      times: BfiExpertTimes;
+    };
+
+/** Where the time of experts read from disk went, in nanoseconds. A job is one of the three
+ *  matrices of one expert. The readers work side by side, so their sums may be more than the time
+ *  that passed. */
+export interface BfiExpertTimes {
+  /** Requests waited for experts that were not in memory. */
+  waitedNs: number;
+  /** Jobs waited for a reader. */
+  queuedNs: number;
+  /** Readers read the file. */
+  readNs: number;
+  /** Readers converted and stored what they read. */
+  placedNs: number;
+  jobs: number;
+  /** How many readers there are. */
+  readers: number;
 }
 
 export interface BfiLoraAdapterInfo {
@@ -94,6 +130,18 @@ export interface BfiLoadOptions {
   draftModel?: BfiDraftModel;
   /** A LoRA adapter merged into the primary model as it streams in. `info.loraAdapter` reports it. */
   loraAdapter?: BfiLoraAdapter;
+  /** The path of the file `chunks` is the stream of; of a model in several parts, the first one,
+   *  with the others beside it. The weights are then read from the file: `chunks` is cancelled once
+   *  its header was seen to be the file's (`load_failed:` when it is not), and `onProgress` counts
+   *  the bytes of the weights that are read, so its total is not `totalBytes`. A file with the same header
+   *  and other weights is not noticed. Only with it can a mixture-of-experts model larger than
+   *  memory load. Give an absolute path. */
+  modelPath?: string;
+  /** On the CPU, the memory for the experts of a mixture-of-experts model: `'auto'` (all of them
+   *  when they fit, else as many as the memory allows), `'all'`, or a size such as `'24GiB'` or a number of bytes,
+   *  which needs `modelPath`. It stays inside `support().backends.cpu.maxMemoryBytes`. Any other
+   *  value is `load_failed:`. Unset: `BFI_EXPERT_MEMORY` when there is a `modelPath`, else `'auto'`. */
+  expertMemory?: string | number;
 }
 
 /** `chat()` request fields beyond OpenAI's. */

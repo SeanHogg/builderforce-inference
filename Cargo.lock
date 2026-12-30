@@ -437,6 +437,7 @@ dependencies = [
  "bfi-prefix",
  "bfi-runtime",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

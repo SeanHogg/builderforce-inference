@@ -3,6 +3,10 @@
 
 mod common;
 mod toy;
+/// The toy with experts of `bfi-runtime`'s tests.
+#[allow(dead_code)]
+#[path = "../../bfi-runtime/src/fit/header_fixture.rs"]
+mod header_fixture;
 
 use bfi_engine::{AdapterInfo, BackendChoice, EngineState, HostProfile, NoGpu};
 use bfi_gguf::{TYPE_F32, TYPE_Q4_0, TYPE_Q8_0};
@@ -50,6 +54,35 @@ fn regression_a_type_the_gpu_refuses_loads_on_the_cpu_under_auto_and_fails_under
     assert_eq!((&info["backend"], info.get("fallback")), (&json!("webgpu"), None));
     assert_eq!(auto.backend(), "webgpu");
     chat(&mut auto).unwrap();
+}
+
+#[test]
+fn a_model_read_from_its_file_goes_where_its_stream_would() {
+    let Some(gpu) = gpu() else { return };
+    let mut auto = engine(BackendChoice::Auto, gpu);
+    let at = |name: &str, file: &[u8]| {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&path, file).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    for (name, ty, backend) in [("auto-f32.gguf", TYPE_F32, "webgpu"), ("auto-q4_0.gguf", TYPE_Q4_0, "cpu")] {
+        let file = toy::gguf_of("qwen3", ty);
+        let options = json!({ "modelPath": at(name, &file) });
+        let mut run = |options| {
+            let info = load(&mut auto, &PROFILE, &[&file], options).0.unwrap().to_json();
+            (info, chat(&mut auto).unwrap()["choices"].clone())
+        };
+        let streamed = run(json!({}));
+        assert_eq!(streamed.0["backend"], backend, "{name}");
+        assert_eq!(run(options), streamed, "{name}");
+    }
+
+    // A family of the CPU's alone, its experts read from the file it was given before the choice.
+    let file = header_fixture::moe_gguf();
+    let options = json!({ "modelPath": at("auto-moe.gguf", &file), "expertMemory": "1MiB" });
+    let info = load(&mut auto, &PROFILE, &[&file], options).0.unwrap().to_json();
+    assert_eq!((&info["backend"], &info["fallback"]["code"]), (&json!("cpu"), &json!("unsupported_architecture")));
+    assert_eq!((&info["experts"]["memory"], &info["experts"]["budgetBytes"]), (&json!("paged"), &json!(1 << 20)));
 }
 
 #[test]

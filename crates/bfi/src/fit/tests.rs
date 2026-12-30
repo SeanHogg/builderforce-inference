@@ -34,12 +34,13 @@ fn json_shape_camel_case() {
     assert_eq!(report.breakdown.weights, 32);
     assert_eq!(report.breakdown.kv, 4 * 2 * 2 * 8 * 4096 * 4);
     assert_eq!(report.breakdown.state, 0);
-    assert_eq!(report.breakdown.activations, 4 * 16 * 4 + 16 * 4096 * 4);
+    // A token: its hidden row of 16, and the 112 values a layer holds beside it.
+    assert_eq!(report.breakdown.activations, 4 * 16 * 4 + (16 + 112) * 4096 * 4);
     // overhead is the 100 MiB runtime term
     assert_eq!(report.breakdown.overhead, 100 * 1024 * 1024);
-    assert_eq!(report.need_bytes, 32 + 2_097_152 + 262_400 + 100 * 1024 * 1024);
+    assert_eq!(report.need_bytes, 32 + 2_097_152 + 2_097_408 + 100 * 1024 * 1024);
     assert_eq!(report.device, "cpu");
-    // 576 bytes a token: any ctx fits, so max is the search cap (262K)
+    // 512 bytes of cache a token, and one pass: any ctx fits, so max is the search cap (262K)
     assert_eq!(report.max_ctx_that_fits, 262_144);
     let v = serde_json::to_value(&report).unwrap();
     assert!(v.get("needBytes").is_some());
@@ -58,8 +59,8 @@ fn qwen3_kv_not_stub_zero() {
     let report = fit_from_header(&h, 1024, 10 * 1024 * 1024 * 1024, "cpu").unwrap();
     assert_eq!(report.breakdown.kv, 524_288);
     assert_eq!(report.breakdown.state, 0);
-    // activations = (4 × 16 × 4) + (16 × 1024 × 4) = 256 + 65_536 = 65_792
-    assert_eq!(report.breakdown.activations, 65_792);
+    // activations = (4 × 16 × 4) + ((16 + 112) × 1024 × 4) = 256 + 524_288 = 524_544
+    assert_eq!(report.breakdown.activations, 524_544);
     assert!(report.fits);
 }
 
@@ -155,12 +156,13 @@ fn bonsai_27b_fit_json_ctx_32768_budget_36gib() {
     // KV = 12 × 2 × 8 × 128 × 32768 × 4; state = 36 × 8 × 128 × 128 × 4
     assert_eq!(report.breakdown.kv, 3_221_225_472);
     assert_eq!(report.breakdown.state, 18_874_368);
-    assert_eq!(report.breakdown.activations, 671_170_560);
+    // The residual of a pass, and what a layer holds beside it.
+    assert_eq!(report.breakdown.activations, 83_968_000 + 369_360_896);
     assert_eq!(report.budget_bytes, BUDGET_36_GIB);
     assert_eq!(report.device, "cpu");
     // Dummy weights=32; header-only still fits. Overlay HF-card sizes:
-    // PTQ1_0 needBytes 9_966_128_000 vs budgetBytes 38_654_705_664.
-    // PQ2_0  needBytes 11_226_128_000 vs budgetBytes 38_654_705_664.
+    // PTQ1_0 needBytes 9_748_286_336 vs budgetBytes 38_654_705_664.
+    // PQ2_0  needBytes 11_008_286_336 vs budgetBytes 38_654_705_664.
     assert!(report.fits);
     let ptq_need = PTQ1_0
         + report.breakdown.kv

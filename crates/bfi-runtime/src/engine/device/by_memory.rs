@@ -90,28 +90,55 @@ mod tests {
             stats.now().budget_bytes
         };
         let all = budget(&engine);
-        // A token's K and V of 16 values, and its row of 32 in the pass that computes it.
-        let (kept, pass) = (2 * 16 * 4, 32 * 4);
+        // A token's K and V of 16 values; in the pass that computes it, its row of 32 and what a
+        // layer holds beside that. A packed cache (`BFI_KV_TYPE`) adds the token's F32 copy, which
+        // stays far below its largest size here.
+        let header = bfi_gguf::ModelHeader::from_bytes(&moe_gguf()).unwrap();
+        let kv_dtype = bfi_models::kv_cache::kv_dtype();
+        let step = bfi_models::step_memory(&header, kv_dtype).unwrap();
+        let kv = 2 * bfi_models::kv_cache::row_bytes(kv_dtype, 1, 16);
+        // Of K/V there is a row more for every eighth token.
+        let takes = |kept: u64, pass: u64| (kept + kept / 8) * kv + kept * step.per_position + pass * (32 * 4 + step.per_token);
+        let planned = takes(4096, 4096);
         engine.leave_room(4096, 4096);
         assert_eq!(budget(&engine), all, "what was planned for");
-        engine.leave_room(4096 + 10, 4096 + 10);
-        assert_eq!(budget(&engine), all - 10 * (kept + pass));
-        // Twice as many fit when they are of earlier passes.
-        engine.leave_room(2 * 4096 - 1, 1);
+        engine.leave_room(4096 + 8, 4096 + 8);
+        assert_eq!(budget(&engine), all - (takes(4096 + 8, 4096 + 8) - planned));
+        // More fit when they are of earlier passes: the rows of all but one leave their place.
+        let most = (4096..).take_while(|&kept| takes(kept, 1) <= planned).last().unwrap();
+        assert!(most > 2 * 4096, "{most}");
+        engine.leave_room(most as usize, 1);
         assert_eq!(budget(&engine), all);
-        engine.leave_room(2 * 4096 - 1 + 10, 1);
-        assert_eq!(budget(&engine), all - 10 * kept);
+        engine.leave_room(most as usize + 8, 1);
+        assert_eq!(budget(&engine), all - (takes(most + 8, 1) - planned));
         engine.generate("abc", crate::SampleParams { max_tokens: 2, ..Default::default() }).unwrap();
         assert_eq!(budget(&engine), all, "a short conversation gives it back");
+    }
+
+    /// What each pass since the last call said, of an engine whose budget `auto` chose.
+    fn asked(engine: &Engine) -> Vec<(usize, usize)> {
+        let conversation = engine.placement.conversation.as_ref().expect("a budget that auto chose");
+        std::mem::take(&mut *conversation.asked.lock().unwrap())
+    }
+
+    #[test]
+    fn regression_a_long_prompt_takes_no_more_from_the_experts_than_its_tokens_keep() {
+        // regression: all of a prompt was one pass, whose rows came out of the experts' budget.
+        let (_file, mut engine) = crate::expert_memory::choice::tests::engine_that_pages();
+        let prompt: Vec<u32> = (0..4100).map(|at| at % 8).collect();
+        let slot = engine.prefill_beside(prompt.clone(), &crate::SampleParams::default(), false, 5).unwrap();
+        assert_eq!(slot.state.n, 4100);
+        assert_eq!(asked(&engine), [(5 + 4096, 4096), (5 + 4100, 4)], "beside 5 tokens of another sequence");
+
+        // Whether the model embeds is not the question.
+        let _ = engine.embed_ids(&prompt);
+        let passes = asked(&engine);
+        assert_eq!(passes.last(), Some(&(4100, if engine.model.embeds() { 4 } else { 4100 })));
     }
 
     #[test]
     fn every_pass_says_what_it_computes_and_what_all_sequences_keep() {
         let (_file, mut engine) = crate::expert_memory::choice::tests::engine_that_pages();
-        let asked = |engine: &Engine| {
-            let conversation = engine.placement.conversation.as_ref().expect("a budget that auto chose");
-            std::mem::take(&mut *conversation.asked.lock().unwrap())
-        };
         let params = crate::SampleParams { max_tokens: 2, ..Default::default() };
         engine.generate("abc", params.clone()).unwrap();
         assert_eq!(asked(&engine)[..2], [(3, 3), (4, 1)], "the prompt, then a token");

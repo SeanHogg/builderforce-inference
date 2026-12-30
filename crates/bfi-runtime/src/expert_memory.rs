@@ -4,14 +4,25 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod choice;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod limits;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod setting;
 
 use std::sync::Arc;
 
-use bfi_models::ExpertStats;
+use bfi_models::{ExpertStats, StepMemory};
 use serde_json::{json, Value};
 
 use crate::fit::format_bytes;
+
+/// The tokens a load plans for, or the model's context if that is shorter, and the most that one
+/// pass of a prompt computes ([`bfi_models::in_passes`]).
+///
+/// The K/V is taken only as a conversation grows, so counting a long one would leave most of
+/// that memory unused; one that does grow longer takes it from the experts' budget
+/// ([`Conversation`]). The rows of a pass are taken at once, and in passes of this length they
+/// stay inside the plan however long the prompt is.
+pub(crate) const PLANNED_CONTEXT: usize = 4_096;
 
 /// The code hosts read in front of the reason a model was not loaded for its memory.
 pub const CPU_MEMORY_EXCEEDED: &str = "cpu_memory_exceeded";
@@ -53,18 +64,25 @@ pub(crate) struct Conversation {
 pub(crate) struct Growth {
     /// All that the plan counted.
     pub(crate) planned_bytes: u64,
-    /// The K/V of a token, for as long as it is kept.
+    /// The K/V of a token, for as long as it is kept, and of a row there is ahead of the tokens
+    /// ([`bfi_models::kv_rows`]).
     pub(crate) kept_bytes: u64,
-    /// What a pass holds for each of its own tokens, until it ends.
-    pub(crate) pass_bytes: u64,
+    /// What a pass holds until it ends: for each of its own tokens, and in the F32 copy of a
+    /// packed cache for every token kept.
+    pub(crate) pass: StepMemory,
 }
 
 impl Growth {
     /// What a pass of `pass` tokens takes beyond the plan, when `kept` tokens, its own among
-    /// them, and `cached` bytes of earlier conversations are in memory.
+    /// them, and `cached` bytes of earlier conversations are in memory. K/V has rows ahead of the
+    /// tokens. The second copy that one tensor has while it grows comes out of the reserve.
     fn over(&self, kept: usize, pass: usize, cached: usize) -> u64 {
-        let [kept, pass] = [(kept, self.kept_bytes), (pass, self.pass_bytes)].map(|(tokens, each)| (tokens as u64).saturating_mul(each));
-        kept.saturating_add(pass).saturating_add(cached as u64).saturating_sub(self.planned_bytes)
+        let rows = bfi_models::kv_rows(kept, usize::MAX) as u64;
+        let [kept, pass] = [kept, pass].map(|tokens| tokens as u64);
+        rows.saturating_mul(self.kept_bytes)
+            .saturating_add(self.pass.bytes(pass, kept))
+            .saturating_add(cached as u64)
+            .saturating_sub(self.planned_bytes)
     }
 }
 
@@ -104,7 +122,7 @@ impl Experts {
     }
 
     /// The `experts` object of an `/api/ps` row. `hitRate` is null before the first expert is
-    /// asked for.
+    /// asked for. `times` are totals since the load ([`bfi_models::ExpertTimes`]).
     pub fn to_json(&self) -> Value {
         match self {
             Self::Resident { file_bytes, token_bytes } => {
@@ -112,6 +130,7 @@ impl Experts {
             }
             Self::Paged { file_bytes, stats, .. } => {
                 let now = stats.now();
+                let times = now.times;
                 json!({
                     "memory": "paged",
                     "fileBytes": file_bytes,
@@ -120,6 +139,14 @@ impl Experts {
                     "heldBytes": now.held_bytes,
                     "hitRate": now.hit_rate(),
                     "bytesRead": now.bytes_read,
+                    "times": {
+                        "waitedNs": times.waited_ns,
+                        "queuedNs": times.queued_ns,
+                        "readNs": times.read_ns,
+                        "placedNs": times.placed_ns,
+                        "jobs": times.jobs,
+                        "readers": times.readers,
+                    },
                 })
             }
         }
@@ -142,17 +169,39 @@ mod tests {
         let json = paged.to_json();
         assert_eq!((&json["memory"], &json["budgetBytes"], &json["bytesPerToken"]), (&json!("paged"), &json!(2u64 << 30), &json!(1 << 20)));
         assert_eq!((json.get("hitRate"), &json["bytesRead"], &json["heldBytes"]), (Some(&Value::Null), &json!(0), &json!(0)));
+        let times = json!({ "waitedNs": 0, "queuedNs": 0, "readNs": 0, "placedNs": 0, "jobs": 0, "readers": 0 });
+        assert_eq!(json["times"], times);
         assert_eq!(paged.weights_held(4 << 30), 1 << 30, "what is on disk is not in memory");
         let converted = Experts::Paged { file_bytes: 2 << 30, memory_bytes: 3 << 30, stats: Arc::default() };
         assert_eq!(converted.weights_held(4 << 30), 1 << 30, "counted as memory has it, not the file");
     }
 
+    /// The K/V rows that a short conversation has ahead of its tokens, of 4 bytes.
+    const AHEAD: u64 = 256 * 4;
+
     #[test]
     fn a_conversation_longer_than_its_plan_takes_from_the_experts() {
-        let growth = Growth { planned_bytes: 1000, kept_bytes: 4, pass_bytes: 6 };
+        let growth = Growth { planned_bytes: 1000 + AHEAD, kept_bytes: 4, pass: StepMemory { per_token: 6, ..StepMemory::default() } };
         for (kept, pass, cached, over) in [(100, 100, 0, 0), (100, 100, 1, 1), (150, 150, 20, 520), (0, 0, 0, 0)] {
             assert_eq!(growth.over(kept, pass, cached), over, "{kept} tokens, {pass} of this pass, {cached} bytes cached");
         }
         assert_eq!((growth.over(248, 1, 0), growth.over(249, 1, 0)), (0, 2), "a token of an earlier pass takes its K/V only");
+    }
+
+    #[test]
+    fn regression_the_copy_of_a_packed_cache_grows_with_the_tokens_kept() {
+        // regression: it was counted for the tokens of the pass, so a late pass of a long prompt
+        // took too little from the experts.
+        let pass = StepMemory { per_token: 6, fixed: 0, per_position: 10, most_copied: 3000 };
+        let growth = Growth { planned_bytes: 1000 + AHEAD, kept_bytes: 4, pass };
+        assert_eq!(growth.over(200, 1, 0), 200 * 4 + 6 + 200 * 10 - 1000);
+        assert_eq!(growth.over(500, 1, 0), 500 * 4 + 6 + 3000 - 1000, "the copy has a largest size");
+    }
+
+    #[test]
+    fn regression_the_rows_ahead_of_a_long_conversation_are_counted() {
+        // regression: the K/V was counted by the token, and a state has rows for more of them.
+        let growth = Growth { planned_bytes: 0, kept_bytes: 4, pass: StepMemory::default() };
+        assert_eq!(growth.over(80_000, 1, 0), 90_000 * 4);
     }
 }

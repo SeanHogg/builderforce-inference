@@ -70,6 +70,20 @@ pub(super) fn place(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options:
     }
 }
 
+/// Whether [`place`] would put the model in a discrete GPU's own memory, by a measurement that is
+/// known. One that is still to be made loads the model on the CPU first, so that model needs the
+/// host's memory, whichever device wins. A GPU asked for by name is not asked about here: then
+/// no model of this process is on the CPU, and none pages.
+pub(crate) fn known_for_discrete_gpu(header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>, options: &EngineOptions) -> bool {
+    if options.reprobe || !bfi_core::fastest_from_env() {
+        return false;
+    }
+    // Why it cannot run there is told by the load.
+    let Ok(gpu) = screen(header, adapter.clone(), options) else { return false };
+    let known = || device_choice::known(cache(), &key(header, adapter.as_deref(), &gpu), Workload::default());
+    gpu.adapter.kind == AdapterKind::Discrete && known().is_some_and(|outcome| outcome.device == ChosenDevice::Gpu)
+}
+
 fn because(mut placed: Placed, reason: String) -> Placed {
     placed.placement.report.reason = Some(reason);
     placed

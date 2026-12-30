@@ -32,7 +32,7 @@ fn regression_a_q8_0_cache_keeps_only_its_prefix_rows_and_round_trips() {
     for kept in [Kept::from_borrowed(&t, n).unwrap(), Kept::from_owned(t.clone(), n)] {
         assert!(matches!(kept, Kept::Packed { .. }), "sliced, not kept whole");
         assert_eq!(kept.bytes(), n * ROW, "only the used rows, not all {CTX}");
-        let back = kept.restore().unwrap();
+        let back = kept.restore(n).unwrap();
         assert_eq!(back.shape, t.shape);
         assert_eq!(back.dtype, DType::Q8_0);
         assert_eq!(bytes(&back)[..n * ROW], bytes(&t)[..n * ROW], "the used rows come back exactly");
@@ -47,7 +47,32 @@ fn an_f16_cache_is_sliced_by_rows_too() {
     let t = packed(3, DType::F16);
     let kept = Kept::from_borrowed(&t, 3).unwrap();
     assert_eq!(kept.bytes(), 3 * 32 * 2);
-    assert_eq!(bytes(&kept.restore().unwrap()), bytes(&t));
+    assert_eq!(bytes(&kept.restore(3).unwrap()), bytes(&t));
+}
+
+#[test]
+fn regression_rows_come_back_with_room_for_their_tokens_and_not_for_all_there_was() {
+    // regression: a few tokens of a long conversation got the memory of all of it.
+    const LONG: usize = 2000;
+    for dtype in [DType::F32, DType::F16, DType::Q8_0] {
+        let mut t = zeroed([LONG, 1, 32], dtype);
+        match &mut t.storage {
+            Storage::F32(values) => values.iter_mut().enumerate().for_each(|(i, x)| *x = i as f32),
+            Storage::Quant { bytes, .. } => bytes.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8),
+            Storage::Interleaved(_) => panic!("a cache is never interleaved"),
+        }
+        let back = Kept::from_borrowed(&t, 1000).unwrap().restore(10).unwrap();
+        let rows = kv_rows(10, LONG);
+        assert_eq!((back.shape.as_slice(), back.dtype), (&[rows, 1, 32][..], dtype));
+        assert!(rows < 1000);
+        let (first, last) = (Kept::from_borrowed(&back, 10).unwrap(), Kept::from_borrowed(&t, 10).unwrap());
+        assert_eq!(first.bytes(), last.bytes());
+        match (first, last) {
+            (Kept::Rows { used: a, .. }, Kept::Rows { used: b, .. }) => assert_eq!(a, b),
+            (Kept::Packed { used: a, .. }, Kept::Packed { used: b, .. }) => assert_eq!(a, b),
+            _ => panic!("{dtype:?}: two kinds of rows"),
+        }
+    }
 }
 
 #[test]
@@ -56,14 +81,14 @@ fn regression_a_capacity_that_cannot_be_allocated_is_an_error() {
     // regression: laying the rows back ended the process.
     const HUGE: usize = 1 << 50;
     let rows = Kept::Rows { shape: vec![HUGE, 1, 32], used: vec![1.0; 32] };
-    assert!(rows.restore().is_err());
-    assert!(Kept::join(&[&rows, &rows], None).is_err());
-    assert_eq!(Kept::join(&[&rows, &rows], Some(2)).unwrap().shape, [2, 1, 32], "the rows alone fit");
-    assert!(Kept::join(&[&rows, &rows], Some(1)).is_err(), "two rows in a tensor of one");
+    assert!(rows.restore(HUGE).is_err());
+    assert!(Kept::join(&[&rows, &rows], HUGE).is_err());
+    assert_eq!(Kept::join(&[&rows, &rows], 2).unwrap().shape, [2, 1, 32], "the rows alone fit");
+    assert!(Kept::join(&[&rows, &rows], 1).is_err(), "two rows in a tensor of one");
     for dtype in [DType::F16, DType::Q8_0] {
         let packed = Kept::Packed { shape: [HUGE, 1, 32], dtype, used: vec![1; ROW] };
-        assert!(packed.restore().is_err(), "{dtype:?}");
-        assert!(Kept::join(&[&packed], Some(1)).is_err(), "packed rows are not paged");
+        assert!(packed.restore(HUGE).is_err(), "{dtype:?}");
+        assert!(Kept::join(&[&packed], 1).is_err(), "packed rows are not paged");
     }
 }
 

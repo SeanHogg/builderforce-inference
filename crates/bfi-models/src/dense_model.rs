@@ -74,7 +74,7 @@ impl DenseModel {
 impl Decoder for DenseModel {
     fn hidden(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
         let (b, cfg) = (self.backend.as_ref(), &self.cfg.base);
-        let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, cfg.n_ctx)?;
+        let mut x = decoder::begin_step(b, &self.tok_embd, tokens, pos, state, cfg.n_ctx)?;
         if self.family.embed_scale {
             crate::host_ops::scale_in_place(&mut x, (cfg.n_embd as f32).sqrt())?;
         }
@@ -83,12 +83,11 @@ impl Decoder for DenseModel {
         for (i, layer) in self.layers.iter().enumerate() {
             let (window, q_scale) = (self.cfg.window_of(i), self.cfg.q_scale);
             let step = Step { b, dims: &dims, eps, pos, rope: &self.ropes[i], window, q_scale, layer: i };
-            let attn = layer.attn.run(&step, &x, state)?;
             let (post_attn, post_ffn) = match &layer.post {
                 Some((a, f)) => (Some(a), Some(f)),
                 None => (None, None),
             };
-            x = residual(b, layer.attn.wo(), &attn, &x, post_attn, eps)?;
+            x = residual(b, layer.attn.wo(), &layer.attn.run(&step, &x, state)?, &x, post_attn, eps)?;
             x = match &layer.ffn {
                 LayerFfn::Dense(ffn) => ffn.run(b, &x, eps, self.family.act, post_ffn, &mut spare)?,
                 LayerFfn::Moe(ffn) => ffn.run(b, &x, eps, self.experts()?, &mut spare)?,

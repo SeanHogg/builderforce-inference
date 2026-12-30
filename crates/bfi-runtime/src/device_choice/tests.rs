@@ -95,6 +95,18 @@ fn a_probe_runs_once_and_its_rates_answer_the_next_load() {
 }
 
 #[test]
+fn what_is_known_is_the_answer_of_the_next_load_and_measures_nothing() {
+    let (dir, clock) = (tempfile::tempdir().unwrap(), FakeClock::default());
+    let cache = cache_in(&dir);
+    let answer = || known(&cache, &key("a"), Workload::default());
+    assert_eq!(answer(), None);
+    let measured = run(&cache, &clock, &mut Bench::new(&cache, &clock, 50));
+    assert_eq!(answer(), Some(Outcome { from_cache: true, ..measured }));
+    cache.mark_failed(&key("a"), FULL).unwrap();
+    assert_eq!(answer().map(|outcome| outcome.device), Some(ChosenDevice::Cpu), "off the GPU for a day");
+}
+
+#[test]
 fn another_workload_changes_the_choice_without_a_probe() {
     let (dir, clock) = (tempfile::tempdir().unwrap(), FakeClock::default());
     let cache = cache_in(&dir);

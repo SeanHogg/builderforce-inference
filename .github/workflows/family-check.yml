@@ -83,7 +83,7 @@ jobs:
         run: >
           node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg
           --dir models --template-tools target/release/examples/template_tools
-          qwen3 llama llama-spm llama-mistral gemma3 phi3 qwen35 $SLOW
+          qwen3 llama llama-spm llama-mistral gemma3 phi3 qwen35 qwen3moe $SLOW
       # Same release and hash as arch-parity.yml. The published files above are older than the
       # padding llama.cpp's writer gives a tensor's dims since b13341.
       - name: A file that llama.cpp b13628 wrote

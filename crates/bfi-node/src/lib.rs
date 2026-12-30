@@ -51,7 +51,7 @@ fn events(f: &JsFunction) -> napi::Result<Events> {
 /// What this addon exports, numbered: `index.js` refuses an addon with another number, so the
 /// two are never mixed. 1 is every addon without it.
 #[napi]
-pub const INTERFACE: u32 = 2;
+pub const INTERFACE: u32 = 3;
 
 /// The capability record. `onEvent` gets `done` with its JSON (`BfiSupport`), or `error`.
 #[napi(js_name = "support")]
@@ -161,8 +161,9 @@ impl NativeEngine {
 #[napi]
 impl NativeEngine {
     /// Begin a load of a `totalBytes` GGUF; the bytes follow through `pushChunk`, then
-    /// `endChunks` (or `failChunks`). `onEvent`: `progress` (`[loaded,total]`), then
-    /// `done` (`BfiModelInfo` JSON) or `error`.
+    /// `endChunks` (or `failChunks`). `onEvent`: `progress` (`[loaded,total]`) and `skip` (the
+    /// number of a stream, from 0 in the order they are pushed: nothing more of it is needed, so
+    /// cancel it and call `endChunks`), then `done` (`BfiModelInfo` JSON) or `error`.
     #[napi]
     pub fn load(&self, total_bytes: f64, options_json: String, on_event: JsFunction) -> napi::Result<()> {
         self.claim()?;
@@ -170,7 +171,7 @@ impl NativeEngine {
         let options = LoadOptions::from_json(serde_json::from_str(&options_json).ok().as_ref());
         let (tx, rx) = std::sync::mpsc::channel();
         *self.shared.chunks.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-        let chunks = ChannelSource { rx, slot: self.shared.chunks.clone() };
+        let chunks = ChannelSource::new(rx, self.shared.chunks.clone(), events.clone());
         self.run_claimed(Command::Load { total_bytes, options, chunks, events })
     }
 

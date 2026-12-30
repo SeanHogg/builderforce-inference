@@ -1,5 +1,7 @@
 use std::sync::atomic::Ordering;
 
+use bfi_runtime::Experts;
+
 use super::*;
 use crate::engine_port::scripted::{Pause, Scripted};
 use crate::test_support::{engine_freed, serving_engine, PATIENCE};
@@ -98,6 +100,39 @@ fn a_request_for_the_loaded_model_never_resolves_it_in_the_store_again() {
         }).is_ok(), "{asked:?}");
     }
     assert!(matches!(with_loaded(&state, "another_bfi_no_scan_test", || false, |_| Ok(())), Err(ApiError::NoModel)));
+}
+
+#[test]
+fn a_held_model_goes_by_the_memory_rule_of_the_runtime() {
+    use bfi_gguf::{writer::write_gguf, MetaValue};
+    // The header of a model without experts, and no weights: it asks for room, and does not load.
+    let store = tempfile::tempdir().unwrap();
+    let sizes = [
+        ("block_count", 1),
+        ("embedding_length", 32),
+        ("attention.head_count", 2),
+        ("attention.head_count_kv", 1),
+        ("attention.key_length", 16),
+        ("feed_forward_length", 16),
+        ("context_length", 64),
+    ];
+    let mut meta: std::collections::BTreeMap<_, _> = sizes.map(|(key, v)| (format!("qwen3.{key}"), MetaValue::U32(v))).into();
+    meta.insert("general.architecture".into(), MetaValue::String("qwen3".into()));
+    std::fs::create_dir_all(store.path().join("org--m")).unwrap();
+    std::fs::write(store.path().join("org--m").join("dense.gguf"), write_gguf(&meta, &[]).unwrap()).unwrap();
+    let resolve = |name: &str, options: &EngineOptions| resolve_in_at(&scan_store(store.path()).unwrap(), store.path(), name, options);
+
+    let paged = Experts::Paged { file_bytes: 4000, memory_bytes: 4000, stats: Arc::default() };
+    for (experts, left) in [(Some(paged), None), (None, Some("held"))] {
+        // A prefix cache larger than any machine: the new model never fits beside the held one.
+        let engine = EngineOptions { prefix_cache_bytes: 1 << 60, ..EngineOptions::default() };
+        let state = AppState::new(ServerConfig { engine, ..ServerConfig::default() });
+        crate::test_support::install(&state, "held", Scripted { experts, ..Scripted::saying(&["a"], 1) });
+        let mut slot = state.inner.engine.lock();
+        assert!(matches!(ensure_loaded_from(&mut slot, &state.inner, "dense", resolve), Err(ApiError::NoModel)));
+        assert_eq!(slot.as_ref().map(|loaded| loaded.name.as_str()), left, "only one that pages makes room");
+        assert_eq!(state.inner.made_room.lock().is_some(), left.is_none());
+    }
 }
 
 #[test]

@@ -1,9 +1,9 @@
 //! `deepseek2` through the registry, on the toy of [`super::mla_fixtures`] in each form its
 //! files come in.
 
-use super::mla_fixtures::{deepseek2, lite, softmax, stretched, unsplit, KV_RANK, N_PLAIN, N_ROT, N_VALUE, ROW};
+use super::mla_fixtures::{deepseek2, lite, softmax, stretched, unsplit, KV_RANK, N_PLAIN, N_ROT, ROW};
 use super::mla_reference;
-use super::moe_fixtures::{MoeToy, N_EMBD, N_HEAD};
+use super::moe_fixtures::{tensor, MoeToy, N_EMBD, N_HEAD};
 use super::moe_tests::{assert_near, assert_no_adapter, assert_not_streamed, bits, logits, logits_onto, TOKENS};
 use super::*;
 
@@ -152,7 +152,9 @@ fn a_prompts_bits_do_not_depend_on_the_blocks_it_is_cut_into() {
 
 #[test]
 fn an_older_files_wider_matrices_are_in_the_weights_memory() {
-    let of = |toy: MoeToy| {
+    let of = |mut toy: MoeToy| {
+        // The MTP block is in the file, and is not loaded.
+        toy.tensors.retain(|t| !t.name.starts_with("blk.3."));
         let (_dir, file) = toy.open();
         weight_memory(file.header()).unwrap() - file.header().weight_bytes().unwrap()
     };
@@ -164,13 +166,40 @@ fn an_older_files_wider_matrices_are_in_the_weights_memory() {
 }
 
 #[test]
-fn the_plan_has_what_attention_holds_for_this_family_alone() {
-    let (_dir, file) = deepseek2().open();
-    let memory = attention_memory(file.header()).unwrap();
-    assert_eq!(memory.per_token, (4 * N_HEAD * N_VALUE) as u64);
-    assert!(memory.fixed > 0);
-    let (_dir, file) = MoeToy::glm4moe().open();
-    assert_eq!(attention_memory(file.header()).unwrap(), StepMemory::default());
+fn regression_the_plan_has_what_a_step_holds_for_every_family() {
+    // regression: only this family's attention was counted, and no family's FFN.
+    let of = |toy: MoeToy| {
+        let (_dir, file) = toy.open();
+        step_memory(file.header(), DType::F32).unwrap()
+    };
+    // The normed row, the sum, the rows that chose an expert and what it makes of them, and in
+    // F32 the shared experts' gate, up and hidden rows of 128, with the 8-bit copy of one.
+    let toys = [MoeToy::glm4moe(), MoeToy::qwen3moe()].map(of);
+    assert_eq!(toys[0], StepMemory { per_token: 4 * (4 * 32 + 3 * 128 + 37), ..StepMemory::default() });
+    assert_eq!(toys[1], StepMemory { per_token: 4 * (4 * 32 + 3 * 64 + 19), ..StepMemory::default() });
+    let latent = of(deepseek2());
+    assert_eq!(latent.per_token, toys[0].per_token, "the same FFNs, which hold more than the heads' outputs");
+    assert!(latent.fixed > 0, "a block of tokens on its way through the compressed space");
+}
+
+#[test]
+fn regression_a_block_that_is_not_loaded_is_not_in_the_weights_memory() {
+    // regression: the MTP block of a file was counted with its experts, so a model that fits
+    // was refused, or read from disk.
+    for make in [MoeToy::glm4moe as fn() -> MoeToy, deepseek2] {
+        let bytes = |toy: MoeToy| {
+            let (_dir, file) = toy.open();
+            (weight_memory(file.header()).unwrap(), file.header().weight_bytes().unwrap())
+        };
+        let mut without = make();
+        without.tensors.retain(|t| !t.name.starts_with("blk.3."));
+        let ((memory, in_file), (want, less)) = (bytes(make()), bytes(without));
+        assert_eq!(memory, want);
+        assert!(in_file > less, "the file is as large as it is");
+    }
+    let mtp = [tensor("blk.1.nextn.eh_proj.weight", &[64, 32])];
+    let loads_it = crate::rope_scaling::tests::gguf("qwen35", &[("nextn_predict_layers", MetaValue::U32(1))], &mtp);
+    assert_eq!(weight_memory(loads_it.header()).unwrap(), 64 * 32 * 4, "qwen35 loads its MTP block");
 }
 
 #[test]

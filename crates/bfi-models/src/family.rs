@@ -10,14 +10,16 @@
 //! with qwen3's settings gives bit-identical logits (`lib_family_tests.rs`).
 
 use anyhow::{anyhow, ensure};
-use bfi_core::RopeParams;
+use bfi_core::{DType, RopeParams};
 use bfi_gguf::{MetaValue, ModelHeader};
 
 use crate::dense::Act;
+use crate::host_ops;
 use crate::layer_kinds::{is_mtp_name, run_layers, trunk_layers};
 use crate::mla::{self, LatentRules, LatentSpec};
 use crate::moe::{MoeRules, MoeSpec, SelectionBias};
 use crate::qwen3::{parse_attention_config, Qwen3Config};
+use crate::step_memory::{FfnRows, Products, StepMemory, Values};
 use crate::weights::refuse_biases;
 
 pub(crate) mod registry;
@@ -255,6 +257,32 @@ impl FamilyConfig {
     /// The window layer `il` attends over, if it is a local layer.
     pub(crate) fn window_of(&self, il: usize) -> Option<usize> {
         self.window.filter(|_| self.local.get(il).copied().unwrap_or(false))
+    }
+
+    /// What a step of a model of `family` holds, its products made as `products` says.
+    pub(crate) fn step_memory(&self, family: &Family, products: &Products, kv: DType) -> StepMemory {
+        let base = &self.base;
+        let (dims, n_embd) = (base.layer_dims(), base.n_embd as Values);
+        let dense = products.dense_ffn(n_embd, base.n_ff as Values, family.act, false, family.post_norms);
+        let ffn = match &self.moe {
+            // A model whose first layers are dense hands their hidden rows' memory on.
+            Some(moe) if moe.is_moe(base.n_layer - 1) => {
+                products.moe_ffn(n_embd, moe, if moe.is_moe(0) { FfnRows::default() } else { dense })
+            }
+            _ => dense,
+        };
+        let (attention, fixed) = match &self.latent {
+            Some(spec) => {
+                let outputs = (spec.n_head * spec.n_value) as Values;
+                (outputs + products.added(outputs, n_embd, false), spec.step_memory().fixed)
+            }
+            None => {
+                let heads = products.heads_attention(n_embd, dims.q_out() as Values, dims.kv_out() as Values, family.post_norms);
+                let window = self.window.filter(|&w| w < base.n_ctx && self.local.contains(&true));
+                (heads, window.map_or(0, |w| host_ops::chunk_bytes(w, dims.q_out())))
+            }
+        };
+        StepMemory::of(attention, ffn, base, kv).and_fixed(fixed)
     }
 }
 

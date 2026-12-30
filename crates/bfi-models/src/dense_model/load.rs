@@ -70,16 +70,26 @@ type OpenExperts<'a> = dyn Fn(&dyn Backend, &MoeSpec, &Qwen3Config) -> anyhow::R
 struct Streamed {
     family: &'static Family,
     cfg: FamilyConfig,
+    /// Given before the assembly, for a model that has some.
+    experts: Option<Arc<dyn ExpertStore>>,
 }
 
 /// [`load`]'s config and assembly, for a file whose tensors arrive one by one.
 pub(crate) fn open_streamed(family: &'static Family, h: &ModelHeader) -> anyhow::Result<Box<dyn AssembleBoxed>> {
-    Ok(Box::new(Streamed { family, cfg: family.parse(h)? }))
+    Ok(Box::new(Streamed { family, cfg: family.parse(h)?, experts: None }))
 }
 
 impl StreamedConfig for Streamed {
     fn attention(&mut self) -> &mut Qwen3Config {
         &mut self.cfg.base
+    }
+
+    fn moe(&self) -> Option<MoeSpec> {
+        self.cfg.moe
+    }
+
+    fn set_experts(&mut self, experts: Arc<dyn ExpertStore>) {
+        self.experts = Some(experts);
     }
 }
 
@@ -87,7 +97,11 @@ impl Assemble for Streamed {
     type Built = DenseModel;
 
     fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<DenseModel> {
-        assemble(self.family, self.cfg, backend, None, take)
+        let Self { family, cfg, experts } = self;
+        let given = experts.map(|experts| {
+            move |_: &dyn Backend, _: &MoeSpec, _: &Qwen3Config| -> anyhow::Result<Arc<dyn ExpertStore>> { Ok(Arc::clone(&experts)) }
+        });
+        assemble(family, cfg, backend, given.as_ref().map(|open| open as &OpenExperts<'_>), take)
     }
 }
 

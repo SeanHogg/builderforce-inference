@@ -28,7 +28,7 @@ fn v3() -> Vec<Key> {
         ("attention.key_length", 576),
         ("attention.value_length", 512),
         ("attention.key_length_mla", 192),
-        ("attention.value_length_mla", 192),
+        ("attention.value_length_mla", 128),
         ("attention.q_lora_rank", 1536),
         ("attention.kv_lora_rank", 512),
         ("rope.dimension_count", 64),
@@ -83,7 +83,7 @@ fn v3_keeps_one_row_of_576_numbers_a_layer_and_position() {
         kv_rank: 512,
         n_rot: 64,
         n_plain: 128,
-        n_value: 192,
+        n_value: 128,
         q_scale: spec.q_scale,
         block_tokens: 71,
     };
@@ -100,9 +100,9 @@ fn a_block_of_tokens_stays_in_its_bytes_and_the_outputs_grow_with_the_step() {
     // Three rows of 576 numbers a head, and a hidden row twice.
     let token = 4 * (3 * 128 * 576 + 2 * 7168);
     let memory = spec.step_memory();
-    assert_eq!(memory, StepMemory { per_token: 4 * 128 * 192, fixed: 71 * token });
+    assert_eq!(memory, StepMemory { per_token: 4 * 128 * 128, fixed: 71 * token, ..StepMemory::default() });
     assert!(memory.fixed <= BLOCK_BYTES && memory.fixed + token > BLOCK_BYTES);
-    assert_eq!((memory.bytes(0), memory.bytes(1000)), (memory.fixed, memory.fixed + 1000 * memory.per_token));
+    assert_eq!((memory.bytes(0, 4096), memory.bytes(1000, 4096)), (memory.fixed, memory.fixed + 1000 * memory.per_token));
     // Tokens wider than a block go one by one.
     let widest = LatentSpec { n_embd: usize::MAX, ..spec };
     assert_eq!((widest.token_bytes(), LatentSpec { block_tokens: 1, ..widest }.step_memory().fixed), (u64::MAX, u64::MAX));

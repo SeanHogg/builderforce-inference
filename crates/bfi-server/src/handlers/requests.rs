@@ -143,11 +143,11 @@ fn default_true() -> bool {
 
 /// The sampling a request asks for; without a `seed`, one of its own.
 pub(super) fn sample_params(max_tokens: Option<u32>, temperature: Option<f32>, seed: Option<&RequestSeed>) -> Result<SampleParams, ApiError> {
+    let unasked = SampleParams::unasked(RequestSeed::or_fresh(seed).map_err(ApiError::BadRequest)?);
     Ok(SampleParams {
-        max_tokens: max_tokens.unwrap_or(256),
-        temperature: temperature.unwrap_or(0.8),
-        seed: RequestSeed::or_fresh(seed).map_err(ApiError::BadRequest)?,
-        ..SampleParams::default()
+        max_tokens: max_tokens.unwrap_or(unasked.max_tokens),
+        temperature: temperature.unwrap_or(unasked.temperature),
+        ..unasked
     })
 }
 

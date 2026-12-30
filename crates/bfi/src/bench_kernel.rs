@@ -8,13 +8,17 @@
 //! Output is `key=value` lines (`format=bfi-bench-kernel/2`). /2 over /1: every dtype is
 //! timed through the backend, `simd=` / `threads=` / `backend_tokens=` / `backend_tok_s=`
 //! / `prefill_*` are new, and the GGUF table times through the backend, not the fused path.
+//! A weight is timed in the type a load holds it as. `tensors_skipped=` counts the weights of a
+//! GGUF that are not timed, which the sums then leave out.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use bfi_core::{row_gemv, Backend, CpuBackend, DType, Tensor};
-use bfi_gguf::{f32s_from_le, lookup_type, synthetic_blocks, synthetic_floats as activations, GgufFile};
+use bfi_gguf::{
+    f32s_from_le, lookup_type, synthetic_blocks, synthetic_floats as activations, GgmlType, GgufFile, ModelHeader, TensorInfo,
+};
 
 const SYNTH_LAYERS: usize = 48;
 const SYNTH_GEMV_PER_LAYER: usize = 7;
@@ -133,33 +137,20 @@ fn run_gguf(
         header.arch_u64("embedding_length").unwrap_or(0)
     );
     println!("backend_tokens={tokens}");
-    // A separate output head means token_embd is only a row lookup, never a GEMV.
-    let has_output = header.tensors.iter().any(|t| t.name == "output.weight");
-
-    let (mut total_s, mut total_prefill_s, mut n_timed) = (0.0f64, 0.0f64, 0usize);
+    let (matrices, n_skipped) = matrices(header);
+    let (mut total_s, mut total_prefill_s) = (0.0f64, 0.0f64);
     let prefill_col = if prefill.is_some() {
         "\tprefill_us"
     } else {
         ""
     };
     println!("tensor\tdtype\tn_out\tn_in\tmatmul_us\tgemv_s{prefill_col}");
-    for t in &header.tensors {
-        if t.dims.len() != 2 || (has_output && t.name == "token_embd.weight") {
-            continue;
-        }
-        let (Some(dtype), Some(ty)) = (DType::from_ggml(t.ggml_type), lookup_type(t.ggml_type))
-        else {
-            continue;
-        };
-        let (n_in, n_out) = (t.dims[0] as usize, t.dims[1] as usize);
-        if n_in == 0 || n_in % ty.block_elems != 0 {
-            continue;
-        }
-        let w = upload(backend, dtype, n_out, n_in, file.tensor_bytes(&t.name)?)?;
+    for m in &matrices {
+        let &Matrix { name, dtype, n_out, n_in, .. } = m;
+        let w = m.upload(backend, file.tensor_bytes(name)?)?;
         let secs = time_matmul(backend, &w, n_in, tokens, iters)?;
         let mut line = format!(
-            "{}\t{dtype:?}\t{n_out}\t{n_in}\t{:.1}\t{:.4}",
-            t.name,
+            "{name}\t{dtype:?}\t{n_out}\t{n_in}\t{:.1}\t{:.4}",
             secs * 1e6,
             rate(secs)
         );
@@ -170,15 +161,18 @@ fn run_gguf(
         }
         println!("{line}");
         total_s += secs;
-        n_timed += 1;
     }
-    if n_timed == 0 {
+    println!("tensors_skipped={n_skipped}");
+    if matrices.is_empty() {
         println!("note=no supported 2-D tensors; ran nothing");
         return Ok(());
     }
+    if n_skipped > 0 {
+        println!("note=sum_gemv_s and tok_s leave out {n_skipped} weights that were not timed (stacks of experts, or a type or width no kernel reads)");
+    }
     // Attention, norms and the rest: a flat 10% on top of the GEMVs.
     let attn_s = total_s * 0.10;
-    println!("tensors_timed={n_timed}");
+    println!("tensors_timed={}", matrices.len());
     println!("sum_gemv_s={total_s:.6}");
     println!("attn_norm_est_s={attn_s:.6}");
     println!("tok_s={:.4}", tokens as f64 * rate(total_s + attn_s));
@@ -193,17 +187,52 @@ fn run_gguf(
     Ok(())
 }
 
-fn upload(
-    backend: &dyn Backend,
+/// A weight of a file that is timed.
+struct Matrix<'a> {
+    name: &'a str,
+    /// The file's type.
+    ty: &'static GgmlType,
+    /// The type a load holds it as, which is what is timed.
     dtype: DType,
     n_out: usize,
     n_in: usize,
-    bytes: &[u8],
-) -> Result<Tensor> {
-    if dtype == DType::F32 {
-        return backend.upload_f32(&[n_out, n_in], &f32s_from_le(bytes));
+}
+
+impl<'a> Matrix<'a> {
+    /// `t` when it is one matrix that a kernel reads.
+    fn of(t: &'a TensorInfo) -> Option<Self> {
+        let &[n_in, n_out] = t.dims.as_slice() else { return None };
+        let (n_in, n_out) = (n_in as usize, n_out as usize);
+        let ty = lookup_type(t.ggml_type)?;
+        let dtype = DType::from_ggml(ty.held().id)?;
+        (n_in > 0 && n_in.is_multiple_of(ty.block_elems)).then_some(Self { name: &t.name, ty, dtype, n_out, n_in })
     }
-    backend.upload_quant(&[n_out, n_in], dtype, bytes)
+
+    /// The matrix as a load places it, from its `bytes` in the file.
+    fn upload(&self, backend: &dyn Backend, bytes: &[u8]) -> Result<Tensor> {
+        let shape = [self.n_out, self.n_in];
+        if self.dtype == DType::F32 {
+            return backend.upload_f32(&shape, &f32s_from_le(bytes));
+        }
+        let held = self.ty.held();
+        if held.id == self.ty.id {
+            return backend.upload_quant(&shape, self.dtype, bytes);
+        }
+        let mut converted = vec![0u8; self.ty.whole_blocks(bytes)? * held.block_bytes];
+        self.ty.convert_held(bytes, &mut converted)?;
+        backend.upload_quant_vec(&shape, self.dtype, converted)
+    }
+}
+
+/// The matrices of `header` to time, and how many other weights a token is multiplied by.
+fn matrices(header: &ModelHeader) -> (Vec<Matrix<'_>>, usize) {
+    // A separate output head means token_embd is only a row lookup, never a GEMV.
+    let has_output = header.tensors.iter().any(|t| t.name == "output.weight");
+    let multiplied = |t: &&TensorInfo| t.dims.len() >= 2 && !(has_output && t.name == "token_embd.weight");
+    let weights: Vec<&TensorInfo> = header.tensors.iter().filter(multiplied).collect();
+    let timed: Vec<Matrix<'_>> = weights.iter().filter_map(|&t| Matrix::of(t)).collect();
+    let n_skipped = weights.len() - timed.len();
+    (timed, n_skipped)
 }
 
 /// Mean seconds per `matmul_q` of `w` with a `[tokens, n_in]` activation, after one warmup.
@@ -259,6 +288,8 @@ pub fn synthetic_weights(kind: DType, n_out: usize, n_in: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use bfi_gguf::{TYPE_F32, TYPE_Q5_0};
+
     use super::*;
 
     #[test]
@@ -279,6 +310,51 @@ mod tests {
         assert!(parse_dtype("q2_k").is_err());
         assert_eq!(parse_dtype("PQ2_0").unwrap(), DType::PQ2_0);
         assert_eq!(parse_dtype("Q4-K").unwrap(), DType::Q4_K);
+    }
+
+    fn info(name: &str, ggml_type: u32, dims: &[u64]) -> TensorInfo {
+        TensorInfo { name: name.into(), dims: dims.to_vec(), ggml_type, offset: 0 }
+    }
+
+    fn header(tensors: &[TensorInfo]) -> ModelHeader {
+        let mut header = ModelHeader::from_bytes(&bfi_gguf::writer::write_gguf(&Default::default(), &[]).unwrap()).unwrap();
+        header.tensors = tensors.to_vec();
+        header
+    }
+
+    #[test]
+    fn regression_a_weight_that_is_converted_at_load_is_timed_as_it_is_held() {
+        // regression: Q5_0 has no kernel of its own, so its matrices were left out of the sums
+        // without a word.
+        let info = info("blk.0.attn_q.weight", TYPE_Q5_0, &[64, 3]);
+        let m = Matrix::of(&info).expect("a matrix that is timed");
+        assert_eq!((m.dtype, m.n_out, m.n_in), (DType::Q8_0, 3, 64));
+        let bytes = synthetic_blocks(TYPE_Q5_0, 6, 5).unwrap();
+        let held = CpuBackend.dequant(&m.upload(&CpuBackend, &bytes).unwrap()).unwrap();
+        let mut want = vec![0.0f32; 3 * 64];
+        bfi_gguf::dequant_tensor(m.ty, &bytes, &mut want).unwrap();
+        assert_eq!(held.as_f32().unwrap(), want);
+    }
+
+    #[test]
+    fn regression_the_weights_that_are_not_timed_are_counted() {
+        // regression: a model's stacks of experts were missing from the output and from tok_s.
+        let tensors = [
+            info("token_embd.weight", TYPE_F32, &[64, 8]),
+            info("blk.0.attn_norm.weight", TYPE_F32, &[64]),
+            info("blk.0.attn_q.weight", TYPE_F32, &[64, 64]),
+            info("blk.0.ffn_gate_exps.weight", TYPE_F32, &[64, 32, 4]),
+            info("blk.0.ffn_up_exps.weight", 7, &[64, 32]),
+            info("output.weight", TYPE_F32, &[64, 8]),
+        ];
+        let of = |tensors: &[TensorInfo]| {
+            let header = header(tensors);
+            let (timed, skipped) = matrices(&header);
+            (timed.iter().map(|m| m.name.to_string()).collect::<Vec<_>>(), skipped)
+        };
+        assert_eq!(of(&tensors), (vec!["blk.0.attn_q.weight".into(), "output.weight".into()], 2));
+        let (timed, _) = of(&tensors[..3]);
+        assert_eq!(timed, ["token_embd.weight", "blk.0.attn_q.weight"], "the embedding is the output head");
     }
 
     #[test]

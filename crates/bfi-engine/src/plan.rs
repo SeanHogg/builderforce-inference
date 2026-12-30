@@ -50,7 +50,7 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
     if o.get("backend").and_then(Value::as_str) == Some("cpu") {
         // What a CPU `load` serves: its KV type (`kvDtype`, as `load` parses it), no
         // storage-binding cap.
-        let kv = crate::loader::LoadOptions::from_json(Some(o)).cpu_kv_dtype();
+        let kv = crate::load_options::LoadOptions::from_json(Some(o)).cpu_kv_dtype();
         return shape.cpu_served_context(budget.unwrap_or(profile.cpu_kv_budget_bytes), kv);
     }
     let budget = budget.unwrap_or(DEFAULT_KV_BUDGET_BYTES);

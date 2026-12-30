@@ -68,8 +68,8 @@ pub trait StateRows: Any + Send + Sync {
     fn caps(&self) -> StateCaps;
     /// Bytes held.
     fn bytes(&self) -> usize;
-    /// A state of the first `n` tokens, with the capacity of the one snapshotted. An error,
-    /// and no state, when that memory cannot be had.
+    /// A state of the first `n` tokens, with the room a sequence of that length has, but no more
+    /// than the one snapshotted had. An error, and no state, when that memory cannot be had.
     fn restore(&self, n: usize) -> anyhow::Result<SeqState>;
     /// The `n`-token state `pages` hold end to end, the last of them being `self`. An error
     /// as for [`Self::restore`], or when they are not pages of one kind of store.

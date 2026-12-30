@@ -13,7 +13,9 @@ use bfi_gguf::dequant_tensor;
 
 use super::attention::Values;
 use super::gemv::Kernel;
-use crate::par;
+use super::ggml_ty;
+use super::matmul::RowKernel;
+use crate::{par, DType};
 
 /// Most F32 bytes one dequantized K or V copy may take; a longer context keeps the
 /// per-unit dequantize instead of allocating more.
@@ -35,6 +37,19 @@ impl Unpacked {
         let copy = if self.v_is_k { &self.k } else { &self.v };
         copy.as_deref().map_or(values, Values::F32)
     }
+}
+
+/// The most bytes the copies of one call take over a cache in `dtype` whose K and V rows have
+/// `values` values each; `one_cache` when the V rows are the K rows.
+pub fn unpacked_kv_bytes(dtype: DType, values: usize, one_cache: bool) -> u64 {
+    let Ok(ty) = ggml_ty(dtype.ggml_id()) else { return 0 };
+    if dtype == DType::F32 {
+        return 0;
+    }
+    // V rows are always copied, K rows only for a kernel that dequantizes them.
+    let keys = RowKernel::new(ty).whole_row_dequant().is_some();
+    let copies = if keys && !one_cache { 2 } else { 1 };
+    copies * (values as u64).saturating_mul(4).min(MAX_COPY_BYTES as u64)
 }
 
 /// The copies for `tq` queries over `rows` K/V rows of `d` values, or `None` when the
@@ -138,6 +153,24 @@ mod tests {
             attend(&q, keys, values, (tq, hq, d), (tq, 1), true).iter().map(|x| x.to_bits()).collect()
         };
         assert_eq!(bits(one), bits(two));
+    }
+
+    #[test]
+    fn the_planned_bytes_are_those_of_the_copies_a_call_makes() {
+        let (d, tq) = (64, MAX_UNIT_TOKENS + 1);
+        for dtype in [DType::F16, DType::Q8_0] {
+            let ty = lookup_type(dtype.ggml_id()).unwrap();
+            let row_bytes = d / ty.block_elems * ty.block_bytes;
+            let (k, v) = (vec![0u8; tq * row_bytes], vec![0u8; tq * row_bytes]);
+            let keys = Kernel::packed(ty.id, &k, d).unwrap().unwrap();
+            for (bytes, one_cache) in [(&k, true), (&v, false)] {
+                let un = once(keys, Values::Packed { ty, bytes, row_bytes }, (tq, tq, d), MAX_UNIT_TOKENS).unwrap();
+                let copied: usize = [&un.k, &un.v].into_iter().flatten().map(|copy| copy.len() * 4).sum();
+                assert_eq!(unpacked_kv_bytes(dtype, tq * d, one_cache), copied as u64, "{dtype:?}, one cache: {one_cache}");
+            }
+        }
+        assert_eq!(unpacked_kv_bytes(DType::F32, 1 << 20, false), 0, "read in place");
+        assert_eq!(unpacked_kv_bytes(DType::Q8_0, usize::MAX, false), MAX_COPY_BYTES as u64, "a longer cache is not copied");
     }
 
     #[test]

@@ -13,8 +13,9 @@ use crate::errors::EngineError;
 use crate::host::HostProfile;
 use crate::load_gpu::GpuSink;
 use crate::load_host::CpuSink;
-use crate::loader::{LoadOptions, Loaded};
-use crate::stream::{pump, ByteSource, TensorSink};
+use crate::load_options::LoadOptions;
+use crate::loader::Loaded;
+use crate::stream::{read_model, ByteSource, TensorSink};
 use crate::support::AdapterInfo;
 
 struct AutoSink<'a> {
@@ -60,6 +61,17 @@ impl TensorSink for AutoSink<'_> {
             self.gpu.accept(header, done).await
         }
     }
+
+    /// Before the choice: the CPU keeps it for a file that comes to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opened(&mut self, file: &Arc<bfi_gguf::GgufFile>) {
+        self.cpu.opened(file);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wants(&self, name: &str) -> bool {
+        !self.on_cpu() || self.cpu.wants(name)
+    }
 }
 
 pub async fn load(
@@ -77,9 +89,9 @@ pub async fn load(
         decided: false,
         is_draft: opts.is_draft,
     };
-    let read = pump(source, total_bytes, on_progress, &mut sink).await;
+    let read = read_model(source, opts.model_path.as_deref(), total_bytes, on_progress, &mut sink).await;
     if sink.on_cpu() {
-        return read.and_then(|()| sink.cpu.finish(opts)).map_err(EngineError::on_cpu);
+        return read.and_then(|()| sink.cpu.finish()).map_err(EngineError::on_cpu);
     }
     read?;
     sink.gpu.finish(opts).await

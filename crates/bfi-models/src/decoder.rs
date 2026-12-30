@@ -44,6 +44,21 @@ pub(crate) fn forward_rows(
     d.head(&x)
 }
 
+/// The start of every architecture's pass: [`embed_step`] after what `state` holds, and room in it
+/// for the tokens' K/V. Nothing is written to `state` before, so an error leaves it as it was.
+pub(crate) fn begin_step(
+    b: &dyn Backend,
+    tok_embd: &Tensor,
+    tokens: &[u32],
+    pos: &[i32],
+    state: &mut SeqState,
+    n_ctx: usize,
+) -> anyhow::Result<Tensor> {
+    let x = embed_step(b, tok_embd, tokens, pos, state.n, n_ctx)?;
+    state.make_room(tokens.len(), n_ctx)?;
+    Ok(x)
+}
+
 /// The checks every step makes (tokens present, one position per token, room in a KV cache
 /// of `n_ctx` that already holds `n_past`), then the token embeddings `[t, n_embd]`.
 pub(crate) fn embed_step(

@@ -8,12 +8,14 @@ use anyhow::Context;
 use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 
 use super::kept::{copied_memories, tensor_bytes, Kept};
+use super::room::kv_rows;
 use super::store::{Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 use super::{SeqState, StateLayout};
 use crate::kv_plan::KvValues;
 
 pub struct HostState {
-    /// One per layer: `[n_ctx, n_head_kv, head_dim]`, with no rows for a recurrent layer.
+    /// One per layer: `[rows, n_head_kv, head_dim]`, with no rows for a recurrent layer. The rows
+    /// are those there is room for now ([`SeqState::make_room`]), not the model's context.
     pub k: Vec<Tensor>,
     /// As [`Self::k`]; empty for a model whose values are in its key rows
     /// ([`KvValues::InKeyRow`]).
@@ -77,8 +79,7 @@ impl HostState {
         &mut self.recurrent[at]
     }
 
-    /// Whether the K/V tensors are exactly `n` rows long (the GPU export), not a full
-    /// context's capacity.
+    /// Whether the K/V tensors are exactly `n` rows long (the GPU export), with no room for more.
     fn is_exact(&self, n: usize) -> bool {
         self.k.first().is_some_and(|t| t.shape.first() == Some(&n))
     }
@@ -161,7 +162,7 @@ impl StateRows for HostRows {
     }
 
     fn restore(&self, n: usize) -> anyhow::Result<SeqState> {
-        let back = |kept: &[Kept]| kept.iter().map(Kept::restore).collect::<anyhow::Result<Vec<_>>>();
+        let back = |kept: &[Kept]| kept.iter().map(|kept| kept.restore(n)).collect::<anyhow::Result<Vec<_>>>();
         Ok(SeqState::from_host(n, back(&self.k)?, back(&self.v)?, copied_memories(&self.recurrent)?))
     }
 
@@ -170,7 +171,8 @@ impl StateRows for HostRows {
         let pages = pages.iter().map(|&p| (p as &dyn Any).downcast_ref::<Self>()).collect::<Option<Vec<_>>>().context(FOREIGN)?;
         let lay = |pick: fn(&Self) -> &Vec<Kept>, l: usize| {
             let layer = pages.iter().map(|page| pick(page).get(l)).collect::<Option<Vec<_>>>().context(FOREIGN)?;
-            Kept::join(&layer, self.exact.then_some(n))
+            let lead = if self.exact { n } else { layer.last().map_or(n, |tip| kv_rows(n, tip.capacity())) };
+            Kept::join(&layer, lead)
         };
         let layers = self.k.len();
         let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<anyhow::Result<Vec<_>>>()?;

@@ -1,15 +1,18 @@
 //! The threads that read experts from the file and place them on the backend, and the lock they
 //! share with the callers that wait. Nobody reads or places with that lock held.
 
+mod refusal;
+
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
-use bfi_core::{panic_message, with_sequential, Backend, Tensor};
+use bfi_core::{panic_message, with_sequential, zeroed_vec, Backend, Tensor};
 use bfi_gguf::GgufFile;
 
+use self::refusal::Freed;
 use super::cache::{Arriving, Cache, Held, Key};
 use crate::moe::paged_stats::ExpertStats;
 use crate::moe::store::Expert;
@@ -56,11 +59,27 @@ pub(super) struct Shared {
     pub(super) refused: std::sync::atomic::AtomicU64,
 }
 
+/// One projection of one expert to read.
+struct Job {
+    key: Key,
+    part: usize,
+    ordered: Instant,
+}
+
 pub(super) struct State {
-    pub(super) cache: Cache,
-    /// The projections nobody reads yet, by expert.
-    pub(super) jobs: VecDeque<(Key, usize)>,
-    pub(super) closed: bool,
+    cache: Cache,
+    /// Those nobody reads yet.
+    jobs: VecDeque<Job>,
+    closed: bool,
+    /// Readers at a job. One that waits for memory is not.
+    reading: usize,
+    freed: Freed,
+}
+
+impl State {
+    pub(super) fn new(cache: Cache) -> Self {
+        Self { cache, jobs: VecDeque::new(), closed: false, reading: 0, freed: Freed::default() }
+    }
 }
 
 impl Shared {
@@ -85,7 +104,8 @@ impl Shared {
             if let Some((held, missing)) = state.cache.admit(layer, experts, bytes) {
                 self.stats.count_asked(held.len(), held.len() - missing.len());
                 self.stats.set_held(self.buffers + state.cache.used());
-                state.jobs.extend(missing.into_iter().flat_map(|key| (0..3).map(move |part| (key, part))));
+                let ordered = Instant::now();
+                state.jobs.extend(missing.into_iter().flat_map(|key| (0..3).map(move |part| Job { key, part, ordered })));
                 drop(state);
                 self.work.notify_all();
                 return held;
@@ -118,10 +138,11 @@ impl Shared {
     }
 
     /// The next projection to read; `None` when the readers are to end.
-    fn next_job(&self) -> Option<(Key, usize)> {
+    fn next_job(&self) -> Option<Job> {
         let mut state = self.lock();
         while !state.closed {
             if let Some(job) = state.jobs.pop_front() {
+                state.reading += 1;
                 return Some(job);
             }
             state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
@@ -131,11 +152,15 @@ impl Shared {
 
     /// One reader's life. Its handles to `file` are its own.
     pub(super) fn read_until_closed(&self, file: &GgufFile) {
-        while let Some((key, part)) = self.next_job() {
+        while let Some(job) = self.next_job() {
+            self.stats.clocks().taken(job.ordered.elapsed());
+            let Job { key, part, .. } = job;
             // A caller waits for every part, so a panic must be an answer too.
-            let got = catch_unwind(AssertUnwindSafe(|| self.read(file, key, part)));
+            let got = catch_unwind(AssertUnwindSafe(|| self.read_making_room(file, &job)));
             let got = got.unwrap_or_else(|panic| Err(anyhow!("blk.{}, expert {}: {}", key.0, key.1, panic_message(panic.as_ref()))));
             let mut state = self.lock();
+            state.reading -= 1;
+            state.freed.given_back += 1;
             let last = state.cache.put(key, part, got);
             self.stats.set_held(self.buffers + state.cache.used());
             drop(state);
@@ -149,19 +174,19 @@ impl Shared {
     fn read(&self, file: &GgufFile, (layer, expert): Key, part: usize) -> anyhow::Result<Tensor> {
         let layer = self.layers[layer].as_ref().context("a dense layer has no experts")?;
         let Projection { name, ggml_type, dims, bytes } = &layer.projections[part];
-        let mut buffer = Vec::new();
         // Exactly: the backend may keep the buffer as it is.
-        buffer.try_reserve_exact(*bytes as usize).with_context(|| format!("{name}, expert {expert}: no memory for {bytes} bytes"))?;
-        buffer.resize(*bytes as usize, 0u8);
+        let mut buffer: Vec<u8> = zeroed_vec(*bytes as usize).with_context(|| format!("{name}, expert {expert}"))?;
         let start = u64::from(expert) * bytes;
-        let read = file.read_tensor_range(name, start..start + bytes, &mut buffer);
+        let clocks = self.stats.clocks();
+        let read = clocks.reading(|| file.read_tensor_range(name, start..start + bytes, &mut buffer));
         // Asked after the read, and before its error: another file written in this one's place
         // has other bytes here, or none.
         file.check_unchanged(name)?;
         read?;
         self.stats.count_read(*bytes);
         // The compute threads are not this one's to use.
-        let placed = with_sequential(|| self.tables.place(self.backend.as_ref(), name, *ggml_type, dims, buffer.into(), None));
+        let place = || with_sequential(|| self.tables.place(self.backend.as_ref(), name, *ggml_type, dims, buffer.into(), None));
+        let placed = clocks.placing(place);
         placed.with_context(|| format!("{name}, expert {expert}"))
     }
 }

@@ -39,15 +39,32 @@ fn experts(e: &Value) -> Option<String> {
         "paged" => {
             let hits = e.get("hitRate").and_then(Value::as_f64).map_or_else(|| "-".into(), |rate| format!("{:.1}%", rate * 100.0));
             format!(
-                "  experts paged: {} of a {} budget held, hit rate {hits}, {} read; one token uses {}",
+                "  experts paged: {} of a {} budget held, hit rate {hits}, {} read; one token uses {}{}",
                 bytes("heldBytes"),
                 bytes("budgetBytes"),
                 bytes("bytesRead"),
-                bytes("bytesPerToken")
+                bytes("bytesPerToken"),
+                e.get("times").and_then(expert_times).unwrap_or_default()
             )
         }
         memory => format!("  experts {memory}: {}; one token uses {}", bytes("fileBytes"), bytes("bytesPerToken")),
     })
+}
+
+/// Where the time of paged experts went since the load; `None` before the first read, and from a
+/// server that does not say.
+fn expert_times(times: &Value) -> Option<String> {
+    let total = |key: &str| times.get(key).and_then(Value::as_u64);
+    let jobs = total("jobs").filter(|&jobs| jobs > 0)?;
+    let each = |key: &str| Some(total(key)? as f64 / jobs as f64 / 1e6);
+    Some(format!(
+        "; waited {:.1} s for {jobs} reads by {} readers, each {:.2} ms queued, {:.2} ms read, {:.2} ms placed",
+        total("waitedNs")? as f64 / 1e9,
+        total("readers")?,
+        each("queuedNs")?,
+        each("readNs")?,
+        each("placedNs")?
+    ))
 }
 
 /// One loaded model. Its device is the server's to say: a server too old to say it leaves
@@ -116,6 +133,18 @@ mod tests {
         ];
         assert_eq!(lines, want, "{shown}");
         assert_eq!(shown.lines().count(), 7, "a row and a line for each: {shown}");
+    }
+
+    #[test]
+    fn the_line_of_paged_experts_ends_with_where_their_time_went() {
+        let times = json!({ "waitedNs": 2_500_000_000u64, "queuedNs": 8_000_000, "readNs": 4_000_000, "placedNs": 1_000_000, "jobs": 4, "readers": 8 });
+        assert_eq!(
+            expert_times(&times).unwrap(),
+            "; waited 2.5 s for 4 reads by 8 readers, each 2.00 ms queued, 1.00 ms read, 0.25 ms placed"
+        );
+        let shown = experts(&json!({ "memory": "paged", "times": times })).unwrap();
+        assert!(shown.ends_with("0.25 ms placed"), "{shown}");
+        assert_eq!(expert_times(&json!({ "jobs": 0 })), None);
     }
 
     #[test]

@@ -101,6 +101,9 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     for (test, read) in [(format!("pp{pp}"), pp_read), (format!("tg{tg}"), tg_read)] {
         if let Some(read) = read {
             println!("{}", read.line(&test));
+            if let Some(line) = read.decode_line(&test) {
+                println!("{line}");
+            }
         }
     }
     println!("{}", peak_memory_line());

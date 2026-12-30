@@ -20,8 +20,8 @@ pub(super) fn f32_tensor(name: &str, n: u64) -> TensorWrite {
 }
 
 /// A header of these `{arch}.*` keys and the others a load requires: a feed-forward width, a
-/// trained context and, for `qwen35`, delta layers with the full layers' K/V heads and no
-/// conv history.
+/// trained context; for `qwen35`, delta layers with the full layers' K/V heads and no conv
+/// history; and for `qwen3moe`, experts in every block.
 pub(crate) fn gguf(arch: &str, keys: &[(&str, u32)], layer_types: Option<Vec<MetaValue>>) -> Vec<u8> {
     let mut sizes = BTreeMap::from([("feed_forward_length", 16), ("context_length", 32_768)]);
     sizes.extend(keys.iter().copied());
@@ -30,10 +30,24 @@ pub(crate) fn gguf(arch: &str, keys: &[(&str, u32)], layer_types: Option<Vec<Met
         sizes.extend([("ssm.group_count", heads), ("ssm.time_step_rank", heads), ("ssm.state_size", width)]);
         sizes.extend([("ssm.conv_kernel", 1), ("ssm.inner_size", heads * width)]);
     }
+    let mut tensors = vec![f32_tensor("token_embd.weight", 8)];
+    if arch == "qwen3moe" {
+        // A load checks every stack of experts by the header.
+        for (key, default) in [("expert_count", 4), ("expert_used_count", 2), ("expert_feed_forward_length", 16)] {
+            sizes.entry(key).or_insert(default);
+        }
+        let [width, hidden, experts] = ["embedding_length", "expert_feed_forward_length", "expert_count"].map(|key| u64::from(sizes[key]));
+        for block in 0..sizes["block_count"] {
+            for (part, n_in, n_out) in [("gate", width, hidden), ("up", width, hidden), ("down", hidden, width)] {
+                let stack = f32_tensor(&format!("blk.{block}.ffn_{part}_exps.weight"), n_in * n_out * experts);
+                tensors.push(TensorWrite { dims: vec![n_in, n_out, experts], ..stack });
+            }
+        }
+    }
     let mut meta: BTreeMap<_, _> = sizes.iter().map(|(key, &v)| (format!("{arch}.{key}"), MetaValue::U32(v))).collect();
     meta.insert("general.architecture".into(), MetaValue::String(arch.into()));
     meta.extend(layer_types.map(|kinds| (format!("{arch}.attention.layer_types"), MetaValue::Array(kinds))));
-    write_gguf(&meta, &[f32_tensor("token_embd.weight", 8)]).unwrap()
+    write_gguf(&meta, &tensors).unwrap()
 }
 
 /// A whole qwen3moe file of one block and eight tokens, `a` to `h`, every weight 1: of its four

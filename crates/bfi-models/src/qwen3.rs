@@ -17,6 +17,7 @@ use crate::state::{Logits, SeqState, StateLayout};
 use crate::lora::LoraAdapter;
 #[cfg(any(test, feature = "webgpu"))]
 use crate::lora::StreamMerge;
+use crate::step_memory::{Products, StepMemory, Values};
 use crate::streamed::{Assemble, StreamedConfig, Take};
 use crate::rope_scaling::RopeScaling;
 use crate::tutil;
@@ -82,6 +83,15 @@ impl Architecture for Qwen3Arch {
 
     fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape> {
         Ok(dense_config(header)?.sequence_shape())
+    }
+
+    fn step_memory(&self, header: &ModelHeader, kv: DType) -> anyhow::Result<StepMemory> {
+        let cfg = dense_config(header)?;
+        let (dims, products) = (cfg.layer_dims(), Products::of(header, cfg.n_layer));
+        let n_embd = cfg.n_embd as Values;
+        let attention = products.heads_attention(n_embd, dims.q_out() as Values, dims.kv_out() as Values, false);
+        let ffn = products.dense_ffn(n_embd, cfg.n_ff as Values, Act::SwiGlu, false, false);
+        Ok(StepMemory::of(attention, ffn, &cfg, kv))
     }
 
     fn load_gguf_adapted(
@@ -283,7 +293,7 @@ impl Assemble for Qwen3Config {
 impl Decoder for Qwen3Model {
     fn hidden(&self, tokens: &[u32], pos: &[i32], state: &mut SeqState) -> anyhow::Result<Tensor> {
         let b = self.backend.as_ref();
-        let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, self.cfg.n_ctx)?;
+        let mut x = decoder::begin_step(b, &self.tok_embd, tokens, pos, state, self.cfg.n_ctx)?;
         let t = tokens.len();
 
         let cfg = &self.cfg;
@@ -297,11 +307,13 @@ impl Decoder for Qwen3Model {
                 .matmul_many(&[&layer.dense.wq, &layer.dense.wk, &layer.dense.wv], &h)?
                 .try_into()
                 .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
+            drop(h);
             // Q/K RMSNorm per head (last dim = head_dim), then classic RoPE.
             let norm = QkNorm { q: &layer.q_norm, k: &layer.k_norm, eps };
             let rope = |x: &mut Tensor| b.rope(x, pos, &self.rope);
             let attn = dims.full_attention(b, [q, k, v], norm, rope, state, i)?;
             x = b.matmul_add(&layer.dense.wo, &attn, &x)?;
+            drop(attn);
             x = layer.dense.ffn_with(b, &x, eps, Act::SwiGlu, None, &mut spare)?;
         }
 

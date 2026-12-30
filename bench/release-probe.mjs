@@ -17,11 +17,12 @@ import { runProbe } from './run-probe.mjs';
 
 const PROMPT = 'The capital of France is';
 const TIMEOUT_MS = 900_000;
+const HELP_TIMEOUT_MS = 60_000;
 const script = (name) => join(dirname(fileURLToPath(import.meta.url)), name);
 
 /** Per kind of build: the file it is known by, and the command that answers a prompt on a GGUF. */
 export const KINDS = {
-  cli: { binary: (bin) => bin, command: (bin, gguf) => [resolve(bin), ['run', gguf, PROMPT]] },
+  cli: { binary: (bin) => bin, command: (bin, gguf, flags = []) => [resolve(bin), ['run', gguf, PROMPT, ...flags]] },
   node: {
     binary: (bin) => join(bin, `bfi_node.${process.platform}-${process.arch}.node`),
     command: (bin, gguf) => [process.execPath, [script('probe-node.mjs'), bin, gguf, PROMPT]],
@@ -63,9 +64,19 @@ export function sourceCommit(binary, hash) {
   return (file.startsWith('threads/') && source.threadsCommit) || source.commit;
 }
 
+/**
+ * `--raw` for a CLI whose `run --help` lists it, so that its answer is greedy and not empty by
+ * chance. An older release has no such option, and is greedy without it.
+ */
+export async function runFlags({ kind, bin }, run = runProbe) {
+  if (kind !== 'cli') return [];
+  const { out } = await run(resolve(bin), ['run', '--help'], process.env, HELP_TIMEOUT_MS, { name: 'run --help' });
+  return /^\s+--raw(\s|$)/m.test(out) ? ['--raw'] : [];
+}
+
 /** One model's run: `ran` when it printed text and exited 0, or was `killed` because it did not exit (run-probe.mjs). */
-export async function probe({ kind, bin }, name, gguf, run = runProbe) {
-  const { code, out, err, seconds, killed } = await run(...KINDS[kind].command(bin, gguf), process.env, TIMEOUT_MS, { name: `${name}, ${kind}` });
+export async function probe({ kind, bin, flags }, name, gguf, run = runProbe) {
+  const { code, out, err, seconds, killed } = await run(...KINDS[kind].command(bin, gguf, flags), process.env, TIMEOUT_MS, { name: `${name}, ${kind}` });
   return { name, file: basename(gguf), code, seconds, killed, stdout: out, stderr: err, ran: code === 0 && out.trim() !== '' };
 }
 
@@ -95,7 +106,8 @@ if (process.argv[1]?.endsWith('release-probe.mjs')) {
   const build = { label: o.label, kind: o.kind, hash, commit: sourceCommit(binary, hash), required: o.required };
   mkdirSync(o.dir, { recursive: true });
   const results = [];
-  for (const m of o.models) results.push(await probe(o, m.name, await fetchModel(m, resolve(o.dir))));
+  const probed = { ...o, flags: await runFlags(o) };
+  for (const m of o.models) results.push(await probe(probed, m.name, await fetchModel(m, resolve(o.dir))));
   const report = toMarkdown(results, build);
   console.log(report);
   mkdirSync(o.out, { recursive: true });

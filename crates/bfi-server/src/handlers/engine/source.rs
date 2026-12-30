@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use bfi_gguf::{model_files, model_name};
-use bfi_runtime::{EngineOptions, Experts, LoraDir, OnceReport, SpecDraft};
+use bfi_runtime::{EngineOptions, Experts, HeldModel, LoraDir, OnceReport, SpecDraft};
 
 use super::freshness::{adapter_files, Artifact, Origin, StampedFile};
 use super::{load_error, named_model_options, reaches_tenant, spans, ApiError, ToLoad};
@@ -112,7 +112,7 @@ pub(super) fn ensure_loaded_by(
     inner: &Inner,
     model: &str,
     resolve: impl Fn(&str, &EngineOptions) -> Result<ToLoad, ApiError>,
-    needs_room: impl Fn(&Path, &EngineOptions, bool) -> bool,
+    needs_room: impl Fn(&Path, &EngineOptions, HeldModel) -> bool,
     load: impl Fn(&Path, EngineOptions) -> anyhow::Result<(Box<dyn ServeEngine>, f64)>,
 ) -> Result<(), ApiError> {
     let configured = inner.model_path.as_deref();
@@ -165,7 +165,8 @@ pub(super) fn ensure_loaded_by(
                 if let Some(held) = slot.as_ref() {
                     let unwanted = outdated || held.is_outdated();
                     let pages = matches!(held.engine.experts(), Some(Experts::Paged { .. }));
-                    if unwanted || held.engine.is_on_gpu() || needs_room(&path, &options, pages) {
+                    let gives = HeldModel { pages, bytes: held.engine.held_bytes() };
+                    if unwanted || held.engine.is_on_gpu() || needs_room(&path, &options, gives) {
                         let made_room = (!unwanted).then(|| held.name.clone());
                         inner.evict(slot, made_room);
                     }

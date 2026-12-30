@@ -4,9 +4,10 @@ use anyhow::{anyhow, ensure};
 use bfi_gguf::ModelHeader;
 
 use crate::header_shape::{check_header_shape, ModelSize};
-use crate::kv_plan::{KvValues, StepMemory};
+use crate::kv_plan::KvValues;
 use crate::qwen3::Qwen3Config;
 use crate::rope_scaling::log_multiplier;
+use crate::step_memory::StepMemory;
 use crate::weights::arch_usize;
 
 /// The bytes a block of tokens may hold on its way through a layer's attention: enough that a
@@ -93,6 +94,7 @@ impl LatentSpec {
         StepMemory {
             per_token: 4 * (self.n_head * self.n_value) as u64,
             fixed: (self.block_tokens as u64).saturating_mul(self.token_bytes()),
+            ..StepMemory::default()
         }
     }
 

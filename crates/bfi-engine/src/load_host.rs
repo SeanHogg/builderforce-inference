@@ -12,59 +12,98 @@
 use std::sync::Arc;
 
 use bfi_core::{Backend, CpuBackend, DType};
+#[cfg(not(target_arch = "wasm32"))]
+use bfi_gguf::GgufFile;
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::{weight_memory, LoraAdapter, SequenceShape, StreamLoader};
+use bfi_models::{step_memory, weight_memory, ExpertSizes, LoraAdapter, SequenceShape, StreamLoader};
 use bfi_runtime::Tokenizer;
 
+use crate::chat::MAX_DRAFT_LEN;
 use crate::errors::{classify, error, EngineError, Kind};
+use crate::experts::{self, Room, Settled};
 use crate::fallback::Fallback;
 use crate::host::HostProfile;
-use crate::loader::{tokenizer_for, LoadOptions, Loaded};
-use crate::runner::Runner;
-use crate::stream::{pump, ByteSource, TensorSink};
+use crate::load_options::LoadOptions;
+use crate::loader::{tokenizer_for, Loaded};
+use crate::runner::{Runner, CPU_PREFILL_YIELD_TOKENS};
+use crate::stream::{read_model, ByteSource, TensorSink};
 
 pub(crate) struct CpuSink {
+    opts: LoadOptions,
     kv_budget: u64,
     kv_dtype: DType,
     memory_cap: u64,
-    planned: usize,
     /// Merged into the tensors it targets as they stream in.
     adapter: Option<Arc<LoraAdapter>>,
     /// Why an `auto` engine loads the file here: goes into the model's info, or beside the
     /// CPU's own refusal.
     pub(crate) instead: Option<Fallback>,
-    pending: Option<(StreamLoader, Tokenizer)>,
+    /// The model's file, when the host gave its path.
+    #[cfg(not(target_arch = "wasm32"))]
+    file: Option<Arc<GgufFile>>,
+    pending: Option<Pending>,
+}
+
+/// A model whose header was accepted.
+struct Pending {
+    loader: StreamLoader,
+    tokenizer: Tokenizer,
+    /// The context it will serve.
+    planned: usize,
+    /// Of a model with experts: where they are, and what the prefix cache and a draft got.
+    settled: Option<Settled>,
+    /// The memory it was checked for.
+    takes: u64,
 }
 
 impl CpuSink {
     pub(crate) fn new(profile: &HostProfile, opts: &LoadOptions, adapter: Option<Arc<LoraAdapter>>) -> Self {
         Self {
+            opts: opts.clone(),
             kv_budget: opts.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes),
             kv_dtype: opts.cpu_kv_dtype(),
             memory_cap: profile.cpu_memory_cap,
-            planned: 0,
             adapter,
             instead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file: None,
             pending: None,
         }
     }
 
     /// The model, once every tensor has arrived.
-    pub(crate) fn finish(self, opts: LoadOptions) -> Result<Loaded, EngineError> {
-        let (loader, tokenizer) = self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
+    pub(crate) fn finish(self) -> Result<Loaded, EngineError> {
+        let mut opts = self.opts;
+        let Pending { loader, tokenizer, planned, settled, takes } =
+            self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
         let session = loader
-            .finish(self.planned, self.kv_dtype)
+            .finish(planned, self.kv_dtype)
             .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
+        opts.prefix_cache_bytes = settled.as_ref().map(|settled| settled.prefix_cache).or(opts.prefix_cache_bytes);
         let mut loaded = Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache());
         loaded.fallback = self.instead;
+        loaded.takes = takes;
+        if let Some(settled) = settled {
+            (loaded.experts, loaded.left) = (Some(settled.experts), Some(settled.left));
+        }
         Ok(loaded)
+    }
+
+    /// The most tokens a pass computes: a group of a prompt, or the check of a draft and the
+    /// token before it.
+    fn longest_pass(&self) -> usize {
+        if self.opts.draft_model.is_some() {
+            MAX_DRAFT_LEN + 1
+        } else {
+            CPU_PREFILL_YIELD_TOKENS
+        }
     }
 
     fn place(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
         if self.pending.is_none() {
             self.start(header)?;
         }
-        let (loader, _) = self.pending.as_mut().expect("started above");
+        let loader = &mut self.pending.as_mut().expect("started above").loader;
         for t in done {
             loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
         }
@@ -73,25 +112,52 @@ impl CpuSink {
 
     fn start(&mut self, header: &ModelHeader) -> Result<(), EngineError> {
         let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
-        let loader = StreamLoader::new_adapted(backend, header, self.adapter.clone())
-            .map_err(|e| classify(Kind::LoadFailed, &e))?;
+        let failed = |e: anyhow::Error| classify(Kind::LoadFailed, &e);
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut loader = StreamLoader::new_adapted(backend, header, self.adapter.clone()).map_err(failed)?;
         let shape = loader.sequence_shape();
         let planned = shape.cpu_served_context(self.kv_budget, self.kv_dtype);
         // Merged adapter targets are held as f32, not packed.
         let merged = self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header));
-        let weights = weight_memory(header).map_err(|e| classify(Kind::LoadFailed, &e))? + merged;
-        let need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
-        if need > self.memory_cap {
-            return Err(error(
-                Kind::CpuMemoryExceeded,
-                format!(
-                    "{weights} bytes of weights + {} need {need} bytes, over this host's {} for the CPU backend; lower kvBudgetBytes ({})",
-                    kept(&shape, planned), self.memory_cap, self.kv_budget
-                ),
-            ));
+        let weights = weight_memory(header).map_err(failed)? + merged;
+        let sizes = ExpertSizes::of(header).map_err(failed)?;
+        let mut need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
+        if sizes.is_some() {
+            // The working set in that is sized for models without experts.
+            let step = step_memory(header, self.kv_dtype).map_err(failed)?;
+            need = need.saturating_add(step.bytes(self.longest_pass() as u64, planned as u64));
         }
-        self.planned = planned;
-        self.pending = Some((loader, tokenizer_for(header)?));
+        let cap = self.memory_cap;
+        let over = || {
+            let kept = kept(&shape, planned);
+            let budget = self.kv_budget;
+            let why = format!("{weights} bytes of weights + {kept} need {need} bytes, over this host's {cap} for the CPU backend; lower kvBudgetBytes ({budget})");
+            error(Kind::CpuMemoryExceeded, why)
+        };
+        let settled = match &sizes {
+            None if need > cap => return Err(over()),
+            None => None,
+            Some(sizes) => {
+                let room = Room::new(&self.opts, need, weights, cap);
+                #[cfg(not(target_arch = "wasm32"))]
+                let placed = experts::from_file(&self.opts, self.file.as_deref(), &mut loader, sizes, room)?;
+                #[cfg(target_arch = "wasm32")]
+                let placed: Option<Settled> = None;
+                match placed {
+                    Some(settled) => Some(settled),
+                    None if need > cap => {
+                        let e = over();
+                        return Err(match experts::would_page(&self.opts, sizes, need, cap) {
+                            Some(hint) => e.noting(hint),
+                            None => e,
+                        });
+                    }
+                    None => Some(room.resident(sizes)),
+                }
+            }
+        };
+        let tokenizer = tokenizer_for(header)?;
+        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need });
         Ok(())
     }
 }
@@ -116,6 +182,16 @@ impl TensorSink for CpuSink {
     async fn accept(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
         self.place(header, done).map_err(|e| refused(&self.instead, e))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opened(&mut self, file: &Arc<GgufFile>) {
+        self.file = Some(Arc::clone(file));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wants(&self, name: &str) -> bool {
+        self.pending.as_ref().is_none_or(|pending| pending.loader.wants(name))
+    }
 }
 
 pub async fn load(
@@ -126,19 +202,19 @@ pub async fn load(
     opts: LoadOptions,
     adapter: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
-    load_into(CpuSink::new(profile, &opts, adapter), source, total_bytes, on_progress, opts).await
+    load_into(CpuSink::new(profile, &opts, adapter), source, total_bytes, on_progress).await
 }
 
-/// [`load`] into `sink`, made for the same `opts`.
+/// [`load`] into `sink`, by the options it was made for.
 pub(crate) async fn load_into(
     mut sink: CpuSink,
     source: &mut impl ByteSource,
     total_bytes: f64,
     on_progress: &mut dyn FnMut(f64, f64),
-    opts: LoadOptions,
 ) -> Result<Loaded, EngineError> {
-    let read = pump(source, total_bytes, on_progress, &mut sink).await;
-    read.and_then(|()| sink.finish(opts)).map_err(EngineError::on_cpu)
+    let path = sink.opts.model_path.clone();
+    let read = read_model(source, path.as_deref(), total_bytes, on_progress, &mut sink).await;
+    read.and_then(|()| sink.finish()).map_err(EngineError::on_cpu)
 }
 
 #[cfg(test)]

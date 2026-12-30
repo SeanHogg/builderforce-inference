@@ -10,6 +10,9 @@ use super::*;
 use crate::engine_port::scripted::Scripted;
 use crate::{AppState, ServerConfig};
 
+/// The bytes each engine that is loaded here says it gives back.
+const HELD: u64 = 5000;
+
 /// A server over a store of its own that counts its loads and its resolutions.
 struct Served {
     store: tempfile::TempDir,
@@ -97,15 +100,17 @@ impl Served {
                 experts: self.pages.get().then_some(paged),
                 gpu_lost: self.gpu_lost.get(),
                 on_gpu: self.on_gpu.get(),
+                held_bytes: HELD,
                 memory: Some(Arc::clone(&self.memory)),
                 ..Scripted::saying(&["a"], 1)
             };
             Ok((Box::new(engine) as Box<dyn crate::engine_port::ServeEngine>, 1.0))
         };
         // The answers of `bfi_runtime::needs_the_room`, without the sizes.
-        let needs_room = |path: &Path, _: &EngineOptions, held_pages: bool| {
+        let needs_room = |path: &Path, _: &EngineOptions, held: HeldModel| {
             assert!(path.is_file(), "{}", path.display());
-            let asks = !self.too_large.get() && (held_pages || !self.dense.get());
+            assert_eq!(held.bytes, HELD, "what the engine says");
+            let asks = !self.too_large.get() && (held.pages || !self.dense.get());
             asks && self.living() >= self.room.get()
         };
         let mut slot = self.state.inner.engine.lock();

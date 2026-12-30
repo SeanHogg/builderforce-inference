@@ -106,6 +106,22 @@ fn a_smaller_budget_drops_what_is_over_it_at_the_next_call() {
 }
 
 #[test]
+fn what_is_dropped_for_the_system_is_idle_and_goes_in_the_same_order() {
+    let mut cache = cache(4, 100);
+    let (held, missing) = cache.admit(0, &[0], BYTES).unwrap();
+    place(&mut cache, missing[0]);
+    for expert in [1, 2, 3, 1] {
+        use_once(&mut cache, expert);
+    }
+    assert_eq!(cache.drop_idle(BYTES + 1), 2 * BYTES, "as many whole ones as that takes");
+    assert_eq!((in_memory(&cache), cache.used()), (vec![0, 1], 2 * BYTES), "0 is held, and 1 was used twice");
+    assert_eq!(cache.drop_idle(u64::MAX), BYTES);
+    assert_eq!((in_memory(&cache), cache.drop_idle(1)), (vec![0], 0), "none is left that nobody uses");
+    drop(held);
+    assert_eq!((cache.drop_idle(0), cache.drop_idle(1)), (0, BYTES));
+}
+
+#[test]
 fn an_expert_asked_for_twice_is_read_once() {
     let mut cache = cache(2, 100);
     let (first, missing) = cache.admit(0, &[7, 7], BYTES).unwrap();

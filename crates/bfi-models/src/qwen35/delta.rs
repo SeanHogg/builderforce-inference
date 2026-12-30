@@ -9,6 +9,8 @@
 //! out         = ssm_out · (rms_norm(y, ssm_norm) ⊙ silu(z))
 //! ```
 
+use std::borrow::Borrow;
+
 use anyhow::ensure;
 use bfi_core::{Backend, GatedDeltaParams, Tensor};
 use bfi_gguf::ModelHeader;
@@ -18,6 +20,7 @@ use super::ARCH_NAME;
 use crate::arch::Parts;
 use crate::hadamard::{fold_owned, Fold, VHeads};
 use crate::state::SeqState;
+use crate::step_memory::{Products, Values};
 use crate::tutil;
 use crate::weights::arch_usize;
 
@@ -107,6 +110,27 @@ impl DeltaDims {
         let state = self.state_shape().iter().product::<usize>();
         4 * (state + (self.kernel - 1) * self.channels()) as u64
     }
+
+    /// The values a token that a delta layer's attention holds at its fullest, from the normed
+    /// row of `n_embd` to what `ssm_out` adds. `fused` when one tensor holds `[q | k | v]` and z,
+    /// `folded` when the projections read a folded copy of the row.
+    pub(super) fn held(&self, products: &Products, n_embd: Values, fused: bool, folded: bool) -> Values {
+        let [channels, v_out, heads] = [self.channels(), self.v_out(), self.v_heads].map(|n| n as Values);
+        // The second pair of projections folds the row again, so it stays while the first is made.
+        let rows_in = if folded { 2 * n_embd } else { n_embd };
+        let (made, cut) = if fused {
+            let kept = if folded { n_embd } else { 0 };
+            (products.made(n_embd, &[channels + v_out, 2 * heads]), kept + 2 * (channels + v_out) + 2 * heads)
+        } else {
+            (products.made(n_embd, &[channels, v_out, heads, heads]), 0)
+        };
+        // Beta as it came and through its sigmoid, alpha, and g.
+        let gates = 4 * heads;
+        let mixing = 2 * channels + v_out + gates;
+        // Q, K and V beside z, the heads' outputs, and those in the tokens' order.
+        let stepping = channels + 3 * v_out + gates;
+        (rows_in + made).max(cut).max(mixing).max(stepping).max(v_out + products.added(v_out, n_embd, false))
+    }
 }
 
 pub(super) struct DeltaAttn {
@@ -144,8 +168,8 @@ impl DeltaAttn {
     }
 
     /// The input of `ssm_out` for the normed rows `h` of layer `i`, `[t, v_out]`.
-    pub(super) fn forward(&self, b: &dyn Backend, h: &Tensor, eps: f32, state: &mut SeqState, i: usize) -> anyhow::Result<Tensor> {
-        let (t, dims) = (tutil::shape_of(h)[0], &self.dims);
+    pub(super) fn forward(&self, b: &dyn Backend, h: impl Borrow<Tensor>, eps: f32, state: &mut SeqState, i: usize) -> anyhow::Result<Tensor> {
+        let (t, dims) = (tutil::shape_of(h.borrow())[0], &self.dims);
         let ([qkv, z], [beta, alpha]) = self.qkv_z.project_with(&self.beta_alpha, b, h)?;
 
         let beta = b.sigmoid(&beta)?;
@@ -154,6 +178,7 @@ impl DeltaAttn {
         let held = state.host_mut()?;
         let mixed = b.silu(&b.conv1d_causal(qkv, &self.conv, held.conv_history(i))?)?;
         let parts = tutil::split_last(&mixed, &[dims.k_out(), dims.k_out(), dims.v_out()])?;
+        drop(mixed);
         let mut parts = parts.into_iter().zip([dims.k_heads, dims.k_heads, dims.v_heads]);
         let mut heads = || {
             let (x, n) = parts.next().expect("split_last returns a part per size");
@@ -163,6 +188,7 @@ impl DeltaAttn {
 
         let memory = held.recurrent[i].get_or_insert_with(|| tutil::zeros_f32(dims.state_shape().to_vec()));
         let y = b.gated_delta_step(GatedDeltaParams { q: &q, k: &k, v: &v, g: &g, beta: &beta, state: memory })?;
+        drop((q, k, v));
         let z = tutil::reshape(z, vec![t, dims.v_heads, dims.head_dim])?;
         let gated = b.swiglu(&z, &b.rms_norm(&y, &self.norm, eps)?)?;
         fold_owned(&self.out_fold, b, tutil::reshape(gated, vec![t, dims.v_out()])?)

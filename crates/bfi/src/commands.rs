@@ -1,20 +1,17 @@
 //! Command implementations dispatched from clap.
 
-use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::serve_metrics::{load_lines, timed_generate, timed_load, ServeMetrics};
-use bfi_runtime::{
-    models_dir, reported_aliases, scan_store, Engine, EngineOptions, LoraDir, LoraError, SampleParams, SpecDraft, SpecLookup,
-};
+use bfi_runtime::serve_metrics::load_lines;
+use bfi_runtime::{models_dir, reported_aliases, scan_store, Engine, EngineOptions, LoraDir, LoraError, SpecDraft, SpecLookup};
 use bfi_server::ServerConfig;
 
 use crate::cli::{Commands, EngineFlags};
 use crate::fit::{self, cpu_budget_bytes, ESTIMATE_DEVICE};
 use crate::hf::{self, parse_spec};
 use crate::ollama::{self, ollama_models_dir};
-use crate::store::{ls_lines, ls_refusal_line, remove_from_store, resolve_local_model};
+use crate::store::{ls_lines, ls_refusal_line, remove_from_store};
 
 pub fn dispatch(cmd: Commands) -> Result<()> {
     if let Commands::Run { engine, .. }
@@ -26,7 +23,9 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
     }
     match cmd {
         Commands::Pull { spec } => cmd_pull(&spec),
-        Commands::Run { model, prompt, engine, metrics_json } => cmd_run(&model, prompt.as_deref(), &engine, metrics_json),
+        Commands::Run { model, prompt, engine, metrics_json, raw } => {
+            crate::run::run(&model, prompt.as_deref(), &engine, metrics_json, raw)
+        }
         Commands::Serve {
             port,
             auth,
@@ -127,59 +126,6 @@ pub(crate) fn report_device(who: &str, engine: &Engine) {
     for line in load_lines(engine) {
         eprintln!("{who}: {line}");
     }
-}
-
-fn cmd_run(model: &str, prompt: Option<&str>, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
-    let local = resolve_local_model(model)?;
-    crate::tune::init_pool(&local, flags);
-    let path = &local.path;
-    let opts = local.options(flags);
-    match &opts.lora_adapter {
-        Some(a) => eprintln!("loading {} with adapter {}", path.display(), a.dir.display()),
-        None => eprintln!("loading {}", path.display()),
-    }
-    if metrics_json {
-        let prompt = prompt.ok_or_else(|| anyhow!("--metrics-json times a one-shot run: give a prompt"))?;
-        let (mut engine, load_ms) = timed_load(path, opts).map_err(|e| load_error(path, e))?;
-        report_device("bfi", &engine);
-        let run = timed_generate(&mut engine, prompt, SampleParams::default())?;
-        // The completion goes to stderr so stdout is the one JSON object.
-        eprintln!("{}", run.text);
-        println!("{}", ServeMetrics::of(load_ms, &engine, &run).to_json(&local.span_extra(model)));
-        return Ok(());
-    }
-    let mut engine = Engine::load_with(path, opts).map_err(|e| load_error(path, e))?;
-    report_device("bfi", &engine);
-    match prompt {
-        Some(p) => {
-            let out = engine.generate(p, SampleParams::default())?;
-            println!("{out}");
-        }
-        None => interactive(&mut engine)?,
-    }
-    Ok(())
-}
-
-fn interactive(engine: &mut Engine) -> Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut lines = stdin.lock().lines();
-    eprintln!("bfi chat — empty line or /bye to quit");
-    loop {
-        write!(stdout, "> ")?;
-        stdout.flush()?;
-        let Some(line) = lines.next() else {
-            break;
-        };
-        let line = line?;
-        let t = line.trim();
-        if t.is_empty() || t == "/bye" || t == "/exit" {
-            break;
-        }
-        let out = engine.generate(t, SampleParams::default())?;
-        println!("{out}");
-    }
-    Ok(())
 }
 
 fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineFlags) -> Result<()> {

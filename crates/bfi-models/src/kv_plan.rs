@@ -100,23 +100,6 @@ impl SequenceShape {
     }
 }
 
-/// What a layer's attention holds at once during a step, besides the K/V. All of it is given
-/// back before the next layer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StepMemory {
-    /// Bytes for each token of the step.
-    pub per_token: u64,
-    /// Bytes whatever the step's length.
-    pub fixed: u64,
-}
-
-impl StepMemory {
-    /// The bytes of a step of `n_tokens`.
-    pub fn bytes(&self, n_tokens: u64) -> u64 {
-        self.per_token.saturating_mul(n_tokens).saturating_add(self.fixed)
-    }
-}
-
 /// The GPU cache type: f16 or f32.
 fn gpu_kv(f16: bool) -> DType {
     if f16 {

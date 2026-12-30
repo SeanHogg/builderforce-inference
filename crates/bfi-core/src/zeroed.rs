@@ -1,18 +1,37 @@
 //! Buffers whose allocation can fail. `vec![0.0; n]` and `to_vec` end the process when the
-//! allocator refuses; a size that comes from a model's file must end in an error. The pages
-//! of a zeroed one come from the system so: a large buffer costs nothing until it is written.
+//! allocator refuses; a size that comes from a model's file must end in an error.
+//!
+//! The pages of a zeroed buffer come from the system so. What an unwritten page costs is the
+//! system's rule: a Linux that overcommits takes memory for it when it is written, and Windows
+//! counts all of the buffer at once, against its RAM and page file together. So ask for what will
+//! be used, and not for the most that could be.
 
 use std::alloc::{alloc_zeroed, Layout};
 
-use anyhow::{anyhow, ensure, Context};
+use anyhow::anyhow;
+
+/// The system had no memory for a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{bytes} bytes could not be allocated")]
+pub struct NoMemory {
+    pub bytes: usize,
+}
+
+impl NoMemory {
+    /// Whether it is what `e` comes from.
+    pub fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|cause| cause.is::<Self>())
+    }
+}
 
 /// # Safety
 /// All-zero bytes are a value of the type.
-pub(crate) unsafe trait Zeroed {}
+pub unsafe trait Zeroed {}
 unsafe impl Zeroed for f32 {}
 unsafe impl Zeroed for u8 {}
 
-pub(crate) fn zeroed_vec<T: Zeroed>(n: usize) -> anyhow::Result<Vec<T>> {
+/// `n` zeros, or an error from [`NoMemory`] when their memory cannot be had.
+pub fn zeroed_vec<T: Zeroed>(n: usize) -> anyhow::Result<Vec<T>> {
     let layout = Layout::array::<T>(n).map_err(|_| anyhow!("{n} values do not fit the address space"))?;
     if layout.size() == 0 {
         return Ok(Vec::new());
@@ -21,22 +40,25 @@ pub(crate) fn zeroed_vec<T: Zeroed>(n: usize) -> anyhow::Result<Vec<T>> {
     let ptr = unsafe { alloc_zeroed(layout) }.cast::<T>();
     // Only a refused allocation is an error. A Linux that overcommits can grant one it has no
     // memory for, and end the process when the pages are written.
-    ensure!(!ptr.is_null(), "{} bytes could not be allocated", layout.size());
+    if ptr.is_null() {
+        return Err(NoMemory { bytes: layout.size() }.into());
+    }
     // SAFETY: the global allocator gave `ptr` for `n` values of `T`, all zero bytes.
     Ok(unsafe { Vec::from_raw_parts(ptr, n, n) })
 }
 
-/// A copy of `values`, or an error when its memory cannot be had.
+/// A copy of `values`, or an error from [`NoMemory`] when its memory cannot be had.
 pub fn copied<T: Copy>(values: &[T]) -> anyhow::Result<Vec<T>> {
     let mut copy = Vec::new();
-    let refused = || format!("{} bytes could not be allocated", std::mem::size_of_val(values));
-    copy.try_reserve_exact(values.len()).with_context(refused)?;
+    copy.try_reserve_exact(values.len()).map_err(|_| NoMemory { bytes: std::mem::size_of_val(values) })?;
     copy.extend_from_slice(values);
     Ok(copy)
 }
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
     use crate::{Backend, CpuBackend, DType};
 
@@ -59,5 +81,14 @@ mod tests {
             }
             assert_eq!(CpuBackend.alloc(&[0, 32], dtype).unwrap().shape, [0, 32]);
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_refusal_is_known_under_what_was_said_about_it() {
+        let refused = zeroed_vec::<u8>(1 << 60).context("an expert").context("a layer").unwrap_err();
+        assert!(NoMemory::caused(&refused));
+        assert_eq!(format!("{refused:#}"), format!("a layer: an expert: {} bytes could not be allocated", 1u64 << 60));
+        assert!(!NoMemory::caused(&anyhow!("8 bytes could not be allocated")), "by its kind, not its words");
     }
 }

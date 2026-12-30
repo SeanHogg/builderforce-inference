@@ -5,9 +5,9 @@
 mod cache;
 mod reader;
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{bail, ensure, Context};
 use bfi_core::Backend;
@@ -80,7 +80,7 @@ impl PagedExperts {
             let projections = [projection(src, gate, gate_bytes)?, projection(src, up, up_bytes)?, projection(src, down, down_bytes)?];
             Ok(Some(Layer { projections, placed: size.placed }))
         };
-        let stacks = checked_stacks(src, spec, n_layer, n_embd)?;
+        let stacks = checked_stacks(src.header(), spec, n_layer, n_embd)?;
         let layers = stacks.into_iter().zip(&sizes.layers).map(layer).collect::<anyhow::Result<Vec<_>>>()?;
         let files = (0..room.readers).map(|_| src.file.reopened()).collect::<Result<Vec<_>, _>>();
         let files = files.with_context(|| format!("opening {} again to read experts", src.file.path.display()))?;
@@ -94,10 +94,10 @@ impl PagedExperts {
             layers,
             backend,
             tables: Tables::of(src.header()),
-            stats: Arc::new(ExpertStats::new(room.budget, sizes.token_bytes).with_spare(spare)),
+            stats: Arc::new(ExpertStats::new(room.budget, sizes.token_bytes).with_spare(spare).with_readers(room.readers)),
             cache_bytes,
             buffers: room.buffers,
-            state: Mutex::new(State { cache, jobs: VecDeque::new(), closed: false }),
+            state: Mutex::new(State::new(cache)),
             work: Condvar::new(),
             arrived: Condvar::new(),
             #[cfg(test)]
@@ -154,8 +154,15 @@ impl ExpertStore for PagedExperts {
         // Of the whole budget: some may have been given up since the caller saw the capacity.
         let room = self.fitting(layer, self.shared.cache_bytes);
         ensure!(experts.len() <= room, "blk.{layer}: {} experts asked for at once, with room for {room}", experts.len());
+        let asked = Instant::now();
         let held: Vec<Held> = self.shared.ask(layer, experts, placed);
-        held.into_iter().map(|held| self.shared.wait_for(held)).collect()
+        // Without a read there was nothing to wait for, but room that other callers hold: not counted.
+        let waits = held.iter().any(|held| matches!(held, Held::Arriving(_)));
+        let got = held.into_iter().map(|held| self.shared.wait_for(held)).collect();
+        if waits {
+            self.shared.stats.clocks().waited(asked.elapsed());
+        }
+        got
     }
 
     fn capacity(&self, layer: usize) -> usize {

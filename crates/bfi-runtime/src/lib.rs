@@ -55,11 +55,14 @@ pub use expert_memory::{Experts, CPU_MEMORY_EXCEEDED};
 /// Whether a model needs the memory of the one a host holds, and why one that does not fit was
 /// refused.
 #[cfg(not(target_arch = "wasm32"))]
-pub use expert_memory::choice::{needs_the_room, MemoryRefusal};
+pub use expert_memory::choice::{needs_the_room, HeldModel, MemoryRefusal};
+/// Where a host that loads models itself puts the experts of one.
+#[cfg(not(target_arch = "wasm32"))]
+pub use expert_memory::{choice::{place_experts, HostPlan, Place}, limits::Limits, setting::ExpertMemory};
 /// For a host to check when it starts, as [`check_backend_env`].
 #[cfg(not(target_arch = "wasm32"))]
 pub use expert_memory::setting::check_expert_memory_env;
-pub use bfi_models::{ExpertSizes, ExpertStats, ExpertUse};
+pub use bfi_models::{ExpertSizes, ExpertStats, ExpertTimes, ExpertUse};
 pub use fit::{fit, format_bytes, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use prompt_error::PromptError;
 /// For a host to check when it starts, before a model needs the backend.

@@ -58,6 +58,9 @@ const QUESTIONS = {
   qwen3: [LONG, { ...SHORT, prompt: `${SHORT.prompt} /no_think` }],
   // The file has no chat template: nothing tells the model that its turn is over.
   'llama-mistral': [LONG],
+  // A merge tuned to write fiction: nothing says that it ends a short answer in time. Its 0.9 GB
+  // are whole in Chrome's 4 GiB, which a full-size file of this family is too large for.
+  qwen3moe: [LONG],
   'qwen35-bonsai2-2b': [THOUGHT],
   'qwen35-bonsai2-4b': [THOUGHT],
 };

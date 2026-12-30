@@ -6,6 +6,7 @@
 
 mod host;
 mod kept;
+mod room;
 mod store;
 
 use std::any::Any;
@@ -17,6 +18,7 @@ use bfi_core::{DType, Tensor};
 use crate::kv_plan::KvValues;
 
 pub use host::HostState;
+pub use room::kv_rows;
 pub use store::{Checkpoint, Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 
 /// Last-token logits, length `n_vocab`.
@@ -39,7 +41,8 @@ impl Logits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateLayout {
     pub n_layer: usize,
-    /// KV capacity (context length).
+    /// The tokens there is room for: of a model's own layout, its context, which is the limit on a
+    /// sequence. A host state has fewer until it needs them ([`SeqState::make_room`]).
     pub n_ctx: usize,
     pub n_head_kv: usize,
     pub head_dim: usize,

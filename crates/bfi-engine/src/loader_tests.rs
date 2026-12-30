@@ -1,6 +1,22 @@
 //! Parsing `load` options.
 
+use serde_json::json;
+
 use super::*;
+
+#[test]
+fn the_file_and_the_memory_for_experts_are_the_targets_alone() {
+    let o = LoadOptions::from_json(Some(&json!({ "modelPath": "C:/models/a b.gguf", "expertMemory": "24GiB" })));
+    assert_eq!((o.model_path.as_deref(), o.expert_memory.as_deref()), (Some("C:/models/a b.gguf"), Some("24GiB")));
+    let d = o.for_draft();
+    assert_eq!((d.model_path, d.expert_memory), (None, None));
+    // A number of bytes is a size too, and what is neither text nor a size is left to the load
+    // to refuse.
+    let memory = |v: Value| LoadOptions::from_json(Some(&json!({ "expertMemory": v }))).expert_memory;
+    assert_eq!([memory(json!(4096)), memory(json!(true)), memory(json!(null))], [Some("4096".into()), Some("true".into()), None]);
+    let none = LoadOptions::from_json(Some(&json!({ "modelPath": null })));
+    assert_eq!(none.model_path, None);
+}
 
 #[test]
 fn regression_load_options_parse_prefix_budget_and_kv_dtype() {

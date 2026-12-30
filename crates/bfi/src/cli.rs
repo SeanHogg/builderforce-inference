@@ -58,6 +58,8 @@ pub enum Commands {
         spec: String,
     },
     /// Interactive chat in the terminal. One-shot when `[prompt]` is given.
+    ///
+    /// What is said goes through the model's chat template, as `bfi serve` renders it.
     Run {
         /// Installed model name, path, or alias.
         model: String,
@@ -70,6 +72,10 @@ pub enum Commands {
         /// cacheHit, device, gpuBusyMs, gpuPeakBytes) on stdout; the completion goes to stderr.
         #[arg(long)]
         metrics_json: bool,
+        /// Give the model the text as it is, without its chat template or earlier turns, and
+        /// decode greedily: for a base model, or a benchmark that needs an exact prompt.
+        #[arg(long)]
+        raw: bool,
     },
     /// Start the HTTP server (OpenAI / Anthropic / Ollama dialects).
     Serve {
@@ -357,6 +363,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(parse(&["bfi", "run", "m"]).cmd, Commands::Run { metrics_json: false, .. }));
+    }
+
+    #[test]
+    fn raw_is_opt_in_on_run() {
+        assert!(matches!(parse(&["bfi", "run", "m", "hi", "--raw"]).cmd, Commands::Run { raw: true, .. }));
+        assert!(matches!(parse(&["bfi", "run", "m", "hi"]).cmd, Commands::Run { raw: false, .. }));
     }
 
     #[test]

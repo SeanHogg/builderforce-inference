@@ -241,7 +241,8 @@ async fn api_ps_says_where_the_experts_of_the_loaded_model_are() {
     let experts = Experts::Paged { file_bytes: 4000, memory_bytes: 4000, stats: std::sync::Arc::new(ExpertStats::new(1000, 200)) };
     install(&state, "moe", Scripted { experts: Some(experts), ..Scripted::default() });
     let paged = json!({
-        "memory": "paged", "fileBytes": 4000, "bytesPerToken": 200, "budgetBytes": 1000, "heldBytes": 0, "hitRate": null, "bytesRead": 0
+        "memory": "paged", "fileBytes": 4000, "bytesPerToken": 200, "budgetBytes": 1000, "heldBytes": 0, "hitRate": null, "bytesRead": 0,
+        "times": { "waitedNs": 0, "queuedNs": 0, "readNs": 0, "placedNs": 0, "jobs": 0, "readers": 0 }
     });
     assert_eq!(ps(&state).await["models"][0]["experts"], paged);
 

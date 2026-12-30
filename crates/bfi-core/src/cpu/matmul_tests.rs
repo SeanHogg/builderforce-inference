@@ -253,6 +253,18 @@ fn time_fused_vs_composed_swiglu() {
 }
 
 #[test]
+fn a_type_says_which_activation_blocks_its_products_read_where_it_has_an_integer_kernel() {
+    for (id, block) in [(TYPE_Q8_0, 32), (TYPE_Q4_K, 256), (TYPE_Q6_K, 256)] {
+        let want = crate::simd::quant_dot(id).map(|_| block);
+        assert_eq!(super::activation_block(id, 512), want, "type {id}");
+        assert_eq!(super::activation_block(id, 520), None, "type {id}: a row of part of a block");
+    }
+    for id in [bfi_gguf::TYPE_F32, bfi_gguf::TYPE_F16] {
+        assert_eq!(super::activation_block(id, 512), None, "type {id}");
+    }
+}
+
+#[test]
 fn regression_a_one_token_f32_matmul_splits_its_rows_and_keeps_the_bits() {
     // regression: `matmul_f32` split work by token only, so one token (a weight the
     // gemv cannot take) ran on one thread. Row chunks must give the same bits.

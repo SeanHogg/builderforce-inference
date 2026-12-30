@@ -12,7 +12,7 @@ Run open models on your own machine, and give coding agents fast local code cont
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
 | BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
-The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` is compared with llama.cpp on the first three blocks of a real model, `deepseek2` not yet). Llama 3.1+ and
+The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` and `deepseek2` are compared with llama.cpp on the first three blocks of real models). Llama 3.1+ and
 long-context Phi-3 RoPE scaling are refused for now. It reads tensors in `F32`, `F16`, `BF16`, `Q4_0`,
 `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the 1-bit and ternary Bonsai types, which covers the
 `Q4_K_M` files of these families whose headers were checked.
@@ -159,7 +159,7 @@ have the same name, `bfi ls` shows the path of each and which one `bfi run name`
 
 ```sh
 bfi pull <repo[:quant]|alias>            # resumable Hugging Face download, sha256-verified
-bfi run <model> [prompt] [--metrics-json] # terminal chat; one-shot with a prompt
+bfi run <model> [prompt] [--metrics-json] [--raw] # terminal chat; one-shot with a prompt
 bfi serve [--port N] [--auth] [--models-dir DIR]
 bfi ps [--port N]                        # loaded models, device and why, memory, last tok/s
 bfi fit <model> [--ctx N] [--json] [--draft-model M]
@@ -174,19 +174,31 @@ bfi import-ollama [--ollama-dir DIR]     # link Ollama's GGUF blobs into the sto
 
 `run`, `serve`, `bench` and `bench-agent` also take the [engine options](#bfi-engine-options).
 
+`bfi run` puts what you say through the model's chat template and samples as `bfi serve` does for
+a request that names no sampling: temperature 0.8, a new seed each time, at most 256 tokens an
+answer (it says when an answer was cut there). Without a prompt it is a conversation: every message
+is sent with the earlier ones, whose part of the prompt comes from the prefix cache. When the
+conversation no longer fits the model's context, it says so and leaves the message out; `/clear`
+starts a new one, and an empty line or `/bye` quits. `--raw` gives the model the text as it is, each
+line alone, and decodes greedily: for a base model, or a benchmark that needs an exact prompt.
+
 `--metrics-json` (`bfi run` with a prompt, `bfi bench`) prints one JSON object of the
 `own_model.serve` stage metrics on stdout: `engine` and `host` (both `"bfi"`), `loadMs`,
 `firstTokenMs`, `decodeTokensPerSec`, `residentBytes` (weights plus the prefix cache),
 `cacheHit` (a prefix-cache hit), `promptTokens`, `completionTokens`, and the
 [device figures](#cpu-or-gpu) `device`, `gpuBusyMs` and `gpuPeakBytes`. `bfi run` sends the
-completion to stderr; `bfi bench` reports its cold tg run (prefix cache emptied first) and adds
+completion to stderr, and its `promptTokens` include the chat template's unless `--raw` is given;
+`bfi bench` reports its cold tg run (prefix cache emptied first) and adds
 `ppTokensPerSec` and `tgTokensPerSec` (equal to `decodeTokensPerSec`: one clock, one rate —
 the forwards in the window from the first token chosen to the last token's forward),
 `ppPromptTokens` (the prompt tokens the pp run read), `prefillGroups` (the CPU kernels a long
 prompt runs on: `amx-int8`, `avx512-vnni`, `i8mm` or `none`) and `peakMemoryBytes` (the most memory
 the process held, on Windows and Linux; `null` on macOS). For a model whose
 [experts are read from disk](#models-larger-than-memory) it also adds `expertHitRate`,
-`expertBytesReadPerToken`, `expertBytesPerToken`, `expertBudgetBytes` and `expertPeakBytes`.
+`expertBytesReadPerToken`, `expertBytesPerToken`, `expertBudgetBytes`, `expertPeakBytes` and `expertReaders`,
+and for the decode window alone `expertDecodeBytesReadPerToken`, `expertDecodeWaitedMsPerToken`,
+`expertDecodeComputedMsPerToken` (the rest of the time), `expertDecodeReads`, and per read
+`expertDecodeQueuedMsPerRead`, `expertDecodeReadMsPerRead` and `expertDecodePlacedMsPerRead`.
 
 ### Tenant models and LoRA adapters
 
@@ -265,7 +277,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
-| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`; `deepseek2` is not yet compared with llama.cpp on a real model); PEFT LoRA adapters merged at load |
+| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`); PEFT LoRA adapters merged at load |
 | `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
 | `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |
@@ -411,9 +423,13 @@ A model file must not change while it is loaded with experts on disk: a request 
   may keep in memory what `bfi fit` counts as read from disk, or the reverse. In `--json` the experts are
   `experts: {budgetBytes, bytesPerToken}`, with `fits` true and `needBytes` still that of the whole model.
 - `/api/ps` has `experts` for such a model: `memory` (`resident` or `paged`), `fileBytes`, `bytesPerToken`
-  and, when paged, `budgetBytes`, `heldBytes`, `hitRate` and `bytesRead`. `bfi ps` shows them on a line
-  under the model.
-- `bfi bench` prints the hit rate, the bytes read per token and the peak memory.
+  and, when paged, `budgetBytes`, `heldBytes`, `hitRate`, `bytesRead` and `times`. `bfi ps` shows them on a
+  line under the model.
+- `times` are totals since the load, in nanoseconds: `waitedNs` that requests waited for experts, and, summed
+  over the `readers`, `queuedNs` before a reader took a job, `readNs` in the file and `placedNs` converting and
+  storing. `jobs` is how many there were, one for each of an expert's three matrices.
+- `bfi bench` prints the hit rate, the bytes read per token, the peak memory, and of a decoded token the bytes
+  read, the time waited for experts and the time left for computing.
 
 ### `bfi` engine options
 

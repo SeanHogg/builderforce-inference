@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
-use bfi_core::Backend;
+use bfi_core::{Backend, DType};
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::decoder::{self, Decoder};
-use crate::kv_plan::{KvShape, SequenceShape, StepMemory};
+use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::moe::ExpertStats;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
+use crate::step_memory::StepMemory;
 
 /// A tensor that may hold several weights, one below the other: its name in `blk.{i}.`, then
 /// each weight's and its rows.
@@ -38,17 +39,21 @@ pub trait Architecture: Send + Sync {
     /// What a load of `header` keeps for a sequence, each layer by its kind: the load's own
     /// config (`crate::streamed::StreamedConfig`) says it. Refuses what [`Self::kv_shape`] does.
     fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape>;
-    /// What the attention of a load of `header` holds during a step. The default, zero, says
-    /// that nobody counted it. Refuses what [`Self::kv_shape`] does.
-    fn attention_memory(&self, header: &ModelHeader) -> anyhow::Result<StepMemory> {
-        let _ = header;
-        Ok(StepMemory::default())
-    }
+    /// What a step of a load of `header`, its cache stored as `kv`, holds at its fullest. Required,
+    /// so that no architecture is planned as if its layers held nothing. Refuses what
+    /// [`Self::kv_shape`] does.
+    fn step_memory(&self, header: &ModelHeader, kv: DType) -> anyhow::Result<StepMemory>;
     /// The bytes by which a load of `header` widens a part of a tensor: what that part takes in
     /// memory over what it would as the type its tensor is held as ([`crate::weight_memory()`]).
     fn widened_bytes(&self, header: &ModelHeader) -> anyhow::Result<u64> {
         let _ = header;
         Ok(0)
+    }
+    /// Whether a load of `header` leaves tensor `name` in the file: an MTP block's, in a family
+    /// that does not load them.
+    fn leaves_out(&self, header: &ModelHeader, name: &str) -> bool {
+        let _ = (header, name);
+        false
     }
     /// Whether the load cuts tensor `name` into several weights: it is then read by row, and
     /// never multiplied by itself.
@@ -167,8 +172,13 @@ pub trait Model: Send + Sync {
         false
     }
     fn state_layout(&self) -> StateLayout;
+    /// An empty sequence for one that starts with `tokens` tokens. On the host it has room for these
+    /// and a few more ([`crate::kv_rows`]), and a pass that needs more makes it.
+    fn start_state(&self, tokens: usize) -> anyhow::Result<SeqState> {
+        self.new_state(crate::kv_rows(tokens, self.n_ctx()))
+    }
     /// An empty sequence with room for `n_ctx` tokens. Fallible, because a device can run
-    /// out of memory; host memory is what the default allocates.
+    /// out of memory; host memory is what the default allocates, all of it at once.
     fn new_state(&self, n_ctx: usize) -> anyhow::Result<SeqState> {
         let layout = StateLayout { n_ctx, ..self.state_layout() };
         SeqState::allocate_by_kind(&layout, self.recurrent_layers())
@@ -233,10 +243,10 @@ pub fn sequence_shape(header: &ModelHeader) -> anyhow::Result<SequenceShape> {
     registered(header)?.sequence_shape(header)
 }
 
-/// [`Architecture::attention_memory`] of the model `header` describes. Refuses what
-/// [`check_header`] refuses.
-pub fn attention_memory(header: &ModelHeader) -> anyhow::Result<StepMemory> {
-    registered(header)?.attention_memory(header)
+/// [`Architecture::step_memory`] of the model `header` describes, its cache stored as `kv`.
+/// Refuses what [`check_header`] refuses.
+pub fn step_memory(header: &ModelHeader, kv: DType) -> anyhow::Result<StepMemory> {
+    registered(header)?.step_memory(header, kv)
 }
 
 /// Dispatch on `general.architecture`.

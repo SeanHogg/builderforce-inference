@@ -8,7 +8,7 @@ use anyhow::ensure;
 use bfi_core::{Backend, Storage, Tensor};
 
 use crate::arch::Parts;
-use crate::hadamard::{folded, Fold};
+use crate::hadamard::{fold_owned, folded, Fold};
 use crate::state::SeqState;
 use crate::tutil;
 use crate::weights::last_dim;
@@ -171,12 +171,12 @@ impl<T: Borrow<Tensor>> Ffn<T> {
     /// ([`Backend::matmul_swiglu_in`]) are left there; GeGLU never takes a spare.
     pub(crate) fn run(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>, spare: &mut Vec<f32>) -> anyhow::Result<Tensor> {
         let (gate, up) = (self.gate.borrow(), self.up.borrow());
-        let h = b.rms_norm(x, self.norm.borrow(), eps)?;
-        let h = folded(&self.folds[0], b, &h)?;
+        let h = fold_owned(&self.folds[0], b, b.rms_norm(x, self.norm.borrow(), eps)?)?;
         let (hidden, reusable) = match act {
             Act::SwiGlu => b.matmul_swiglu_in(std::mem::take(spare), gate, up, &h)?,
             Act::GeGluTanh => (crate::host_ops::geglu(&b.matmul_q(gate, &h)?, &b.matmul_q(up, &h)?)?, false),
         };
+        drop(h);
         let input = folded(&self.folds[1], b, &hidden)?;
         let y = residual(b, self.down.borrow(), &input, x, post, eps)?;
         drop(input);

@@ -2,6 +2,11 @@
 //! [`TensorStream`] completes them. Each chunk is pushed and dropped; peak host memory is
 //! the header plus the tensor being assembled — never the whole file.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+use bfi_gguf::GgufFile;
 use bfi_gguf::{ModelHeader, StreamedTensor, TensorStream};
 
 use crate::errors::{error, gguf, EngineError, Kind};
@@ -12,6 +17,19 @@ use crate::errors::{error, gguf, EngineError, Kind};
 pub trait ByteSource {
     /// The next chunk, or `None` at the end of the file.
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, EngineError>;
+
+    /// Nothing more of this file is needed: go to its end, or to where it fails, which is then no
+    /// error. A host that can end its stream does, instead of sending the rest.
+    async fn skip_rest(&mut self) -> Result<(), EngineError> {
+        while let Ok(Some(_)) = self.next_chunk().await {}
+        Ok(())
+    }
+
+    /// Asked while the weights are read from a file and no chunk is: an error ends the load, for
+    /// a host that has given it up.
+    fn still_wanted(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 /// Where a backend puts streamed tensors.
@@ -21,6 +39,35 @@ pub trait TensorSink {
     /// tensors that chunk completed (often none). Only the first call has metadata.
     /// Initialize the loader and tokenizer then, even if there are no tensors yet.
     async fn accept(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError>;
+
+    /// The tensors come from `file`, whose header is the one of the first [`Self::accept`], which
+    /// follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opened(&mut self, _file: &Arc<GgufFile>) {}
+
+    /// Whether the bytes of tensor `name` are needed, once the header was accepted. A stream
+    /// brings them all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wants(&self, _name: &str) -> bool {
+        true
+    }
+}
+
+/// Give `sink` the model of `source`: from the file it is of when `path` names that, else from
+/// the stream itself ([`pump`]).
+pub async fn read_model(
+    source: &mut impl ByteSource,
+    path: Option<&str>,
+    total_bytes: f64,
+    on_progress: &mut dyn FnMut(f64, f64),
+    sink: &mut impl TensorSink,
+) -> Result<(), EngineError> {
+    match path {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(path) => crate::load_file::read(path, source, on_progress, sink).await,
+        // A build without files has refused a path before (`LoadOptions::check`).
+        _ => pump(source, total_bytes, on_progress, sink).await,
+    }
 }
 
 /// Drain `source` into `sink`, reporting `(loaded, total)` bytes after each chunk.

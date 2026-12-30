@@ -16,6 +16,7 @@
 use anyhow::{ensure, Result};
 
 use crate::arch::Model;
+use crate::passes::in_passes;
 use crate::state::SeqState;
 
 /// The revision of a model without an entry in [`crate::EMBED_RECIPES`], including Bonsai.
@@ -54,10 +55,26 @@ pub fn embed_input_ids(text_ids: &[u32], eos: Option<u32>, max_tokens: usize) ->
 /// One vector for `ids` on a FRESH sequence: `state` is emptied first, its recurrent part
 /// included, so the result never depends on what was cached before.
 pub fn embed_ids(model: &dyn Model, ids: &[u32], state: &mut SeqState) -> Result<Vec<f32>> {
+    embed_in_passes(model, ids, state, usize::MAX, |_, _| ())
+}
+
+/// [`embed_ids`] in passes of at most `most` tokens, each told to `before` ([`in_passes`]).
+///
+/// Only a vector of the last token can be made this way, from a model whose tokens see none
+/// after them. Every model here is one: a file that pools otherwise is refused. A model without
+/// a causal mask, or a pool over all tokens, must be computed in ONE pass.
+pub fn embed_in_passes(
+    model: &dyn Model,
+    ids: &[u32],
+    state: &mut SeqState,
+    most: usize,
+    before: impl FnMut(usize, usize),
+) -> Result<Vec<f32>> {
     ensure!(!ids.is_empty(), "embed: empty token list");
     state.rewind_or_clear(0);
-    let pos: Vec<i32> = (0..ids.len() as i32).collect();
-    model.embed_last(ids, &pos, state)
+    // One without an embedding pass refuses before it computes anything.
+    let most = if model.embeds() { most } else { usize::MAX };
+    in_passes(model, ids, state, most, before, |tokens, pos, state| model.embed_last(tokens, pos, state))
 }
 
 #[cfg(test)]

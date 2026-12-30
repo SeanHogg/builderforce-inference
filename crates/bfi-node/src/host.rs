@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bfi_engine::{error, ByteSource, EngineError, Host, Kind};
 use napi::{Env, JsDeferred};
 
+use crate::thread::{emit, Events};
+
 /// The engine thread's realm.
 pub struct NativeHost;
 
@@ -70,8 +72,23 @@ pub type ChunkSlot = Arc<Mutex<Option<std::sync::mpsc::Sender<Chunk>>>>;
 /// land after), then every chunk still queued has its promise rejected — a load that
 /// ended early (a bad header, an unload) never leaves the JS reader waiting.
 pub struct ChannelSource {
-    pub rx: Receiver<Chunk>,
-    pub slot: ChunkSlot,
+    rx: Receiver<Chunk>,
+    slot: ChunkSlot,
+    /// The load's: where `skip` goes.
+    events: Events,
+    /// The streams that have ended, so also the number of the one being read: a load can have an
+    /// adapter's before the model's, and a draft's after it.
+    ended: usize,
+}
+
+impl ChannelSource {
+    pub fn new(rx: Receiver<Chunk>, slot: ChunkSlot, events: Events) -> Self {
+        Self { rx, slot, events, ended: 0 }
+    }
+}
+
+fn closed() -> EngineError {
+    error(Kind::LoadFailed, "the chunk stream closed before its end")
 }
 
 impl ByteSource for ChannelSource {
@@ -81,9 +98,37 @@ impl ByteSource for ChannelSource {
                 ack.resolve(|_| Ok(()));
                 Ok(Some(bytes))
             }
-            Ok(Chunk::End) => Ok(None),
+            Ok(Chunk::End) => {
+                self.ended += 1;
+                Ok(None)
+            }
             Ok(Chunk::Fail(why)) => Err(error(Kind::LoadFailed, format!("stream errored: {why}"))),
-            Err(_) => Err(error(Kind::LoadFailed, "the chunk stream closed before its end")),
+            Err(_) => Err(closed()),
+        }
+    }
+
+    /// The JS side cancels the stream, which then ends. A chunk that was on its way is taken. A
+    /// stream that fails has ended too: the JS side goes on with the next one.
+    async fn skip_rest(&mut self) -> Result<(), EngineError> {
+        emit(&self.events, "skip", self.ended.to_string());
+        loop {
+            match self.rx.recv() {
+                Ok(Chunk::Data(_, ack)) => ack.resolve(|_| Ok(())),
+                Ok(Chunk::End | Chunk::Fail(_)) => {
+                    self.ended += 1;
+                    return Ok(());
+                }
+                Err(_) => return Err(closed()),
+            }
+        }
+    }
+
+    /// `dispose` closes the slot, which ends a load that waits for a chunk; one that reads a file
+    /// asks here.
+    fn still_wanted(&self) -> Result<(), EngineError> {
+        match self.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(_) => Ok(()),
+            None => Err(closed()),
         }
     }
 }

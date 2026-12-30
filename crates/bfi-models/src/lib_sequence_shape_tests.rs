@@ -3,14 +3,17 @@
 
 use super::family_tests::{family_toys, toy_meta};
 use super::hybrid_fixtures::Hybrid;
+use super::moe_fixtures::MoeToy;
 use super::*;
 
 /// A small file of every streamed family.
 fn toys() -> Vec<(&'static str, Vec<u8>)> {
     let hybrid = Hybrid::quantized(TYPE_Q8_0);
+    let moe = MoeToy::qwen3moe();
     let mut toys = vec![
         ("qwen3", synthetic_qwen3_two_layer()),
         ("qwen35", write_gguf(&hybrid.meta, &hybrid.tensors).unwrap()),
+        ("qwen3moe", write_gguf(&moe.meta, &moe.tensors).unwrap()),
     ];
     toys.extend(family_toys().map(|(arch, tensors)| (arch, write_gguf(&toy_meta(arch, 2), &tensors).unwrap())));
     toys

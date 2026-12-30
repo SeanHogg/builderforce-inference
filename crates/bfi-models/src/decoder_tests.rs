@@ -132,6 +132,16 @@ fn regression_forward_and_forward_each_default_to_the_decoder_pass() {
 }
 
 #[test]
+fn a_prompt_in_passes_asks_a_decoder_for_the_last_ones_logits_only() {
+    let toy = Toy { batched: true, ..Toy::default() };
+    let mut s = state(8);
+    let forward = |tokens: &[u32], pos: &[i32], state: &mut SeqState| toy.forward(tokens, pos, state);
+    let last = crate::in_passes(&toy, &[1, 2, 5, 4, 6], &mut s, 2, |_, _| (), forward).unwrap();
+    assert_eq!((last.values, s.n), (vec![6.0, 12.0, 18.0], 5));
+    assert_eq!((toy.hidden_calls.load(Ordering::Relaxed), toy.head_calls.load(Ordering::Relaxed)), (3, 1));
+}
+
+#[test]
 fn without_a_decoder_forward_each_runs_one_forward_per_token() {
     let toy = Toy::default();
     let mut s = state(8);

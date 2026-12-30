@@ -3,6 +3,8 @@
 
 use sysinfo::{CpuRefreshKind, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
+mod commit;
+
 /// The CPU's name as its maker gives it; `None` when the system does not say.
 pub fn cpu_name() -> Option<String> {
     let mut system = System::new();
@@ -35,7 +37,18 @@ impl Memory {
         let mut system = System::new();
         system.refresh_memory();
         let machine = Self { total: system.total_memory(), available: said(system.available_memory()) };
+        let machine = machine.promised(commit::left_bytes());
         machine.inside(system.cgroup_limits().map(|group| (group.total_memory, group.rss)))
+    }
+
+    /// No more available than the `left` bytes the system can still promise to programs, where it
+    /// has a limit for that: RAM that is free is refused to a program once others were promised it.
+    fn promised(self, left: Option<u64>) -> Self {
+        let available = match (self.available, left) {
+            (Some(free), Some(left)) => Some(free.min(left)),
+            (free, left) => free.or(left),
+        };
+        Self { available, ..self }
     }
 
     /// The lower of the machine's figures and those of a Linux control group: its limit, and what
@@ -62,6 +75,9 @@ pub fn memory_budget_bytes() -> u64 {
 /// The memory a program can take now without another being swapped out: what is free, and what
 /// the system holds only to save reading a file again (Linux's `MemAvailable`), inside the
 /// container's limit if there is one. `None` when the system does not say.
+///
+/// Windows promises programs no more than its RAM and page file hold together, and counts what they
+/// ask for, used or not. There it is the lower of the free RAM and what is left of that.
 ///
 /// On macOS the figure is too high: `sysinfo` also counts the pages that programs use now
 /// ("active"), and has no figure between that and the free pages alone, which are few on any Mac.
@@ -92,6 +108,16 @@ mod tests {
         assert_eq!(machine.inside(Some((16, 20))).available, Some(0), "full, which is not unknown");
         let silent = Memory { available: None, ..machine };
         assert_eq!(silent.inside(Some((16, 6))).available, Some(10));
+    }
+
+    #[test]
+    fn regression_no_more_is_available_than_the_system_still_promises() {
+        // regression: Windows had RAM free and nothing left to promise, and a load planned on it.
+        let machine = Memory { total: 64, available: Some(40) };
+        assert_eq!(machine.promised(Some(25)), Memory { total: 64, available: Some(25) });
+        assert_eq!(machine.promised(Some(60)), machine, "a page file is not memory");
+        assert_eq!(machine.promised(None), machine, "a system without such a limit");
+        assert_eq!(Memory { available: None, ..machine }.promised(Some(25)).available, Some(25));
     }
 
     #[test]

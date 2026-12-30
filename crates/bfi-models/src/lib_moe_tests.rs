@@ -7,6 +7,9 @@ use crate::lora::{write_f32_tensors, LoraAdapter, LoraConfig, LoraError};
 use crate::weights::WeightSource;
 use bfi_core::max_rel_err;
 
+#[path = "lib_moe_streamed_tests.rs"]
+mod streamed;
+
 pub(super) const TOKENS: [u32; 7] = [1, 7, 0, 11, 3, 3, 9];
 
 fn toys() -> [MoeToy; 2] {

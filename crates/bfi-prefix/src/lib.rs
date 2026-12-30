@@ -20,8 +20,9 @@
 //!   `n_ctx` capacity) plus the recurrent tensors.
 //! - Insert from an owned state (on completion) moves the buffers and only truncates
 //!   them to the used rows — no copy of the data.
-//! - Restore allocates full-capacity K/V and copies the used rows in, plus clones the
-//!   recurrent tensors: the entry stays cached for the next caller.
+//! - Restore allocates K/V for the used rows and a few ahead ([`bfi_models::kv_rows`]) and
+//!   copies the used rows in, plus clones the recurrent tensors: the entry stays cached for the
+//!   next caller.
 //!
 //! PAGED mode (`kvPageTokens` > 0, see [`PrefixCache::with_page_tokens`]): KV-only
 //! sequences are stored as fixed-size pages chained by prefix hash instead — shared pages
@@ -276,7 +277,7 @@ mod tests {
         assert_eq!(state.n, 5);
         assert_eq!(l.unwrap().values, vec![0.1, 0.2]);
         let k = state.host().unwrap().k[0].as_f32().unwrap();
-        assert_eq!(k.len(), 1024, "restored at full capacity");
+        assert_eq!(k.len(), 2 * bfi_models::kv_rows(5, 512), "room for its tokens and a few more");
         assert_eq!(&k[..10], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]);
         assert!(k[10..].iter().all(|&x| x == 0.0));
         // Only the used rows are held: 5 rows × 2 floats × (k + v), not 512 rows.

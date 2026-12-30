@@ -5,7 +5,9 @@
 //! - [`state`]: the engine's exclusive load / chat / unload state machine.
 //! - [`device`]: the backend an engine owns (the GPU-resident engine, or the CPU).
 //! - [`stream`] → [`loader`]: a host's GGUF byte chunks → packed tensors on the backend.
-//!   Under `auto`, `load_auto` picks the backend by the file's header ([`fallback`]).
+//!   Under `auto`, `load_auto` picks the backend by the file's header ([`fallback`]). With
+//!   `modelPath` (native), `load_file` reads the weights from the file instead.
+//! - [`experts`]: a mixture-of-experts model's experts, in memory or read from that file.
 //! - [`adapter`]: `loraAdapter`, a PEFT LoRA adapter merged into the model at load.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
@@ -24,13 +26,18 @@ mod device;
 mod draft;
 mod embed;
 mod errors;
+mod experts;
 mod fallback;
 mod host;
 #[cfg(feature = "webgpu")]
 mod load_auto;
+// A browser has no files.
+#[cfg(not(target_arch = "wasm32"))]
+mod load_file;
 #[cfg(feature = "webgpu")]
 mod load_gpu;
 mod load_host;
+mod load_options;
 mod loader;
 mod plan;
 mod runner;
@@ -46,7 +53,8 @@ pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};
 pub use fallback::Fallback;
 pub use host::{Host, HostProfile};
-pub use loader::{KvDtype, LoadOptions, Loaded, ModelInfo, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};
+pub use load_options::{KvDtype, LoadOptions, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};
+pub use loader::{Loaded, ModelInfo};
 pub use plan::context_for;
 pub use state::EngineState;
 pub use stream::ByteSource;

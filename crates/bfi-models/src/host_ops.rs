@@ -175,9 +175,16 @@ pub(crate) fn chunked_attention(
     by_chunks(q, n_past, w, |q, n_kv| b.attention_cached_window(q, k, v, n_kv, window))
 }
 
+/// The bytes [`by_chunks`] holds for a chunk of `chunk` rows of `row` values, besides all the
+/// queries and outputs: its own of both.
+pub(crate) fn chunk_bytes(chunk: usize, row: usize) -> u64 {
+    (2 * std::mem::size_of::<f32>() as u64).saturating_mul(chunk as u64).saturating_mul(row as u64)
+}
+
 /// `q`'s rows (positions `n_past..`) in chunks of at most `chunk`, each given to
 /// `attend(queries, n_kv)` with the cache rows up to its last query's; the outputs joined
-/// to `[t, hq, d]`. `None` as soon as `attend` gives none.
+/// to `[t, hq, d]`. No row is copied when one chunk is all of them. `None` as soon as
+/// `attend` gives none.
 fn by_chunks(
     q: &Tensor,
     n_past: usize,
@@ -187,6 +194,9 @@ fn by_chunks(
     let s = q.shape.as_slice();
     ensure!(s.len() == 3 && chunk > 0, "windowed_attention: q {s:?} by {chunk}");
     let (t, row) = (s[0], s[1] * s[2]);
+    if (1..=chunk).contains(&t) {
+        return attend(q, n_past + t);
+    }
     let qs = tutil::as_f32(q)?;
     let mut out = Vec::with_capacity(t * row);
     for j0 in (0..t).step_by(chunk) {

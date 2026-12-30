@@ -8,11 +8,13 @@ use bfi_gguf::{require_type, ModelHeader, TensorInfo};
 use crate::architecture_for;
 
 /// The bytes the weights of the model `header` describes take in memory. A LoRA adapter's are
-/// not among them ([`crate::LoraAdapter::extra_bytes`]).
+/// not among them ([`crate::LoraAdapter::extra_bytes`]), nor are the tensors its load leaves in
+/// the file ([`crate::Architecture::leaves_out`]).
 pub fn weight_memory(header: &ModelHeader) -> anyhow::Result<u64> {
     let arch = header.architecture().and_then(architecture_for);
     let widened = arch.map_or(Ok(0), |arch| arch.widened_bytes(header))?;
-    header.tensors.iter().try_fold(widened, |sum, info| {
+    let loaded = |info: &&TensorInfo| !arch.is_some_and(|arch| arch.leaves_out(header, &info.name));
+    header.tensors.iter().filter(loaded).try_fold(widened, |sum, info| {
         sum.checked_add(held_bytes(info)?).context("the tensors' sizes do not add up in 64 bits")
     })
 }

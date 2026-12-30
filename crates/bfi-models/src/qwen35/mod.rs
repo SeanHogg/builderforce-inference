@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use bfi_core::{Backend, RopeParams, Tensor};
+use bfi_core::{Backend, DType, RopeParams, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::arch::{ArchReg, Architecture, FusedTensor, Model};
@@ -17,6 +17,7 @@ use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
 use crate::state::{Logits, SeqState, StateLayout};
+use crate::step_memory::{Products, StepMemory, Values};
 use crate::streamed::{Assemble, StreamedConfig};
 use crate::weights::WeightSource;
 
@@ -73,6 +74,23 @@ impl Qwen35Config {
         };
         (0..self.base.n_layer).flat_map(of).collect()
     }
+
+    /// What a step of the model `header` describes holds: the larger of its two kinds of
+    /// attention, and the FFN they share.
+    fn step_memory(&self, header: &ModelHeader, kv: DType) -> StepMemory {
+        let (dims, products) = (self.layer_dims(), Products::of(header, self.base.n_layer));
+        let (n_embd, folded) = (dims.n_embd as Values, self.folding.is_some());
+        let of = |layer: usize| {
+            let has = |name: &str| header.tensor(&format!("blk.{layer}.{name}")).is_ok();
+            match self.delta_at(layer) {
+                Some(d) => d.held(&products, n_embd, has(d.qkv_z_parts().0), folded),
+                None => full::held(&products, &dims, has(full::qkv_parts(&dims).0)),
+            }
+        };
+        let attention = (0..self.base.n_layer).map(of).max().unwrap_or(0);
+        let ffn = products.dense_ffn(n_embd, dims.n_ff as Values, Act::SwiGlu, folded, false);
+        StepMemory::of(attention, ffn, &self.base, kv)
+    }
 }
 
 // One a layer, a few dozen in all: a box would save little and cost a jump a layer.
@@ -116,6 +134,10 @@ impl Architecture for Qwen35Arch {
         Ok(parse_config(header)?.sequence_shape())
     }
 
+    fn step_memory(&self, header: &ModelHeader, kv: DType) -> anyhow::Result<StepMemory> {
+        Ok(parse_config(header)?.step_memory(header, kv))
+    }
+
     fn fused_tensors(&self, header: &ModelHeader) -> anyhow::Result<Vec<FusedTensor>> {
         Ok(parse_config(header)?.fused_tensors())
     }
@@ -144,7 +166,7 @@ impl Decoder for Qwen35Model {
         let b = self.backend.as_ref();
         let (cfg, dims) = (&self.cfg.base, self.cfg.layer_dims());
         let eps = cfg.rms_eps;
-        let mut x = decoder::embed_step(b, &self.tok_embd, tokens, pos, state.n, cfg.n_ctx)?;
+        let mut x = decoder::begin_step(b, &self.tok_embd, tokens, pos, state, cfg.n_ctx)?;
         if let Some(fold) = &self.embd_fold {
             fold.undo(b, &mut x)?;
         }
@@ -153,10 +175,11 @@ impl Decoder for Qwen35Model {
         for (i, layer) in self.layers.iter().enumerate() {
             let h = b.rms_norm(&x, &layer.attn_norm, eps)?;
             let (attn, out) = match &layer.attn {
-                Attn::Delta(a) => (a.forward(b, &h, eps, state, i)?, &a.out),
-                Attn::Full(a) => (a.forward(b, &dims, &h, eps, (pos, &self.rope), state, i)?, &a.out),
+                Attn::Delta(a) => (a.forward(b, h, eps, state, i)?, &a.out),
+                Attn::Full(a) => (a.forward(b, &dims, h, eps, (pos, &self.rope), state, i)?, &a.out),
             };
             x = b.matmul_add(out, &attn, &x)?;
+            drop(attn);
             x = layer.ffn.run(b, &x, eps, Act::SwiGlu, None, &mut spare)?;
         }
 

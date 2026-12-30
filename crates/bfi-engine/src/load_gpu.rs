@@ -15,9 +15,10 @@ use bfi_runtime::Tokenizer;
 use crate::adapter::check_gpu_merge;
 use crate::errors::{classify, error, gpu_error, EngineError, Kind};
 use crate::fallback::{Fallback, UNSUPPORTED_ARCHITECTURE};
-use crate::loader::{tokenizer_for, LoadOptions, Loaded};
+use crate::load_options::LoadOptions;
+use crate::loader::{tokenizer_for, Loaded};
 use crate::runner::Runner;
-use crate::stream::{pump, ByteSource, TensorSink};
+use crate::stream::{read_model, ByteSource, TensorSink};
 use crate::support::AdapterInfo;
 
 /// The largest single storage buffer the adapter allows (same rule as `contextFor`).
@@ -131,6 +132,6 @@ pub async fn load(
     lora: Option<Arc<LoraAdapter>>,
 ) -> Result<Loaded, EngineError> {
     let mut sink = GpuSink::new(gpu, adapter, &opts, lora);
-    pump(source, total_bytes, on_progress, &mut sink).await?;
+    read_model(source, opts.model_path.as_deref(), total_bytes, on_progress, &mut sink).await?;
     sink.finish(opts).await
 }

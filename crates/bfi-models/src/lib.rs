@@ -10,6 +10,7 @@
 //! compresses its cache: `mla`), all on the one config-driven decoder (`dense_model`).
 //! `layer_kinds`: which layers are recurrent, read once, by the load. [`sequence_shape`]: what
 //! the load keeps for a sequence, from the header alone, for a plan made before it.
+//! [`step_memory()`]: what a step holds on its way through the layers, from the same header.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
 //! Natively, `load_resident_model`: that model as a [`Model`], for an engine that blocks.
@@ -36,6 +37,7 @@ mod layer_kinds;
 pub mod lora;
 mod mla;
 mod moe;
+mod passes;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;
@@ -46,6 +48,7 @@ mod qwen35;
 mod rope_scaling;
 mod session;
 mod state;
+mod step_memory;
 mod streamed;
 #[cfg(test)]
 mod test_fixtures;
@@ -56,16 +59,17 @@ mod weight_memory;
 mod weights;
 
 pub use arch::{
-    architecture_for, attention_memory, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, FusedTensor,
+    architecture_for, check_header, load_model, load_model_with, sequence_shape, step_memory, ArchReg, Architecture, FusedTensor,
     Model,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use arch::{load_model_paged, PagedModel};
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
-pub use moe::{ExpertSizes, ExpertStats, ExpertUse};
+pub use moe::{ExpertSizes, ExpertStats, ExpertTimes, ExpertUse};
 pub use decoder::Decoder;
 pub use embed_recipes::{EmbedRecipe, EMBED_RECIPES};
-pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
+pub use passes::in_passes;
+pub use embed::{embed_ids, embed_in_passes, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
 pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
 #[cfg(feature = "webgpu")]
 pub use qwen3_resident::{KvDoesNotFit, KvRoom, Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
@@ -75,11 +79,12 @@ pub use resident_model::{
 };
 pub use stream_loader::StreamLoader;
 pub use session::{prompt_groups, Session, CONTEXT_EXCEEDED};
-pub use kv_plan::{served_context, KvShape, KvValues, SequenceShape, StepMemory};
+pub use kv_plan::{served_context, KvShape, KvValues, SequenceShape};
+pub use step_memory::StepMemory;
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use streamed::{streamed_architectures, streamed_weight_types, StreamBackend};
 pub use state::{
-    Checkpoint, HostState, Logits, Rewind, Saved, SeqState, SeqStore, Snapshot, StateCaps, StateLayout, StateRows,
+    kv_rows, Checkpoint, HostState, Logits, Rewind, Saved, SeqState, SeqStore, Snapshot, StateCaps, StateLayout, StateRows,
 };
 pub use weight_memory::weight_memory;
 

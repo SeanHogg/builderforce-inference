@@ -21,6 +21,8 @@ use crate::runner::Runner;
 mod decode;
 mod speculative;
 
+pub(crate) use self::speculative::MAX_DRAFT_LEN;
+
 /// Run one request. `on_chunk` receives each chunk JSON (when `stream: true`); `stop` is
 /// polled before every step (the host's abort, `unload`, a lost device). Resolves with
 /// the final completion JSON (`usage`, `finish_reason`, `tool_calls`). What the prefix cache

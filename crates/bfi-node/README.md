@@ -6,7 +6,7 @@ Run GGUF models inside a Node process, such as an editor's extension host, with 
 npm install @seanhogg/bfi-node
 ```
 
-- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` families on every core,
+- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3` and `qwen3moe` families on every core,
   including PrismML's 1-bit **Bonsai**.
 - **GPU:** runs `qwen3` files in selected formats on **native wgpu** (Vulkan; Metal on macOS).
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
@@ -91,6 +91,22 @@ model on a machine without a GPU. Its `code`:
 The choice is made from the file's header. A GPU that runs out of memory after that, during the
 upload or for the KV cache, still fails the load under `auto`, with `gpu_out_of_memory:`: the
 bytes are read once, so the host loads the file again on a `cpu` engine.
+
+**`modelPath`: weights read from the file.** Pass the absolute path of the file that the stream is
+of (the first part of a model in several) and the engine compares the two headers, cancels the
+stream and reads the weights itself. A path to another model is `load_failed:`; a file with the same
+header and other weights is not noticed. `onProgress` then counts the bytes of the weights read, so
+its total is not `totalBytes`.
+
+A mixture-of-experts model that is larger than memory needs this: its experts stay in the file and are
+read when a token uses them. `expertMemory` says how much memory they get: `'auto'` (the default),
+`'all'`, or a size such as `'24GiB'`. The model stays inside `support().backends.cpu.maxMemoryBytes`
+either way. `info.experts` says what was chosen, as of the load: `times.readers` is there, and what is
+counted while tokens are made (`hitRate`, `bytesRead`, the other `times`) has not begun. Without a path,
+such a model loads only when all of it fits, else it is `cpu_memory_exceeded:`. The limit holds for all
+of it: a prefix cache is made smaller to stay inside, and a draft model gets what is left or is refused. If the stream fails after the headers
+were compared, the load goes on from the file. The one family of these here is `qwen3moe` (Qwen3 30B-A3B);
+`glm4moe` and `deepseek2` files are refused, and the `bfi` CLI runs them.
 
 A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
 two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights

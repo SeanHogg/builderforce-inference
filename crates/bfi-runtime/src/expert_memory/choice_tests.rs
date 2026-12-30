@@ -2,23 +2,35 @@ use std::cell::Cell;
 
 use super::*;
 use crate::engine::{Engine, LoraDir, SpecDraft};
-use crate::expert_memory::Experts;
+use crate::expert_memory::{limits::RESERVE_BYTES, Experts};
 use crate::fit::header_fixture::{gguf, moe_gguf, sizes as dimensions};
 use crate::SampleParams;
 
+#[path = "room_tests.rs"]
+mod room;
+
 const GIB: u64 = 1 << 30;
+/// A byte for each token of a pass.
+const PASS: StepMemory = StepMemory { per_token: 1, fixed: 0, per_position: 0, most_copied: 0 };
+/// The K/V rows a state has ahead of the tokens that are planned for ([`kv_rows`]).
+const AHEAD: u64 = PLANNED_CONTEXT as u64 / 8;
 
 thread_local! {
     /// The memory there is, for what this thread loads and asks.
     pub(crate) static GIVEN: Cell<Option<Limits>> = const { Cell::new(None) };
 }
 
-/// Run `load` in a machine of these `limits`.
+/// Run `load` in a machine of these `limits`. The machine before it is back afterwards, also when
+/// `load` panics.
 fn within<T>(limits: Limits, load: impl FnOnce() -> T) -> T {
-    GIVEN.set(Some(limits));
-    let out = load();
-    GIVEN.set(None);
-    out
+    struct Restore(Option<Limits>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GIVEN.set(self.0);
+        }
+    }
+    let _restore = Restore(GIVEN.replace(Some(limits)));
+    load()
 }
 
 /// [`moe_gguf`] on disk, and what it takes.
@@ -88,7 +100,7 @@ fn regression_what_is_known_to_be_available_is_not_cut_to_the_machines_share() {
     // regression: a 50 GiB model was read from disk on a 64 GiB PC with 58 GiB available.
     let limits = Limits { total: 64 * GIB, budget: 48 * GIB, available: Some(58 * GIB) };
     let sizes = sizes();
-    let takes = Takes { load: 50 * GIB, planned: GIB, kept: 1, pass: 1 };
+    let takes = Takes { load: 50 * GIB, planned: GIB, kept: 1, pass: PASS };
     assert_eq!((limits.room(), auto(&sizes, takes, limits)), (56 * GIB, Ok(Place::Memory)));
 }
 
@@ -102,7 +114,7 @@ fn regression_the_reserve_leaves_a_small_machine_half_of_what_it_has() {
 #[test]
 fn auto_keeps_experts_in_memory_only_when_the_whole_model_fits() {
     let sizes = sizes();
-    let takes = Takes { load: 10 * GIB + sizes.memory_bytes, planned: GIB, kept: 1, pass: 1 };
+    let takes = Takes { load: 10 * GIB + sizes.memory_bytes, planned: GIB, kept: 1, pass: PASS };
     let whole = takes.whole();
     assert_eq!(auto(&sizes, takes, with_room(whole)).unwrap(), Place::Memory);
     assert_eq!(auto(&sizes, takes, with_room(whole - 1)).unwrap(), Place::Disk(sizes.memory_bytes - 1), "what the others leave");
@@ -114,7 +126,7 @@ fn auto_keeps_experts_in_memory_only_when_the_whole_model_fits() {
 fn regression_only_what_the_load_takes_refuses_it() {
     // regression: a planned conversation, a prefix cache and the reserve did too.
     let sizes = sizes();
-    let takes = Takes { load: 10 * GIB + sizes.memory_bytes, planned: 50 * GIB, kept: 1, pass: 1 };
+    let takes = Takes { load: 10 * GIB + sizes.memory_bytes, planned: 50 * GIB, kept: 1, pass: PASS };
     let least = 10 * GIB + sizes.min_budget;
     let paged = Place::Disk(sizes.min_budget);
     assert_eq!(auto(&sizes, takes, with_left(least)), Ok(paged));
@@ -140,31 +152,49 @@ fn everything_a_load_takes_is_counted() {
     let header = header();
     let plain = EngineOptions { prefix_cache_bytes: 0, ..EngineOptions::default() };
     let alone = takes(&header, &plain);
-    // The toy is trained on 32,768 tokens.
+    // The toy is trained on 32,768 tokens, so the K/V has all its rows ahead of the planned ones.
     let at = |n_ctx| FitShape::from_header(&header, n_ctx).unwrap();
-    assert_eq!((alone.load, alone.whole()), (at(0).rss_bytes(), at(PLANNED_CONTEXT).rss_bytes()));
-    // K and V of 16 values, and a row of 32 in the pass.
-    assert_eq!((alone.kept, alone.pass), (2 * 16 * 4, 32 * 4));
+    let ahead = AHEAD * alone.kept;
+    assert_eq!((alone.load, alone.whole()), (at(0).rss_bytes(), at(PLANNED_CONTEXT).rss_bytes() + ahead));
+    // K and V of 16 values; in the pass a row of 32, and what a layer holds beside it.
+    let step = bfi_models::step_memory(&header, bfi_models::kv_cache::kv_dtype()).unwrap();
+    assert_eq!((alone.kept, alone.pass.per_token), (2 * kv_cache::row_bytes(kv_cache::kv_dtype(), 1, 16), 32 * 4 + step.per_token));
 
     let toy = Toy::new();
     let drafted = EngineOptions { spec_draft: Some(SpecDraft { path: toy.path.clone(), draft_len: 4 }), ..plain };
     let both = takes(&header, &drafted);
-    assert_eq!((both.load, both.whole()), (alone.load + at(0).weights, alone.whole() + at(PLANNED_CONTEXT).weights_and_kv()));
+    assert_eq!((both.load, both.whole()), (alone.load + at(0).weights, alone.whole() + at(PLANNED_CONTEXT).weights_and_kv() + ahead));
     assert_eq!((both.kept, both.pass), (2 * alone.kept, alone.pass), "a token is kept by both, and one runs at a time");
 }
 
 #[test]
-fn what_attention_holds_is_the_loads_or_the_passs() {
+fn what_a_layer_holds_is_the_loads_or_the_passs() {
     let mut keys = dimensions([2, 16, 4, 1, 24]).to_vec();
     keys.extend([("attention.key_length_mla", 12), ("attention.value_length_mla", 8), ("attention.kv_lora_rank", 16)]);
     keys.extend([("rope.dimension_count", 8), ("leading_dense_block_count", 2)]);
     let header = ModelHeader::from_bytes(&gguf("deepseek2", &keys, None)).unwrap();
-    let step = bfi_models::attention_memory(&header).unwrap();
+    let step = bfi_models::step_memory(&header, bfi_models::kv_cache::kv_dtype()).unwrap();
     assert!(step.fixed > 0 && step.per_token > 0, "{step:?}");
     let takes = takes(&header, &EngineOptions::default());
-    assert_eq!(takes.pass, 16 * 4 + step.per_token);
-    let without = FitShape { attention: Default::default(), ..FitShape::from_header(&header, 0).unwrap() };
+    assert_eq!(takes.pass.per_token, 16 * 4 + step.per_token);
+    let without = FitShape { step: Default::default(), ..FitShape::from_header(&header, 0).unwrap() };
     assert_eq!(takes.load, without.rss_bytes() + step.fixed);
+}
+
+#[test]
+fn regression_the_copy_of_a_packed_cache_is_not_of_the_pass() {
+    // regression: a pass was said to hold a row of the copy for each of its own tokens, and none
+    // for those of the passes before it.
+    let header = ModelHeader::from_bytes(&gguf("qwen3", &dimensions([1, 64, 2, 1, 32]), None)).unwrap();
+    for kv_dtype in [DType::F16, DType::Q8_0] {
+        let step = bfi_models::step_memory(&header, kv_dtype).unwrap();
+        assert!(step.per_position > 0, "{kv_dtype:?}: {step:?}");
+        let takes = Takes::of_as(&header, &EngineOptions::default(), kv_dtype).unwrap();
+        assert_eq!(takes.pass, StepMemory { per_token: 64 * 4 + step.per_token, fixed: 0, ..step }, "{kv_dtype:?}");
+        assert_eq!(takes.kept, 2 * kv_cache::row_bytes(kv_dtype, 1, 32), "{kv_dtype:?}");
+        let whole = FitShape::from_header_as(&header, PLANNED_CONTEXT, kv_dtype).unwrap().rss_bytes();
+        assert_eq!(takes.whole(), whole + AHEAD * takes.kept, "{kv_dtype:?}: the plan has the copy of the whole context");
+    }
 }
 
 #[test]
@@ -217,9 +247,15 @@ fn a_load_pages_what_has_no_room_and_answers_the_same() {
     assert!(matches!(why, Some(MemoryRefusal::NotEvenPaged { .. })), "{refused:#}");
 }
 
-/// Whether the model at `path` needs the room of a held one, by whether that pages.
+/// Whether the model at `path` needs the room of a held one, by whether that pages. The held one
+/// has all the memory that is in use.
 fn asks(path: &Path, limits: Limits) -> [bool; 2] {
-    [false, true].map(|held_pages| within(limits, || needs_the_room(path, &EngineOptions::default(), held_pages)))
+    asks_of(u64::MAX, path, &EngineOptions::default(), limits)
+}
+
+/// [`asks`] with `options`, of a held model of `bytes`.
+fn asks_of(bytes: u64, path: &Path, options: &EngineOptions, limits: Limits) -> [bool; 2] {
+    [false, true].map(|pages| within(limits, || needs_the_room(path, options, HeldModel { pages, bytes })))
 }
 
 #[test]
@@ -229,7 +265,7 @@ fn a_model_needs_the_room_when_its_load_would_not_keep_every_expert_in_memory() 
     assert_eq!(asks(&toy.path, with_room(toy.takes.whole() - 1)), [true; 2]);
     assert_eq!(asks(Path::new("no such file.gguf"), with_room(1)), [false; 2], "the load says what is wrong");
     let adapted = EngineOptions { lora_adapter: Some(LoraDir::new("lora")), ..EngineOptions::default() };
-    assert!(!within(with_room(1), || needs_the_room(&toy.path, &adapted, true)), "no model with experts takes an adapter");
+    assert_eq!(asks_of(u64::MAX, &toy.path, &adapted, with_room(1)), [false; 2], "no model with experts takes an adapter");
 }
 
 #[test]
@@ -244,7 +280,7 @@ fn regression_a_model_too_large_for_the_machine_does_not_ask_for_room() {
     let silent = |budget| Limits { total: 1 << 60, budget, available: None };
     assert_eq!([silent(least), silent(least - 1)].map(|limits| asks(&toy.path, limits)[0]), [true, false]);
     // By a setting: a size too small is always refused, and all of them never.
-    let never = |setting| never_loads(setting, &toy.sizes, toy.takes, machine(1));
+    let never = |setting| never_loads(setting, &toy.sizes, toy.takes, 1);
     assert_eq!([ExpertMemory::Bytes(1), ExpertMemory::Bytes(toy.sizes.min_budget), ExpertMemory::All].map(never), [true, false, false]);
 }
 
@@ -257,6 +293,57 @@ fn regression_a_model_without_experts_needs_the_room_of_one_that_pages() {
     let whole = takes(&ModelHeader::from_bytes(&dense_gguf()).unwrap(), &EngineOptions::default()).whole();
     assert_eq!(asks(&dense, with_room(whole)), [false, false]);
     assert_eq!(asks(&dense, with_room(whole - 1)), [false, true]);
+}
+
+#[test]
+fn a_hosts_own_limit_is_never_passed_whatever_is_free() {
+    let sizes = sizes();
+    let whole = GIB + sizes.memory_bytes;
+    let in_plenty = |setting, cap| place_experts(setting, &sizes, HostPlan { load: whole, planned: 0, cap, limits: with_room(1 << 50) });
+    let over = |needs| Err(MemoryRefusal::OverCap { needs, cap: needs - 1 });
+
+    assert_eq!(in_plenty(ExpertMemory::Auto, whole), Ok(Place::Memory));
+    assert_eq!(in_plenty(ExpertMemory::Auto, whole - 1), Ok(Place::Disk(sizes.memory_bytes - 1)), "the experts' part is inside the limit");
+    let least = GIB + sizes.min_budget;
+    assert_eq!(in_plenty(ExpertMemory::Auto, least), Ok(Place::Disk(sizes.min_budget)));
+    assert_eq!(in_plenty(ExpertMemory::Auto, least - 1), over(least));
+
+    assert_eq!(in_plenty(ExpertMemory::All, whole), Ok(Place::Memory));
+    assert_eq!(in_plenty(ExpertMemory::All, whole - 1), over(whole));
+
+    let size = sizes.min_budget + 1;
+    assert_eq!(in_plenty(ExpertMemory::Bytes(size), GIB + size), Ok(Place::Disk(size)));
+    assert_eq!(in_plenty(ExpertMemory::Bytes(size), GIB + size - 1), over(GIB + size));
+    let few = MemoryRefusal::TooFew { asked: 1, needs: sizes.min_budget };
+    assert_eq!(in_plenty(ExpertMemory::Bytes(1), 0), Err(few), "a size that never works is said first");
+
+    let said = MemoryRefusal::OverCap { needs: 3 * GIB, cap: 2 * GIB }.to_string();
+    assert!(said.contains("needs 3.00 GiB, over the 2.00 GiB this host lets a model take: raise that limit"), "{said}");
+}
+
+#[test]
+fn a_hosts_limit_does_not_add_to_what_is_free() {
+    let sizes = sizes();
+    let whole = GIB + sizes.memory_bytes;
+    let on = |limits| place_experts(ExpertMemory::Auto, &sizes, HostPlan { load: whole, planned: 0, cap: u64::MAX, limits });
+    assert_eq!(on(with_room(whole)), Ok(Place::Memory));
+    assert_eq!(on(with_room(whole - 1)), Ok(Place::Disk(sizes.memory_bytes - 1)));
+    let least = sizes.least(whole);
+    assert_eq!(on(with_left(least - 1)), Err(MemoryRefusal::NotEvenPaged { needs: least, may_take: least - 1 }));
+}
+
+#[test]
+fn what_a_host_plans_beside_a_model_pages_it_and_never_refuses_it() {
+    let sizes = sizes();
+    let load = GIB + sizes.memory_bytes;
+    let limits = with_room(1 << 50);
+    let on = |setting, planned, cap| place_experts(setting, &sizes, HostPlan { load, planned, cap, limits });
+    assert_eq!(on(ExpertMemory::Auto, 100, load + 100), Ok(Place::Memory));
+    assert_eq!(on(ExpertMemory::Auto, 100, load + 99), Ok(Place::Disk(sizes.memory_bytes - 1)), "both have their place");
+    assert_eq!(on(ExpertMemory::Auto, 100, sizes.least(load)), Ok(Place::Disk(sizes.min_budget)));
+    assert_eq!(on(ExpertMemory::All, 100, load), Ok(Place::Memory));
+    let size = sizes.min_budget;
+    assert_eq!(on(ExpertMemory::Bytes(size), 100, sizes.least(load)), Ok(Place::Disk(size)));
 }
 
 #[test]

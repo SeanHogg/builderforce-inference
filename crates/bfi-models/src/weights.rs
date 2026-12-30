@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, ensure, Context};
-use bfi_core::{for_each_chunk_at_load, Backend, DType, Tensor};
+use bfi_core::{for_each_chunk_at_load, zeroed_vec, Backend, DType, Tensor};
 use bfi_gguf::{GgmlType, GgufFile, ModelHeader, TensorInfo};
 
 use crate::arch::{architecture_for, Architecture};
@@ -80,38 +80,43 @@ impl<'a> WeightSource<'a> {
         self.header().tensor(name).is_ok().then(|| self.load(backend, name)).transpose()
     }
 
-    /// The header of tensor `name`, which must be `n` matrices from `n_in` to `n_out` stored one
-    /// after another.
-    pub(crate) fn stacked_info(&self, name: &str, [n_in, n_out, n]: [usize; 3]) -> anyhow::Result<&'a TensorInfo> {
-        let info = self
-            .file
-            .tensor_info(name)
-            .with_context(|| format!("missing tensor {name}"))?;
-        let want = [n_in as u64, n_out as u64, n as u64];
-        // A header leaves out the 1s at the end of a tensor's dims.
-        let dims = [0, 1, 2].map(|i| info.dims.get(i).copied().unwrap_or(1));
-        ensure!(
-            dims == want && info.dims.len() <= want.len(),
-            "{name} shape {:?} != expected [{n}, {n_out}, {n_in}]",
-            tutil::logical_shape(&info.dims)
-        );
-        Ok(info)
-    }
-
-    /// Each matrix of a [`Self::stacked_info`] tensor placed as a weight of its own, without the
+    /// Each matrix of a [`stacked_info`] tensor placed as a weight of its own, without the
     /// adapter. The file's bytes are read in place: no second copy of the whole tensor is made.
-    pub(crate) fn load_stacked(&self, backend: &dyn Backend, name: &str, [n_in, n_out, n]: [usize; 3]) -> anyhow::Result<Vec<Tensor>> {
-        let info = self.stacked_info(name, [n_in, n_out, n])?;
-        let dims = [n_in as u64, n_out as u64];
-        self.file.with_tensor_bytes(name, |bytes| -> anyhow::Result<Vec<Tensor>> {
-            ensure!(!bytes.is_empty() && bytes.len().is_multiple_of(n), "{name}: {} bytes are not {n} matrices", bytes.len());
-            let place = |(i, part): (usize, &[u8])| {
-                place_weight(backend, name, info.ggml_type, &dims, part.into(), None, false)
-                    .with_context(|| format!("{name}, matrix {i}"))
-            };
-            bytes.chunks_exact(bytes.len() / n).enumerate().map(place).collect()
-        })?
+    pub(crate) fn load_stacked(&self, backend: &dyn Backend, name: &str, dims: [usize; 3]) -> anyhow::Result<Vec<Tensor>> {
+        let info = stacked_info(self.header(), name, dims)?;
+        self.file.with_tensor_bytes(name, |bytes| place_stacked(backend, name, info.ggml_type, dims, bytes))?
     }
+}
+
+/// The entry in `header` of tensor `name`, which must be `n` matrices from `n_in` to `n_out`
+/// stored one after another.
+pub(crate) fn stacked_info<'a>(header: &'a ModelHeader, name: &str, [n_in, n_out, n]: [usize; 3]) -> anyhow::Result<&'a TensorInfo> {
+    let info = header.tensor(name).with_context(|| format!("missing tensor {name}"))?;
+    let want = [n_in as u64, n_out as u64, n as u64];
+    // A header leaves out the 1s at the end of a tensor's dims.
+    let dims = [0, 1, 2].map(|i| info.dims.get(i).copied().unwrap_or(1));
+    ensure!(
+        dims == want && info.dims.len() <= want.len(),
+        "{name} shape {:?} != expected [{n}, {n_out}, {n_in}]",
+        tutil::logical_shape(&info.dims)
+    );
+    Ok(info)
+}
+
+/// Each matrix in the `bytes` of a [`stacked_info`] tensor, placed as a weight of its own.
+pub(crate) fn place_stacked(
+    backend: &dyn Backend,
+    name: &str,
+    ggml_type: u32,
+    [n_in, n_out, n]: [usize; 3],
+    bytes: &[u8],
+) -> anyhow::Result<Vec<Tensor>> {
+    ensure!(!bytes.is_empty() && bytes.len().is_multiple_of(n), "{name}: {} bytes are not {n} matrices", bytes.len());
+    let dims = [n_in as u64, n_out as u64];
+    let place = |(i, part): (usize, &[u8])| {
+        place_weight(backend, name, ggml_type, &dims, part.into(), None, false).with_context(|| format!("{name}, matrix {i}"))
+    };
+    bytes.chunks_exact(bytes.len() / n).enumerate().map(place).collect()
 }
 
 /// Tensor `name` of `file` onto `backend`, no adapter ([`WeightSource::load`]).
@@ -192,7 +197,7 @@ pub(crate) fn held_blocks<'a>(ty: &'static GgmlType, bytes: Cow<'a, [u8]>) -> an
     if held.id == ty.id {
         return Ok(bytes);
     }
-    let mut out = vec![0u8; ty.whole_blocks(&bytes)? * held.block_bytes];
+    let mut out: Vec<u8> = zeroed_vec(ty.whole_blocks(&bytes)? * held.block_bytes)?;
     for_each_chunk_at_load(&mut out, TASK * held.block_bytes, |task, out| {
         let start = task * TASK * ty.block_bytes;
         let len = out.len() / held.block_bytes * ty.block_bytes;
@@ -231,7 +236,7 @@ fn dequantized(name: &str, ggml_type: u32, shape: &[usize], bytes: &[u8]) -> any
         return tutil::f32_from_le_bytes(bytes);
     }
     let ty = bfi_gguf::require_type(ggml_type, name)?;
-    let mut data = vec![0.0f32; shape.iter().product()];
+    let mut data: Vec<f32> = zeroed_vec(shape.iter().product())?;
     bfi_gguf::dequant_tensor(ty, bytes, &mut data).with_context(|| format!("dequant {name}"))?;
     Ok(data)
 }

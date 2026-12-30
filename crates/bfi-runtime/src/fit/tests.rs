@@ -41,13 +41,14 @@ fn qwen3_all_full_attn_kv_formula() {
     // KV = 4 × 2 × 2 × 8 × 1024 × 4 = 524_288
     assert_eq!(report.breakdown.kv_cache, 524_288);
     assert_eq!(report.breakdown.recurrent_state, 0);
-    // activations = (4 × 16 × 4) + (16 × 1024 × 4) = 256 + 65_536 = 65_792
-    assert_eq!(report.breakdown.activations, 65_792);
+    // A token: 16 hidden values kept from the last FFN, Q and the output of 32, K and V of 16.
+    // activations = (4 × 16 × 4) + ((16 + 112) × 1024 × 4) = 256 + 524_288 = 524_544
+    assert_eq!(report.breakdown.activations, 524_544);
     assert_eq!(report.breakdown.overhead, RUNTIME_OVERHEAD_BYTES);
     assert_eq!(report.breakdown.weights, 32);
     assert_eq!(
         report.need_bytes,
-        32 + 524_288 + 65_792 + RUNTIME_OVERHEAD_BYTES
+        32 + 524_288 + 524_544 + RUNTIME_OVERHEAD_BYTES
     );
     assert!(report.fits);
     assert_eq!(report.device, "cpu");
@@ -64,6 +65,16 @@ fn deepseek2_counts_one_compressed_row_a_position() {
         let shape = FitShape::from_header_as(&header, 10, kv_dtype).unwrap();
         assert_eq!(shape.kv_cache_bytes(), 2 * 10 * (16 + 8) * value, "{kv_dtype:?}");
     }
+}
+
+#[test]
+fn regression_the_copy_of_a_packed_cache_is_of_the_context_asked_for() {
+    // regression: it was as long as the context the model was trained for, 32,768 here.
+    let header = header("qwen3", [1, 16, 2, 1, 16], None);
+    let [f32, f16] = [DType::F32, DType::F16].map(|kv| FitShape::from_header_as(&header, 0, kv).unwrap());
+    let copied = |n_ctx| FitShape { n_ctx, ..f16 }.activations_bytes() - FitShape { n_ctx, ..f32 }.activations_bytes();
+    // 16 numbers of keys and 16 of values a position in F32, at most 64 MiB of each.
+    assert_eq!([0, 1024, 4096, 1 << 21].map(copied), [0, 128 * 1024, 128 * 4096, 128 << 20]);
 }
 
 #[test]
@@ -127,7 +138,7 @@ fn synthetic_shape_1gib_kv_matches_closed_form() {
         n_ctx: 4096,
         kv_dtype: DType::F32,
         delta_layer_values: None,
-        attention: StepMemory::default(),
+        step: StepMemory::default(),
     };
     assert_eq!(shape.kv_cache_bytes(), 1_073_741_824);
     let in_key_row = FitShape { kv_values: KvValues::InKeyRow, ..shape };
@@ -138,8 +149,11 @@ fn synthetic_shape_1gib_kv_matches_closed_form() {
     // decode 4*1024*4 = 16_384; prefill 1024*4096*4 = 16_777_216
     assert_eq!(b.activations, 16_384 + 16_777_216);
     assert_eq!(b.total(), shape.rss_bytes());
-    let rebuilds = FitShape { attention: StepMemory { per_token: 10, fixed: 3 }, ..shape };
-    assert_eq!(rebuilds.rss_bytes(), b.total() + 4096 * 10 + 3, "what an attention that rebuilds its rows holds");
+    let layered = FitShape { step: StepMemory { per_token: 10, fixed: 3, ..StepMemory::default() }, ..shape };
+    assert_eq!(layered.rss_bytes(), b.total() + 4096 * 10 + 3, "what a layer holds beside the residual");
+    // regression: a longer context was counted as one pass of all its tokens.
+    let longer = FitShape { n_ctx: 32_768, ..layered };
+    assert_eq!(longer.activations_bytes(), layered.activations_bytes(), "a pass is 4,096 tokens at most");
     // 4 KiB allocator rounding is << 5% of ~3 GiB
     let observed = b.total().saturating_add(4096);
     assert!(b.rss_error_pct(observed) < 5.0);
@@ -161,7 +175,7 @@ fn regression_fit_sizes_a_q8_0_cache_at_34_of_128_f32_bytes() {
         n_ctx: 4096,
         kv_dtype,
         delta_layer_values: None,
-        attention: StepMemory::default(),
+        step: StepMemory::default(),
     };
     let f32_kv = shape(DType::F32).kv_cache_bytes();
     assert_eq!(f32_kv, 28 * 2 * 4096 * 8 * 128 * 4);
@@ -190,7 +204,7 @@ fn synthetic_hybrid_shape_splits_kv_and_state() {
         n_ctx: 1024,
         kv_dtype: DType::F32,
         delta_layer_values: None,
-        attention: StepMemory::default(),
+        step: StepMemory::default(),
     };
     // KV = 1 × 2 × 2 × 8 × 1024 × 4 = 131_072
     assert_eq!(shape.kv_cache_bytes(), 131_072);
@@ -223,7 +237,7 @@ fn bonsai_27b_shape(weights: u64, n_ctx: usize) -> FitShape {
         n_ctx,
         kv_dtype: DType::F32,
         delta_layer_values: None,
-        attention: StepMemory::default(),
+        step: StepMemory::default(),
     }
 }
 
@@ -243,16 +257,16 @@ fn bonsai_27b_ctx32k_fits_36gib_or_documents_need() {
 
     // KV = 12 × 2 × 8 × 128 × 32768 × 4 = 3_221_225_472
     // recurrent = 36 × 8 × 128 × 128 × 4 = 18_874_368
-    // activations = (4 × 5120 × 4) + (5120 × 32768 × 4) = 671_170_560
+    // activations = (4 × 5120 × 4) + (5120 × 4096 × 4) = 83_968_000: a pass is 4,096 tokens at most
     let ptq = bonsai_27b_shape(PTQ1_0, CTX);
     assert_eq!(ptq.kv_cache_bytes(), 3_221_225_472);
     assert_eq!(ptq.recurrent_bytes(), 18_874_368);
-    assert_eq!(ptq.activations_bytes(), 671_170_560);
+    assert_eq!(ptq.activations_bytes(), 83_968_000);
     let need_ptq = ptq.rss_bytes();
-    // needBytes vs budgetBytes (PTQ1_0): 9_966_128_000 vs 36 GiB (38_654_705_664).
+    // needBytes vs budgetBytes (PTQ1_0): 9_378_925_440 vs 36 GiB (38_654_705_664).
     assert_eq!(
         need_ptq,
-        PTQ1_0 + 3_221_225_472 + 18_874_368 + 671_170_560 + RUNTIME_OVERHEAD_BYTES
+        PTQ1_0 + 3_221_225_472 + 18_874_368 + 83_968_000 + RUNTIME_OVERHEAD_BYTES
     );
     assert!(
         need_ptq <= BUDGET_36_GIB,
@@ -260,7 +274,7 @@ fn bonsai_27b_ctx32k_fits_36gib_or_documents_need() {
     );
 
     let need_pq2 = bonsai_27b_shape(PQ2_0, CTX).rss_bytes();
-    // needBytes vs budgetBytes (PQ2_0): 11_226_128_000 vs 38_654_705_664.
+    // needBytes vs budgetBytes (PQ2_0): 10_638_925_440 vs 38_654_705_664.
     assert!(
         need_pq2 <= BUDGET_36_GIB,
         "PQ2_0 32K need_bytes={need_pq2} budget_bytes={BUDGET_36_GIB}"
@@ -270,7 +284,10 @@ fn bonsai_27b_ctx32k_fits_36gib_or_documents_need() {
     let report = FitReport::from_header(&h, CTX, BUDGET_36_GIB, "cpu").unwrap();
     assert_eq!(report.breakdown.kv_cache, 3_221_225_472);
     assert_eq!(report.breakdown.recurrent_state, 18_874_368);
-    assert_eq!(report.breakdown.activations, 671_170_560);
+    // Beside the residual, a token of a full layer has Q's rows with the gate's (10_240), the two
+    // cut from them (10_240), K and V (2_048), and the 16 hidden values of the header's FFN:
+    // 22_544 values, 369_360_896 bytes a pass.
+    assert_eq!(report.breakdown.activations, 83_968_000 + 369_360_896);
     // Dummy 8-f32 tensor: weights=32. Header path still fits 36 GiB.
     assert!(report.fits, "header-only 27B 32K need={}", report.need_bytes);
     assert_eq!(report.device, "cpu");

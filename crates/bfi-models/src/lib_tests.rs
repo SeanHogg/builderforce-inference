@@ -36,6 +36,9 @@ mod moe_tests;
 #[path = "lib_moe_paged_tests.rs"]
 mod moe_paged_tests;
 
+#[path = "lib_passes_tests.rs"]
+mod passes_tests;
+
 #[path = "lib_mla_fixtures.rs"]
 mod mla_fixtures;
 #[path = "lib_mla_reference.rs"]
@@ -54,6 +57,9 @@ mod sequence_shape_tests;
 
 #[path = "lib_state_tests.rs"]
 mod state_tests;
+
+#[path = "lib_growth_tests.rs"]
+mod growth_tests;
 
 #[test]
 fn registry_lookup_by_architecture_name() {

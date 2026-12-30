@@ -31,17 +31,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Allocate the sequence state the model's layout asks for (its `n_ctx` KV rows); an
-    /// error when that memory cannot be had.
+    /// `model` with an empty sequence, which gets its memory as it grows; an error when what it
+    /// starts with cannot be had.
     pub fn try_new(model: Box<dyn Model>, params: u64) -> Result<Self> {
-        let state = model.new_state(model.n_ctx())?;
+        let state = model.start_state(0)?;
         Ok(Self { model, state, params })
     }
 
     pub fn architecture(&self) -> &'static str {
         self.model.architecture()
     }
-    /// Allocated KV capacity.
+    /// The most tokens a sequence can have.
     pub fn n_ctx(&self) -> usize {
         self.model.n_ctx()
     }
@@ -63,7 +63,7 @@ impl Session {
     }
 
     /// Replace the sequence with `state` (a prefix-cache restore: same model, so the same
-    /// layout and capacity).
+    /// layout).
     pub fn set_state(&mut self, state: SeqState) {
         self.state = state;
     }
@@ -75,17 +75,12 @@ impl Session {
         self.state.rewind_or_clear(n);
     }
 
-    /// Append a leading prompt group and discard its output. A decoder commits all
-    /// sequence state in `hidden`, before the output norm and vocabulary projection.
-    /// The final group still needs [`Self::forward`] for the next-token logits.
+    /// Append a leading prompt group and discard its output, which is not computed where the
+    /// model can do without. The final group still needs [`Self::forward`] for the next-token
+    /// logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
         let pos = self.checked_positions(tokens)?;
-        if let Some(decoder) = self.model.decoder() {
-            decoder.hidden(tokens, &pos, &mut self.state)?;
-        } else {
-            self.model.forward(tokens, &pos, &mut self.state)?;
-        }
-        Ok(())
+        crate::passes::advance(self.model.as_ref(), tokens, &pos, &mut self.state)
     }
 
     /// Append `tokens` and return the last token's logits (`n_vocab` floats). Errors
@@ -104,6 +99,10 @@ impl Session {
         Ok(rows.into_iter().map(|l| l.values).collect())
     }
 
+    /// The most tokens [`Self::embed`] computes in one pass, which bounds the rows a pass holds.
+    /// Long enough for every thread to have rows of its own. Not measured.
+    pub const EMBED_PASS_TOKENS: usize = 128;
+
     /// One embedding for `tokens` (the recipe in [`crate::embed_ids`]) on an EMPTY sequence —
     /// the cache is rewound first, so a chat's cached prefix is never part of the vector.
     /// Whatever sequence was cached is gone afterwards: a chat's `begin` re-establishes its
@@ -112,7 +111,7 @@ impl Session {
     pub fn embed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         self.rewind(0);
         self.checked_positions(tokens)?;
-        crate::embed::embed_ids(self.model.as_ref(), tokens, &mut self.state)
+        crate::embed::embed_in_passes(self.model.as_ref(), tokens, &mut self.state, Self::EMBED_PASS_TOKENS, |_, _| ())
     }
 
     /// The positions `tokens` would occupy, after the capacity and vocab checks.
@@ -136,7 +135,30 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_groups;
+    use std::sync::Arc;
+
+    use bfi_gguf::GgufFile;
+
+    use super::{prompt_groups, Session};
+    use crate::test_fixtures::bonsai_toy_f32_of;
+    use crate::test_recording::Recording;
+
+    #[test]
+    fn regression_a_long_input_is_embedded_in_passes_with_the_same_bits() {
+        // regression: the whole input was one pass, whose rows no memory check counted.
+        let (file, backend) = (GgufFile::from_bytes("long.gguf", bonsai_toy_f32_of(512)).unwrap(), Arc::new(Recording::new()));
+        let mut session = Session::try_new(crate::load_model(&file, backend.clone()).unwrap(), 0).unwrap();
+        let ids: Vec<u32> = (0..2 * Session::EMBED_PASS_TOKENS as u32 + 40).map(|i| i % 16).collect();
+        session.embed(&ids[..Session::EMBED_PASS_TOKENS]).unwrap();
+        let one_pass = backend.take().len();
+        let got = session.embed(&ids).unwrap();
+        let ops = backend.take().len();
+        assert!(ops > 2 * one_pass, "{ops} operations, {one_pass} in one pass");
+
+        let model = crate::load_model(&file, Arc::new(bfi_core::CpuBackend)).unwrap();
+        let mut state = model.new_state(512).unwrap();
+        assert_eq!(got, crate::embed_ids(model.as_ref(), &ids, &mut state).unwrap());
+    }
 
     #[test]
     fn a_prompt_ends_in_the_group_that_carries_its_logits() {

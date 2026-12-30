@@ -13,6 +13,7 @@ pub mod hf;
 pub mod licenses;
 pub mod ollama;
 pub mod ps;
+mod run;
 pub mod store;
 mod tune;
 pub mod verify;

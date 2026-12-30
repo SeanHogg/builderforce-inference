@@ -1,0 +1,97 @@
+//! What shares the host's limit with a model that has experts: its prefix cache and its draft.
+
+use super::*;
+use crate::experts::process::{with_left, LIMITS};
+
+/// Why the draft of `loaded` was refused.
+fn refused_draft(loaded: &Loaded) -> Kind {
+    match &loaded.draft_status {
+        Some(DraftStatus::Refused(e)) => e.kind,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn assert_drafts(loaded: &Loaded) {
+    assert!(matches!(loaded.draft_status, Some(DraftStatus::Ready { .. })), "{:?}", loaded.draft_status);
+}
+
+/// The size of its prefix cache is `bytes`.
+fn assert_cache(loaded: &Loaded, bytes: u64, what: &str) {
+    let bytes = usize::try_from(bytes).unwrap();
+    // One of no bytes fits nothing.
+    assert_eq!((loaded.prefix.fits(bytes), loaded.prefix.fits(bytes + 1)), (bytes > 0, false), "{what}: a cache of {bytes} bytes");
+}
+
+#[test]
+fn a_draft_beside_paged_experts_has_its_memory_from_theirs() {
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    let load = |size: u64, cap| {
+        let options = file.and(json!({ "expertMemory": size, "draftModel": { "totalBytes": bytes.len() }, "prefixCacheBudgetBytes": 0 }));
+        load_from(&mut Streams::of(&[&bytes, &bytes]), cap, &options).unwrap()
+    };
+    // Its passes are longer with a draft, so it takes more than alone.
+    let others = sizes.others(load(sizes.min_budget, u64::MAX).takes);
+    // A limit that leaves `beside` bytes.
+    let with_draft = |size, beside| load(size, others + size + beside);
+    let loaded = with_draft(2 * GIB, 0);
+    assert_drafts(&loaded);
+    assert_eq!(2 * GIB - budget(&loaded), takes, "what the same model takes alone");
+    assert_eq!(2 * GIB - budget(&with_draft(2 * GIB, 100)), takes - 100, "what the limit leaves goes first");
+    assert_eq!(budget(&with_draft(2 * GIB, takes)), 2 * GIB);
+
+    let least = with_draft(sizes.min_budget, 0);
+    assert_eq!(refused_draft(&least), Kind::CpuMemoryExceeded);
+    assert_eq!(budget(&least), sizes.min_budget);
+}
+
+#[test]
+fn regression_the_prefix_cache_beside_resident_experts_is_inside_the_limit() {
+    // regression: a model that took all of the limit got a cache of 1 GiB more.
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    let asked = json!({ "prefixCacheBudgetBytes": GIB });
+    let all = json!({ "expertMemory": "all", "prefixCacheBudgetBytes": GIB });
+    for options in [json!({}), asked.clone(), file.and(json!({})), file.and(all)] {
+        for left in [0, 100] {
+            let loaded = loaded(&bytes, takes + left, &options).unwrap();
+            assert!(loaded.paged().is_none(), "{options}");
+            assert_cache(&loaded, left, &options.to_string());
+        }
+    }
+    // One that was asked for pages the experts, when there is a file.
+    let options = file.and(asked);
+    assert!(loaded(&bytes, takes + GIB, &options).unwrap().paged().is_none());
+    let paged = loaded(&bytes, takes + GIB - 1, &options).unwrap();
+    assert_eq!(budget(&paged), sizes.memory_bytes - 1);
+    assert_cache(&paged, GIB, "all that was asked for");
+}
+
+#[test]
+fn regression_a_draft_beside_resident_experts_is_inside_the_limit() {
+    // regression: it was given the whole limit a second time.
+    let (bytes, _, takes) = moe();
+    let options = json!({ "draftModel": { "totalBytes": bytes.len() } });
+    let with_draft = |cap| load_from(&mut Streams::of(&[&bytes, &bytes]), cap, &options).unwrap();
+    let target = with_draft(u64::MAX).takes;
+    let both = with_draft(target + takes);
+    assert_drafts(&both);
+    assert_cache(&both, 0, "the draft goes before a cache of the default size");
+    for cap in [target, target + takes - 1] {
+        assert_eq!(refused_draft(&with_draft(cap)), Kind::CpuMemoryExceeded, "{cap}");
+    }
+}
+
+#[test]
+fn what_is_free_counts_for_a_load_from_a_file() {
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    LIMITS.set(with_left(takes));
+    // The host's limit is the only one for a model without a file, and for `all`.
+    let streamed = loaded(&bytes, u64::MAX, &json!({})).unwrap();
+    let read = loaded(&bytes, u64::MAX, &file.and(json!({}))).unwrap();
+    let asked = loaded(&bytes, u64::MAX, &file.and(json!({ "expertMemory": "all" }))).unwrap();
+    LIMITS.set(with_left(u64::MAX));
+    assert!(streamed.paged().is_none() && asked.paged().is_none());
+    assert_eq!(budget(&read), sizes.min_budget, "half of what is free is left for other programs");
+}

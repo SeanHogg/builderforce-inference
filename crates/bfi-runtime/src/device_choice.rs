@@ -138,6 +138,11 @@ pub fn choose(
     Ok(Outcome::measured(rates, workload, false))
 }
 
+/// What [`choose`] would answer for `key` without a probe; `None` when it would measure.
+pub fn known(cache: &DeviceCache, key: &DeviceKey, workload: Workload) -> Option<Outcome> {
+    look_up(cache, key, workload).0
+}
+
 /// What needs no probe: a failure that still holds, or the measured speeds; and the marker.
 fn look_up(cache: &DeviceCache, key: &DeviceKey, workload: Workload) -> (Option<Outcome>, Marker) {
     if let Some(why) = cache.stuck() {

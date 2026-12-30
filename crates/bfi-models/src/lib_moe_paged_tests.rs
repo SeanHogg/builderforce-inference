@@ -15,6 +15,9 @@ use crate::moe::{Expert, ExpertStore, PagedExperts, ResidentExperts, Room};
 use crate::test_recording::Recording;
 use crate::weights::WeightSource;
 
+#[path = "lib_moe_paged_reader_tests.rs"]
+mod readers;
+
 /// Layers with experts of every toy.
 const N_MOE_LAYER: u64 = 2;
 
@@ -36,10 +39,14 @@ fn open(toy: &MoeToy) -> (tempfile::TempDir, GgufFile) {
 }
 
 fn paged(toy: &MoeToy, file: &GgufFile, budget: u64) -> PagedExperts {
+    paged_on(Arc::new(CpuBackend), toy, file, budget)
+}
+
+fn paged_on(backend: Arc<dyn Backend>, toy: &MoeToy, file: &GgufFile, budget: u64) -> PagedExperts {
     let cfg = toy.family.parse(file.header()).unwrap();
     let (sizes, src) = (sizes(file), WeightSource::new(file, None));
     let room = Room::of(&sizes, budget).unwrap();
-    PagedExperts::open(&src, Arc::new(CpuBackend), &cfg.moe.unwrap(), (cfg.base.n_layer, cfg.base.n_embd), &sizes, room).unwrap()
+    PagedExperts::open(&src, backend, &cfg.moe.unwrap(), (cfg.base.n_layer, cfg.base.n_embd), &sizes, room).unwrap()
 }
 
 fn resident(toy: &MoeToy, file: &GgufFile) -> ResidentExperts {

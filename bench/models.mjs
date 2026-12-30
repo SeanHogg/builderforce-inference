@@ -50,7 +50,7 @@ export const MODELS = [
   // no MTP blocks. MIT. 1.3 GB of 18.5, and 4.0 GB as F16. Its header names no gating: 47 blocks
   // and its vocabulary mean a sigmoid.
   {
-    name: 'deepseek2-glm-first3', repo: 'bartowski/zai-org_GLM-4.7-Flash-GGUF', rev: '464d07505b441959737cd04d900f047469614c8d', file: 'zai-org_GLM-4.7-Flash-Q4_K_M.gguf', sha256: '42c0c1a30fe2f30097ffedd554a94c2d6abc5f95b8a35ce99cd523f78ef6711b', blocks: 3, ranges: true,
+    name: 'deepseek2-glm-first3', repo: 'bartowski/zai-org_GLM-4.7-Flash-GGUF', rev: '464d07505b441959737cd04d900f047469614c8d', file: 'zai-org_GLM-4.7-Flash-Q4_K_M.gguf', sha256: '42c0c1a30fe2f30097ffedd554a94c2d6abc5f95b8a35ce99cd523f78ef6711b', cutSha256: '4b5c12bb1c4a5fe46f312b58300cb8e9c5b2fa4defa6e517514981255c6db14a', blocks: 3, ranges: true,
     says: { 'deepseek2.expert_gating_func': 2 },
   },
   // DeepSeek V2 Lite: queries by one matrix, softmax, YaRN by 40 with a log multiplier, and the
@@ -58,7 +58,7 @@ export const MODELS = [
   // 10.4, and 3.3 GB as F16; its fourth block is the first with a Q5_0 tensor, which no model here has. 27 blocks
   // mean one matrix: with 3, llama.cpp does not load a file without a q_lora_rank, and 0 is none.
   {
-    name: 'deepseek2-lite-first3', repo: 'mradermacher/DeepSeek-V2-Lite-Chat-GGUF', rev: '9ee9f1f8f39f673e1022e176d586aef4228f630d', file: 'DeepSeek-V2-Lite-Chat.Q4_K_M.gguf', sha256: '5d33e5f045c7a03351c319aafc8afdad94b69d07bb68f36dc9bb5af340b343a4', blocks: 3, ranges: true,
+    name: 'deepseek2-lite-first3', repo: 'mradermacher/DeepSeek-V2-Lite-Chat-GGUF', rev: '9ee9f1f8f39f673e1022e176d586aef4228f630d', file: 'DeepSeek-V2-Lite-Chat.Q4_K_M.gguf', sha256: '5d33e5f045c7a03351c319aafc8afdad94b69d07bb68f36dc9bb5af340b343a4', cutSha256: 'b0f629d790dbf361a3ce62fdb20a832cbabfd776157e7b649d38456469f692fa', blocks: 3, ranges: true,
     says: { 'deepseek2.attention.q_lora_rank': 0, 'deepseek2.expert_gating_func': 1 },
   },
 ];

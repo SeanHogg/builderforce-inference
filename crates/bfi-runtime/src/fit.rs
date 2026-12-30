@@ -14,8 +14,9 @@
 //!               1 instead of 2 where the values are a part of the key rows)
 //! recurrent   = delta_net_layers × 4 × delta_layer_values   // as the load says, conv history included
 //! activations = (4 × n_embd × 4)           // reused decode buffers
-//!             + (n_embd × n_ctx × 4)       // prefill residual of n_ctx tokens
-//!             + attention_memory(n_ctx)    // of a family whose attention rebuilds its rows
+//!             + (n_embd × pass × 4)        // prefill residual of one pass
+//!             + step_memory(pass, n_ctx)   // what a layer holds beside it, by the family's count
+//! pass        = min(n_ctx, 4096)           // a longer prompt goes through in several
 //! ```
 //!
 //! The weights are counted as they are held in memory (`bfi_models::weight_memory`), where a
@@ -41,7 +42,9 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
-use bfi_models::{attention_memory, check_header, kv_cache, sequence_shape, weight_memory, KvValues, SequenceShape, StepMemory};
+use bfi_models::{check_header, kv_cache, sequence_shape, step_memory, weight_memory, KvValues, SequenceShape, StepMemory};
+
+use crate::expert_memory::PLANNED_CONTEXT;
 
 /// Bytes per value of the recurrent (gated-delta) state, always f32 in `SeqState`.
 const RECURRENT_STATE_BYTES: u64 = 4;
@@ -108,8 +111,8 @@ pub struct FitShape {
     /// The f32 values one delta layer keeps, state and conv history; `None` for a model
     /// without delta layers, or `n_kv_heads × head_dim²` in a shape made by hand.
     pub delta_layer_values: Option<u64>,
-    /// What the attention of a prefill holds beside the K/V, in a family that rebuilds its rows.
-    pub attention: StepMemory,
+    /// What a layer of a prefill holds beside the K/V and the residual.
+    pub step: StepMemory,
 }
 
 impl FitShape {
@@ -121,7 +124,7 @@ impl FitShape {
     }
 
     /// [`FitShape::from_header`] with the KV cache in `kv_dtype`.
-    fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
+    pub(crate) fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
         let weights = weight_memory(header).map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
         // The load's own parse: a header it refuses gets no estimate.
         let n_layer = check_header(header)?.n_layer;
@@ -140,7 +143,7 @@ impl FitShape {
             kv_dtype,
             // Every delta layer of a model keeps the same.
             delta_layer_values: recurrent_bytes.checked_div(delta_net_layers as u64 * RECURRENT_STATE_BYTES),
-            attention: attention_memory(header)?,
+            step: step_memory(header, kv_dtype)?,
         })
     }
 
@@ -164,10 +167,12 @@ impl FitShape {
             .saturating_mul(self.n_embd as u64)
             .saturating_mul(ACTIVATION_BYTES)
             .saturating_mul(ACT_BUFFERS);
+        // A longer prompt is computed in passes of this length.
+        let pass = self.n_ctx.min(PLANNED_CONTEXT) as u64;
         let prefill_ws = (self.n_embd as u64)
-            .saturating_mul(self.n_ctx as u64)
+            .saturating_mul(pass)
             .saturating_mul(ACTIVATION_BYTES);
-        decode_ws.saturating_add(prefill_ws).saturating_add(self.attention.bytes(self.n_ctx as u64))
+        decode_ws.saturating_add(prefill_ws).saturating_add(self.step.bytes(pass, self.n_ctx as u64))
     }
 
     pub fn rss_bytes(&self) -> u64 {

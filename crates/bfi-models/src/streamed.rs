@@ -5,9 +5,10 @@
 //! ([`crate::load_model`]: the `bfi` CLI and server) accepts more: every [`crate::ArchReg`].
 //!
 //! Before a backend is added to a family's row, a real file of that family must have run on
-//! it with the output checked (for the CPU: scripts/family-check.mjs). Accepting a family
-//! does not promise every file of it: a load still refuses the tensor types, RoPE scalings
-//! and adapters it cannot run.
+//! it with the output checked (for the CPU: scripts/family-check.mjs, in Node and Chrome. Its
+//! `qwen3moe` file is a small one, 4 experts of 0.6B; Qwen3 30B-A3B ran in the native engine
+//! only). Accepting a family does not promise every file of it: a load still refuses the
+//! tensor types, RoPE scalings and adapters it cannot run.
 //!
 //! The same file may answer differently in a browser and on a desktop where two tokens are
 //! nearly equal: the AVX2 and NEON kernels for quantized weights round activations to 8 bits,
@@ -21,9 +22,12 @@ use bfi_gguf::{ModelHeader, TYPES};
 
 use crate::arch::Model;
 use crate::dense_model::open_streamed;
-use crate::family::registry::{GEMMA3, LLAMA, PHI3};
+use crate::family::registry::{GEMMA3, LLAMA, PHI3, QWEN3MOE};
+#[cfg(test)]
+use crate::family::registry::{DEEPSEEK2, GLM4MOE};
 use crate::kv_plan::SequenceShape;
 use crate::lora::LoraAdapter;
+use crate::moe::{ExpertStore, MoeSpec};
 use crate::qwen3::{self, Qwen3Config};
 use crate::qwen35;
 
@@ -57,6 +61,14 @@ pub(crate) trait StreamedConfig: Send {
     fn stored_adapter(&self, _backend: &dyn Backend, _adapter: &LoraAdapter) -> anyhow::Result<Option<LoraAdapter>> {
         Ok(None)
     }
+
+    /// The routing of a model with experts. Such a one is assembled with those of
+    /// [`Self::set_experts`]; `take` never gives them.
+    fn moe(&self) -> Option<MoeSpec> {
+        None
+    }
+
+    fn set_experts(&mut self, _experts: Arc<dyn ExpertStore>) {}
 }
 
 /// How a family's config becomes its model.
@@ -102,6 +114,15 @@ static FAMILIES: &[StreamedFamily] = &[
         backends: &[StreamBackend::Cpu],
         open: |header| Ok(Box::new(qwen35::parse_config(header)?)),
     },
+    StreamedFamily { name: QWEN3MOE.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&QWEN3MOE, header) },
+];
+
+/// Families the CPU loader can open, but no backend accepts: the tests load their toys, and no
+/// full-size file has run yet. A row moves to [`FAMILIES`] once one has, with its output checked.
+#[cfg(test)]
+static UNLISTED: &[StreamedFamily] = &[
+    StreamedFamily { name: GLM4MOE.name, backends: &[], open: |header| open_streamed(&GLM4MOE, header) },
+    StreamedFamily { name: DEEPSEEK2.name, backends: &[], open: |header| open_streamed(&DEEPSEEK2, header) },
 ];
 
 impl StreamedFamily {
@@ -141,6 +162,15 @@ pub(crate) fn accepted(header: &ModelHeader, backend: StreamBackend, engine: &st
             "architecture '{arch}' is not supported by the {engine} ({} only)",
             streamed_architectures(backend).join(", ")
         ),
+    }
+}
+
+/// The config of a streamed `header` for the CPU loader, of an [`UNLISTED`] family too.
+#[cfg(test)]
+pub(crate) fn open_unlisted(header: &ModelHeader, engine: &str) -> anyhow::Result<Box<dyn AssembleBoxed>> {
+    match UNLISTED.iter().find(|f| Some(f.name) == header.architecture()) {
+        Some(family) => family.open(header),
+        None => accepted(header, StreamBackend::Cpu, engine)?.open(header),
     }
 }
 

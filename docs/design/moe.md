@@ -1,6 +1,6 @@
 # Mixture-of-experts models, and models larger than memory
 
-Status: steps 1 to 5 are written. CI compares `qwen3moe` (a small whole model, 4 experts) and `glm4moe` (the first three blocks) with llama.cpp; `deepseek2` has its comparison jobs but no result yet. No full-size model has been run, and paging has not run on a real model yet (step 6).
+Status: steps 1 to 5 are written. CI compares `qwen3moe` (a small whole model, 4 experts) and `glm4moe` (the first three blocks) with llama.cpp; `deepseek2` (the first three blocks of GLM 4.7 Flash and of DeepSeek V2 Lite) passed the same comparison. Two full-size models have run: Qwen3 30B-A3B, with its experts in memory and read from disk, and GLM 4.5 Air, which is larger than the PC's memory ("What to expect"). Step 6 is open for the larger ones.
 
 Every figure is labelled **computed** (arithmetic on known sizes), **estimated** (a judgement) or **measured**.
 
@@ -9,7 +9,7 @@ Every figure is labelled **computed** (arithmetic on known sizes), **estimated**
 1. `bfi` runs MoE models on the CPU, with the same output rule as every other family: as close to the float weights as llama.cpp is (`bench/parity-verdict.mjs`).
 2. A model whose file is larger than the machine's memory loads and answers. It is slower, it says so, and it never pushes the machine into swapping.
 
-Not in scope: experts on the GPU, MTP blocks (skipped at load), DeepSeek V4 (`deepseek4`: a different attention, its own design), MoE in the browser (wasm32 has 4 GiB).
+Not in scope: experts on the GPU, MTP blocks (skipped at load), DeepSeek V4 (`deepseek4`: a different attention, its own design), paging in the browser (it has no file to read; a small `qwen3moe` model that fits whole in wasm32's 4 GiB is accepted there, and `scripts/family-check.mjs` compares one with the native engine).
 
 ## Models
 
@@ -39,7 +39,7 @@ A layer's FFN is `Dense(DenseFfn)` or `Moe(MoeFfn)`. For each token row `h` of t
 
 Rules:
 
-- **A token's bits do not depend on its batch.** Tokens are grouped by expert, so each expert runs once per layer over the rows that chose it. Experts always run in ascending index, whatever the wave size, and each adds its weighted result straight into its tokens' rows. A token's sum is therefore always in ascending expert index, and no buffer grows with tokens × experts used. (llama.cpp sums in rank order, a difference of rounding only.) A whole prompt goes through a layer in one pass, so a paging store reads each expert at most once per layer.
+- **A token's bits do not depend on its batch.** Tokens are grouped by expert, so each expert runs once per layer over the rows that chose it. Experts always run in ascending index, whatever the wave size, and each adds its weighted result straight into its tokens' rows. A token's sum is therefore always in ascending expert index, and no buffer grows with tokens × experts used. (llama.cpp sums in rank order, a difference of rounding only.) A prompt goes through in passes of at most 4,096 tokens (`bfi_models::in_passes`), so a paging store reads each expert at most once per layer and pass. The bits do not depend on where the prompt is cut.
 - `expert_group_count > 1`, a gating function other than the two, and any bias a family does not declare are refused by name from the header.
 - The router stays in the precision the file has. LoRA targets on expert tensors are refused by name.
 
@@ -56,7 +56,7 @@ Rules:
 - **Attention runs on the kernel every family uses, unchanged.** In the compressed space this is attention with one key/value head and rows of `kv_lora_rank + n_rot` numbers. The cache is given as both keys and values, and only the first `kv_lora_rank` numbers of each output row go on to `Wv_b`. The summed `k_pe` part is wasted: 64 of the 576 value adds per position and head on V3, 11% (**computed**). A kernel with a value width of its own would save that, at the cost of a second path through the prefill, window and packed-cache code.
 - The score scale is `mscale² / sqrt(key_length_mla)` with llama.cpp's YaRN rule for this architecture, not `1 / sqrt(row length)`. The kernel applies the latter, so `q'` is multiplied by the ratio of the two first.
 - Older files that hold `attn_kv_b` unsplit are split per head at load and then run the same way. The value half keeps the file's type. The key half is used transposed, which no packed type can be, so it is kept as F32: the file's exact values, but more memory. That is 4.2 MB per layer on V2 Lite and 34 MB on V3, 2.0 GB over its 61 layers, 1.8 GB more than the same rows in Q4_K (**computed**). The load reports it, and `weight_memory` counts it from the header.
-- **A long prompt goes through in blocks of tokens.** In the compressed space every head has a whole row per token. For a prompt of 32,768 tokens of GLM 4.7 Flash, holding them all would take 5.3 GiB (**computed**). Keys, queries and weighted rows are therefore made for one block at a time, of at most 64 MiB (`BLOCK_BYTES`), and only the heads' outputs are kept for the whole prompt: 20 KB per token on GLM 4.7 Flash and 64 KB on V3 (**computed**). A token's bits do not depend on the block. The block and the outputs are in the plan (`attention_memory`). The size of the block is **unmeasured**.
+- **A long prompt goes through in blocks of tokens.** In the compressed space every head has a whole row per token. For a prompt of 32,768 tokens of GLM 4.7 Flash, holding them all would take 5.3 GiB (**computed**). Keys, queries and weighted rows are therefore made for one block at a time, of at most 64 MiB (`BLOCK_BYTES`), and only the heads' outputs are kept for the whole prompt: 20 KB per token on GLM 4.7 Flash and 64 KB on V3 (**computed**). A token's bits do not depend on the block. The block and the outputs are in the plan (`step_memory`). The size of the block is **unmeasured**.
 - Each head's matrix is a matrix product of its own: 2 × 128 per layer on V3, 15,616 per token. Each makes its own buffers, and may take the lock behind the choice of its kernel. What that costs is **unmeasured**; step 6 profiles it.
 - KV planning, `bfi fit` and `/api/ps` count the real row, not `2 · n_head_kv · head_dim`.
 
@@ -114,21 +114,43 @@ Both are **unmeasured**. Step 6 records, with each on and off: guess accuracy, b
 
 `auto` asks two questions, and they count different things (`crates/bfi-runtime/src/expert_memory/choice.rs`):
 
-1. **Resident or paged?** Resident when the load and a planned conversation fit in the room there is. The load is the weights, the working set, the runtime and a draft model's weights. The plan is the K/V of 4,096 tokens, or of the model's context if that is shorter, and a prefix cache whose size was given. The default prefix cache size is a limit nobody chose and an empty cache takes nothing, so it is not counted; a given size equal to the default cannot be told from it. The room is what is available now less a reserve of 2 GiB, or of half of it if that is less. The machine's share for models (75% of its memory) counts only when the system does not say what is available: the room is then half of that share. The reserve and the 4,096 are **unmeasured**.
+1. **Resident or paged?** Resident when the load and a planned conversation fit in the room there is. The load is the weights, the working set, the runtime and a draft model's weights. The plan is the K/V of 4,096 tokens, or of the model's context if that is shorter, with the rows it has ahead of them, and a prefix cache whose size was given. The default prefix cache size is a limit nobody chose and an empty cache takes nothing, so it is not counted; a given size equal to the default cannot be told from it. The room is what is available now less a reserve of 2 GiB, or of half of it if that is less. The machine's share for models (75% of its memory) counts only when the system does not say what is available: the room is then half of that share. The reserve and the 4,096 are **unmeasured**.
 2. **Refused?** Only when the load itself, with the least memory its experts can be paged through, is more than what is available. The plan and the reserve never refuse a load. When they do not fit, the experts get that least memory and one line in the log says that memory is short.
 
 `bfi fit` uses the same two sums (`ExpertSizes::others` and `ExpertSizes::least`), on the context it is asked about and on the machine's share, which its output names. A load goes by what is available, so the two may differ.
 
-**A conversation that outgrows its plan takes memory from the experts.** Before each pass the engine compares what the conversation takes with the plan, and lowers the budget by the difference. That is the K/V of every token kept, of all running sequences, the prefix cache, and the working memory of the tokens in this pass alone. A prompt pass, a step of a batch and an embedding all do this. The next `get` evicts down to it. When the conversation ends, the experts get the memory back. The limit: the budget never goes below one token's experts of one layer, so past that point K/V grows beyond what was available. A budget given as a size does not shrink.
+**A conversation that outgrows its plan takes memory from the experts.** Before each pass the engine compares what the conversation takes with the plan, and lowers the budget by the difference. That is the K/V of every token kept, of all running sequences, the prefix cache, and the working memory of the tokens in this pass alone. A prompt pass, a step of a batch and an embedding all do this. No pass is longer than the 4,096 tokens the plan counts (`PLANNED_CONTEXT`), so a longer prompt takes only its K/V from the experts, not the rows of all its tokens. `bfi fit` counts a pass by the same constant. A model on a GPU cuts its prompts itself. The next `get` evicts down to it. When the conversation ends, the experts get the memory back. The limit: the budget never goes below one token's experts of one layer, so past that point K/V grows beyond what was available. A budget given as a size does not shrink.
+
+**K/V in the host's memory grows with its sequence** (`crates/bfi-models/src/state/room.rs`). A sequence starts with rows for its first pass, and a pass that needs more makes them before it writes anything, up to the model's context. There are 256 rows ahead of the tokens, or an eighth more than the tokens once that is more: a row is copied 8 times at the most, on average, and at the most an eighth is too many. One tensor grows after another, so the old rows and the new exist together for one of them only; that second copy comes out of the reserve. When the memory cannot be had, the request ends in an error that names the size, and the sequence is as it was. K/V for the whole context would be 46 GiB for GLM 4.5 Air, and Windows counts what a program asks for, written or not.
+
+**When the system refuses memory for an expert**, the reader drops experts that nobody uses, 1/16 of those in memory or at least one, and tries again. What was refused stays off the budget for as long as the model is loaded, since nothing says when there is more. When none can go, the reader steps aside until another's job ends. Only that wakes it, not another reader that steps aside, so fewer and fewer read, down to one. The request fails only when every expert in memory is in use and no other read is under way.
+
+**Where a token's time goes** is counted in `moe/paged_times.rs`, in nanoseconds since the load: how long callers waited for experts, how long jobs waited for a reader, and how long readers read and placed them. A job is one projection of one expert. The reads include those the system serves from its own copy of the file. `/api/ps` has the totals, and `bfi bench` those of its decode window, where the time not spent waiting is the time computing.
+
+**The working memory of a pass is counted for every family** (`bfi_models::step_memory`): each token's hidden row, and the most a layer holds beside it, which is its attention's rows or its FFN's, whichever are more. Per token that is 40 KB on Qwen3 30B A3B, 150 KB on GLM 4.5 Air, 76 KB on GLM 4.7 Flash and 197 KB on V3, beside hidden rows of 8 to 29 KB (**computed**, for weight types with an integer kernel). An F16 or Q8_0 cache adds the F32 copy a long pass reads it from, of at most 64 MiB each for keys and values. That copy grows with the tokens kept, not with the pass, and is counted so in the plan and as a conversation grows. `tests/step_memory.rs` measures small models of each kind against the count. The tensors of MTP blocks are in the file and not in the weights' memory, except for `qwen35`, which loads them.
 
 A size too small for one token's experts of one layer is refused with the size it needs. A client of `bfi serve` gets either refusal as a 503, `cpu_memory_exceeded: <why>`. The load log and `/api/ps` say resident or paged, the budget, and the hit rate.
 
 What is available:
 
 - In a Linux container it is the group's limit less what its processes hold, when that is lower than the machine's figure. File pages the system caches for the group are not counted as held. Two limits: the group's tmpfs files and kernel memory count as free too, and a `MemoryMax` that systemd sets on a service is not seen.
+- On Windows it is the free RAM, or what is left of the RAM and the page file together when that is lower: the system promises programs no more than that.
 - On macOS it is too high: `sysinfo` counts active pages, and has no figure without them except the free pages, which are few on any Mac. `auto` may then choose resident where paging would be better. A size in `BFI_EXPERT_MEMORY` avoids it.
 
-**Switching models in `bfi serve`.** The held engine stays until the new one has loaded, so a failed load costs nothing. It goes first when it is on the GPU, when nobody can ask for it any more, or when the new model with experts would not fit whole beside it (`needs_the_room`, the first question above, read from the header). Otherwise the new model would be paged through what the old one left for as long as it is loaded. With a size in `BFI_EXPERT_MEMORY`, whole means everything but the experts, and that size. The load asks again what is available after the old model is gone. If it fails, the next request that names no model gets the old one back. A model with experts whose load would be refused even with all of the machine's memory does not get the held engine's place: it is refused, and the held one goes on. A dense model asks for the place only of an engine that pages its experts, since that one fills the memory there was; any other stays until the dense model has loaded.
+**Switching models in `bfi serve`.** The held engine stays until the new one has loaded, so a failed load costs nothing. It goes first when it is on the GPU, when nobody can ask for it any more, or when the new model with experts would not fit whole beside it (`needs_the_room`, the first question above, read from the header). Otherwise the new model would be paged through what the old one left for as long as it is loaded. With a size in `BFI_EXPERT_MEMORY`, whole means everything but the experts, and that size. The load asks again what is available after the old model is gone. If it fails, the next request that names no model gets the old one back. A model with experts whose load would be refused even without the held engine does not get its place: it is refused, and the held one goes on. That counts what is available and what the held engine gives back (its weights, prefix cache and draft model), so memory that other programs use is not taken for free. A dense model asks for the place only of an engine that pages its experts, since that one fills the memory there was; any other stays until the dense model has loaded. The weights a LoRA adapter merges count as the CPU load holds them, in F32. A dense model that an earlier measurement sends to a GPU with its own memory (`BFI_BACKEND=fastest`) does not ask. One that was never measured does: the measurement loads it on the CPU first.
+
+### In a host's process: `bfi-node`
+
+`bfi-engine` has the same layer and the same choice (`place_experts`). A family is listed there (`streamed.rs`) after a full-size file of it has run with its output checked: `qwen3moe` is, `glm4moe` and `deepseek2` are not yet, and their files are refused. What differs from `bfi`:
+
+- **A host gives a stream, and a stream cannot be read again.** With `modelPath`, the file is opened with the code `bfi` uses, parts included. The stream's header must be the file's byte for byte, then the stream is cancelled and the weights are read from the file. A stream that fails from then on does not fail the load, and a draft's stream follows it as after an end. Another file with the same header is not noticed. Without a path, a model that fits loads from the stream, and one that does not is refused, with a note that a path would help when it would.
+- **The host's memory limit is a ceiling.** The choice goes by what is available, as above, and never takes more than the limit, whatever is free. A model that is over the limit even when paged is refused with the limit named.
+- **The prefix cache and a draft model have their place inside the limit**, of a model with experts, in memory or not. A prefix cache whose size was given and the draft choose between memory and disk, as in question 1, and never refuse the target. The draft's header comes after the target, so it is expected to take its file's size and what the target takes beside its weights.
+  - The prefix cache can shrink: it gets what the target and the draft leave, at most its size. One of the default size beside paged experts under `auto` gets at most half of what they could do without (**unmeasured**).
+  - The draft gets what is then left, and what paged experts can do without. One that does not fit is refused, and the target runs without it.
+- **A pass** is 4 tokens of a prompt, or a draft of at most 16 tokens and the token before it. `step_memory` counts it.
+- `expertMemory` takes the values of `BFI_EXPERT_MEMORY` and goes before it. `info.experts` is the JSON of `/api/ps`.
+- The browser build has no paging code. It refuses both options.
 
 ### What to expect
 
@@ -141,7 +163,26 @@ Bytes of routed experts one token reads, at about 4.5 bits per weight (**compute
 | Qwen3 235B-A22B | 140 GB | 8.0 GB |
 | DeepSeek V3 | 400 GB | 11.5 GB |
 
-Decode speed from disk is about `drive speed / (expert bytes × miss rate)`. At 4 GB/s and half the experts cached that is 2.3, 1.0 and 0.7 tokens per second for the last three (**estimated**: DeepSeek V3 on 64 GB would miss far more often than half). The hit rate decides everything and is **unmeasured**. It is the first thing to measure.
+Decode speed from disk is about `drive speed / (expert bytes × miss rate)`. At 4 GB/s and half the experts cached that is 2.3, 1.0 and 0.7 tokens per second for the last three (**estimated**: DeepSeek V3 on 64 GB would miss far more often than half). The hit rate decides everything. For these larger models it is **unmeasured**.
+
+**Measured** with `bfi` on one PC, Qwen3 30B-A3B Q4_K_M (18.6 GB), the same greedy text both ways:
+
+| Experts | Tokens per second | Process memory | Hit rate |
+|---|---:|---:|---:|
+| All in memory | 5.6 to 5.9 | not noted | |
+| `BFI_EXPERT_MEMORY=8GiB` | 1.9 to 2.2 | 9.7 GB | 0.756 |
+
+The paged load took under 1 s. A download was writing to the same disk during the paged run, so its speed is a lower bound.
+
+**Measured** on the same PC (62.8 GiB of memory, about 40 GiB free), GLM 4.5 Air Q4_K_M (73 GB, two files), 47 prompt tokens and 80 answer tokens, with other work running on the PC:
+
+| Engine | Tokens per second | First token | Process memory | Hit rate |
+|---|---:|---:|---:|---:|
+| bfi, `BFI_EXPERT_MEMORY=14GiB`, `BFI_KV_TYPE=q8_0` | 0.35 | 58 s | 18 GB | 0.34 to 0.39 |
+| llama.cpp b13628, 4,096-token context | 0.53 | 71 s | 49 GB | |
+
+- The estimate above is far off: it assumes that only the drive limits the speed. The drive gives 3.2 GB/s in blocks of an expert's size, but bfi read 0.8 GB/s, most of it from the Windows file cache, while the drive was nearly idle. Taking new memory for each expert costs about 40 % of the reading speed, which explains about 1 of the 3 seconds a token takes. Where the rest goes is not known yet; the timers beside the hit rate are there to show it.
+- With the default budget (`auto`) this run ended in a refused allocation: the K/V of the whole 131,072-token context, 46 GiB, was allocated at once, which Windows counts in full. K/V grows with its sequence since then. `auto` has not been measured again.
 
 Smaller weights help twice: fewer bytes per expert and more experts in memory.
 

@@ -7,7 +7,7 @@ npm install @seanhogg/bfi-web
 ```
 
 - **WebGPU:** runs `qwen3` files in selected formats, such as PrismML's 1-bit **Bonsai** (GGUF `Q1_0`).
-- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3` and `phi3` families, and is the
+- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3` and `qwen3moe` families, and is the
   fallback when there is no GPU.
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
 
@@ -165,6 +165,7 @@ the conversation so far only prefills the new suffix.
 | `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
 | `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |
 | `loraAdapter` | none | `{ chunks, totalBytes, config, architecture? }`: a PEFT LoRA adapter merged into the model at load (below) |
+| `modelPath`, `expertMemory` | none | `bfi-node` only (its README): weights read from the model's file. Refused here with `load_failed:`, a browser has no files to read |
 
 ### LoRA adapters: `loraAdapter`
 
@@ -297,6 +298,9 @@ engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about
 - `qwen35` was checked with Qwen 3.5 0.8B and with Bonsai 2 at 2B and 4B, no larger file. Bonsai 2
   thinks before every answer and no request option turns that off, so give it room in `max_tokens`.
   The check of those two takes about half an hour and runs on branches, not on every push to main.
+- `qwen3moe` (mixture of experts) is checked here with one small model, 4 experts of 0.6B, on the start
+  of one long answer; how it ends a short one is not checked. All of a model must fit in the 4 GiB
+  a browser gives here, so Qwen3 30B-A3B does not load: it was run in the native engine only.
 - The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
   text in the first user message.
 - An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,

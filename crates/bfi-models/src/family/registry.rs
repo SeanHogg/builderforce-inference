@@ -4,17 +4,19 @@
 
 use std::sync::Arc;
 
-use bfi_core::Backend;
+use bfi_core::{Backend, DType};
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use super::{Family, FamilyAttention, Fused, QueryScale, SwaLayers};
 use crate::arch::{ArchReg, Architecture, FusedTensor, Model};
 use crate::dense::Act;
 use crate::header_shape::ModelSize;
-use crate::kv_plan::{KvShape, SequenceShape, StepMemory};
+use crate::kv_plan::{KvShape, SequenceShape};
+use crate::layer_kinds::{is_mtp_name, trunk_layers};
 use crate::lora::LoraAdapter;
 use crate::mla::{self, LatentRules};
 use crate::moe::{Gating, MoeRules, SelectionBias};
+use crate::step_memory::{Products, StepMemory};
 use crate::streamed::StreamedConfig;
 
 /// `llama`: Llama 1/2, TinyLlama, SmolLM, and Mistral 7B-style GGUFs (written as `llama`).
@@ -201,8 +203,9 @@ impl Architecture for Family {
         Ok(self.parse(header)?.base.sequence_shape())
     }
 
-    fn attention_memory(&self, header: &ModelHeader) -> anyhow::Result<StepMemory> {
-        Ok(self.parse(header)?.latent.map(|spec| spec.step_memory()).unwrap_or_default())
+    fn step_memory(&self, header: &ModelHeader, kv: DType) -> anyhow::Result<StepMemory> {
+        let cfg = self.parse(header)?;
+        Ok(cfg.step_memory(self, &Products::of(header, cfg.base.n_layer), kv))
     }
 
     fn widened_bytes(&self, header: &ModelHeader) -> anyhow::Result<u64> {
@@ -212,6 +215,10 @@ impl Architecture for Family {
         }
         let cfg = self.parse(header)?;
         cfg.latent.map_or(Ok(0), |spec| mla::widened_bytes(header, &spec, cfg.base.n_layer))
+    }
+
+    fn leaves_out(&self, header: &ModelHeader, name: &str) -> bool {
+        is_mtp_name(name, trunk_layers(header, self.name))
     }
 
     fn splits(&self, name: &str) -> bool {

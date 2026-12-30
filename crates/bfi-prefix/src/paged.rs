@@ -259,7 +259,7 @@ mod tests {
         assert!(logits.is_none(), "pages carry no logits");
         assert_eq!(state.n, 8);
         let k = state.host().unwrap().k[0].as_f32().unwrap();
-        assert_eq!(k.len(), 1024, "restored at full capacity");
+        assert_eq!(k.len(), 2 * bfi_models::kv_rows(8, 512), "room for its tokens and a few more");
         assert_eq!(&k[..4], &[1.0, 1.5, 2.0, 2.5]);
         assert_eq!(&k[14..18], &[8.0, 8.5, 0.0, 0.0], "page 2 ends at row 8, nothing after");
         let longer: Vec<u32> = a.iter().copied().chain([77]).collect();

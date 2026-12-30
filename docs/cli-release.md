@@ -4,6 +4,7 @@ This release includes the standalone CLI, which runs on the CPU unless you ask f
 
 ## Changes since December 30
 
+- `bfi run` now chats. It puts what you say through the model's chat template, as `bfi serve` does, and prints the answer as it is generated. It samples at temperature 0.8, so two runs can differ. Without a prompt it keeps the conversation: each message is sent with the earlier ones, and `/clear` starts a new one. Before, the model got the bare text, so chat models rambled. `bfi run --raw` gives the model the exact text and decodes greedily, as before. Add it to scripts that compare outputs or count prompt tokens.
 - The CLI can run Qwen3 models on the GPU when you ask for it. See [GPU support in the CLI](#gpu-support-in-the-cli). The default stays the CPU, which can be the faster of the two: on a Ryzen 7 7735HS with integrated Radeon graphics, Qwen3 0.6B Q4_K_M generated 29.9 tokens per second on the CPU and 8.5 on the GPU. That is one run of each, and the only physical GPU tried so far.
 - When a chat runs out of GPU memory in the Node or browser engine, the request now fails with `gpu_out_of_memory`. Before, the reply could turn into garbage text. A finished reply that cannot be cached is still returned, and `prefixCacheError` says why.
 - When several chat engines share a GPU in one process, a GPU error now reaches the engine that caused it.

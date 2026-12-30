@@ -1,5 +1,10 @@
 //! Test helpers shared by the engine's unit tests.
 
+/// The toy with experts of `bfi-runtime`'s tests.
+#[allow(dead_code)]
+#[path = "../../bfi-runtime/src/fit/header_fixture.rs"]
+pub(crate) mod header_fixture;
+
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 

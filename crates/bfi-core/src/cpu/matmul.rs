@@ -26,8 +26,24 @@ use super::ggml_ty;
 use super::qmatmul::{matmul_tiled, matmul_tiled_fused, Weight};
 use super::weight_rows::WeightRows;
 use crate::interleaved::Interleaved;
+use crate::simd::act::{ActBlock, BlockQ8K, BlockQ8_0};
+use crate::simd::QuantTile;
 use crate::tensor::{matmul_dims, Storage, Tensor};
 use crate::{par, scratch, simd};
+
+/// The values in one 8-bit block of the activations that a product over several tokens makes for
+/// weights of this type with rows of `n_in`; `None` for weights without an integer kernel
+/// here. With one, products are written straight into the result, and weights that read the same
+/// blocks run as one region (`matmul_fused`). Without one, a packed weight's products are made
+/// in a buffer of the result's size first, and fused ops are composed of single ones.
+pub fn activation_block(ggml_id: u32, n_in: usize) -> Option<usize> {
+    let q = simd::quant_dot(ggml_id)?;
+    let whole = ggml_ty(ggml_id).is_ok_and(|ty| n_in.is_multiple_of(ty.block_elems));
+    whole.then_some(match q.tile {
+        QuantTile::Q8K(..) => BlockQ8K::ELEMS,
+        QuantTile::Q8_0(..) => BlockQ8_0::ELEMS,
+    })
+}
 
 pub(super) fn matmul_f32(
     w: &[f32],

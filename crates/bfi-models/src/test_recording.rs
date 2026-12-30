@@ -19,11 +19,18 @@ pub(crate) struct Recording {
     ops: Mutex<Vec<&'static str>>,
     windows: Mutex<Vec<(usize, KeyWindow)>>,
     uploads: Mutex<Vec<(&'static str, Vec<usize>)>>,
+    before_upload: Box<dyn Fn() -> R<()> + Send + Sync>,
 }
 
 impl Recording {
     pub(crate) fn new() -> Self {
-        Self { inner: CpuBackend, ops: Mutex::default(), windows: Mutex::default(), uploads: Mutex::default() }
+        Self::uploading_after(|| Ok(()))
+    }
+
+    /// A backend that runs `before` at each packed upload, whose error is the upload's.
+    pub(crate) fn uploading_after(before: impl Fn() -> R<()> + Send + Sync + 'static) -> Self {
+        let before_upload = Box::new(before);
+        Self { inner: CpuBackend, ops: Mutex::default(), windows: Mutex::default(), uploads: Mutex::default(), before_upload }
     }
 
     /// The ops recorded since the last call, cleared.
@@ -44,8 +51,9 @@ impl Recording {
         uploads
     }
 
-    fn upload(&self, method: &'static str, shape: &[usize]) {
+    fn upload(&self, method: &'static str, shape: &[usize]) -> R<()> {
         self.uploads.lock().unwrap().push((method, shape.to_vec()));
+        (self.before_upload)()
     }
 
     fn rec<T>(&self, op: &'static str, f: impl FnOnce(&CpuBackend) -> T) -> T {
@@ -63,8 +71,8 @@ impl NoWindow {
         self.0.rec(op, f)
     }
 
-    fn upload(&self, method: &'static str, shape: &[usize]) {
-        self.0.upload(method, shape);
+    fn upload(&self, method: &'static str, shape: &[usize]) -> R<()> {
+        self.0.upload(method, shape)
     }
 }
 
@@ -81,11 +89,11 @@ macro_rules! forwarded_ops {
             CpuBackend.upload_f32(shape, data)
         }
         fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
-            self.upload("upload_quant", shape);
+            self.upload("upload_quant", shape)?;
             CpuBackend.upload_quant(shape, dtype, bytes)
         }
         fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
-            self.upload("upload_table", shape);
+            self.upload("upload_table", shape)?;
             CpuBackend.upload_table(shape, dtype, bytes)
         }
         fn dequant(&self, t: &Tensor) -> R<Tensor> {

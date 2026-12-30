@@ -67,6 +67,7 @@ impl HeadsAttn {
             .matmul_many(&[&w.wq, &w.wk, &w.wv], &h)?
             .try_into()
             .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
+        drop(h);
         for (rows, bias) in qkv.iter_mut().zip(&self.qkv_bias) {
             if let Some(bias) = bias {
                 crate::host_ops::add_in_place(rows, bias)?;

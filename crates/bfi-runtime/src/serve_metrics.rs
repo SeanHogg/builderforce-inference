@@ -178,9 +178,16 @@ pub struct TimedGeneration {
 
 /// One generation on [`GenerationClock`], every token marked.
 pub fn timed_generate(engine: &mut Engine, prompt: &str, params: SampleParams) -> Result<TimedGeneration> {
+    timed_generate_marked(engine, prompt, params, || {})
+}
+
+/// [`timed_generate`], also calling `on_token` at every token: the first call and the last are at
+/// the ends of the decode window.
+pub fn timed_generate_marked(engine: &mut Engine, prompt: &str, params: SampleParams, mut on_token: impl FnMut()) -> Result<TimedGeneration> {
     let mut clock = GenerationClock::start(engine.forwarded_tokens());
     let text = engine.generate_stream(prompt, params, |_| {
         clock.mark_token();
+        on_token();
         std::ops::ControlFlow::Continue(())
     })?;
     let timing = clock.stop(

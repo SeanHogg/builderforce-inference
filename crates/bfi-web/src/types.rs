@@ -24,7 +24,9 @@ export interface BfiModelInfo {
    *  `unsupported_type`, `gpu_buffer_limit` (a matrix over the device's largest buffer),
    *  `adapter_refused` (a merged target over it), or another error prefix. A GPU that runs out
    *  of memory during the load is not a fallback: see `load`. */
-  fallback?: { code: string; detail: string }
+  fallback?: { code: string; detail: string };
+  /** Present for a mixture-of-experts model on the CPU: all of them are in memory here. */
+  experts?: { memory: "resident"; fileBytes: number; bytesPerToken: number }
 }
 export interface BfiLoraAdapterInfo { targets: number; rank: number; scale: number }
 /** A PEFT LoRA adapter merged into the model at load (on WebGPU merged on the CPU and uploaded
@@ -75,7 +77,12 @@ export interface BfiLoadOptions {
    *  with a different vocabulary is refused (`draft_vocab_mismatch:`) and decoding stays plain. */
   draftModel?: BfiDraftModel;
   /** A LoRA adapter merged into the primary model as it streams in. `info.loraAdapter` reports it. */
-  loraAdapter?: BfiLoraAdapter
+  loraAdapter?: BfiLoraAdapter;
+  /** `bfi-node` only: the path of the model's file, to read the weights from. A browser has no
+   *  files to read, so here a load with it is refused (`load_failed:`). */
+  modelPath?: string;
+  /** `bfi-node` only, refused here too: the memory for the experts of a mixture-of-experts model. */
+  expertMemory?: string | number
 }
 
 /** `chat()` request fields beyond OpenAI's. */

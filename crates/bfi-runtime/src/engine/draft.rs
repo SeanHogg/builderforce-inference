@@ -12,9 +12,10 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
-use bfi_models::{Model, Rewind, SeqState};
+use bfi_models::{in_passes, Model, Rewind, SeqState};
 
 use crate::draft_sync::{check_draft_vocab, resync_keep};
+use crate::expert_memory::PLANNED_CONTEXT;
 use crate::sample::{sample, SampleParams};
 use crate::tokenize::{EndTokens, Tokenizer};
 
@@ -32,9 +33,11 @@ pub(crate) struct DraftModel {
     /// The context the draft serves: its own, capped at the target's (a draft never
     /// follows a sequence the target cannot hold, so a larger KV would sit unused).
     n_ctx: usize,
-    /// Every token `state` holds; `logits` follow the last.
+    /// Every token `state` holds; `logits` follow the last, and are empty after a pass that failed.
     held: Vec<u32>,
     logits: Vec<f32>,
+    /// Bytes of its weights in memory; 0 for one that was not loaded from a file.
+    weight_bytes: u64,
     ends: EndTokens,
     /// Tokens drafted per verify pass; 0 keeps the draft loaded but unused.
     pub(crate) k: usize,
@@ -46,12 +49,15 @@ impl DraftModel {
         let gguf = GgufFile::open(path).with_context(|| format!("draft model {}", path.display()))?;
         let tokenizer = Tokenizer::from_header(gguf.header())?;
         let model = bfi_models::load_model(&gguf, backend)?;
-        Self::new(model, &tokenizer, k, target).with_context(|| format!("draft model {}", path.display()))
+        let weight_bytes = bfi_models::weight_memory(gguf.header())?;
+        let draft = Self::new(model, &tokenizer, k, target).with_context(|| format!("draft model {}", path.display()))?;
+        Ok(Self { weight_bytes, ..draft })
     }
 
     /// Refuses a draft whose token ids do not mean what the target's mean (a drafted id is
     /// verified as the target's own), and one with recurrent state (it cannot drop a
-    /// rejected proposal). The KV cache is sized to the context both models serve.
+    /// rejected proposal). The KV cache starts small, inside the context both models serve, and
+    /// grows with the draft's sequence.
     pub(crate) fn new(model: Box<dyn Model>, tokenizer: &Tokenizer, k: usize, target: DraftTarget<'_>) -> Result<Self> {
         check_draft_vocab(target.tokenizer, target.n_vocab, tokenizer, model.n_vocab())
             .map_err(|m| anyhow::anyhow!("vocabulary mismatch: {m}"))?;
@@ -61,8 +67,13 @@ impl DraftModel {
             model.architecture()
         );
         let n_ctx = model.n_ctx().min(target.n_ctx).max(1);
-        let state = model.new_state(n_ctx)?;
-        Ok(Self { model, state, n_ctx, held: Vec::new(), logits: Vec::new(), ends: tokenizer.ends().clone(), k })
+        let state = model.new_state(bfi_models::kv_rows(0, n_ctx))?;
+        Ok(Self { model, state, n_ctx, held: Vec::new(), logits: Vec::new(), weight_bytes: 0, ends: tokenizer.ends().clone(), k })
+    }
+
+    /// Bytes of its weights and of the K/V of the tokens it holds.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.weight_bytes + self.state.snapshot_bytes(self.held.len()) as u64
     }
 
     /// The context the draft serves: its own, capped at the target's.
@@ -74,6 +85,12 @@ impl DraftModel {
     #[cfg(test)]
     pub(crate) fn held(&self) -> &[u32] {
         &self.held
+    }
+
+    /// The logits it proposes the next token from (tests).
+    #[cfg(test)]
+    pub(crate) fn logits(&self) -> &[f32] {
+        &self.logits
     }
 
     /// Token rows the draft's KV cache was allocated for (tests).
@@ -103,10 +120,15 @@ impl DraftModel {
         Ok(out)
     }
 
-    /// Rewind to the longest prefix `held` shares with `ctx`, then forward the rest.
+    /// Rewind to the longest prefix `held` shares with `ctx` (not empty), then forward the rest.
     fn sync(&mut self, ctx: &[u32]) -> Result<()> {
-        let keep = resync_keep(&self.held, ctx);
-        if keep < self.held.len() {
+        let mut keep = resync_keep(&self.held, ctx);
+        if self.logits.is_empty() {
+            // A pass failed: at least the last token is forwarded, for its logits.
+            keep = keep.min(ctx.len() - 1);
+        }
+        // The passes before one that failed are in the state, though `held` does not have them.
+        if keep < self.state.n {
             ensure!(self.state.rewind(keep), "draft: could not rewind to {keep} tokens");
             self.held.truncate(keep);
         }
@@ -117,9 +139,18 @@ impl DraftModel {
     }
 
     fn feed(&mut self, tokens: &[u32]) -> Result<()> {
-        let n = self.state.n as i32;
-        let pos: Vec<i32> = (n..n + tokens.len() as i32).collect();
-        self.logits = self.model.forward(tokens, &pos, &mut self.state)?.values;
+        let model = self.model.as_ref();
+        // The target's experts are not asked for the rows of these passes. Up to the planned context
+        // the plan has them: it counts a full pass of the target, which does not run meanwhile.
+        // Beyond that they come out of the reserve a load leaves free.
+        let fed = in_passes(model, tokens, &mut self.state, PLANNED_CONTEXT, |_, _| (), |tokens, pos, state| {
+            model.forward(tokens, pos, state)
+        });
+        if fed.is_err() {
+            // The logits are still those from before `sync` cut the sequence: the next one makes new ones.
+            self.logits.clear();
+        }
+        self.logits = fed?.values;
         self.held.extend_from_slice(tokens);
         Ok(())
     }

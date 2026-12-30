@@ -130,6 +130,14 @@ fn host_by_memory(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&L
 
 #[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
 use fastest::place as fastest;
+#[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
+pub(crate) use fastest::known_for_discrete_gpu;
+
+/// This build has no GPU engine.
+#[cfg(all(not(feature = "webgpu"), not(target_family = "wasm")))]
+pub(crate) fn known_for_discrete_gpu(_header: &ModelHeader, _adapter: Option<Arc<LoraAdapter>>, _options: &EngineOptions) -> bool {
+    false
+}
 
 #[cfg(not(all(feature = "webgpu", not(target_family = "wasm"))))]
 fn fastest(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options: &EngineOptions) -> Result<Placed> {

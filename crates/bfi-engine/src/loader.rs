@@ -1,162 +1,31 @@
 //! `BfiEngine.load`: stream GGUF bytes from the host onto the engine's backend.
 //!
 //! The host owns download and cache and hands over a [`ByteSource`];
-//! [`crate::stream::pump`] turns it into whole tensors and the backend's sink places
+//! [`crate::stream::read_model`] turns it into whole tensors (or reads them from the file the
+//! stream is of, when the host names it) and the backend's sink places
 //! them — packed GPU buffers (`load_gpu`) or packed host memory (`load_host`). Either
 //! way `Q1_0` stays 18 B / 128 weights and the host never holds the whole file.
 
 use std::sync::Arc;
 
-use bfi_core::DType;
 use bfi_gguf::ModelHeader;
+use bfi_models::ExpertStats;
 use bfi_prefix::PrefixCache;
-use bfi_runtime::{token_pieces, OnceReport, Tokenizer};
+use bfi_runtime::{token_pieces, Experts, OnceReport, Tokenizer};
 use serde_json::{json, Value};
 
 use bfi_models::LoraAdapter;
 
-use crate::adapter::{LoraSpec, LoraSummary};
+use crate::adapter::LoraSummary;
 use crate::device::Device;
 use crate::draft::{check_vocab, Draft, DraftSpec, DraftStatus};
 use crate::errors::{classify, EngineError, Kind};
 use crate::fallback::Fallback;
 use crate::host::HostProfile;
 use crate::load_host::{self, CpuSink};
+use crate::load_options::LoadOptions;
 use crate::runner::Runner;
 use crate::stream::ByteSource;
-
-/// Prefix-cache budget when `load` is not told one: native hosts (`bfi-node`) use the same
-/// 1 GiB as the native engine; a wasm32 build shares its 4 GiB address space with the
-/// packed weights, the KV cache and the working set, so it defaults to a quarter of that.
-#[cfg(target_arch = "wasm32")]
-pub const DEFAULT_PREFIX_CACHE_BYTES: u64 = 256 << 20;
-#[cfg(not(target_arch = "wasm32"))]
-pub const DEFAULT_PREFIX_CACHE_BYTES: u64 = bfi_prefix::DEFAULT_PREFIX_CACHE_BYTES as u64;
-
-/// Most a wasm32 build accepts (a request above it is clamped): the cache is host memory
-/// inside the same 4 GiB as everything else the engine holds.
-pub const WASM_MAX_PREFIX_CACHE_BYTES: u64 = 1 << 30;
-
-/// KV-cache element type a `load` may request (`kvDtype`): `f32` | `f16` | `q8_0`
-/// (`bfi_models::kv_cache::parse_kv_type`, the one parser).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvDtype {
-    F16,
-    F32,
-    /// CPU only (ggml `block_q8_0` rows); the GPU keeps its adapter's choice.
-    Q8_0,
-}
-
-/// `load` options (`{ kvBudgetBytes?, prefixCacheBudgetBytes?, kvDtype?, kvPageTokens?,
-/// draftModel?, loraAdapter? }`).
-#[derive(Debug, Clone, Default)]
-pub struct LoadOptions {
-    /// `kvDtype`: the KV cache type. On the GPU it overrides the adapter's choice (`f16`
-    /// on an adapter without `shader-f16` falls back to f32; `q8_0` keeps the adapter's
-    /// choice). On the CPU it is the cache type ([`Self::cpu_kv_dtype`]); unset = the
-    /// process default (`BFI_KV_TYPE`, f32).
-    pub kv_dtype: Option<KvDtype>,
-    /// Total KV-cache budget; `None` = the backend's default (2 GiB on the GPU, the
-    /// [`HostProfile`]'s on the CPU). With 1-bit weights the cache, not the model, is what
-    /// fills memory.
-    pub kv_budget_bytes: Option<u64>,
-    /// Host-memory budget of the prefix cache (K/V rows + logits of earlier prompts, so a
-    /// repeated or extended conversation skips its prefill); `None` =
-    /// [`DEFAULT_PREFIX_CACHE_BYTES`], `0` disables reuse.
-    pub prefix_cache_bytes: Option<u64>,
-    /// `kvPageTokens`: tokens per KV page of the prefix cache. `0` (default) keeps whole
-    /// snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared
-    /// between conversations (recurrent models stay whole snapshots).
-    pub kv_page_tokens: u32,
-    /// `draftModel`: a second, smaller model (same tokenizer) for speculative decoding. Its
-    /// GGUF bytes follow the primary's on the same [`ByteSource`]; see [`crate::draft`].
-    pub draft_model: Option<DraftSpec>,
-    /// `loraAdapter`: a PEFT LoRA adapter merged into the primary model at load. Its
-    /// safetensors bytes come FIRST on the [`ByteSource`]; see [`crate::adapter`].
-    pub lora_adapter: Option<LoraSpec>,
-    /// These are a draft's options ([`Self::for_draft`]).
-    pub is_draft: bool,
-}
-
-impl LoadOptions {
-    /// From the options object as JSON (absent / invalid fields = defaults).
-    pub fn from_json(opts: Option<&Value>) -> Self {
-        let bytes = |key: &str, allow_zero: bool| {
-            opts.and_then(|o| o.get(key))
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && (*v > 0.0 || (allow_zero && *v == 0.0)))
-                .map(|v| v as u64)
-        };
-        let kv_dtype = opts.and_then(|o| o.get("kvDtype")).and_then(Value::as_str).and_then(|v| {
-            let parsed = bfi_models::kv_cache::parse_kv_type(v);
-            if parsed.is_none() {
-                eprintln!("bfi: kvDtype {v:?} is not f32, f16 or q8_0; ignored");
-            }
-            match parsed? {
-                DType::F16 => Some(KvDtype::F16),
-                DType::Q8_0 => Some(KvDtype::Q8_0),
-                _ => Some(KvDtype::F32),
-            }
-        });
-        Self {
-            kv_dtype,
-            kv_budget_bytes: bytes("kvBudgetBytes", false),
-            prefix_cache_bytes: bytes("prefixCacheBudgetBytes", true),
-            kv_page_tokens: bytes("kvPageTokens", true).map_or(0, |v| v.min(u32::MAX as u64) as u32),
-            draft_model: DraftSpec::from_options(opts),
-            lora_adapter: LoraSpec::from_options(opts),
-            is_draft: false,
-        }
-    }
-
-    /// The options the draft model loads under: the same KV budget and dtype, no prefix
-    /// cache (a draft is re-synced from the target's tokens each round), no nested draft,
-    /// and no adapter (the adapter is the target's).
-    pub(crate) fn for_draft(&self) -> Self {
-        Self {
-            prefix_cache_bytes: Some(0),
-            kv_page_tokens: 0,
-            draft_model: None,
-            lora_adapter: None,
-            is_draft: true,
-            ..self.clone()
-        }
-    }
-
-    /// Whether the GPU KV cache is f16: the request, else what the adapter offers; an f16
-    /// request the adapter cannot serve is f32.
-    pub fn resolve_kv_f16(&self, adapter_f16: bool) -> bool {
-        match self.kv_dtype {
-            Some(KvDtype::F32) => false,
-            Some(KvDtype::F16 | KvDtype::Q8_0) | None => adapter_f16,
-        }
-    }
-
-    /// The CPU KV cache type: the request, else the process default
-    /// (`bfi_models::kv_cache::kv_dtype`). `load` and `contextFor` both plan with it.
-    pub fn cpu_kv_dtype(&self) -> DType {
-        match self.kv_dtype {
-            Some(KvDtype::F32) => DType::F32,
-            Some(KvDtype::F16) => DType::F16,
-            Some(KvDtype::Q8_0) => DType::Q8_0,
-            None => bfi_models::kv_cache::kv_dtype(),
-        }
-    }
-
-    /// The prefix-cache budget this load uses: the request or the default, clamped to
-    /// [`WASM_MAX_PREFIX_CACHE_BYTES`] on wasm32.
-    pub fn prefix_cache_bytes(&self) -> usize {
-        let want = self.prefix_cache_bytes.unwrap_or(DEFAULT_PREFIX_CACHE_BYTES);
-        let want = if cfg!(target_arch = "wasm32") { want.min(WASM_MAX_PREFIX_CACHE_BYTES) } else { want };
-        usize::try_from(want).unwrap_or(usize::MAX)
-    }
-
-    /// The prefix cache this load builds: [`Self::prefix_cache_bytes`] of budget, paged
-    /// when `kvPageTokens` > 0.
-    pub fn prefix_cache(&self) -> PrefixCache {
-        PrefixCache::with_page_tokens(self.prefix_cache_bytes(), self.kv_page_tokens as usize)
-    }
-}
 
 /// What `load` resolves with: `{ arch, backend, contextTokens, vocab, params, kvF16 }`;
 /// `contextTokens` is what was actually allocated, `backend` where the model runs.
@@ -174,6 +43,9 @@ pub struct ModelInfo {
     pub lora: Option<LoraSummary>,
     /// Why an `auto` engine loaded this file on the CPU.
     pub fallback: Option<Fallback>,
+    /// Where the experts of a model that has some are: [`Experts::to_json`], the `experts` of an
+    /// `/api/ps` row.
+    pub experts: Option<Value>,
 }
 
 impl ModelInfo {
@@ -195,6 +67,9 @@ impl ModelInfo {
         if let Some(why) = &self.fallback {
             info["fallback"] = why.to_json();
         }
+        if let Some(experts) = &self.experts {
+            info["experts"] = experts.clone();
+        }
         info
     }
 }
@@ -215,6 +90,12 @@ pub struct Loaded {
     pub lora: Option<LoraSummary>,
     /// Why `auto` took the CPU for this file.
     pub fallback: Option<Fallback>,
+    /// Where its experts are (`None` = it has none).
+    pub experts: Option<Experts>,
+    /// The host memory its load was checked for; 0 for a model on the GPU.
+    pub(crate) takes: u64,
+    /// Of a model with experts: what it and its prefix cache leave of the host's limit.
+    pub(crate) left: Option<u64>,
     /// Its chat template's failure goes to the host once.
     pub(crate) template_warning: OnceReport,
     pieces: Option<Arc<Vec<String>>>,
@@ -234,9 +115,30 @@ impl Loaded {
             draft_status: None,
             lora: None,
             fallback: None,
+            experts: None,
+            takes: 0,
+            left: None,
             template_warning: OnceReport::default(),
             pieces: None,
         }
+    }
+
+    /// The counters of experts that are read from disk.
+    fn paged(&self) -> Option<&ExpertStats> {
+        match &self.experts {
+            Some(Experts::Paged { stats, .. }) => Some(stats),
+            _ => None,
+        }
+    }
+
+    /// The rules `draft` loads by beside this model. One with experts shares the host's limit: the
+    /// draft gets what it left of that, and what experts that are read from disk can do without.
+    fn beside(&self, profile: &HostProfile, draft: &DraftSpec) -> HostProfile {
+        let Some(left) = self.left else { return *profile };
+        let cap = left.saturating_add(self.paged().map_or(0, ExpertStats::spare_bytes));
+        // Its buffers need room too.
+        let kv = cap.saturating_sub(draft.total_bytes as u64) / 2;
+        HostProfile { cpu_kv_budget_bytes: profile.cpu_kv_budget_bytes.min(kv), cpu_memory_cap: cap }
     }
 
     /// Adopt `draft` (a freshly loaded model) as the speculative draft, unless its
@@ -246,6 +148,9 @@ impl Loaded {
         let target = (&self.tokenizer, &self.model);
         self.draft_status = Some(match check_vocab(target, (&draft.tokenizer, &draft.model)) {
             Ok(()) => {
+                if let Some(experts) = self.paged() {
+                    experts.give_up(draft.takes.saturating_sub(self.left.unwrap_or(0)));
+                }
                 let status = DraftStatus::Ready { arch: draft.model.architecture(), params: draft.model.params() };
                 self.draft = Some(Draft { model: draft.model });
                 status
@@ -276,6 +181,7 @@ impl Loaded {
             draft: self.draft_status.clone(),
             lora: self.lora.clone(),
             fallback: self.fallback.clone(),
+            experts: self.experts.as_ref().map(Experts::to_json),
         }
     }
 }
@@ -301,6 +207,7 @@ pub async fn load(
     on_progress: &mut dyn FnMut(f64, f64),
     mut opts: LoadOptions,
 ) -> Result<Loaded, EngineError> {
+    opts.check()?;
     let adapter = match opts.lora_adapter.take() {
         Some(spec) => Some(crate::adapter::read(&spec, source, on_progress).await?),
         None => None,
@@ -311,7 +218,8 @@ pub async fn load(
     loaded.lora = adapter.as_deref().map(LoraSummary::of);
     if let Some(spec) = draft {
         let beside = device.for_draft(loaded.model.backend());
-        match load_one(&beside, profile, source, spec.total_bytes, on_progress, draft_opts, None).await {
+        let room = loaded.beside(profile, &spec);
+        match load_one(&beside, &room, source, spec.total_bytes, on_progress, draft_opts, None).await {
             Ok(draft) => loaded.attach_draft(draft),
             Err(e) => loaded.draft_status = Some(DraftStatus::Refused(e)),
         }
@@ -344,11 +252,11 @@ async fn load_one(
         Device::CpuInstead(why) => {
             let mut sink = CpuSink::new(profile, &opts, adapter);
             sink.instead = Some(why.clone());
-            load_host::load_into(sink, source, total_bytes, on_progress, opts).await
+            load_host::load_into(sink, source, total_bytes, on_progress).await
         }
     }
 }
 
-#[cfg(test)]
-#[path = "loader_tests.rs"]
-mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "load_file_tests.rs"]
+mod file_tests;

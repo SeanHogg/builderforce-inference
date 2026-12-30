@@ -5,29 +5,22 @@
 //! chooses between memory and disk, and no more than that.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use bfi_core::DType;
 use bfi_gguf::ModelHeader;
-use bfi_models::{check_header, ExpertSizes};
+use bfi_models::{check_header, kv_cache, kv_rows, ExpertSizes, StepMemory};
 
+use super::limits::{Allowed, Limits};
 use super::setting::ExpertMemory;
-use super::{Growth, CPU_MEMORY_EXCEEDED};
-use crate::engine::{EngineOptions, DEFAULT_PREFIX_CACHE_BYTES};
+use super::{Growth, CPU_MEMORY_EXCEEDED, PLANNED_CONTEXT};
+use crate::engine::{known_for_discrete_gpu, EngineOptions, LoraDir, DEFAULT_PREFIX_CACHE_BYTES};
 use crate::fit::{format_bytes, FitShape};
-
-/// Memory left free of what is available, for what other programs take later, but never more
-/// than half of it: a small model fits in a small machine. Not measured.
-const RESERVE_BYTES: u64 = 2 << 30;
-
-/// The tokens of a conversation that are counted before there is one, or the model's context if
-/// that is shorter: a prompt with tools and a few answers. Its K/V is taken only as it grows, so
-/// counting a long one would leave most of that memory unused; one that does grow longer takes
-/// it from the experts' budget ([`super::Conversation`]).
-const PLANNED_CONTEXT: usize = 4_096;
 
 /// Where the experts of a model go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Place {
+pub enum Place {
     Memory,
     /// The file, through this many bytes of memory.
     Disk(u64),
@@ -45,6 +38,12 @@ pub enum MemoryRefusal {
     NotEvenPaged { needs: u64, may_take: u64 },
     #[error("{asked} bytes of memory for experts are too few: one token's experts of one layer need {needs} bytes")]
     TooFew { asked: u64, needs: u64 },
+    #[error(
+        "the model needs {}, over the {} this host lets a model take: raise that limit, since more free memory does not change it",
+        said(.needs),
+        said(.cap)
+    )]
+    OverCap { needs: u64, cap: u64 },
 }
 
 impl MemoryRefusal {
@@ -63,51 +62,6 @@ fn said(bytes: &u64) -> String {
     format_bytes(*bytes)
 }
 
-/// The memory there is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Limits {
-    /// All of it.
-    total: u64,
-    /// The share of it for models, where the system does not say what is available.
-    budget: u64,
-    /// What nobody uses; `None` where the system does not say.
-    available: Option<u64>,
-}
-
-impl Limits {
-    /// Asked anew each time: a model that was just dropped has left its memory.
-    fn now() -> Self {
-        #[cfg(test)]
-        if let Some(given) = tests::GIVEN.get() {
-            return given;
-        }
-        Self {
-            total: bfi_core::total_memory_bytes(),
-            budget: bfi_core::memory_budget_bytes(),
-            available: bfi_core::available_memory_bytes(),
-        }
-    }
-
-    /// The memory a model should stay in: what is available, less the reserve. Where the system
-    /// does not say, half the budget: other programs may have the rest.
-    fn room(self) -> u64 {
-        match self.available {
-            Some(available) => available - RESERVE_BYTES.min(available / 2),
-            None => self.budget / 2,
-        }
-    }
-
-    /// The memory a load may take before it is refused.
-    fn most(self) -> u64 {
-        self.available.unwrap_or(self.budget)
-    }
-
-    /// The most that could become, were every other program gone.
-    fn at_best(self) -> u64 {
-        self.available.map_or(self.budget, |_| self.total)
-    }
-}
-
 /// What a model takes with all of its experts in memory, its draft model included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Takes {
@@ -118,31 +72,40 @@ struct Takes {
     planned: u64,
     /// The K/V of one more token.
     kept: u64,
-    /// What a pass holds for each of its tokens.
-    pass: u64,
+    /// What a pass holds, the hidden rows of its tokens included. What it holds whatever its
+    /// length is in `load`.
+    pass: StepMemory,
 }
 
 impl Takes {
     fn of(header: &ModelHeader, options: &EngineOptions) -> Result<Self> {
-        let n_ctx = check_header(header)?.trained_ctx.min(PLANNED_CONTEXT);
-        let model = FitShape::from_header(header, 0)?;
-        let one_token = FitShape { n_ctx: 1, ..model };
-        let kept = one_token.kv_cache_bytes();
-        let pass = one_token.activations_bytes().saturating_sub(model.activations_bytes());
+        Self::of_as(header, options, kv_cache::kv_dtype())
+    }
+
+    /// [`Self::of`] with the K/V cache in `kv_dtype`.
+    fn of_as(header: &ModelHeader, options: &EngineOptions, kv_dtype: DType) -> Result<Self> {
+        let trained = check_header(header)?.trained_ctx;
+        let n_ctx = trained.min(PLANNED_CONTEXT);
+        let model = FitShape::from_header_as(header, 0, kv_dtype)?;
+        let kept = FitShape { n_ctx: 1, ..model }.kv_cache_bytes();
+        // The F32 copy of a packed cache grows with the tokens that are kept, not with the pass.
+        let rows = |n_ctx| FitShape { n_ctx, step: StepMemory { per_position: 0, ..model.step }, ..model }.activations_bytes();
+        let pass = StepMemory { per_token: rows(1).saturating_sub(rows(0)), fixed: 0, ..model.step };
         // The default size is a limit that nobody chose, and an empty cache takes nothing.
         let cache = if options.prefix_cache_bytes == DEFAULT_PREFIX_CACHE_BYTES { 0 } else { options.prefix_cache_bytes as u64 };
-        // As a prompt of that length takes them, in one pass.
-        let tokens = kept.saturating_add(pass).saturating_mul(n_ctx as u64);
+        // As a prompt of that length takes them, in one pass, with the K/V rows ahead of it.
+        let tokens = kept.saturating_mul(kv_rows(n_ctx, trained) as u64).saturating_add(pass.bytes(n_ctx as u64, n_ctx as u64));
         let alone = Self { load: model.rss_bytes(), planned: tokens.saturating_add(cache), kept, pass };
         let Some(draft) = &options.spec_draft else { return Ok(alone) };
 
         let header = ModelHeader::open(&draft.path).with_context(|| format!("draft model {}", draft.path.display()))?;
-        let n_ctx = check_header(&header)?.trained_ctx.min(n_ctx);
-        let draft = FitShape::from_header(&header, 1)?;
+        let trained = check_header(&header)?.trained_ctx;
+        let rows = kv_rows(trained.min(n_ctx), trained);
+        let draft = FitShape::from_header_as(&header, 1, kv_dtype)?;
         let row = draft.kv_cache_bytes();
         Ok(Self {
             load: alone.load.saturating_add(draft.weights),
-            planned: alone.planned.saturating_add(row.saturating_mul(n_ctx as u64)),
+            planned: alone.planned.saturating_add(row.saturating_mul(rows as u64)),
             kept: alone.kept.saturating_add(row),
             // One of the two runs at a time.
             pass,
@@ -166,17 +129,49 @@ pub(crate) struct Choice {
 /// How the model `header` describes is loaded with `options`; `None` for one without experts.
 pub(crate) fn choose(header: &ModelHeader, options: &EngineOptions) -> Result<Option<Choice>> {
     let Some(sizes) = ExpertSizes::of(header)? else { return Ok(None) };
-    let (place, growth) = match ExpertMemory::from_env()? {
-        ExpertMemory::All => (Place::Memory, None),
-        // A stated size stays what it is.
-        ExpertMemory::Bytes(size) => (stated(&sizes, size)?, None),
-        ExpertMemory::Auto => {
-            let takes = Takes::of(header, options)?;
-            let place = auto(&sizes, takes, Limits::now())?;
-            (place, Some(Growth { planned_bytes: takes.planned, kept_bytes: takes.kept, pass_bytes: takes.pass }))
-        }
-    };
+    let (setting, takes) = (ExpertMemory::from_env()?, Takes::of(header, options)?);
+    let place = placed(setting, &sizes, takes, Limits::now(), None)?;
+    // A stated size stays what it is.
+    let growth = (setting == ExpertMemory::Auto)
+        .then_some(Growth { planned_bytes: takes.planned, kept_bytes: takes.kept, pass: takes.pass });
     Ok(Some(Choice { sizes, place, growth }))
+}
+
+/// What a host that has a limit of its own counts for a model with experts, all of them in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct HostPlan {
+    /// What the model cannot do without. More than the limit of it refuses the load.
+    pub load: u64,
+    /// What it should have beside that. It chooses between memory and disk, and refuses nothing.
+    pub planned: u64,
+    /// The most the host gives a model, whatever is free.
+    pub cap: u64,
+    /// The memory there is.
+    pub limits: Limits,
+}
+
+/// Where the experts of a model go by `setting`, for a host that loads models itself.
+pub fn place_experts(setting: ExpertMemory, sizes: &ExpertSizes, plan: HostPlan) -> Result<Place, MemoryRefusal> {
+    let HostPlan { load, planned, cap, limits } = plan;
+    placed(setting, sizes, Takes { load, planned, kept: 0, pass: StepMemory::default() }, limits, Some(cap))
+}
+
+/// The one rule every host goes by. `cap` is the host's own limit, if it has one: under it, what
+/// the load takes must fit.
+fn placed(setting: ExpertMemory, sizes: &ExpertSizes, takes: Takes, limits: Limits, cap: Option<u64>) -> Result<Place, MemoryRefusal> {
+    let (asked, needs) = match setting {
+        // Paging a small model can take more than all of it does.
+        ExpertMemory::Auto => (None, sizes.least(takes.load).min(takes.load)),
+        ExpertMemory::All => (Some(Place::Memory), takes.load),
+        ExpertMemory::Bytes(size) => (Some(stated(sizes, size)?), wanted(setting, sizes, takes.load)),
+    };
+    if let Some(cap) = cap.filter(|&cap| needs > cap) {
+        return Err(MemoryRefusal::OverCap { needs, cap });
+    }
+    match asked {
+        Some(place) => Ok(place),
+        None => auto(sizes, takes, Allowed::from(limits).within(cap)),
+    }
 }
 
 fn stated(sizes: &ExpertSizes, asked: u64) -> Result<Place, MemoryRefusal> {
@@ -189,12 +184,12 @@ fn stated(sizes: &ExpertSizes, asked: u64) -> Result<Place, MemoryRefusal> {
 /// In memory when all of the model and the planned conversation have room; else on disk, with
 /// the memory that everything but the experts leaves, or the least there can be. Refused when
 /// not even the load fits with that.
-fn auto(sizes: &ExpertSizes, takes: Takes, limits: Limits) -> Result<Place, MemoryRefusal> {
-    let room = limits.room();
+fn auto(sizes: &ExpertSizes, takes: Takes, allowed: impl Into<Allowed>) -> Result<Place, MemoryRefusal> {
+    let Allowed { room, most: may_take } = allowed.into();
     if takes.whole() <= room {
         return Ok(Place::Memory);
     }
-    let (needs, may_take) = (sizes.least(takes.load), limits.most());
+    let needs = sizes.least(takes.load);
     if needs > may_take {
         return Err(MemoryRefusal::NotEvenPaged { needs, may_take });
     }
@@ -208,31 +203,47 @@ fn auto(sizes: &ExpertSizes, takes: Takes, limits: Limits) -> Result<Place, Memo
     Ok(Place::Disk(left.max(sizes.min_budget)))
 }
 
-/// Whether a host that holds a model should drop it before it loads the one at `path`, by the
-/// rule that load goes by: the new one does not fit whole in what is available beside the held
-/// one, and may without it. `held_pages`: the held model reads its experts from disk, and so
-/// fills the memory there was. Only then does a model without experts ask for its room.
-pub fn needs_the_room(path: &Path, options: &EngineOptions, held_pages: bool) -> bool {
-    // The load reads the same files next, and its error is the one that is told.
-    asks_for_room(path, options, held_pages).unwrap_or(false)
+/// The model a host holds while it is asked for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldModel {
+    /// It reads its experts from disk, and so fills the memory there was.
+    pub pages: bool,
+    /// The memory it gives back when it is dropped.
+    pub bytes: u64,
 }
 
-fn asks_for_room(path: &Path, options: &EngineOptions, held_pages: bool) -> Result<bool> {
+/// Whether a host that holds a model should drop it before it loads the one at `path`, by the
+/// rule that load goes by: the new one does not fit whole in what is available beside the held
+/// one, and may without it. A model without experts asks only for the room of one that pages,
+/// and not when it is known to go to a GPU with memory of its own.
+pub fn needs_the_room(path: &Path, options: &EngineOptions, held: HeldModel) -> bool {
+    // The load reads the same files next, and its error is the one that is told.
+    asks_for_room(path, options, held).unwrap_or(false)
+}
+
+fn asks_for_room(path: &Path, options: &EngineOptions, held: HeldModel) -> Result<bool> {
     let header = ModelHeader::open(path)?;
     let limits = Limits::now();
     let Some(sizes) = ExpertSizes::of(&header)? else {
-        return Ok(held_pages && Takes::of(&header, options)?.whole() > limits.room());
+        if !held.pages {
+            return Ok(false);
+        }
+        let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?.map(Arc::new);
+        // As the load on the CPU counts it.
+        let merged = adapter.as_ref().map_or(0, |adapter| adapter.extra_bytes(&header));
+        let whole = Takes::of(&header, options)?.whole().saturating_add(merged);
+        return Ok(whole > limits.room() && !known_for_discrete_gpu(&header, adapter, options));
     };
     let (setting, takes) = (ExpertMemory::from_env()?, Takes::of(&header, options)?);
-    // No model with experts takes an adapter.
-    let refused = options.lora_adapter.is_some() || never_loads(setting, &sizes, takes, limits);
+    // No model with experts takes an adapter, and none goes to a GPU.
+    let refused = options.lora_adapter.is_some() || never_loads(setting, &sizes, takes, limits.without(held.bytes));
     Ok(!refused && wanted(setting, &sizes, takes.whole()) > limits.room())
 }
 
-/// Whether the load is refused with all of the machine to itself.
-fn never_loads(setting: ExpertMemory, sizes: &ExpertSizes, takes: Takes, limits: Limits) -> bool {
+/// Whether the load is refused though it may take `most`.
+fn never_loads(setting: ExpertMemory, sizes: &ExpertSizes, takes: Takes, most: u64) -> bool {
     match setting {
-        ExpertMemory::Auto => sizes.least(takes.load) > limits.at_best(),
+        ExpertMemory::Auto => sizes.least(takes.load) > most,
         ExpertMemory::Bytes(size) => stated(sizes, size).is_err(),
         ExpertMemory::All => false,
     }

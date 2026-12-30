@@ -53,6 +53,21 @@ fn scale_multiplies_every_element() {
 }
 
 #[test]
+fn queries_that_are_one_chunk_are_read_where_they_are() {
+    let q = tutil::f32_tensor(vec![3, 1, 2], pattern(6, 1));
+    let in_place = |chunk| {
+        let same = std::cell::Cell::new(false);
+        let out = by_chunks(&q, 5, chunk, |given, _| {
+            same.set(std::ptr::eq(given, &q));
+            Ok(Some(given.clone()))
+        });
+        assert_eq!(tutil::as_f32(&out.unwrap().unwrap()).unwrap(), tutil::as_f32(&q).unwrap());
+        same.get()
+    };
+    assert_eq!([2, 3, 4].map(in_place), [false, true, true]);
+}
+
+#[test]
 fn split_rows_cuts_f32_and_packed_weights_into_their_row_blocks() {
     let b = CpuBackend;
     let w = tutil::f32_tensor(vec![4, 2], pattern(8, 1));

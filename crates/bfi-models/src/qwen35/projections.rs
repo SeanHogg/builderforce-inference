@@ -1,11 +1,13 @@
 //! One qwen35 layer's tensors by name and shape, and its projections, which a GGUF stores
 //! a tensor each or fused into one (a converter may do either).
 
+use std::borrow::Borrow;
+
 use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, Tensor};
 
 use crate::arch::Parts;
-use crate::hadamard::{folded, Fold, Folding};
+use crate::hadamard::{Fold, Folding};
 use crate::streamed::{required, Take};
 use crate::tutil;
 use crate::weights::check_in_out;
@@ -89,11 +91,23 @@ impl<const N: usize> Projections<N> {
         Self { weights: weights.into(), widths, fold: None }
     }
 
-    /// The `N` projections of the rows `h`.
-    pub(super) fn project(&self, b: &dyn Backend, h: &Tensor) -> anyhow::Result<[Tensor; N]> {
+    /// The `N` projections of the rows `h`, which are given back, when owned, before the
+    /// products are cut into them.
+    pub(super) fn project(&self, b: &dyn Backend, h: impl Borrow<Tensor>) -> anyhow::Result<[Tensor; N]> {
         let weights: Vec<&Tensor> = self.weights().collect();
-        let input = folded(&self.fold, b, h)?;
-        self.outputs(&mut b.matmul_many(&weights, &input)?.into_iter())
+        let products = match &self.fold {
+            None => {
+                let products = b.matmul_many(&weights, h.borrow())?;
+                drop(h);
+                products
+            }
+            Some(fold) => {
+                let input = fold.apply(b, h.borrow())?;
+                drop(h);
+                b.matmul_many(&weights, &input)?
+            }
+        };
+        self.outputs(&mut products.into_iter())
     }
 
     /// These projections and `other`'s of the same rows `h`: one `matmul_many` unless a
@@ -102,13 +116,15 @@ impl<const N: usize> Projections<N> {
         &self,
         other: &Projections<M>,
         b: &dyn Backend,
-        h: &Tensor,
+        h: impl Borrow<Tensor>,
     ) -> anyhow::Result<([Tensor; N], [Tensor; M])> {
         if self.fold.is_some() || other.fold.is_some() {
-            return Ok((self.project(b, h)?, other.project(b, h)?));
+            let rows: &Tensor = h.borrow();
+            return Ok((self.project(b, rows)?, other.project(b, h)?));
         }
         let weights: Vec<&Tensor> = self.weights().chain(other.weights()).collect();
-        let mut products = b.matmul_many(&weights, h)?.into_iter();
+        let mut products = b.matmul_many(&weights, h.borrow())?.into_iter();
+        drop(h);
         Ok((self.outputs(&mut products)?, other.outputs(&mut products)?))
     }
 

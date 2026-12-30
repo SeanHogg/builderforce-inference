@@ -2,6 +2,8 @@
 //! (`src/models/qwen35.cpp`): qwen3's attention, with a gate per head that the Q
 //! projection carries beside the query and that scales the attention output.
 
+use std::borrow::Borrow;
+
 use bfi_core::{Backend, RopeParams, Tensor};
 
 use super::projections::{LayerSource, Projections};
@@ -9,6 +11,7 @@ use crate::arch::Parts;
 use crate::dense::{LayerDims, QkNorm};
 use crate::hadamard::{fold_owned, Fold};
 use crate::state::SeqState;
+use crate::step_memory::{Products, Values};
 use crate::tutil;
 
 pub(super) struct FullAttn {
@@ -23,6 +26,21 @@ pub(super) struct FullAttn {
 /// The one tensor a file may hold Q, K and V in. Q's rows are the gate's too.
 pub(super) fn qkv_parts(dims: &LayerDims) -> Parts<3> {
     dims.qkv_parts(2 * dims.q_out())
+}
+
+/// The values a token that a layer's attention holds at its fullest, from the normed row to what
+/// `attn_output` adds. `fused` when one tensor holds the projections.
+pub(super) fn held(products: &Products, dims: &LayerDims, fused: bool) -> Values {
+    let [n_embd, q, kv] = [dims.n_embd, dims.q_out(), dims.kv_out()].map(|n| n as Values);
+    let rows = 2 * q + 2 * kv;
+    // The fused rows beside the ones cut from them; then the query's beside the query and the gate.
+    let (made, cut) = if fused {
+        (products.made(n_embd, &[rows]), 2 * rows)
+    } else {
+        (products.made(n_embd, &[2 * q, kv, kv]), 0)
+    };
+    let gated = 2 * q + rows;
+    (n_embd + made).max(cut).max(gated).max(q + products.added(q, n_embd, false))
 }
 
 impl FullAttn {
@@ -43,7 +61,7 @@ impl FullAttn {
         &self,
         b: &dyn Backend,
         dims: &LayerDims,
-        h: &Tensor,
+        h: impl Borrow<Tensor>,
         eps: f32,
         (pos, rope): (&[i32], &RopeParams),
         state: &mut SeqState,

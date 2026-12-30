@@ -1,4 +1,4 @@
-//! A machine without memory for a sequence state: a load ends in an error, and a cached
+//! A machine without memory for a sequence state: a turn ends in an error, and a cached
 //! prefix that cannot be restored, or a sequence that cannot be copied into the cache, is
 //! one the answer names. Its allocator refuses, so before the fix each case here ended the
 //! process. The forward pass's own buffers are not covered: they stay under the limits set.
@@ -9,7 +9,7 @@ mod common;
 mod toy;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use bfi_core::Tensor;
@@ -20,14 +20,16 @@ use bfi_runtime::{Engine, SampleParams};
 use common::{ask, chat, load, saying};
 use serde_json::{json, Value};
 
-/// One K or V tensor of the toy: 4,096 tokens of 64 f32. Nothing else here is as large.
+/// One K or V tensor of the toy's whole context: 4,096 tokens of 64 f32. Nothing here is as large.
 const CACHE: usize = 1 << 20;
 /// One K or V tensor of 1,024 of its tokens: a page, or less than `long()` fills.
 const COPY: usize = CACHE / 4;
 
-/// The system's allocator, refusing `REFUSED` bytes and more.
+/// The system's allocator, refusing `REFUSED` bytes and more; with `COPIES` not of a zeroed
+/// buffer, which is what a state grows into.
 struct Refusing;
 static REFUSED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static COPIES: AtomicBool = AtomicBool::new(false);
 
 unsafe impl GlobalAlloc for Refusing {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -37,7 +39,7 @@ unsafe impl GlobalAlloc for Refusing {
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.size() >= REFUSED.load(Ordering::Relaxed) {
+        if layout.size() >= REFUSED.load(Ordering::Relaxed) && !COPIES.load(Ordering::Relaxed) {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc_zeroed(layout) }
@@ -57,6 +59,7 @@ fn refusing<T>(least: usize, run: impl FnOnce() -> T) -> T {
     impl Drop for Until {
         fn drop(&mut self) {
             REFUSED.store(usize::MAX, Ordering::Relaxed);
+            COPIES.store(false, Ordering::Relaxed);
         }
     }
     let _until = Until;
@@ -64,9 +67,18 @@ fn refusing<T>(least: usize, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// `run` without the memory for a K or V tensor.
-fn starved<T>(run: impl FnOnce() -> T) -> T {
-    refusing(CACHE, run)
+/// `run` without the memory for a copy of `least` bytes: a sequence that grows gets its own.
+fn refusing_copies<T>(least: usize, run: impl FnOnce() -> T) -> T {
+    refusing(least, || {
+        COPIES.store(true, Ordering::Relaxed);
+        run()
+    })
+}
+
+/// Whether `why` names a cached prefix whose state had no memory.
+fn names_a_lost_prefix(why: &str) -> bool {
+    let after = why.split_once(" cached tokens could not be restored: ").map(|(_, after)| after);
+    after.and_then(|after| after.split_once(" bytes could not be allocated")).is_some_and(|(n, _)| n.parse().is_ok_and(|n: usize| n >= COPY))
 }
 
 fn cpu_engine() -> EngineState {
@@ -103,27 +115,51 @@ fn set_up() {
 }
 
 #[test]
-fn regression_the_engine_reports_a_state_or_a_prefix_it_has_no_memory_for() {
+fn regression_the_engine_reports_a_prefix_it_has_no_memory_for() {
     let _alone = alone();
-    let file = toy::gguf();
+    let (file, long) = (toy::gguf(), long());
     for page_tokens in [0, 8] {
         let mut engine = cpu_engine();
-        let mut open = || load(&mut engine, &HostProfile::WASM, &[&file], json!({ "kvDtype": "f32", "kvPageTokens": page_tokens })).0;
-        let refused = starved(&mut open).unwrap_err().to_string();
-        assert!(refused.starts_with("load_failed: a context of 4096 tokens needs 4194304 bytes"), "{refused}");
-        assert_eq!(open().unwrap().context_tokens, 4096, "the next load works");
-
-        let first = chat(&mut engine).unwrap();
-        let hit = chat(&mut engine).unwrap();
-        assert!(hit["reusedPrefixTokens"].as_u64().unwrap() > 0 && hit["prefixCacheError"].is_null(), "{hit}");
-        let missed = starved(|| chat(&mut engine)).unwrap();
-        assert_eq!(missed["reusedPrefixTokens"], 0);
+        load(&mut engine, &HostProfile::WASM, &[&file], json!({ "kvDtype": "f32", "kvPageTokens": page_tokens })).0.unwrap();
+        let mut turn = || ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
+        let first = turn();
+        let hit = turn();
+        assert!(reused(&hit) > 0 && hit["prefixCacheError"].is_null(), "{hit}");
+        // The live sequence has the room it had, so the prompt is computed again.
+        let missed = refusing(COPY, &mut turn);
+        assert_eq!(reused(&missed), 0);
         let why = missed["prefixCacheError"].as_str().expect("reported");
-        assert!(why.contains("cached tokens could not be restored: 1048576 bytes could not be allocated"), "{why}");
+        assert!(names_a_lost_prefix(why), "{why}");
         assert_eq!(missed["choices"], first["choices"], "the same answer");
-        let again = chat(&mut engine).unwrap();
-        assert!(again["reusedPrefixTokens"].as_u64().unwrap() > 0 && again["prefixCacheError"].is_null(), "{again}");
+        let again = turn();
+        assert!(reused(&again) > 0 && again["prefixCacheError"].is_null(), "{again}");
     }
+}
+
+#[test]
+fn regression_a_load_does_not_take_the_memory_of_the_whole_context() {
+    // regression: it took all of it at once, and was refused where only that did not fit.
+    let _alone = alone();
+    let (mut engine, file) = (cpu_engine(), toy::gguf());
+    let (info, answer) = refusing(CACHE, || {
+        let info = load(&mut engine, &HostProfile::WASM, &[&file], json!({ "kvDtype": "f32" })).0;
+        (info, chat(&mut engine))
+    });
+    assert_eq!(info.unwrap().context_tokens, 4096);
+    assert!(answer.unwrap()["prefixCacheError"].is_null());
+}
+
+#[test]
+fn regression_a_sequence_with_no_memory_to_grow_is_an_error_and_the_next_turn_works() {
+    let _alone = alone();
+    let mut engine = cpu_engine();
+    load(&mut engine, &HostProfile::WASM, &[&toy::gguf()], json!({ "kvDtype": "f32" })).0.unwrap();
+    let long = long();
+    let mut turn = || ask(&mut engine, &long, &mut |_| Ok(()), false);
+    let refused = refusing(COPY, &mut turn).unwrap_err().to_string();
+    assert!(refused.starts_with("engine_error: ") && refused.contains(" bytes of sequence state, which cannot be allocated"), "{refused}");
+    assert_eq!(reused(&turn().unwrap()), 0);
+    assert!(reused(&turn().unwrap()) > 0);
 }
 
 #[test]
@@ -133,11 +169,14 @@ fn regression_a_turn_with_no_memory_for_a_state_at_all_is_the_typed_error() {
     std::fs::write(&path, toy::gguf()).unwrap();
     let mut engine = Engine::load(&path).unwrap();
     let greedy = || SampleParams { max_tokens: 4, temperature: 0.0, ..SampleParams::default() };
-    let first = engine.generate("hello there", greedy()).unwrap();
+    let prompt = "hello there ".repeat(100);
+    let first = engine.generate(&prompt, greedy()).unwrap();
     // Neither the cached prefix nor a new state can be had.
-    let refused = starved(|| engine.generate("hello there", greedy())).unwrap_err().to_string();
-    assert!(refused.starts_with("a context of 4096 tokens needs 4194304 bytes"), "{refused}");
-    assert_eq!(engine.generate("hello there", greedy()).unwrap(), first, "and the process goes on");
+    let refused = refusing(COPY, || engine.generate(&prompt, greedy())).unwrap_err().to_string();
+    // A token a byte, and the rows ahead of them; two tensors in each of two layers.
+    let rows = bfi_models::kv_rows(prompt.len(), 4096);
+    assert!(refused.starts_with(&format!("a context of {rows} tokens needs {} bytes", rows * 4 * 256)), "{refused}");
+    assert_eq!(engine.generate(&prompt, greedy()).unwrap(), first, "and the process goes on");
 }
 
 #[test]
@@ -149,7 +188,7 @@ fn regression_a_sequence_with_no_memory_for_its_copy_is_answered_and_not_cached(
         let mut engine = cpu_engine();
         load(&mut engine, &HostProfile::WASM, &[&file], json!({ "kvDtype": "f32", "kvPageTokens": page_tokens })).0.unwrap();
         let mut turn = || ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
-        let uncached = refusing(COPY, &mut turn);
+        let uncached = refusing_copies(COPY, &mut turn);
         let why = uncached["prefixCacheError"].as_str().expect("reported");
         assert!(why.contains("tokens could not be cached: no memory for a copy of "), "{why}");
         let next = turn();
@@ -165,23 +204,23 @@ fn regression_a_refusal_is_not_lost_when_the_turn_fails_too() {
     let _alone = alone();
     let mut engine = cpu_engine();
     load(&mut engine, &HostProfile::WASM, &[&toy::gguf()], json!({ "kvDtype": "f32" })).0.unwrap();
-    chat(&mut engine).unwrap();
-    const WHY: &str = "cached tokens could not be restored: 1048576 bytes could not be allocated";
+    let long = long();
+    ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
 
-    let mut streamed = saying("hi");
+    let mut streamed = long.clone();
     streamed["stream"] = json!(true);
     let mut closed = |_: &str| Err(error(Kind::Engine, "the host's sink is closed"));
-    let failed = starved(|| ask(&mut engine, &streamed, &mut closed, false)).unwrap_err().to_string();
-    assert!(failed.starts_with("engine_error: the host's sink is closed (") && failed.contains(WHY), "{failed}");
+    let failed = refusing(COPY, || ask(&mut engine, &streamed, &mut closed, false)).unwrap_err().to_string();
+    assert!(failed.starts_with("engine_error: the host's sink is closed (") && names_a_lost_prefix(&failed), "{failed}");
 
     // An aborted turn's message is one word, so its refusal is in the next result: not in the
     // error of a request that never came to the cache.
-    let aborted = starved(|| ask(&mut engine, &saying("hi"), &mut |_| Ok(()), true)).unwrap_err().to_string();
+    let aborted = refusing(COPY, || ask(&mut engine, &long, &mut |_| Ok(()), true)).unwrap_err().to_string();
     assert_eq!(aborted, "aborted");
     let invalid = ask(&mut engine, &json!({ "messages": 1 }), &mut |_| Ok(()), false).unwrap_err();
     assert!(invalid.kind == Kind::InvalidRequest && !invalid.to_string().contains("cached"), "{invalid}");
     let next = chat(&mut engine).unwrap();
-    assert!(next["prefixCacheError"].as_str().is_some_and(|why| why.contains(WHY)), "{next}");
+    assert!(next["prefixCacheError"].as_str().is_some_and(names_a_lost_prefix), "{next}");
     assert!(chat(&mut engine).unwrap()["prefixCacheError"].is_null(), "once");
 }
 

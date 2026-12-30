@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use bfi_core::{Backend, Tensor};
+use bfi_gguf::ModelHeader;
 
 use super::spec::MoeSpec;
 use crate::dense::keep_spare;
-use crate::weights::WeightSource;
+use crate::weights::{stacked_info, WeightSource};
 
 /// One expert's SwiGLU projections; the shared experts are one too.
 pub(crate) struct Expert {
@@ -47,13 +48,18 @@ impl ResidentExperts {
     /// The experts of the `n_layer` layers of `src`'s model, whose rows are `n_embd` wide. They
     /// are most of the file, so none is placed until every one's name and dims are checked.
     pub(crate) fn load(src: &WeightSource<'_>, b: &dyn Backend, spec: &MoeSpec, n_layer: usize, n_embd: usize) -> anyhow::Result<Self> {
+        let stacks = checked_stacks(src.header(), spec, n_layer, n_embd)?;
+        Self::of(stacks, |(name, dims)| src.load_stacked(b, &name, dims))
+    }
+
+    /// The experts of these checked stacks; `matrices` gives those of one.
+    pub(super) fn of(stacks: Vec<Option<[Stack; 3]>>, mut matrices: impl FnMut(Stack) -> anyhow::Result<Vec<Tensor>>) -> anyhow::Result<Self> {
         let layer = |stacks: Option<[Stack; 3]>| -> anyhow::Result<Vec<Arc<Expert>>> {
             let Some(stacks) = stacks else { return Ok(Vec::new()) };
-            let [gates, ups, downs] = stacks.map(|(name, dims)| src.load_stacked(b, &name, dims));
+            let [gates, ups, downs] = stacks.map(&mut matrices);
             let parts = gates?.into_iter().zip(ups?).zip(downs?);
             Ok(parts.map(|((gate, up), down)| Arc::new(Expert { gate, up, down })).collect())
         };
-        let stacks = checked_stacks(src, spec, n_layer, n_embd)?;
         Ok(Self { layers: stacks.into_iter().map(layer).collect::<anyhow::Result<_>>()? })
     }
 }
@@ -72,7 +78,7 @@ pub(super) fn stack_name(i: usize, part: &str) -> String {
 
 /// The gate, up and down stacks of each layer, `None` for a dense one, every tensor's name and
 /// dims checked against the header.
-pub(super) fn checked_stacks(src: &WeightSource<'_>, spec: &MoeSpec, n_layer: usize, n_embd: usize) -> anyhow::Result<Vec<Option<[Stack; 3]>>> {
+pub(super) fn checked_stacks(header: &ModelHeader, spec: &MoeSpec, n_layer: usize, n_embd: usize) -> anyhow::Result<Vec<Option<[Stack; 3]>>> {
     let (n_ff, n) = (spec.n_ff_exp, spec.n_expert);
     let layer = |i: usize| -> anyhow::Result<Option<[Stack; 3]>> {
         if !spec.is_moe(i) {
@@ -81,7 +87,7 @@ pub(super) fn checked_stacks(src: &WeightSource<'_>, spec: &MoeSpec, n_layer: us
         let [gate, up, down] = PARTS.map(|part| stack_name(i, part));
         let stacks = [(gate, [n_embd, n_ff, n]), (up, [n_embd, n_ff, n]), (down, [n_ff, n_embd, n])];
         for (name, dims) in &stacks {
-            src.stacked_info(name, *dims)?;
+            stacked_info(header, name, *dims)?;
         }
         Ok(Some(stacks))
     };

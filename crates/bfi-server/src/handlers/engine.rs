@@ -204,7 +204,17 @@ pub(super) async fn generate(
 }
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
-    ensure_loaded_by(slot, inner, model, resolve_model, needs_the_room, |path, options| {
+    ensure_loaded_from(slot, inner, model, resolve_model)
+}
+
+/// [`ensure_loaded`] from the store that `resolve` looks in.
+fn ensure_loaded_from(
+    slot: &mut Option<Loaded>,
+    inner: &Inner,
+    model: &str,
+    resolve: impl Fn(&str, &EngineOptions) -> Result<ToLoad, ApiError>,
+) -> Result<(), ApiError> {
+    ensure_loaded_by(slot, inner, model, resolve, needs_the_room, |path, options| {
         let (engine, load_ms) = timed_load(path, options)?;
         for line in load_lines(&engine) {
             eprintln!("bfi serve: {line}");

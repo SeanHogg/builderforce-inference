@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use super::paged_times::{Clocks, ExpertTimes};
+
 /// The counters of one loaded model.
 #[derive(Debug, Default)]
 pub struct ExpertStats {
@@ -13,11 +15,15 @@ pub struct ExpertStats {
     spare_bytes: u64,
     /// What of that is given up now.
     given_bytes: AtomicU64,
+    /// What of that the system had no memory for. It stays given up: nothing says when there is
+    /// more, and to fill the last of a machine's memory again would leave none for a pass.
+    refused_bytes: AtomicU64,
     asked: AtomicU64,
     hits: AtomicU64,
     bytes_read: AtomicU64,
     held_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    clocks: Clocks,
 }
 
 /// [`ExpertStats`] at one moment.
@@ -36,6 +42,8 @@ pub struct ExpertUse {
     pub held_bytes: u64,
     /// The most they took.
     pub peak_bytes: u64,
+    /// Where their time went.
+    pub times: ExpertTimes,
 }
 
 impl ExpertStats {
@@ -51,15 +59,27 @@ impl ExpertStats {
         self.given_bytes.store(bytes.min(self.spare_bytes), Relaxed);
     }
 
+    /// The most [`Self::give_up`] can take.
+    pub fn spare_bytes(&self) -> u64 {
+        self.spare_bytes
+    }
+
+    /// What of the budget the experts do without: what was asked of them, or what the system
+    /// refused them, whichever is more.
+    pub(super) fn given_up(&self) -> u64 {
+        self.given_bytes.load(Relaxed).max(self.refused_bytes.load(Relaxed))
+    }
+
     pub fn now(&self) -> ExpertUse {
         ExpertUse {
-            budget_bytes: self.budget_bytes - self.given_bytes.load(Relaxed),
+            budget_bytes: self.budget_bytes - self.given_up(),
             token_bytes: self.token_bytes,
             asked: self.asked.load(Relaxed),
             hits: self.hits.load(Relaxed),
             bytes_read: self.bytes_read.load(Relaxed),
             held_bytes: self.held_bytes.load(Relaxed),
             peak_bytes: self.peak_bytes.load(Relaxed),
+            times: self.clocks.now(),
         }
     }
 }
@@ -71,8 +91,19 @@ impl ExpertStats {
         Self { spare_bytes: spare_bytes.min(self.budget_bytes), ..self }
     }
 
-    pub(super) fn given_up(&self) -> u64 {
-        self.given_bytes.load(Relaxed)
+    /// These counters for experts that `readers` threads read.
+    pub(super) fn with_readers(self, readers: u64) -> Self {
+        Self { clocks: Clocks::of(readers), ..self }
+    }
+
+    pub(super) fn clocks(&self) -> &Clocks {
+        &self.clocks
+    }
+
+    /// The system has no memory for the last `bytes` of the budget: do without them, as far as the
+    /// experts can.
+    pub(super) fn refused(&self, bytes: u64) {
+        self.refused_bytes.fetch_max(bytes.min(self.spare_bytes), Relaxed);
     }
 
     pub(super) fn count_asked(&self, asked: usize, hits: usize) {
@@ -102,6 +133,7 @@ impl ExpertUse {
             asked: self.asked.saturating_sub(before.asked),
             hits: self.hits.saturating_sub(before.hits),
             bytes_read: self.bytes_read.saturating_sub(before.bytes_read),
+            times: self.times.since(&before.times),
             ..*self
         }
     }
@@ -124,6 +156,19 @@ mod tests {
     }
 
     #[test]
+    fn what_the_system_refused_stays_given_up() {
+        let stats = ExpertStats::new(100, 10).with_spare(60);
+        stats.refused(30);
+        stats.refused(20);
+        for (asked, budget) in [(0, 70), (20, 70), (50, 50), (0, 70)] {
+            stats.give_up(asked);
+            assert_eq!(stats.now().budget_bytes, budget, "{asked} asked for beside it");
+        }
+        stats.refused(u64::MAX);
+        assert_eq!(stats.now().budget_bytes, 40, "never below what the experts run in");
+    }
+
+    #[test]
     fn the_hit_rate_is_of_what_was_asked_for_since() {
         let stats = ExpertStats::new(100, 10);
         assert_eq!(stats.now().hit_rate(), None, "no rate before the first expert");
@@ -135,7 +180,7 @@ mod tests {
         stats.set_held(80);
         stats.set_held(60);
         let later = stats.now().since(&before);
-        let want = ExpertUse { budget_bytes: 100, token_bytes: 10, asked: 2, hits: 2, bytes_read: 0, held_bytes: 60, peak_bytes: 80 };
+        let want = ExpertUse { budget_bytes: 100, token_bytes: 10, asked: 2, hits: 2, bytes_read: 0, held_bytes: 60, peak_bytes: 80, times: ExpertTimes::default() };
         assert_eq!((later, later.hit_rate()), (want, Some(1.0)));
     }
 }

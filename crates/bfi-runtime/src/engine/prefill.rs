@@ -2,11 +2,12 @@
 //! where an entry covers part of it.
 
 use anyhow::Result;
-use bfi_models::Snapshot;
+use bfi_models::{in_passes, Logits, SeqState, Snapshot};
 
 use super::lookup::LookupIndex;
 use super::tool_stop::ToolStop;
 use super::{Engine, GenSlot};
+use crate::expert_memory::PLANNED_CONTEXT;
 use crate::openai::Finish;
 use crate::sample::{ReplyPrefix, Rng, SampleParams};
 
@@ -29,6 +30,27 @@ impl Engine {
         self.prefill_beside(ids, params, share, 0)
     }
 
+    /// The most tokens of a prompt that one pass computes. A model on a GPU cuts a prompt itself,
+    /// to what its driver can take, and holds none of the rows in the host's memory.
+    pub(super) fn pass_tokens(&self) -> usize {
+        if self.is_on_gpu() { usize::MAX } else { PLANNED_CONTEXT }
+    }
+
+    /// The logits after `rest`, what of a prompt `state` does not hold yet, while other sequences
+    /// keep `beside` tokens.
+    fn compute(&mut self, rest: &[u32], state: &mut SeqState, beside: usize) -> Result<Logits> {
+        self.prefix_cache.note_forward(rest.len());
+        let (engine, model) = (&*self, self.model.as_ref());
+        in_passes(
+            model,
+            rest,
+            state,
+            engine.pass_tokens(),
+            |kept, pass| engine.leave_room(beside + kept, pass),
+            |tokens, pos, state| model.forward(tokens, pos, state),
+        )
+    }
+
     /// [`Self::prefill_ids`] while other sequences keep `beside` tokens.
     pub(super) fn prefill_beside(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool, beside: usize) -> Result<GenSlot> {
         let prompt_len = ids.len();
@@ -38,27 +60,22 @@ impl Engine {
 
         let hit = self.prefix_cache.lookup(&ids);
         let restored = hit.and_then(|h| self.prefix_cache.restore(h).map(|r| (h, r)));
-        let computed = prompt_len - restored.as_ref().map_or(0, |(h, _)| h.restore);
-        self.leave_room(beside + prompt_len, computed);
         let (state, logits, cached) = match restored {
             Some((h, (state, Some(logits)))) if h.restore == ids.len() => {
-                self.prefix_cache.note_forward(0);
+                self.leave_room(beside + prompt_len, 0);
                 (state, logits, h.matched)
             }
             Some((h, (mut state, _))) => {
-                let rest = &ids[h.restore..];
-                let pos: Vec<i32> = (h.restore as i32..ids.len() as i32).collect();
-                self.prefix_cache.note_forward(rest.len());
-                let logits = self.model.forward(rest, &pos, &mut state)?;
+                let logits = self.compute(&ids[h.restore..], &mut state, beside)?;
                 (state, logits, h.matched)
             }
             None => {
-                let state = self.model.new_state(self.model.n_ctx());
+                // For the first pass. The next ones make their own room, each once the experts
+                // that are read from disk have left it.
+                let state = self.model.start_state(prompt_len.min(self.pass_tokens()));
                 self.report_refusal(if state.is_ok() { "; the whole prompt is computed" } else { "" });
                 let mut state = state?;
-                let pos: Vec<i32> = (0..ids.len() as i32).collect();
-                self.prefix_cache.note_forward(ids.len());
-                let logits = self.model.forward(&ids, &pos, &mut state)?;
+                let logits = self.compute(&ids, &mut state, beside)?;
                 (state, logits, 0)
             }
         };

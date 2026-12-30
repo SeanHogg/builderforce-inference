@@ -134,22 +134,38 @@ impl Cache {
 
     /// Drop idle experts until `bytes` more fit. False, with none dropped, when they never do.
     fn make_room(&mut self, bytes: u64) -> bool {
-        let mut over = self.used.saturating_add(bytes).saturating_sub(self.budget);
-        if over == 0 {
-            return true;
-        }
-        let (clock, half_life) = (self.clock, self.half_life);
-        let idle = self.entries.iter().filter(|(_, entry)| entry.is_idle());
-        let ranked = idle.map(|(key, entry)| Reverse((entry.uses_at(clock, half_life), entry.last, *key, entry.bytes)));
-        let mut first_to_go: BinaryHeap<_> = ranked.collect();
-        let mut victims = Vec::new();
-        while over > 0 {
-            let Some(Reverse((_, _, key, freed))) = first_to_go.pop() else { return false };
-            over = over.saturating_sub(freed);
-            victims.push(key);
+        let over = self.used.saturating_add(bytes).saturating_sub(self.budget);
+        let (victims, freed) = self.first_to_go(over);
+        if freed < over {
+            return false;
         }
         victims.into_iter().for_each(|key| self.remove(key));
         true
+    }
+
+    /// Drop idle experts of `bytes` or a little more, or all of them when they take less. What
+    /// that gave back.
+    pub(super) fn drop_idle(&mut self, bytes: u64) -> u64 {
+        let (victims, freed) = self.first_to_go(bytes);
+        victims.into_iter().for_each(|key| self.remove(key));
+        freed
+    }
+
+    /// The idle experts that go first, until they take `bytes`, and what they take together.
+    fn first_to_go(&self, bytes: u64) -> (Vec<Key>, u64) {
+        let (mut victims, mut freed) = (Vec::new(), 0);
+        if bytes == 0 {
+            return (victims, freed);
+        }
+        let idle = self.entries.iter().filter(|(_, entry)| entry.is_idle());
+        let ranked = idle.map(|(key, entry)| Reverse((entry.uses_at(self.clock, self.half_life), entry.last, *key, entry.bytes)));
+        let mut ranked: BinaryHeap<_> = ranked.collect();
+        while freed < bytes {
+            let Some(Reverse((_, _, key, taken))) = ranked.pop() else { break };
+            freed += taken;
+            victims.push(key);
+        }
+        (victims, freed)
     }
 
     fn remove(&mut self, key: Key) {

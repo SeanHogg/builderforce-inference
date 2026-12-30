@@ -172,7 +172,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 | Command | Behaviour |
 |---|---|
 | `bfi pull <repo[:quant] \| alias>` | Resumable ranged download from HF with sha256 verification. Supports `HF_TOKEN` for gated repos. |
-| `bfi run <model> [prompt]` | Interactive chat in the terminal. |
+| `bfi run <model> [prompt] [--raw]` | Interactive chat in the terminal, through the model's chat template; `--raw` gives the model the text as it is. |
 | `bfi serve [--port --auth --models-dir]` | The server (§5.5). |
 | `bfi ps` | Loaded models, device, VRAM/RAM use, tok/s of the last request. |
 | `bfi fit <model> [--ctx N] [--json]` | Exact memory need vs this machine (§5.7). Works **before** download by reading only the GGUF header with an HTTP range request. |
