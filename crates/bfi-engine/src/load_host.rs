@@ -83,7 +83,7 @@ impl CpuSink {
             .finish(planned, self.kv_dtype)
             .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
         opts.prefix_cache_bytes = settled.as_ref().map(|settled| settled.prefix_cache).or(opts.prefix_cache_bytes);
-        let group = group.min(groups::size_limit(session.params()));
+        let group = groups::choose(session.params(), group);
         let mut loaded = Loaded::new(Runner::Cpu(session, group), tokenizer, opts.prefix_cache());
         loaded.fallback = self.instead;
         loaded.takes = takes;

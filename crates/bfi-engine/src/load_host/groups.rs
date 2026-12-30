@@ -30,13 +30,16 @@ fn fitting_group(step: StepMemory, width: u64, ctx: u64, room: u64) -> usize {
 }
 
 /// Bound synchronous work between abort polls more tightly for larger models.
-pub(super) fn size_limit(params: u64) -> usize {
-    match params {
+/// Use the measured group or the original four-token path. An intermediate
+/// group may fit the memory budget without meeting the decode-time bound.
+pub(super) fn choose(params: u64, fitting: usize) -> usize {
+    let target = match params {
         1..=1_000_000_000 => 32,
         1_000_000_001..=2_000_000_000 => 16,
         2_000_000_001..=5_000_000_000 => 8,
         _ => DEFAULT,
-    }
+    };
+    if target <= fitting { target } else { DEFAULT }
 }
 
 #[cfg(test)]
@@ -56,9 +59,15 @@ mod tests {
     }
 
     #[test]
-    fn regression_unmeasured_sizes_keep_short_polls() {
-        for (params, group) in [(0, 4), (600_000_000, 32), (1_700_000_000, 16), (4_000_000_000, 8), (8_000_000_000, 4)] {
-            assert_eq!(size_limit(params), group);
+    fn regression_full_measured_group_or_original_poll_interval() {
+        for (params, expected) in [
+            (0, [4, 4, 4, 4]),
+            (600_000_000, [4, 4, 4, 32]),
+            (1_700_000_000, [4, 4, 16, 16]),
+            (4_000_000_000, [4, 8, 8, 8]),
+            (8_000_000_000, [4, 4, 4, 4]),
+        ] {
+            assert_eq!([4, 8, 16, 32].map(|n| choose(params, n)), expected, "{params} params");
         }
     }
 }
