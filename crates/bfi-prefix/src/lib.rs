@@ -135,6 +135,13 @@ impl PrefixCache {
         self.budget_bytes > 0 && (self.pages.enabled() || bytes <= self.budget_bytes)
     }
 
+    /// A speculative checkpoint should leave room for the actual prompt and
+    /// reply. Reserve one more entry for growth, never evict to admit this copy.
+    pub fn spare_checkpoint(&self, state: &bfi_models::SeqState, vocab: usize) -> bool {
+        let bytes = snapshot::borrowed_entry_bytes(state.n, state, state.n, vocab);
+        bytes <= self.budget_bytes.saturating_sub(self.used_bytes()) / 4
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.snap.used_bytes + self.pages.used_bytes
     }
