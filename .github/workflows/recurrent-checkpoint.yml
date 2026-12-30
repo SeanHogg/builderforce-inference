@@ -1,0 +1,69 @@
+name: Recurrent checkpoint on native CPU
+on:
+  push:
+    branches: ['bench/recurrent-checkpoint']
+    paths: ['.github/workflows/recurrent-checkpoint.yml', 'scripts/hybrid-p1/**']
+permissions:
+  contents: read
+env:
+  BASE: 84fc3fc946eea2eaf785d7f727ba68591e9320ef
+  CANDIDATE: 74064208f871220a17176967fba30c65a2e9ea86
+jobs:
+  pair:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+      - name: Run the regression on the unmodified candidate
+        run: |
+          set -euo pipefail
+          echo "BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
+          node --test scripts/hybrid-p1/check.test.mjs
+          cd candidate
+          bash scripts/cargo-test-at-least.sh 1 --locked --release -p bfi-engine --lib -- regression_recurrent_chat_can_change_its_assistant_preamble
+      - name: Export exact token IDs after decoding and time three alternating pairs
+        run: |
+          set -euo pipefail
+          node scripts/hybrid-p1/recurrent.mjs prepare
+          for build in base candidate; do
+            (
+              cd "$build"
+              cargo build --locked --release -p bfi-node --no-default-features
+              cp target/release/libbfi_node.so target/release/p1.node
+            )
+          done
+          node scripts/hybrid-p1/recurrent.mjs measure
+      - name: Report observations
+        if: always()
+        run: if [[ -f recurrent-out/summary.md ]]; then cat recurrent-out/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: recurrent-${{ matrix.arch }}
+          path: recurrent-out/
+          retention-days: 14
+          if-no-files-found: warn

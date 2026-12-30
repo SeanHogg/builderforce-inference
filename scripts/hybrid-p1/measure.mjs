@@ -24,7 +24,7 @@ function ticks(pid) {
   } catch { return null; } // exited
 }
 
-async function run(exe, args) {
+export async function run(exe, args) {
   const load = [];
   for (let attempt = 1; attempt <= 3; attempt++) {
     const pre = await machineBusyPct(500);

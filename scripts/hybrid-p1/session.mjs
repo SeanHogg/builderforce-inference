@@ -26,7 +26,15 @@ export async function chat(engine, json) {
   assert([prompt, generated, cached].every(Number.isSafeInteger));
   assert(cached >= 0 && cached <= prompt && prompt > 0 && generated > 0 && generated <= 32);
   assert(['stop', 'length'].includes(reply.choices[0].finish_reason));
-  return { requestHash: sha(json), outputHash: sha(text), prompt, generated, cached,
+  let ids;
+  if (process.env.P1_IDS === '1') {
+    const [input, output] = reply.p1Ids;
+    assert.equal(input.length, prompt);
+    assert.equal(output.length, generated);
+    assert([...input, ...output].every(n => Number.isSafeInteger(n) && n >= 0));
+    ids = { input, output };
+  }
+  return { ids, requestHash: sha(json), outputHash: sha(text), prompt, generated, cached,
     finish: reply.choices[0].finish_reason, firstTextMs, totalMs, endToEndTokensPerSec: 1000 * generated / totalMs };
 }
 

@@ -67,3 +67,22 @@ test('regression: freeze the three checks and reject extra text, wrong case and 
   }
   assert(!score(tasks[2], 'GREEN'));
 });
+
+import { verdict } from './checkpoint-rule.mjs';
+
+test('regression: all checkpoint thresholds apply to the same three alternating pairs', () => {
+  function assess(patch = {}, identical = true) {
+    const samples = [];
+    for (const build of ['base', 'candidate']) for (let i = 0; i < 3; i++) {
+      const c = build === 'candidate';
+      const change = c ? patch : {};
+      samples.push({ build, peakBytes: (1024 + (change.memory ?? (c ? 160 : 0))) * 2 ** 20,
+        answers: { initial: { firstTextMs: change.initial ?? 100 }, replay: { firstTextMs: change.replay ?? 5 },
+          follow: { firstTextMs: change.follow ?? (c ? 10 : 100), cached: change.cached ?? 90, prompt: 100 } } });
+    }
+    return verdict(samples, identical).passed;
+  }
+  assert(assess());
+  assert(!assess({}, false));
+  for (const change of [{ memory: 161 }, { initial: 105 }, { replay: 15 }, { follow: 11 }, { cached: 89 }]) assert(!assess(change));
+});
