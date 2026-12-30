@@ -1,22 +1,35 @@
-# bfi CLI 2026.12.30
+# bfi CLI 2026.12.31
 
-This release includes the standalone CPU CLI, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
+This release includes the standalone CLI, which runs on the CPU unless you ask for the GPU, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
 
-## Changes since December 29
+## Changes since December 30
 
-On supported x86 CPUs, BFI now uses AVX2 for multi-row attention, softmax, SwiGLU and activation quantization. Eligible Intel AVX-VNNI processors can use grouped K-quant weights. Multi-row attention checks the full stride range before reading a value. See the [Core Ultra 7 165H measurements](https://github.com/SeanHogg/builderforce-inference/blob/bfi-v2026.12.30/docs/bench/core-ultra-165h-windows-2026-12-29.md) for the tested models and limits.
+- The CLI can run Qwen3 models on the GPU when you ask for it. See [GPU support in the CLI](#gpu-support-in-the-cli). The default stays the CPU, which can be the faster of the two: on a Ryzen 7 7735HS with integrated Radeon graphics, Qwen3 0.6B Q4_K_M generated 29.9 tokens per second on the CPU and 8.5 on the GPU. That is one run of each, and the only physical GPU tried so far.
+- When a chat runs out of GPU memory in the Node or browser engine, the request now fails with `gpu_out_of_memory`. Before, the reply could turn into garbage text. A finished reply that cannot be cached is still returned, and `prefixCacheError` says why.
+- When several chat engines share a GPU in one process, a GPU error now reaches the engine that caused it.
+- A model store whose `tenant` folder is a link to another place, for example another drive, is now read like any other.
 
-The release includes NOTICE.md. The native GPU backend remains opt-in for packed Qwen3. During native GPU chat on Windows, Qwen3 models with at least three billion parameters and Q4_K or Q6_K layer weights now yield to the host after at most eight prompt tokens to limit queued GPU work. The context limit is unchanged. No embedding revision changes in this release.
+No embedding revision changes in this release.
 
 ## Tune CPU threads for a local model
 
-Run `bfi tune Qwen3-0.6B-Q4_K_M.gguf` with a local GGUF path or an installed model name. Close other heavy workloads first. Clear `BFI_THREADS` and `RAYON_NUM_THREADS` before tuning. On GPU-capable CLI builds, set `BFI_BACKEND=cpu` for tuning and use.
+Run `bfi tune Qwen3-0.6B-Q4_K_M.gguf` with a local GGUF path or an installed model name. Close other heavy workloads first. Clear `BFI_THREADS` and `RAYON_NUM_THREADS` before tuning. The release binaries need no `BFI_BACKEND` for this; if yours names a GPU or is `fastest`, clear it or set it to `cpu`. A build from source with the `cuda`, `rocm`, `metal` or `vulkan` feature needs `BFI_BACKEND=cpu` for tuning and use.
 
 The CLI rotates between the default thread count, half that count rounded up and one thread for three rounds. Each trial starts a fresh process and requests 64 generated tokens. A lower count must beat the default's entire decode range and improve median decode by over 5%. Median prompt throughput, time to first token and resident bytes must each stay within 5% of the default or improve. The tool rejects short generations and differing output text. Resident bytes cover weights and the prefix cache. Peak process memory is measured separately in the benchmark report.
 
 Plain CPU `bfi run` automatically checks the saved observations in `~/.builderforce/cpu-tuning` against the CPU, engine settings, executable and model file metadata. Explicit thread settings take precedence. Adapter, speculative decoding and custom prefix-cache runs bypass calibration. The server, Node addon and browser keep their own thread policies.
 
-## Native GPU support for packed Qwen3
+## GPU support in the CLI
+
+Set `BFI_BACKEND=gpu` to run a Qwen3 model on the GPU, through Metal on macOS and Vulkan on Windows and Linux. Its weight matrices must be Q1_0, Q8_0, F16, F32, Q4_K or Q6_K. Without `BFI_BACKEND` the CLI stays on the CPU. A GPU asked for by name that is not there is an error, never a silent run on the CPU. If it is lost while `bfi serve` answers, every later request returns an error until you restart the server.
+
+Set `BFI_BACKEND=fastest` to let the CLI measure. The first load of a model times a short prompt and a few generated tokens on the CPU and the GPU, and takes the GPU only when a typical request would run at least 1.15 times as fast there. The speeds are kept in `~/.builderforce/device-choice.json`, or the file `BFI_DEVICE_CACHE` names, and measured again after an update of bfi or the GPU driver. A model the GPU cannot run stays on the CPU. After the GPU runs out of memory while loading a model, or is lost, that model uses the CPU for 24 hours; after two attempts in a row that ended bfi, until `--reprobe` or an update. If a GPU that `fastest` chose is lost while `bfi serve` answers, that request fails and the next one loads the model on the CPU. `--reprobe` measures a model again. Use it for one start, and leave it out of a service's command.
+
+At each load the CLI says which device it uses and why, and which features you asked for are off there. `/api/ps` reports `device`, `adapter`, `deviceReason` and `features`. `/health`, which needs no key, reports `device` only. `bfi ps` has a new last column, WHY. The `timings` of a response and `--metrics-json` add `device`, `gpuBusyMs` and `gpuPeakBytes`. A figure that was not measured is `null`.
+
+`bfi bench --metrics-json` reports plain decode only, and now refuses `--spec-lookup` and `--draft-model` instead of ignoring them. `bfi bench-agent` names the device of each mode and stops when the two modes run on different devices.
+
+## Native GPU support for packed Qwen3 in the Node addon
 
 In `@seanhogg/bfi-node`, select `BfiEngine.create({ backend: 'webgpu' })` to try dense Qwen3 models containing Q4_K and Q6_K matrices, including Q4_K_M. The native addon uses Vulkan on Windows and Linux and Metal on macOS. Device buffer limits apply. Auto keeps these models on CPU and reports `gpu_opt_in` when GPU execution is available. Browser GPU format support is unchanged.
 
