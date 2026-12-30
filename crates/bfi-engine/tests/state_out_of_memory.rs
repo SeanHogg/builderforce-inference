@@ -90,6 +90,13 @@ fn long() -> Value {
     saying(&"a long message ".repeat(80))
 }
 
+/// Another request, for the turn before one of `long()` that has to restore: the engine goes on
+/// from the rows of its last sequence without a restore. It is longer, so its rows are enough for
+/// `long()`, and other from its first letter, so the two have less than a page of 8 in common.
+fn another() -> Value {
+    saying(&"some other words ".repeat(80))
+}
+
 fn reused(answer: &Value) -> u64 {
     answer["reusedPrefixTokens"].as_u64().unwrap()
 }
@@ -117,23 +124,41 @@ fn set_up() {
 #[test]
 fn regression_the_engine_reports_a_prefix_it_has_no_memory_for() {
     let _alone = alone();
-    let (file, long) = (toy::gguf(), long());
+    let (file, long, another) = (toy::gguf(), long(), another());
     for page_tokens in [0, 8] {
         let mut engine = cpu_engine();
         load(&mut engine, &HostProfile::WASM, &[&file], json!({ "kvDtype": "f32", "kvPageTokens": page_tokens })).0.unwrap();
-        let mut turn = || ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
-        let first = turn();
-        let hit = turn();
+        let mut turn = |request: &Value| ask(&mut engine, request, &mut |_| Ok(()), false).unwrap();
+        let first = turn(&long);
+        let hit = turn(&long);
         assert!(reused(&hit) > 0 && hit["prefixCacheError"].is_null(), "{hit}");
+        turn(&another);
         // The live sequence has the room it had, so the prompt is computed again.
-        let missed = refusing(COPY, &mut turn);
+        let missed = refusing(COPY, || turn(&long));
         assert_eq!(reused(&missed), 0);
         let why = missed["prefixCacheError"].as_str().expect("reported");
         assert!(names_a_lost_prefix(why), "{why}");
         assert_eq!(missed["choices"], first["choices"], "the same answer");
-        let again = turn();
+        let again = turn(&long);
         assert!(reused(&again) > 0 && again["prefixCacheError"].is_null(), "{again}");
     }
+}
+
+#[test]
+fn a_prompt_asked_again_at_once_needs_no_memory_for_a_restore() {
+    let _alone = alone();
+    let mut engine = cpu_engine();
+    load(&mut engine, &HostProfile::WASM, &[&toy::gguf()], json!({ "kvDtype": "f32" })).0.unwrap();
+    let long = long();
+    let mut turn = || ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
+    turn();
+    let hit = turn();
+    let refused = refusing(COPY, &mut turn);
+    assert!(reused(&refused) > 0 && reused(&refused) == reused(&hit), "{refused}");
+    assert_eq!(refused["choices"], hit["choices"], "the same answer");
+    // Only the copies for the cache had no memory.
+    let why = refused["prefixCacheError"].as_str().expect("reported");
+    assert!(why.contains("could not be cached") && !why.contains("could not be restored"), "{why}");
 }
 
 #[test]
@@ -205,8 +230,11 @@ fn regression_a_refusal_is_not_lost_when_the_turn_fails_too() {
     let mut engine = cpu_engine();
     load(&mut engine, &HostProfile::WASM, &[&toy::gguf()], json!({ "kvDtype": "f32" })).0.unwrap();
     let long = long();
-    ask(&mut engine, &long, &mut |_| Ok(()), false).unwrap();
+    for request in [&long, &another()] {
+        ask(&mut engine, request, &mut |_| Ok(()), false).unwrap();
+    }
 
+    // A turn that fails leaves no live sequence, so the one after it restores too.
     let mut streamed = long.clone();
     streamed["stream"] = json!(true);
     let mut closed = |_: &str| Err(error(Kind::Engine, "the host's sink is closed"));
