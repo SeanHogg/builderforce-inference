@@ -35,6 +35,7 @@ pub mod kv_cache;
 pub mod kv_plan;
 mod layer_kinds;
 pub mod lora;
+mod mamba;
 mod mla;
 mod moe;
 mod passes;
