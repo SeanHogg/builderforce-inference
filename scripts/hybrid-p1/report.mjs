@@ -67,7 +67,7 @@ export function report(samples, manifest) {
     table(['Model context build', 'Prompt tokens', 'Prompt t/s', 'Fixed t/s', 'Greedy t/s', 'Load ms', 'Peak RSS MiB', 'Retained MiB'], cli),
     'Each native CPU session loads a fresh model, streams one turn, replays it verbatim and runs a fixed follow-up. Off disables the prefix cache. On allows 1 GiB. Cached counts show actual reuse. First text measures time from chat submission to the first nonblank content delta, including any reasoning text. End-to-end completion t/s includes prompt processing. The initial row carries load time and peak RSS for the whole session.',
     table(['Model context build', 'Cache', 'Turn', 'Prompt', 'Generated', 'Cached', 'First text ms', 'End-to-end t/s', 'Load ms', 'Peak RSS MiB'], sessions),
-    errors.length ? '## Disagreements\n\n' + errors.join('\n\n') : 'The output hashes and token counts matched for each identical request across rounds, budgets and tested builds. This checks reproducibility, not factual quality.',
+    errors.length ? '## Disagreements\n\n' + errors.join('\n\n') : 'The output hashes and token counts matched for each identical request across rounds, budgets and tested builds. Factual quality needs separate checks.',
   ].join('\n\n') + '\n';
   return { summary, errors };
 }

@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 env:
-  BASE: 6ebc3d5064663f4fe6d84d84d7a4bbe392d9b76f
+  BASE: dc8f043df5faf5070a9f41fa616e59565d8e5ebc
   CANDIDATE: ''
 jobs:
   check:
