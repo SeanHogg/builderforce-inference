@@ -104,3 +104,9 @@ test('regression: only the Desktop .30 tag push pins the verified .357 VSIX befo
   assert.ok(pin.includes('90a9fd24251784e34c5efa647ee005659f7b58129d5d762541925e0d22c7359e'));
   assert.match(pin, /curl -fsSL --retry 3 --retry-all-errors .* -o "\$vsix"\n +node -e .*createHash\("sha256"\).*\.equal\(digest, process\.argv\[2\]\).* "\$vsix" "\$sha256"/);
 });
+
+test('regression: Desktop .30 uses separate macOS 15 runners for Apple Silicon and Intel', () => {
+  const workflow = read('../../.github/workflows/synapse.yml');
+  assert.ok(workflow.includes('- { os: macos-15, platform: darwin, arch: arm64 }'));
+  assert.ok(workflow.includes('- { os: macos-15-intel, platform: darwin, arch: x64 }'));
+});
