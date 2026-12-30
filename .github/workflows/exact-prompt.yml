@@ -23,7 +23,7 @@ jobs:
             runner: ubuntu-24.04-arm
             prebuilt_asset: ubuntu-arm64
     env:
-      BFI_SHA: d5184d393c13543444963b8908dd6b4fb3184c94
+      BFI_SHA: 6dbd66120f193d08fca0a835988c90055136a068
       LLAMA_TAG: b13628
       IK_SHA: 4b410dc16a0a1a2857d2744f7e29f3e4a2145273
       # Hugging Face revisions. The 4B digest also matches CPU run 51912023545.

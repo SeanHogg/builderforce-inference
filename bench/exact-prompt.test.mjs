@@ -51,7 +51,7 @@ test('read-only supplement keeps the five pinned files, toolchain, cache keys an
   const original = read('bench-engines');
   assert.match(workflow, /on:\n  push:\n    branches: \[try\/exact-prompt-\*\]\n\npermissions:\n  contents: read\n\njobs:/);
   assert.doesNotMatch(workflow, /inputs\.|bfi_a|workflow_dispatch|secrets\.|: write/);
-  assert.match(workflow, /BFI_SHA: d5184d393c13543444963b8908dd6b4fb3184c94/);
+  assert.match(workflow, /BFI_SHA: 6dbd66120f193d08fca0a835988c90055136a068/);
   assert.match(workflow, /ref: \$\{\{ env.BFI_SHA \}\}/);
   assert.match(workflow, /LLAMA_TAG: b13628\n      IK_SHA: 4b410dc16a0a1a2857d2744f7e29f3e4a2145273/);
   assert.match(workflow, /uses: actions\/upload-artifact@v4\n        if: always\(\)/);
