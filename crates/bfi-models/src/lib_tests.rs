@@ -76,7 +76,7 @@ fn registry_lookup_by_architecture_name() {
     let q35 = architecture_for("qwen35").expect("qwen35 must self-register via inventory");
     assert_eq!(q35.name(), "qwen35");
     assert_eq!(QWEN35.name(), "qwen35");
-    assert!(architecture_for("mamba").is_none());
+    assert!(architecture_for("not_a_model").is_none());
     assert!(architecture_for("").is_none());
     assert!(architecture_for("qwen").is_none());
     assert!(architecture_for("Qwen3").is_none());
@@ -86,7 +86,7 @@ fn registry_lookup_by_architecture_name() {
         .collect();
     known.sort();
     // COM-G042: the families register beside qwen3 / qwen35.
-    assert_eq!(known, vec!["deepseek2", "gemma3", "glm4moe", "llama", "phi3", "qwen3", "qwen35", "qwen3moe"]);
+    assert_eq!(known, vec!["deepseek2", "gemma3", "glm4moe", "llama", "mamba", "phi3", "qwen3", "qwen35", "qwen3moe"]);
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn qwen3_forward_prompt_then_decode() {
 #[test]
 fn load_model_rejects_unregistered_architecture() {
     let mut meta = BTreeMap::new();
-    meta.insert("general.architecture".into(), meta_str("mamba"));
+    meta.insert("general.architecture".into(), meta_str("not_a_model"));
     let bytes = write_gguf(&meta, &[]).unwrap();
     let (_dir, file) = open_bytes(&bytes);
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend);
@@ -154,7 +154,7 @@ fn load_model_rejects_unregistered_architecture() {
         Ok(_) => panic!("expected unregistered architecture to fail"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("mamba"), "{err}");
+    assert!(err.contains("not_a_model"), "{err}");
     assert!(err.contains("qwen3"), "{err}");
     assert!(err.contains("qwen35"), "{err}");
 }

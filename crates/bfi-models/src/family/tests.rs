@@ -89,8 +89,8 @@ fn a_header_check_is_the_parse_of_the_architecture_it_names() {
         let moe = check_header(&header(arch, 3, &[("expert_count", MetaValue::U32(8))])).unwrap_err();
         assert!(moe.to_string().contains("expert_count=8"), "{moe}");
     }
-    let unknown = check_header(&header("mamba", 3, &[])).unwrap_err().to_string();
-    assert!(unknown.starts_with("unsupported architecture 'mamba'; registered: ["), "{unknown}");
+    let unknown = check_header(&header("not_a_model", 3, &[])).unwrap_err().to_string();
+    assert!(unknown.starts_with("unsupported architecture 'not_a_model'; registered: ["), "{unknown}");
 }
 
 #[test]
