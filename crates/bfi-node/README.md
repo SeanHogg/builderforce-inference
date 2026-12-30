@@ -38,14 +38,17 @@ and the OS file cache was not flushed. [Loading results](https://github.com/Sean
 Streamed chat decode on a Ryzen 7 7735HS with integrated Radeon graphics, 2026-12-28, median tokens/s
 of 3 requests. [Ryzen results](https://github.com/SeanHogg/builderforce-inference/blob/main/docs/bench/ryzen-2026-12-28.md)
 
-| Model | CPU | GPU (Vulkan) |
-|---|---:|---:|
-| Qwen3-0.6B Q4_K_M | 73.46 | 37.97 |
-| Qwen3-1.7B Q4_K_M | 28.87 | 15.61 |
-| Qwen3-4B Q4_K_M | 11.90 | 7.27 |
+| Model | CPU | GPU (Vulkan) | Winner |
+|---|---:|---:|---|
+| Qwen3-0.6B Q4_K_M | 73.46 | 37.97 | **CPU, 1.93×** |
+| Qwen3-1.7B Q4_K_M | 28.87 | 15.61 | **CPU, 1.85×** |
+| Qwen3-4B Q4_K_M | 11.90 | 7.27 | **CPU, 1.64×** |
 
-The CPU was faster than this integrated GPU, so measure before choosing `webgpu`. The GPU and load
-figures come from test builds, not the published package. Discrete GPUs are not measured here.
+Measure your own machine before choosing `webgpu`: discrete GPUs are not measured here. The GPU and load
+figures come from test builds, not the published package.
+
+For bfi against llama.cpp and ik_llama.cpp, see the
+[engine comparison](https://github.com/SeanHogg/builderforce-inference#performance).
 
 ## API
 

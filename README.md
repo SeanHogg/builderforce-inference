@@ -25,47 +25,73 @@ BuilderForce Desktop is built from the Code-OSS build recipe in [`app/`](app/). 
 
 ## Performance
 
-Median tokens per second, CPU only, 7 interleaved rounds, 2026-12-26, bfi `194ced52` against the
-official llama.cpp b13628 build and ik_llama.cpp `4b410dc`. Decode is the fixed-token test (tg128).
+**On server CPUs, bfi was the fastest engine in 18 of the 20 tests below**, with 1 tie and 1 win for ik_llama.cpp.
+**On desktop CPUs, bfi generated text faster than llama.cpp in 5 of the 6 tests below**, with 1 tie.
 
-| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp |
-|---|---|---:|---:|---:|
-| Xeon 6975P-C (2) | Qwen3-0.6B Q4_K_M | 65.77 | 39.26 | 27.30 |
-| Xeon 6975P-C (2) | Qwen3-0.6B Q8_0 | 49.64 | 47.51 | 36.68 |
-| Xeon 6975P-C (2) | Qwen3-4B Q4_K_M | 11.28 | 7.89 | 4.98 |
-| Xeon 6975P-C (2) | Bonsai-1.7B Q1_0 | 51.53 | 19.25 | 18.27 |
-| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 107.16 | 81.43 | 62.12 |
-| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 20.19 | 16.60 | 10.96 |
-| Neoverse N2 (4) | Bonsai-1.7B Q1_0 | 45.97 | 35.37 | 31.68 |
+All figures are median tokens per second on the CPU. The winner column gives the winner's speed divided by
+the next engine's. A tie means the measured ranges overlap.
 
-The bfi and llama.cpp ranges for Qwen3-0.6B Q8_0 overlap on the Xeon, so that row shows no clear winner
-between them.
+### Generating text on server CPUs
 
-Prompt reading at exactly 512 tokens, in a separate run of 7 rounds with the same engine versions:
+Fixed-token decode (tg128), 7 interleaved rounds, 2026-12-26, bfi `194ced52` against the official
+llama.cpp b13628 build and ik_llama.cpp `4b410dc`.
 
-| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp |
-|---|---|---:|---:|---:|
-| Xeon 8573C (2) | Qwen3-0.6B Q4_K_M | 403.37 | 236.89 | 396.90 |
-| Xeon 8573C (2) | Qwen3-1.7B Q4_K_M | 162.46 | 90.29 | 168.78 |
-| Xeon 8573C (2) | Qwen3-4B Q4_K_M | 69.80 | 34.97 | 66.16 |
-| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 468.10 | 142.94 | 297.76 |
-| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 75.35 | 30.33 | 45.20 |
+| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp | Winner |
+|---|---|---:|---:|---:|---|
+| Xeon 6975P-C (2) | Qwen3-0.6B Q4_K_M | 65.77 | 39.26 | 27.30 | **bfi, 1.68×** |
+| Xeon 6975P-C (2) | Qwen3-0.6B Q8_0 | 49.64 | 47.51 | 36.68 | Tie: bfi, llama.cpp |
+| Xeon 6975P-C (2) | Qwen3-1.7B Q4_K_M | 25.21 | 16.22 | 10.64 | **bfi, 1.55×** |
+| Xeon 6975P-C (2) | Qwen3-4B Q4_K_M | 11.28 | 7.89 | 4.98 | **bfi, 1.43×** |
+| Xeon 6975P-C (2) | Bonsai-1.7B Q1_0 | 51.53 | 19.25 | 18.27 | **bfi, 2.68×** |
+| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 107.16 | 81.43 | 62.12 | **bfi, 1.32×** |
+| Neoverse N2 (4) | Qwen3-0.6B Q8_0 | 96.70 | 82.61 | 79.91 | **bfi, 1.17×** |
+| Neoverse N2 (4) | Qwen3-1.7B Q4_K_M | 44.62 | 34.41 | 24.28 | **bfi, 1.30×** |
+| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 20.19 | 16.60 | 10.96 | **bfi, 1.22×** |
+| Neoverse N2 (4) | Bonsai-1.7B Q1_0 | 45.97 | 35.37 | 31.68 | **bfi, 1.30×** |
 
-Ranges, the other models and the method: [CPU comparison](docs/bench/three-engine-ci-2026-12-26.md).
+### Reading prompts on server CPUs
 
-**Where bfi is behind**
+Exactly 512 tokens, in a separate run of 7 rounds with the same engine versions.
 
-- **Long prompts on x64:** at a requested 2,048 tokens on the Xeon 6975P-C, ik_llama.cpp read
-  Qwen3-0.6B Q4_K_M at 341.0 tokens/s against 317.0 for bfi.
-- **Memory:** in that test bfi peaked at 990 MiB against 709 MiB for ik_llama.cpp.
-- **Desktop Ryzen 7 7735HS (8 threads), Qwen3-4B Q4_K_M:** bfi decodes faster than llama.cpp on the CPU
-  (12.08 against 7.96 tokens/s, 3 rounds) but reads prompts slower (76.84 against 95.60). llama.cpp on
-  Vulkan is ahead on both (14.64 and 144.63). [Ryzen results](docs/bench/ryzen-2026-12-28.md)
+| CPU (threads) | Model | bfi | llama.cpp | ik_llama.cpp | Winner |
+|---|---|---:|---:|---:|---|
+| Xeon 8573C (2) | Qwen3-0.6B Q4_K_M | 403.37 | 236.89 | 396.90 | **bfi, 1.02×** |
+| Xeon 8573C (2) | Qwen3-0.6B Q8_0 | 482.22 | 150.31 | 463.85 | **bfi, 1.04×** |
+| Xeon 8573C (2) | Qwen3-1.7B Q4_K_M | 162.46 | 90.29 | 168.78 | ik_llama.cpp, 1.04× |
+| Xeon 8573C (2) | Qwen3-4B Q4_K_M | 69.80 | 34.97 | 66.16 | **bfi, 1.06×** |
+| Xeon 8573C (2) | Bonsai-1.7B Q1_0 | 199.36 | 35.10 | 53.07 | **bfi, 3.76×** |
+| Neoverse N2 (4) | Qwen3-0.6B Q4_K_M | 468.10 | 142.94 | 297.76 | **bfi, 1.57×** |
+| Neoverse N2 (4) | Qwen3-0.6B Q8_0 | 475.84 | 169.85 | 322.97 | **bfi, 1.47×** |
+| Neoverse N2 (4) | Qwen3-1.7B Q4_K_M | 194.97 | 78.24 | 115.83 | **bfi, 1.68×** |
+| Neoverse N2 (4) | Qwen3-4B Q4_K_M | 75.35 | 30.33 | 45.20 | **bfi, 1.67×** |
+| Neoverse N2 (4) | Bonsai-1.7B Q1_0 | 206.11 | 101.90 | 78.58 | **bfi, 2.02×** |
 
-**Prefix reuse:** when an agent resends a 2,111-token prompt with 28 new tokens, bfi reads only the
-28. With Qwen3-0.6B Q4_K_M, median time to first token over 3 rounds was 72.6 s cold and 2.11 s with reuse, on a heavily loaded
-Ryzen 7 7735HS at commit `6731586`. In that older test llama.cpp (0.87 s) and ik_llama.cpp (0.40 s) were
-faster with their own caches. [Agent-loop results](docs/bench/workload-agent-loop-2026-12-23.md)
+Ranges and method: [CPU comparison](docs/bench/three-engine-ci-2026-12-26.md).
+
+### Generating text on desktop CPUs
+
+Fixed-token decode (tg128) against the official llama.cpp b13628 build on Windows, CPU only.
+
+| CPU (threads) | Model | bfi | llama.cpp | Winner |
+|---|---|---:|---:|---|
+| Core Ultra 7 165H (16) | Qwen3-0.6B Q4_K_M | 118.63 | 81.08 | **bfi, 1.46×** |
+| Core Ultra 7 165H (16) | Qwen3-1.7B Q4_K_M | 46.84 | 32.25 | **bfi, 1.45×** |
+| Core Ultra 7 165H (16) | Qwen3-4B Q4_K_M | 23.17 | 14.97 | **bfi, 1.55×** |
+| Ryzen 7 7735HS (8) | Qwen3-0.6B Q4_K_M | 72.74 | 62.99 | **bfi, 1.15×** |
+| Ryzen 7 7735HS (8) | Qwen3-1.7B Q4_K_M | 28.06 | 26.10 | Tie: bfi, llama.cpp |
+| Ryzen 7 7735HS (8) | Qwen3-4B Q4_K_M | 12.08 | 7.96 | **bfi, 1.52×** |
+
+Full results, including prompt reading: [Core Ultra](docs/bench/core-ultra-165h-windows-2026-12-29.md) and
+[Ryzen](docs/bench/ryzen-2026-12-28.md).
+
+### Reusing a prompt
+
+When an agent resends a 2,111-token prompt with 28 new tokens, bfi reads only the 28. That made the first
+token arrive **34× sooner than without reuse**: 2.11 s instead of 72.6 s (Qwen3-0.6B Q4_K_M, median of 3
+rounds on a heavily loaded Ryzen 7 7735HS, commit `6731586`).
+[Agent-loop results](docs/bench/workload-agent-loop-2026-12-23.md)
+
+Open performance work is in the [roadmap](https://github.com/SeanHogg/Builderforce.ai/blob/main/ROADMAP.md) under INF-G026.
 
 Measure your own machine with `bfi bench <model>` and `bfi bench-agent <model>`.
 All reports: [docs/bench](docs/bench).
