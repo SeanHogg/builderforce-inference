@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   BASE: dc8f043df5faf5070a9f41fa616e59565d8e5ebc
-  CANDIDATE: ''
+  CANDIDATE: 0f6ebaa19a6fefdf741e7167a7b7f0be034e3dcc
 jobs:
   check:
     strategy:
@@ -82,6 +82,26 @@ jobs:
           path: mamba-out/
           retention-days: 14
           if-no-files-found: error
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: "!cancelled() && steps.binaries.outcome == 'success' && env.CANDIDATE != ''"
+        with:
+          ref: 81f6764f5e30795ec6ea19f42a0b5b10f47b8ca4
+          path: overlay
+          sparse-checkout: crates/bfi-models/src/mamba
+          persist-credentials: false
+      - name: Check native Mamba split and batched execution with the same F16 weights
+        if: "!cancelled() && steps.binaries.outcome == 'success' && env.CANDIDATE != ''"
+        run: |
+          set -euo pipefail
+          export MAMBA_GGUF="$PWD/models/Mamba-130M.f16.gguf"
+          file=crates/bfi-models/src/mamba/tests.rs
+          test "$(git hash-object --no-filters "candidate/$file")" = 997b6fd42697b0102d328795ce54134f3c8bc424
+          test "$(git hash-object --no-filters "overlay/$file")" = 47ed4a2045fca51e91d57e46803d8449d462bf3c
+          cmp -n "$(wc -c < "candidate/$file")" "candidate/$file" "overlay/$file"
+          cp "overlay/$file" "candidate/$file"
+          cd candidate
+          bash scripts/cargo-test-at-least.sh 5 --locked --release -p bfi-models --lib -- mamba::
+          bash scripts/cargo-test-at-least.sh 1 --locked --release -p bfi-models --lib -- --ignored regression_real_mamba
       - name: Independent greedy parity against pinned llama.cpp b13628
         if: matrix.task == 'parity'
         run: |
