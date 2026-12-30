@@ -194,17 +194,19 @@ async fn prefill_turn(
     const TAIL: usize = 32;
     let group = model.prefill_group();
     let lead = (ids.len() - reused).saturating_sub(TAIL) / group * group;
-    if lead < bfi_prefix::BLOCK || !model.is_recurrent() || !model.cheap_snapshot() || !prefix.fits(1) {
+    // Even an empty recurrent sequence has fixed state. Avoid the extra
+    // vocabulary projection when that lower bound already exceeds spare room.
+    let room = |model: &Runner| match model {
+        Runner::Cpu(s, ..) => prefix.spare_checkpoint(s.state(), s.n_vocab()),
+        #[cfg(feature = "webgpu")]
+        Runner::Gpu(_) => false,
+    };
+    if lead < bfi_prefix::BLOCK || !model.is_recurrent() || !room(model) {
         return prefill(model, &ids[reused..], host, stop).await;
     }
     let cut = reused + lead;
     let boundary = prefill(model, &ids[reused..cut], host, stop).await?;
-    let spare = match &*model {
-        Runner::Cpu(s, ..) => prefix.spare_checkpoint(s.state(), boundary.len()),
-        #[cfg(feature = "webgpu")]
-        Runner::Gpu(_) => false,
-    };
-    if spare {
+    if room(model) {
         model.snapshot(prefix, &ids[..cut], &boundary).await?;
     }
     drop(boundary);

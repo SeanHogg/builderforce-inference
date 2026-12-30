@@ -165,7 +165,7 @@ fn regression_recurrent_chat_can_change_its_assistant_preamble() {
     let first = prompt(112, 1);
     let mut follow = first[..103].to_vec();
     follow.extend([44, 17, 26, 3]);
-    for (budget, expected) in [(1 << 20, 80), (1500, 0), (0, 0)] {
+    for (budget, expected) in [(1 << 20, 80), (1500, 0), (128, 0), (0, 0)] {
         let mut cache = PrefixCache::new(budget);
         let (_, _, initial) = request(&mut m, &mut cache, &forwarded, &first, &[]);
         assert_eq!(initial, fresh_logits(true, &first));
