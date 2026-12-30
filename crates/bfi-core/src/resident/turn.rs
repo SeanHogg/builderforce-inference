@@ -7,8 +7,9 @@
 //! Turns are given first come, first served, so an engine that decodes does not shut out one
 //! that waits. A turn is awaited, never blocked on, and it ends when its guard drops: at an
 //! error, a panic or a cancelled future too. One that ended without [`Turn::end`] may still
-//! raise errors, so the next one first waits for that work and drops them. The one rule: no
-//! step starts within a step. Native only: in a browser error scopes tell whose an error is.
+//! raise errors, so the next one first waits for that work and drops them. The launches an open
+//! busy scope still holds of it are never enqueued: that would be after its turn. The one rule:
+//! no step starts within a step. Native only: in a browser error scopes tell whose an error is.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -18,6 +19,7 @@ use std::task::{Context, Poll, Waker};
 
 use parking_lot::Mutex;
 
+use super::busy::LaunchGate;
 use super::wait::{Watched, LIMIT};
 use super::{Gpu, Lane, ResidentError};
 
@@ -50,12 +52,14 @@ pub(super) struct Turn {
     turns: Turns,
     /// Where its work goes.
     lane: Lane,
+    /// What its launches pass through, once its step may start.
+    gate: Option<Arc<LaunchGate>>,
     read: bool,
 }
 
 impl Turn {
     fn new(turns: Turns) -> Self {
-        Self { turns, lane: Lane::here(), read: false }
+        Self { turns, lane: Lane::here(), gate: None, read: false }
     }
 
     /// Every error of this turn's work is read.
@@ -66,6 +70,10 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        // Before the next one goes.
+        if let Some(gate) = self.gate.as_ref().filter(|_| !self.read) {
+            gate.discard_held();
+        }
         let next = {
             let mut line = self.turns.0.lock();
             line.taken = false;
@@ -146,7 +154,7 @@ impl Gpu {
     /// Every error of earlier turns is recorded by now; the step drops it before its own work.
     pub(super) async fn turn(&self) -> Result<Turn, ResidentError> {
         self.ensure_alive()?;
-        let turn = match self.health.turns.take_free() {
+        let mut turn = match self.health.turns.take_free() {
             Some(turn) => turn,
             None => {
                 let queued = self.health.turns.queue();
@@ -163,6 +171,7 @@ impl Gpu {
             self.ensure_alive()?;
             turn.turns.0.lock().unread.clear();
         }
+        turn.gate = Some(Arc::clone(&self.gate));
         Ok(turn)
     }
 }

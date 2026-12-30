@@ -261,6 +261,24 @@ impl<T: SegmentTimer> Gate<T> {
         }
     }
 
+    /// Drop whatever is held without enqueueing it: the step it belongs to was given up. The
+    /// span then has no total. With nothing held, all of it was enqueued and timed.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn discard_held(&self) {
+        if !self.is_open() {
+            return;
+        }
+        let held = match self.recorder.lock().as_mut() {
+            Some(r) if !r.held.is_empty() => {
+                r.invalidate();
+                std::mem::take(&mut r.held)
+            }
+            _ => return,
+        };
+        // Unlocked: with the launches go the tensors they own.
+        drop(held);
+    }
+
     /// Stop recording, enqueueing what is held as the last segment.
     pub(crate) fn close(&self, device: &T) -> Option<Recorder<T>> {
         self.stop(device, true)

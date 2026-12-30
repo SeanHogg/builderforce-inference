@@ -1,6 +1,6 @@
 # GPU by default in `bfi serve`
 
-Status: steps 1, 2, 3 and 6 are built. The GPU is opt-in: `BFI_BACKEND` names it, or is `fastest`, which measures. Steps 4, 5, 7, 8 and 9 are open. The GPU engine of `bfi run` and `bfi serve` has not run on a physical GPU yet.
+Status: steps 1, 2, 3 and 6 are built. The GPU is opt-in: `BFI_BACKEND` names it, or is `fastest`, which measures. Steps 4, 5, 7, 8 and 9 are open. `bfi run` and `bfi serve` have run on one physical GPU, an integrated Radeon (see [First physical GPU](#first-physical-gpu)).
 
 Every figure is labelled:
 
@@ -409,7 +409,7 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`. **Done**. It also runs Q4_K and Q6_K, whose GPU kernels landed first.
 4. Readback timing on real GPUs; then the device sampler if it pays.
 5. Q4_K_M and llama. Open: llama, and Q5_K.
-6. Probe, cache, fallback and `bfi ps`. **Done**, opt-in with `BFI_BACKEND=fastest`. Its times on a real GPU are **unmeasured**.
+6. Probe, cache, fallback and `bfi ps`. **Done**, opt-in with `BFI_BACKEND=fastest`. Its time on one integrated GPU is in [First physical GPU](#first-physical-gpu).
 7. bfi-node moves from bfi-engine to `Engine`.
 8. On by default. Before it: the parity runs of section 8 on physical GPUs, a total bound for the probe, and another look at the child process.
 9. The remaining architectures and formats.
@@ -428,8 +428,24 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 
 These wait for the user's decision and no step above removes them: the cuda and rocm features, the per-op `GpuBackend` (it reads every result back to the host, but it is the only GPU path for PQ2_0 and PTQ1_0), and bfi-engine's `Runner`.
 
+## First physical GPU
+
+Windows 11, Ryzen 7 7735HS with integrated Radeon graphics (driver 32.0.21045.35002), Qwen3 0.6B Q4_K_M, built from `66283e4` by CI run 52731192146. All **measured**, one run each, so they show the size of the gap and not its exact value.
+
+| | CPU | GPU (Vulkan) |
+|---|---|---|
+| Decode, 256 tokens | 29.9 tokens/s | 8.5 tokens/s |
+| First token, 13-token prompt | 72 ms | 2,313 ms |
+| Load | 359 ms | 2,983 ms |
+| Peak GPU memory | | 2.56 GB |
+
+- `BFI_BACKEND=fastest` measured 174.1 prompt and 28.4 generated tokens/s on the CPU against 6.4 and 7.8 on the GPU, and chose the CPU.
+- That first load took 30.1 s with the probe. The second took 0.5 s from the cache.
+- `bfi serve` with `BFI_BACKEND=gpu` answered a 22-token prompt after 3.6 s, and the same prompt again after 99 ms from the prefix cache.
+- The GPU's text was sensible and differed from the CPU's, as section 8 expects.
+
 ## Not yet known
 
-- GPU against CPU speed on any machine. The one attempt found the machine busy for 30 minutes (CPU load 97–100%, **measured**) and took no numbers.
+- GPU against CPU speed on a discrete GPU, on Metal and on Intel.
 - Readback, pipeline compile and weight upload times.
 - Busy-time metering on a physical GPU.

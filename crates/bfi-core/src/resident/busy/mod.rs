@@ -88,7 +88,8 @@ fn run(launches: Option<Vec<Launch<ResidentClient>>>, client: &ResidentClient) {
 }
 
 /// Times this [`Gpu`]'s work from [`Gpu::busy_scope`] to [`BusyScope::finish`]. Dropping it
-/// unfinished stops the timing; no launch is lost.
+/// unfinished stops the timing; no launch is lost. Only a step that panics or is cancelled
+/// loses those it left held.
 #[must_use = "a dropped scope measures nothing: call finish()"]
 pub struct BusyScope {
     gpu: Gpu,
@@ -101,8 +102,8 @@ impl BusyScope {
     ///
     /// `None` when it cannot be measured, never a partial number: the adapter has no
     /// timestamp queries, another scope was already open on this `Gpu`, more than 1024
-    /// segments were unread at once, launches came from more than one thread, a timestamp
-    /// was unusable, or the device was lost.
+    /// segments were unread at once, launches came from more than one thread, a step was given
+    /// up with launches still held, a timestamp was unusable, or the device was lost.
     ///
     /// Browsers round timestamps (typically to 100 µs), so there the time is only that
     /// exact, and it is `None` too when over a tenth of the busy runs were too short to see.

@@ -231,6 +231,58 @@ fn regression_a_held_launchs_error_is_not_the_next_checked_steps() {
 }
 
 #[test]
+fn regression_launches_a_given_up_step_left_held_are_never_enqueued() {
+    // regression: they were enqueued when the scope closed, after the step's turn, and the
+    // engine whose turn it was by then was told of their error.
+    let Some(one) = gpu() else { return };
+    let other = Gpu { health: one.health.clone(), ..open_native().expect("it just opened") };
+    for (panics, finished) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("panics {panics}, finished {finished}");
+        let a = one.upload_f32(&[0.0]);
+        let scope = one.busy_scope();
+        let hold = || {
+            count(&one, &a, 2);
+            let health = one.health.clone();
+            one.launch(move |_| health.record("the given up step".into()));
+        };
+        if panics {
+            let step = || {
+                hold();
+                panic!("a bug")
+            };
+            catch_unwind(AssertUnwindSafe(|| block_on(one.checked::<()>("upload", step)))).expect_err("the bug goes on");
+        } else {
+            // A cancelled step drops its turn and nothing else.
+            let given_up = block_on(one.turn()).expect("the device is free");
+            hold();
+            drop(given_up);
+        }
+        let read_beside = block_on(other.read_step("forward", || -> Result<DeviceTensor, crate::resident::ResidentError> {
+            if finished {
+                assert_eq!(block_on(scope.finish()), None, "{case}: a partial time");
+            } else {
+                drop(scope);
+            }
+            Ok(other.upload_f32(&[1.0]))
+        }));
+        assert_eq!(read_beside.expect("this engine did nothing wrong"), [1.0], "{case}");
+        assert_eq!(read(&one, &a), [0.0], "{case}: its work ran after its turn");
+        assert_reusable(&one, &case);
+    }
+}
+
+#[test]
+fn a_given_up_step_that_left_nothing_held_keeps_the_busy_time() {
+    let Some(g) = gpu() else { return };
+    let a = g.upload_f32(&[0.0]);
+    let scope = g.busy_scope();
+    block_on(g.checked("upload", || count(&g, &a, 3))).expect("a step");
+    drop(block_on(g.turn()).expect("the device is free"));
+    assert!(block_on(scope.finish()).is_some_and(|t| !t.is_zero()));
+    assert_eq!(read(&g, &a), [3.0]);
+}
+
+#[test]
 fn regression_a_failed_checked_step_still_counts_towards_the_peak() {
     let Some(g) = any_gpu() else { return };
     let failed = block_on(g.checked("KV", || {
