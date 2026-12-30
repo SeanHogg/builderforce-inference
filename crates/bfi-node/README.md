@@ -108,6 +108,12 @@ of it: a prefix cache is made smaller to stay inside, and a draft model gets wha
 were compared, the load goes on from the file. The one family of these here is `qwen3moe` (Qwen3 30B-A3B);
 `glm4moe` and `deepseek2` files are refused, and the `bfi` CLI runs them.
 
+`await BfiEngine.expertSizes(path)` says before a load what the experts of a model file take, from its
+header alone: `{ architecture, totalBytes, memoryBytes, tokenBytes, minBudgetBytes, stepBytes }`, or `null`
+for a model without experts. A host uses it to say whether the model fits, and whether its experts must be read from disk.
+Sizes do not mean that the model loads: `glm4moe` and `deepseek2` files have them too, and `load` refuses
+those. Compare `architecture` with `support().backends.cpu.architectures`.
+
 A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
 two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights
 round activations to 8 bits, the browser's do not. What was checked per model family, and what its

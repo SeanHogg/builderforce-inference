@@ -1,6 +1,6 @@
 'use strict';
-/** The addon's interface number, its `support`, whose probes the test settles, and an engine that
- *  keeps what `load` was told and gets, for the test to answer. */
+/** The addon's interface number, its `support`, whose probes the test settles, an engine that
+ *  keeps what `load` was told and gets, for the test to answer, and the sizes the test sets. */
 const probes = [];
 const support = (onEvent) => {
   probes.push({ resolve: (json) => onEvent('done', json), reject: (e) => onEvent('error', e.message) });
@@ -23,4 +23,8 @@ const createEngine = (_backend, onReady) => {
   setImmediate(onReady, 'ready', 'cpu');
   return engine;
 };
-module.exports = { INTERFACE: 3, probes, support, engines, createEngine };
+
+/** What `expertSizes` answers for a path: `[kind, payload]`. */
+const sizes = new Map();
+const expertSizes = (path, onEvent) => void setImmediate(onEvent, ...sizes.get(path));
+module.exports = { INTERFACE: 3, probes, support, engines, createEngine, sizes, expertSizes };

@@ -114,6 +114,11 @@ impl Parts {
         self.files.last_mut().expect("just added")
     }
 
+    /// The model's only or first file.
+    pub(crate) fn first(&self) -> &Part {
+        &self.files[0]
+    }
+
     /// The file with the tensor at `place` in the model's header.
     pub(crate) fn with_tensor(&self, place: usize) -> &Part {
         // The last file that starts at or before it: a file may have no tensors.
@@ -176,6 +181,22 @@ impl Part {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn uncached(&self) -> Option<&File> {
         self.file.as_ref()?.uncached.as_ref()
+    }
+
+    /// Its size when it was opened.
+    fn len(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(Opened { len, .. }) = &self.file {
+            return *len;
+        }
+        self.whole.get().expect("bytes without a file are owned").len()
+    }
+
+    /// What it has before its tensor bytes. The padding there may be missing at the file's end.
+    pub(crate) fn header_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.data_offset.min(self.len() as u64) as usize];
+        self.read_exact(0, &mut bytes)?;
+        Ok(bytes)
     }
 
     /// Fill `out` from `offset`: a read of the open file, not of a map, or a copy of owned bytes.

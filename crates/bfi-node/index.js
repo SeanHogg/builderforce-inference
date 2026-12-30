@@ -2,7 +2,8 @@
 /**
  * `@seanhogg/bfi-node` — the `BfiEngine` class of `@seanhogg/bfi-web` (Builderforce spec
  * 34 §3.1), running natively in a Node process: wgpu on Vulkan (Metal on macOS), or the
- * CPU on every core. Same contract, so a host's `bfi` page engine takes either module.
+ * CPU on every core. Same contract, so a host's `bfi` page engine takes either module. Only
+ * here: `expertSizes`, and the load options `modelPath` and `expertMemory`, which need files.
  *
  * `loadBfiNode(addonPath?)` returns `{ BfiEngine }`. The addon is the prebuilt
  * `bfi_node.<platform>-<arch>.node`; a host that copies it elsewhere (an extension's
@@ -16,7 +17,7 @@ function addonFileName(platform = process.platform, arch = process.arch) {
 }
 
 /** The addon interface this file calls: the `INTERFACE` of `src/lib.rs`. Both change together,
- *  with every change to what the addon exports. */
+ *  when what the addon exports is no longer that of the last released build with this number. */
 const INTERFACE = 3;
 
 /** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). Throws an
@@ -41,6 +42,13 @@ function failure(kind, payload) {
   const error = new Error(payload);
   if (kind === 'trap') error.name = 'RuntimeError';
   return error;
+}
+
+/** The payload of the `done` that `ask`'s event function gets, or the failure it gets instead. */
+function answerOf(ask) {
+  return new Promise((resolve, reject) => {
+    ask((kind, payload) => (kind === 'done' ? resolve(payload) : reject(failure(kind, payload))));
+  });
 }
 
 /** End `reader`'s stream. What that throws or rejects with is not the load's: a host's own reader
@@ -99,12 +107,16 @@ function engineClass(native) {
 
     /** The capability record (`BfiSupport`): a wgpu adapter probe — never a device. */
     static async support() {
-      probing ??= new Promise((resolve, reject) => {
-        native.support((kind, payload) => (kind === 'done' ? resolve(payload) : reject(failure(kind, payload))));
-      }).finally(() => {
+      probing ??= answerOf((onEvent) => native.support(onEvent)).finally(() => {
         probing = undefined;
       });
       return JSON.parse(await probing);
+    }
+
+    /** What the experts of the model file at `path` take (`BfiExpertSizes`), from its header; null
+     *  for a model without experts. Opens no device and loads nothing. */
+    static async expertSizes(path) {
+      return JSON.parse(await answerOf((onEvent) => native.expertSizes(path, onEvent)));
     }
 
     /** The context `load` will serve for a shape (`BfiContextShape`). */

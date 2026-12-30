@@ -340,6 +340,20 @@ fn a_model_opened_again_is_the_same_files_whatever_their_paths_hold_now() {
 }
 
 #[test]
+fn the_header_bytes_are_the_first_files_up_to_its_tensors() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = split(&[2]);
+    let first = write(dir.path(), &files);
+    let end = ModelHeader::from_bytes(&files[0]).unwrap().tensor_data_offset as usize;
+    for open in MODES {
+        assert_eq!(open(&first).unwrap().header_bytes().unwrap(), files[0][..end]);
+    }
+    let whole = write_gguf(&metadata(), &tensors()).unwrap();
+    let end = ModelHeader::from_bytes(&whole).unwrap().tensor_data_offset as usize;
+    assert_eq!(GgufFile::from_bytes("m.gguf", whole.clone()).unwrap().header_bytes().unwrap(), whole[..end]);
+}
+
+#[test]
 fn a_model_given_as_bytes_has_no_file_to_open_again() {
     let file = GgufFile::from_bytes("m.gguf", write_gguf(&metadata(), &tensors()).unwrap()).unwrap();
     let why = file.reopened().err().expect("no file").to_string();

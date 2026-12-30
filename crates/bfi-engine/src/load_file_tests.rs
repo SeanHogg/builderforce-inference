@@ -16,6 +16,9 @@ use crate::test_support::{block_on, header_fixture::moe_gguf};
 #[path = "load_room_tests.rs"]
 mod room;
 
+#[path = "expert_sizes_tests.rs"]
+mod sizes_before_a_load;
+
 #[path = "../tests/toy/mod.rs"]
 mod toy;
 
@@ -83,7 +86,7 @@ impl OnDisk {
 }
 
 /// Load what `source` streams onto the CPU of a host that lets a model take `cap` bytes.
-fn load_from(source: &mut Streams, cap: u64, options: &Value) -> Result<Loaded, EngineError> {
+fn load_from(source: &mut impl ByteSource, cap: u64, options: &Value) -> Result<Loaded, EngineError> {
     let profile = HostProfile { cpu_kv_budget_bytes: 1 << 20, cpu_memory_cap: cap };
     block_on(load(&Device::Cpu, &profile, source, 0.0, &mut |_, _| (), LoadOptions::from_json(Some(options))))
 }
@@ -165,6 +168,39 @@ fn a_file_that_is_not_the_streams_is_refused() {
 }
 
 #[test]
+fn regression_a_file_put_in_the_models_place_after_the_comparison_is_not_loaded() {
+    // regression: the path was opened again after the headers were compared, so what it led to
+    // by then was loaded unseen.
+    struct Replacing<'a> {
+        stream: Streams,
+        file: &'a OnDisk,
+    }
+    impl ByteSource for Replacing<'_> {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+            self.stream.next_chunk().await
+        }
+
+        /// The headers have been compared.
+        async fn skip_rest(&mut self) -> Result<(), EngineError> {
+            std::fs::rename(&self.file.path, self.file.path.with_extension("old")).unwrap();
+            std::fs::write(&self.file.path, toy::gguf()).unwrap();
+            self.stream.skip_rest().await
+        }
+    }
+    let (bytes, _, takes) = moe();
+    let mut want = loaded(&bytes, takes, &json!({})).unwrap();
+    let (split, first) = in_two_files(&bytes);
+    for (file, stream) in [(OnDisk::new(&bytes), &bytes), (split, &first)] {
+        let mut source = Replacing { stream: Streams::of(&[stream]), file: &file };
+        // Paged experts are read again after the load.
+        let mut read = load_from(&mut source, takes - 1, &file.and(json!({}))).unwrap();
+        assert_eq!(source.stream.skipped, 1);
+        assert_eq!(logits(&mut read), logits(&mut want));
+        want.model.rewind(0);
+    }
+}
+
+#[test]
 fn a_host_that_gives_up_ends_a_load_from_a_file() {
     let bytes = toy::gguf();
     let file = OnDisk::new(&bytes);
@@ -242,17 +278,22 @@ fn a_size_needs_a_file_and_a_misspelled_setting_reads_nothing() {
     assert_eq!(source.read, 0);
 }
 
-#[test]
-fn a_model_in_two_files_loads_by_the_path_of_its_first() {
-    let (bytes, _, takes) = moe();
-    let whole = GgufFile::from_bytes("moe.gguf", bytes.clone()).unwrap();
+/// The model of `bytes`, and its tensors to write again.
+fn taken_apart(bytes: &[u8]) -> (GgufFile, Vec<TensorWrite>) {
+    let whole = GgufFile::from_bytes("moe.gguf", bytes.to_vec()).unwrap();
     let part = |t: &bfi_gguf::TensorInfo| TensorWrite {
         name: t.name.clone(),
         dims: t.dims.clone(),
         ty: lookup_type(t.ggml_type).unwrap(),
         data: whole.tensor_bytes(&t.name).unwrap().to_vec(),
     };
-    let tensors: Vec<_> = whole.header().tensors.iter().map(part).collect();
+    let tensors = whole.header().tensors.iter().map(part).collect();
+    (whole, tensors)
+}
+
+/// The model of `bytes` in two files, and the first one's bytes.
+fn in_two_files(bytes: &[u8]) -> (OnDisk, Vec<u8>) {
+    let (whole, tensors) = taken_apart(bytes);
     let (first, second) = tensors.split_at(5);
     let files = write_split_gguf(&whole.header().metadata, &[first, second]).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -260,15 +301,23 @@ fn a_model_in_two_files_loads_by_the_path_of_its_first() {
     for (name, bytes) in names.iter().zip(&files) {
         std::fs::write(dir.path().join(name), bytes).unwrap();
     }
-    let options = json!({ "modelPath": dir.path().join(&names[0]).to_str().unwrap() });
+    let path = dir.path().join(&names[0]);
+    (OnDisk { _dir: dir, path }, files[0].clone())
+}
+
+#[test]
+fn a_model_in_two_files_loads_by_the_path_of_its_first() {
+    let (bytes, _, takes) = moe();
+    let (file, first) = in_two_files(&bytes);
+    let options = file.and(json!({}));
     let mut want = loaded(&bytes, takes, &json!({})).unwrap();
     for cap in [takes, takes - 1] {
-        let mut split = loaded(&files[0], cap, &options).unwrap();
+        let mut split = loaded(&first, cap, &options).unwrap();
         assert_eq!(split.paged().is_some(), cap < takes);
         assert_eq!(logits(&mut split), logits(&mut want));
         want.model.rewind(0);
     }
-    let e = refusal(loaded(&files[0], takes, &json!({}))).to_string();
+    let e = refusal(loaded(&first, takes, &json!({}))).to_string();
     assert!(e.contains("the model is in 2 files"), "a stream has one of them: {e}");
 }
 

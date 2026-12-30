@@ -3,14 +3,13 @@
 //! larger than memory need, and only a path leads to the other parts of a model in several.
 //!
 //! The stream shows that the path leads to the same model: its header must be the file's, byte
-//! for byte. That does not notice a file with the same header and other weights, such as another
-//! training run of one model whose names and sizes are all the same.
+//! for byte. The path is opened once, before that, and the weights come from the file it led to
+//! then, whatever is put in its place later. Not noticed is a file with the same header and other
+//! weights, such as another training run of one model whose names and sizes are all the same.
 
-use std::fs::File;
-use std::io::Read;
 use std::sync::Arc;
 
-use bfi_gguf::{GgufError, GgufFile, ModelHeader, StreamedTensor, TensorInfo};
+use bfi_gguf::{GgufError, GgufFile, StreamedTensor, TensorInfo};
 
 use crate::errors::{error, gguf, EngineError, Kind};
 use crate::stream::{ByteSource, TensorSink};
@@ -23,14 +22,14 @@ pub(crate) async fn read(
     on_progress: &mut dyn FnMut(f64, f64),
     sink: &mut impl TensorSink,
 ) -> Result<(), EngineError> {
-    let named = |e: GgufError| gguf(e).noting(format_args!("modelPath {path}"));
-    let start = header_bytes(path).map_err(named)?;
+    let named = |e: GgufError| of_file(path, e);
+    let file = Arc::new(open(path)?);
+    let start = file.header_bytes().map_err(named)?;
     if !starts_with(source, &start).await? {
         return Err(error(Kind::LoadFailed, format!("modelPath {path} is not the file of this stream: their headers differ")));
     }
     source.skip_rest().await?;
 
-    let file = Arc::new(GgufFile::open_windowed(path).map_err(named)?);
     let header = file.header();
     sink.opened(&file);
     sink.accept(header, Vec::new()).await?;
@@ -48,12 +47,14 @@ pub(crate) async fn read(
     Ok(())
 }
 
-/// The file at `path` up to its first tensor's bytes.
-fn header_bytes(path: &str) -> Result<Vec<u8>, GgufError> {
-    let len = ModelHeader::from_reader(File::open(path)?)?.tensor_data_offset;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(len).read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// The model at `path`, the other files of one in several parts included. Only headers are read.
+pub(crate) fn open(path: &str) -> Result<GgufFile, EngineError> {
+    GgufFile::open_windowed(path).map_err(|e| of_file(path, e))
+}
+
+/// `e`, naming the file it is about.
+fn of_file(path: &str, e: GgufError) -> EngineError {
+    gguf(e).noting(format_args!("modelPath {path}"))
 }
 
 /// Whether `source` begins with `start`; it is read until that is known.

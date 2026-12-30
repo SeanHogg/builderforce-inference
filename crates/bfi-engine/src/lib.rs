@@ -8,6 +8,7 @@
 //!   Under `auto`, `load_auto` picks the backend by the file's header ([`fallback`]). With
 //!   `modelPath` (native), `load_file` reads the weights from the file instead.
 //! - [`experts`]: a mixture-of-experts model's experts, in memory or read from that file.
+//!   `expert_sizes` (native) says what they take before a load.
 //! - [`adapter`]: `loraAdapter`, a PEFT LoRA adapter merged into the model at load.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
@@ -26,6 +27,8 @@ mod device;
 mod draft;
 mod embed;
 mod errors;
+#[cfg(not(target_arch = "wasm32"))]
+mod expert_sizes;
 mod experts;
 mod fallback;
 mod host;
@@ -51,6 +54,8 @@ pub use adapter::{LoraSpec, LoraSummary};
 pub use device::{BackendChoice, Device, NoGpu};
 pub use draft::{Draft, DraftSpec, DraftStatus};
 pub use errors::{classify, error, EngineError, Kind};
+#[cfg(not(target_arch = "wasm32"))]
+pub use expert_sizes::expert_sizes;
 pub use fallback::Fallback;
 pub use host::{Host, HostProfile};
 pub use load_options::{KvDtype, LoadOptions, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};

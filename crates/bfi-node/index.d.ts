@@ -54,6 +54,25 @@ export type BfiExpertsInfo =
       times: BfiExpertTimes;
     };
 
+/** What the experts of a model file take, for a host that says before a load whether the model fits.
+ *  A CPU load needs the memory of its weights, its KV cache, its working set and `stepBytes`. With
+ *  the experts read from disk (`modelPath`), `minBudgetBytes` is enough in place of `memoryBytes`. */
+export interface BfiExpertSizes {
+  /** The file's model family (`general.architecture`). `load` refuses it unless
+   *  `support().backends.cpu.architectures` lists it. */
+  architecture: string;
+  /** All of them in the file. */
+  totalBytes: number;
+  /** All of them in memory, where some weight types take more. */
+  memoryBytes: number;
+  /** What one token reads of the file when none of its experts is in memory. */
+  tokenBytes: number;
+  /** The least memory they can be read from disk through. */
+  minBudgetBytes: number;
+  /** What a step of such a model takes beside the working set, in a CPU load without options. */
+  stepBytes: number;
+}
+
 /** Where the time of experts read from disk went, in nanoseconds. A job is one of the three
  *  matrices of one expert. The readers work side by side, so their sums may be more than the time
  *  that passed. */
@@ -251,6 +270,12 @@ export declare class BfiEngine {
   static create(options?: BfiCreateOptions): Promise<BfiEngine>;
   static support(): Promise<BfiSupport>;
   static contextFor(shape: BfiContextShape): number;
+  /** The sizes of the experts of the model file at `path`, the first one of a model in several
+   *  parts; `null` for a model without experts. Reads headers only, and opens no device. Rejects
+   *  with `load_failed:` for a file that cannot be read. Give an absolute path. Sizes do not mean
+   *  that the model loads: `load` refuses some families that have them (`glm4moe`, `deepseek2`),
+   *  so compare `architecture` with `support().backends.cpu.architectures`. Not in `bfi-web`. */
+  static expertSizes(path: string): Promise<BfiExpertSizes | null>;
   /** Where the loaded model runs; before a load and after `unload`, the backend `create` opened.
    *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read
    *  it after the load, not once. */

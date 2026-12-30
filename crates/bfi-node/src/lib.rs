@@ -8,13 +8,16 @@
 //!   the device opener: native wgpu on Vulkan (Metal on macOS), else the multi-threaded
 //!   CPU backend (its pool sized by `bfi_core::init_global_pool`).
 //! - [`probe`]: one such probe at a time, off libuv's few threads, for every worker.
+//! - [`expert_sizes`](mod@expert_sizes): what a model file's experts take, before a load.
 //! - [`host`]: the engine thread's clock, executor and the pushed-chunk byte source.
 //!
 //! The JS face is `index.js` — the `BfiEngine` class with `bfi-web`'s contract
-//! (`create` / `support` / `contextFor` / `load(ReadableStream, …)` / `chat` / `unload`),
-//! built over this low-level surface: every command answers through its own
-//! `(kind, payload)` event function, and `load` pulls the stream through `pushChunk`.
+//! (`create` / `support` / `contextFor` / `load(ReadableStream, …)` / `chat` / `unload`) and
+//! `expertSizes`, which reads a file and so is not in `bfi-web`, built over this low-level
+//! surface: every command answers through its own `(kind, payload)` event function, and `load`
+//! pulls the stream through `pushChunk`.
 
+mod expert_sizes;
 #[cfg(feature = "test-hooks")]
 mod hooks;
 mod host;
@@ -61,6 +64,14 @@ pub fn support_json(on_event: Option<JsFunction>) -> napi::Result<()> {
         reason("engine_error: index.js and the addon are from different builds of @seanhogg/bfi-node. Install both from the same build.")
     })?;
     probe::ask(events(&on_event)?);
+    Ok(())
+}
+
+/// What the experts of the model file at `path` take, from its header. `onEvent` gets `done` with
+/// the JSON (`BfiExpertSizes`, or `null` for a model without experts), or `error`.
+#[napi(js_name = "expertSizes")]
+pub fn expert_sizes_json(path: String, on_event: JsFunction) -> napi::Result<()> {
+    expert_sizes::ask(path, events(&on_event)?);
     Ok(())
 }
 

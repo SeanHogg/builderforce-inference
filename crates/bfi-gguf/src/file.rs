@@ -75,6 +75,12 @@ impl GgufFile {
         &self.header
     }
 
+    /// The model's only or first file up to its first tensor's bytes, read from the file that was
+    /// opened. Of a file that ends before that, all of it.
+    pub fn header_bytes(&self) -> Result<Vec<u8>> {
+        Ok(self.bytes.first().header_bytes()?)
+    }
+
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo> {
         self.header.tensor(name)
     }

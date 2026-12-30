@@ -93,16 +93,6 @@ impl CpuSink {
         Ok(loaded)
     }
 
-    /// The most tokens a pass computes: a group of a prompt, or the check of a draft and the
-    /// token before it.
-    fn longest_pass(&self) -> usize {
-        if self.opts.draft_model.is_some() {
-            MAX_DRAFT_LEN + 1
-        } else {
-            CPU_PREFILL_YIELD_TOKENS
-        }
-    }
-
     fn place(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
         if self.pending.is_none() {
             self.start(header)?;
@@ -127,9 +117,7 @@ impl CpuSink {
         let sizes = ExpertSizes::of(header).map_err(failed)?;
         let mut need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
         if sizes.is_some() {
-            // The working set in that is sized for models without experts.
-            let step = step_memory(header, self.kv_dtype).map_err(failed)?;
-            need = need.saturating_add(step.bytes(self.longest_pass() as u64, planned as u64));
+            need = need.saturating_add(step_bytes(header, &self.opts, self.kv_dtype, planned)?);
         }
         let cap = self.memory_cap;
         let over = || {
@@ -170,6 +158,15 @@ impl CpuSink {
         self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group });
         Ok(())
     }
+}
+
+/// What the longest pass of a model with experts takes in a context of `ctx` tokens. A load counts
+/// it beside `SequenceShape::cpu_memory_bytes`, whose working set is sized for models without.
+pub(crate) fn step_bytes(header: &ModelHeader, opts: &LoadOptions, kv: DType, ctx: usize) -> Result<u64, EngineError> {
+    let step = step_memory(header, kv).map_err(|e| classify(Kind::LoadFailed, &e))?;
+    // A group of a prompt, or the check of a draft and the token before it.
+    let longest = if opts.draft_model.is_some() { MAX_DRAFT_LEN + 1 } else { CPU_PREFILL_YIELD_TOKENS };
+    Ok(step.bytes(longest as u64, ctx as u64))
 }
 
 /// What a sequence of `ctx` tokens keeps, in words.

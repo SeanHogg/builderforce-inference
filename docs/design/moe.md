@@ -155,7 +155,8 @@ What is available:
   - The draft gets what is then left, and what paged experts can do without. One that does not fit is refused, and the target runs without it.
 - **A pass** is 4 tokens of a prompt, or a draft of at most 16 tokens and the token before it. `step_memory` counts it.
 - `expertMemory` takes the values of `BFI_EXPERT_MEMORY` and goes before it. `info.experts` is the JSON of `/api/ps`.
-- The browser build has no paging code. It refuses both options.
+- `BfiEngine.expertSizes(path)` gives a host the sizes behind that choice before a load, from the header, also for the families that a load refuses. Its `architecture` says which family the file is.
+- The browser build has no paging code. It refuses both options and has no `expertSizes`.
 
 ### What to expect
 

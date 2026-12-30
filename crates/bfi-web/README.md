@@ -165,7 +165,7 @@ the conversation so far only prefills the new suffix.
 | `kvPageTokens` | `0` | tokens per KV page of the prefix cache. `0` keeps whole snapshots; above 0 a KV-only model's cached sequences are fixed-size pages shared between conversations (stored once, evicted per page). Recurrent-state models stay whole snapshots |
 | `draftModel` | none | `{ chunks, totalBytes }`: a second GGUF for speculative decoding (below) |
 | `loraAdapter` | none | `{ chunks, totalBytes, config, architecture? }`: a PEFT LoRA adapter merged into the model at load (below) |
-| `modelPath`, `expertMemory` | none | `bfi-node` only (its README): weights read from the model's file. Refused here with `load_failed:`, a browser has no files to read |
+| `modelPath`, `expertMemory` | none | `bfi-node` only (its README): weights read from the model's file. Refused here with `load_failed:`, a browser has no files to read. `BfiEngine.expertSizes(path)` is `bfi-node` only too |
 
 ### LoRA adapters: `loraAdapter`
 
