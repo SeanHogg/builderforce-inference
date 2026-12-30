@@ -28,3 +28,24 @@ Rust callers that accessed the fields on `Loaded` should use `model()`, `prefix(
 | Neoverse N2 × 4 | 4B | 8 | 12430 → 9383 | 37.50 → 49.69 | 17.97 → 17.68 | 2692 → 2708 |
 
 Larger groups delay cancellation. The 4B model on EPYC reached a maximum delay of 248 ms with eight tokens after an abort requested 75 ms into a separate chat. The median limit was 250 ms. Larger groups exceeded the cancellation target. The loader reserves space for the prefix cache and temporary work. WebAssembly, drafts, adapters and expert models retain four-token polls. These results cover native CPU chat. They do not measure llama.cpp, WebLLM or GPU inference.
+
+## Repeated work
+
+The [live-cache comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/52817587094) alternated seven pairs on an EPYC 7763 with two threads. For Qwen3 0.6B Q8, first text on a 2,013-token replay fell from 185 ms to 97 ms. Its 2,038-token follow-up fell from 767 ms to 720 ms. Initial chat timings and peak RSS ranges overlapped. All six sampler-logit hashes matched. Qwen3.5 took the ordinary restore path in those cases.
+
+On a hybrid model, a chat template can change the previous assistant preamble when a generated answer becomes history. Even a small edit there can prevent reuse of a long prompt. On the CPU, when at least one block remains before the last 32 new tokens, prefill can save one additional whole checkpoint on a group boundary. It requires room for four copies of that checkpoint in the unused portion of the prefix budget. Later snapshots still use the normal eviction policy.
+
+The [checkpoint comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/52823012397) alternated three pairs per host on Qwen3.5 0.8B Q8 with a 1 GiB prefix budget. The fixed follow-up reused 1,984 of 2,042 tokens instead of zero. Prompt IDs, greedy IDs, text and finish reason matched across revisions. Timings end at the first visible content. Peak memory covers the initial request, replay and follow-up in a fresh Node process.
+
+| CPU and threads | Baseline, median (range) ms | Checkpoint, median (range) ms | Added median peak RSS |
+| --- | --- | --- | --- |
+| Xeon Platinum 8573C × 2 | 41417 (41382–41451) | 1279 (1277–1285) | 67 MiB |
+| Neoverse N2 × 4 | 15539 (15472–15749) | 526 (519–529) | 65 MiB |
+
+This is a gain for a follow-up with an unchanged long prefix. A different initial request still needs full prefill. On the same two hosts the change to median replay time was below 1 ms.
+
+## Model controls
+
+The [first control pass](https://github.com/SeanHogg/builderforce-inference/actions/runs/52818115045) pinned Qwen3.5 0.8B Q8 and SmolLM2 135M Instruct Q8. Both x64 and ARM64 returned the same exact-match scores. Qwen3.5 passed configuration recall and a JavaScript edit but missed a one-word constraint. SmolLM2 was faster and smaller, and missed all three strict checks. It included the correct port in a longer sentence. These checks do not establish a general model ranking.
+
+The [second pass](https://github.com/SeanHogg/builderforce-inference/actions/runs/52822343856) adds Mamba-1 independently. On x64, the F16 reference matched llama.cpp b13628 on all prompt IDs and all 96 greedy tokens across prose, code and multibyte inputs. The maximum absolute difference across 960 compared log probabilities was 0.000283 or less. This measures agreement between implementations on the same weights.
