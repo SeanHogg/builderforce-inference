@@ -54,7 +54,7 @@ export function parseFixed(text) {
   return rate;
 }
 
-async function measure(build, path, context, mode) {
+export async function measure(build, path, context, mode) {
   const exe = resolve(build, 'target/release/bfi');
   if (mode === 'fixed') {
     const { raw, load } = await run(exe, ['bench', path, '--pp', '16', '--tg', '64']);

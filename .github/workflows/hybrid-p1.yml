@@ -72,6 +72,16 @@ jobs:
       - name: Score public answers outside the timing loop
         if: "!cancelled() && steps.binaries.outcome == 'success'"
         run: node scripts/hybrid-p1/quality.mjs
+      - name: Measure Mamba F16 on its own after the controls
+        if: "!cancelled() && steps.binaries.outcome == 'success' && env.CANDIDATE != ''"
+        run: node scripts/hybrid-p1/mamba-cli.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.binaries.outcome == 'success' && env.CANDIDATE != ''
+        with:
+          name: mamba-f16-${{ matrix.task }}
+          path: mamba-out/
+          retention-days: 14
+          if-no-files-found: error
       - name: Independent greedy parity against pinned llama.cpp b13628
         if: matrix.task == 'parity'
         run: |
@@ -99,7 +109,7 @@ jobs:
       - name: Summarize completed rows
         if: always()
         run: |
-          for f in p1-out/summary.md p1-out/quality.md parity-out/results.md; do
+          for f in p1-out/summary.md p1-out/quality.md mamba-out/summary.md parity-out/results.md; do
             if [[ -f "$f" ]]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
