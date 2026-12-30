@@ -82,3 +82,10 @@ test('regression: no account provider still completes startup and skips provider
   assert.ok(additions.includes('selectStartEntry:builderforce.newAiProject'));
   assert.ok(!smoke.includes('MainWindowTitle'));
 });
+
+test('regression: gulp-electron names the Windows executable exactly as Inno expects', () => {
+  const patch = read('../patches/007-keep-sign-in-key-name.patch');
+  const product = JSON.parse(read('../product.json'));
+  assert.equal(product.nameShort + '.exe', 'BuilderForce Desktop.exe');
+  assert.match(patch, /^\+\t\tconst packageJsonUpdates: Record<string, unknown> = \{ name: platform === 'win32' \? product\.nameShort : name, version \};$/m);
+});

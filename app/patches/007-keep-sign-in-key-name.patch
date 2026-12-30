@@ -1,5 +1,5 @@
 diff --git a/build/gulpfile.vscode.ts b/build/gulpfile.vscode.ts
-index 9337fb1..2f101d3 100644
+index e45c304..bfbd081 100644
 --- a/build/gulpfile.vscode.ts
 +++ b/build/gulpfile.vscode.ts
 @@ -181,7 +181,9 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
@@ -7,9 +7,10 @@ index 9337fb1..2f101d3 100644
  		}
  
 -		const name = product.nameShort;
+-		const packageJsonUpdates: Record<string, unknown> = { name, version };
 +		// Electron names the macOS Keychain and Linux keyring key that decrypts saved sign-ins after this
 +		// name. The first releases were called Synapse, so it does not follow the product name.
 +		const name = 'Synapse';
- 		const packageJsonUpdates: Record<string, unknown> = { name, version };
++		const packageJsonUpdates: Record<string, unknown> = { name: platform === 'win32' ? product.nameShort : name, version };
  
  		if (platform === 'linux') {
