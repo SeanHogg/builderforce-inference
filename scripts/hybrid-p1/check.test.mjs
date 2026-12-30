@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { contexts, controls, turns, sha } from './fixtures.mjs';
 import { parseFixed } from './measure.mjs';
+import { tasks, score } from './quality.mjs';
 import { chat } from './session.mjs';
 import { report } from './report.mjs';
 
@@ -55,4 +56,14 @@ test('regression: a missing round, false hit or changed completion cannot pass',
   last.cached = 10;
   assert.equal(report(samples, manifest).errors.length, 2);
   assert.throws(() => report(samples.slice(1), manifest));
+});
+
+test('regression: freeze the three checks and reject extra text, wrong case and formatting', () => {
+  assert.equal(sha(JSON.stringify(tasks)), 'fcdfc19ed33df6ff443ac1d67822907d749a5aca92b50d4220390a9d8aaef824');
+  for (const task of tasks) {
+    assert(score(task, ' ' + task.expected + '\n'));
+    assert(!score(task, 'Answer: ' + task.expected));
+    assert(!score(task, task.expected + '.'));
+  }
+  assert(!score(tasks[2], 'GREEN'));
 });

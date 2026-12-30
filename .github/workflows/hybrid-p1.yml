@@ -52,7 +52,8 @@ jobs:
           echo "BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
           node --test scripts/hybrid-p1/check.test.mjs
           node scripts/hybrid-p1/fixtures.mjs
-      - name: Build the pinned CLI and native addon, then measure fresh processes
+      - name: Build the pinned CLI and native addon
+        id: binaries
         if: matrix.task != 'parity'
         run: |
           set -euo pipefail
@@ -65,7 +66,12 @@ jobs:
               cp target/release/libbfi_node.so target/release/p1.node
             )
           done
-          node scripts/hybrid-p1/measure.mjs
+      - name: Measure fresh processes
+        if: steps.binaries.outcome == 'success'
+        run: node scripts/hybrid-p1/measure.mjs
+      - name: Score public answers outside the timing loop
+        if: "!cancelled() && steps.binaries.outcome == 'success'"
+        run: node scripts/hybrid-p1/quality.mjs
       - name: Independent greedy parity against pinned llama.cpp b13628
         if: matrix.task == 'parity'
         run: |
@@ -93,7 +99,7 @@ jobs:
       - name: Summarize completed rows
         if: always()
         run: |
-          for f in p1-out/summary.md parity-out/results.md; do
+          for f in p1-out/summary.md p1-out/quality.md parity-out/results.md; do
             if [[ -f "$f" ]]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
