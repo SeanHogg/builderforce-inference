@@ -1,28 +1,41 @@
-//! The ONE config-driven dense decoder: every [`Family`] (llama, gemma3, phi3) loads into
-//! a [`DenseModel`] and runs this forward pass. What differs between families is data
-//! read from the [`Family`] entry and its [`FamilyConfig`]: the Q/K norm, the sandwich
-//! norms, the activation, the embedding scale, the per-layer RoPE and the sliding window.
-//! The attention block and FFN are the ones qwen3 runs ([`crate::dense`]).
+//! The ONE config-driven decoder: every [`Family`] (llama, gemma3, phi3, qwen3moe, glm4moe)
+//! loads into a [`DenseModel`] and runs this forward pass. What differs between families is
+//! data read from the [`Family`] entry and its [`FamilyConfig`]: the Q/K norm, the Q/K/V bias,
+//! the sandwich norms, the activation, the embedding scale, the per-layer RoPE and the sliding
+//! window. The attention block and dense FFN are the ones qwen3 runs ([`crate::dense`]); a
+//! layer with experts runs [`crate::moe`] instead of the latter ([`LayerFfn`]).
 
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use bfi_core::{Backend, RopeParams, Tensor};
 
 use crate::arch::Model;
 use crate::decoder::{self, Decoder};
-use crate::dense::{residual, Attend, DenseWeights, LayerDims, QkNorm};
+use crate::dense::{residual, Attend, AttnWeights, Ffn, LayerDims, QkNorm};
 use crate::family::{Family, FamilyConfig};
+use crate::moe::{ExpertStore, MoeFfn};
 use crate::state::{Logits, SeqState, StateLayout};
 
 mod load;
+#[cfg(test)]
+pub(crate) use load::assemble;
 pub(crate) use load::{load, open_streamed};
 
-/// One layer: the shared dense weights plus the family's optional norms.
+/// The FFN half of a layer.
+pub(crate) enum LayerFfn {
+    Dense(Ffn<Tensor>),
+    Moe(MoeFfn),
+}
+
+/// One layer: its two halves plus the family's optional norms and biases.
 pub(crate) struct DenseLayer {
-    pub(crate) dense: DenseWeights,
+    pub(crate) attn: AttnWeights,
+    /// Q's, K's and V's bias, for a family with [`Family::qkv_bias`].
+    pub(crate) qkv_bias: [Option<Tensor>; 3],
     /// `(attn_q_norm, attn_k_norm)` when [`Family::qk_norm`].
     pub(crate) qk_norm: Option<(Tensor, Tensor)>,
+    pub(crate) ffn: LayerFfn,
     /// `(post_attention_norm, post_ffw_norm)` when [`Family::post_norms`].
     pub(crate) post: Option<(Tensor, Tensor)>,
 }
@@ -38,6 +51,8 @@ pub(crate) struct DenseModel {
     /// `None` = tied to `tok_embd`.
     output: Option<Tensor>,
     layers: Vec<DenseLayer>,
+    /// The experts of every [`LayerFfn::Moe`]; `None` for a dense family.
+    experts: Option<Arc<dyn ExpertStore>>,
 }
 
 /// The final logit soft cap, `c · tanh(x / c)` in place.
@@ -51,6 +66,10 @@ impl DenseModel {
     fn dims(&self) -> LayerDims {
         self.cfg.base.layer_dims()
     }
+
+    fn experts(&self) -> anyhow::Result<&dyn ExpertStore> {
+        self.experts.as_deref().with_context(|| format!("{}: no expert weights", self.family.name))
+    }
 }
 
 impl Decoder for DenseModel {
@@ -63,12 +82,17 @@ impl Decoder for DenseModel {
         let (dims, eps) = (self.dims(), cfg.rms_eps);
         let mut spare = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
-            let w = &layer.dense;
-            let h = b.rms_norm(&x, &w.attn_norm, eps)?;
-            let qkv: [Tensor; 3] = b
+            let w = &layer.attn;
+            let h = b.rms_norm(&x, &w.norm, eps)?;
+            let mut qkv: [Tensor; 3] = b
                 .matmul_many(&[&w.wq, &w.wk, &w.wv], &h)?
                 .try_into()
                 .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
+            for (rows, bias) in qkv.iter_mut().zip(&layer.qkv_bias) {
+                if let Some(bias) = bias {
+                    crate::host_ops::add_in_place(rows, bias)?;
+                }
+            }
             let norm = layer.qk_norm.as_ref().map(|(q, k)| QkNorm { q, k, eps });
             let opts = Attend { norm, window: self.cfg.window_of(i), q_scale: self.cfg.q_scale };
             let params = &self.ropes[i];
@@ -79,7 +103,10 @@ impl Decoder for DenseModel {
                 None => (None, None),
             };
             x = residual(b, &w.wo, &attn, &x, post_attn, eps)?;
-            x = w.ffn_with(b, &x, eps, self.family.act, post_ffn, &mut spare)?;
+            x = match &layer.ffn {
+                LayerFfn::Dense(ffn) => ffn.run(b, &x, eps, self.family.act, post_ffn, &mut spare)?,
+                LayerFfn::Moe(ffn) => ffn.run(b, &x, eps, self.experts()?, &mut spare)?,
+            };
         }
         state.n += tokens.len();
         Ok(x)

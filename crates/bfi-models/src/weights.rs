@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, ensure, Context};
 use bfi_core::{Backend, DType, Tensor};
-use bfi_gguf::{GgufFile, ModelHeader};
+use bfi_gguf::{GgufFile, ModelHeader, TensorInfo};
 
 use crate::arch::{architecture_for, Architecture};
 use crate::lora::LoraAdapter;
@@ -78,6 +78,39 @@ impl<'a> WeightSource<'a> {
     /// [`Self::load`], or `None` for a tensor the file does not carry.
     pub(crate) fn optional(&self, backend: &dyn Backend, name: &str) -> anyhow::Result<Option<Tensor>> {
         self.header().tensor(name).is_ok().then(|| self.load(backend, name)).transpose()
+    }
+
+    /// The header of tensor `name`, which must be `n` matrices from `n_in` to `n_out` stored one
+    /// after another.
+    pub(crate) fn stacked_info(&self, name: &str, [n_in, n_out, n]: [usize; 3]) -> anyhow::Result<&'a TensorInfo> {
+        let info = self
+            .file
+            .tensor_info(name)
+            .with_context(|| format!("missing tensor {name}"))?;
+        let want = [n_in as u64, n_out as u64, n as u64];
+        // A header leaves out the 1s at the end of a tensor's dims.
+        let dims = [0, 1, 2].map(|i| info.dims.get(i).copied().unwrap_or(1));
+        ensure!(
+            dims == want && info.dims.len() <= want.len(),
+            "{name} shape {:?} != expected [{n}, {n_out}, {n_in}]",
+            tutil::logical_shape(&info.dims)
+        );
+        Ok(info)
+    }
+
+    /// Each matrix of a [`Self::stacked_info`] tensor placed as a weight of its own, without the
+    /// adapter. The file's bytes are read in place: no second copy of the whole tensor is made.
+    pub(crate) fn load_stacked(&self, backend: &dyn Backend, name: &str, [n_in, n_out, n]: [usize; 3]) -> anyhow::Result<Vec<Tensor>> {
+        let info = self.stacked_info(name, [n_in, n_out, n])?;
+        let dims = [n_in as u64, n_out as u64];
+        self.file.with_tensor_bytes(name, |bytes| -> anyhow::Result<Vec<Tensor>> {
+            ensure!(!bytes.is_empty() && bytes.len().is_multiple_of(n), "{name}: {} bytes are not {n} matrices", bytes.len());
+            let place = |(i, part): (usize, &[u8])| {
+                place_weight(backend, name, info.ggml_type, &dims, part.into(), None, false)
+                    .with_context(|| format!("{name}, matrix {i}"))
+            };
+            bytes.chunks_exact(bytes.len() / n).enumerate().map(place).collect()
+        })?
     }
 }
 

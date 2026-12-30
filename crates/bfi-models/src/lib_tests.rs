@@ -26,6 +26,13 @@ mod family_tests;
 #[path = "lib_family_bias_tests.rs"]
 mod family_bias_tests;
 
+#[path = "lib_moe_fixtures.rs"]
+mod moe_fixtures;
+#[path = "lib_moe_reference.rs"]
+mod moe_reference;
+#[path = "lib_moe_tests.rs"]
+mod moe_tests;
+
 #[path = "lib_padded_dims_tests.rs"]
 mod padded_dims_tests;
 
@@ -59,8 +66,8 @@ fn registry_lookup_by_architecture_name() {
         .map(|r| r.0.name())
         .collect();
     known.sort();
-    // COM-G042: the dense families register beside qwen3 / qwen35.
-    assert_eq!(known, vec!["gemma3", "llama", "phi3", "qwen3", "qwen35"]);
+    // COM-G042: the families register beside qwen3 / qwen35.
+    assert_eq!(known, vec!["gemma3", "glm4moe", "llama", "phi3", "qwen3", "qwen35", "qwen3moe"]);
 }
 
 #[test]

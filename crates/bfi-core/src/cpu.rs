@@ -9,7 +9,7 @@ use crate::DType;
 use anyhow::{anyhow, bail, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
 use crate::zeroed::{copied, zeroed_vec};
-use crate::{compose, par};
+use crate::{compose, par, scratch};
 use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_into, unary};
 
 mod attention;
@@ -33,6 +33,8 @@ mod qmatmul;
 mod qmatmul_wide;
 mod recurrent;
 mod rope;
+#[cfg(test)]
+mod step_pool_tests;
 mod weight_rows;
 mod rope_angles;
 
@@ -139,13 +141,18 @@ impl Backend for CpuBackend {
     }
 
     fn matmul_q(&self, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+        self.matmul_q_in(Vec::new(), weights, x)
+    }
+
+    fn matmul_q_in(&self, spare: Vec<f32>, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
         let x_f = x.as_f32().context("matmul_q x")?;
         let (n_tokens, n_out, n_in) = matmul_dims(weights, x)?;
         // One token: the decode GEMV (`gemv`), the same row kernels in one team region.
         if let Some(mut outs) = gemv::matmul_many(&[weights], x)? {
             return outs.pop().context("matmul_q: gemv output");
         }
-        let mut out = vec![0.0f32; n_tokens * n_out];
+        // Each path below writes every value, whatever the buffer held.
+        let mut out = scratch::reused(spare, n_tokens * n_out)?;
         match &weights.storage {
             Storage::F32(w) => matmul_f32(w, x_f, &mut out, n_out, n_in),
             Storage::Interleaved(w) => matmul_interleaved(w, x_f, &mut out, (n_tokens, n_out, n_in))?,

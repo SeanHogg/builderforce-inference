@@ -1,7 +1,8 @@
-//! The dense decoder-only families (llama — which Mistral GGUFs also use —, gemma3, phi3)
-//! as DATA: one [`Family`] per `general.architecture`, read by the one config-driven model
-//! in [`crate::dense_model`]. A family differs from another only by these fields; none of
-//! them has its own forward pass. Entries and their registration: [`registry`].
+//! The decoder-only families (llama — which Mistral GGUFs also use —, gemma3, phi3, and with
+//! mixture-of-experts layers qwen3moe and glm4moe) as DATA: one [`Family`] per
+//! `general.architecture`, read by the one config-driven model in [`crate::dense_model`]. A
+//! family differs from another only by these fields; none of them has its own forward pass.
+//! Entries and their registration: [`registry`].
 //!
 //! qwen3 keeps its own module (`crate::qwen3`): its streaming and GPU-resident loaders and
 //! the LoRA path build on `Qwen3Config` / `qwen3::assemble`. It runs the same attention
@@ -13,6 +14,8 @@ use bfi_core::RopeParams;
 use bfi_gguf::{MetaValue, ModelHeader};
 
 use crate::dense::Act;
+use crate::layer_kinds::{is_mtp_name, run_layers, trunk_layers};
+use crate::moe::{MoeRules, MoeSpec};
 use crate::qwen3::{parse_attention_config, Qwen3Config};
 use crate::weights::refuse_biases;
 
@@ -80,6 +83,13 @@ pub(crate) struct Family {
     pub(crate) act: Act,
     /// Per-head Q/K RMS norm (`attn_q_norm` / `attn_k_norm`).
     pub(crate) qk_norm: bool,
+    /// With [`Self::qk_norm`]: a file may leave both norms out (some glm4moe sizes do).
+    pub(crate) qk_norm_optional: bool,
+    /// Q, K and V have `attn_{q,k,v}.bias` added, those of them the file has.
+    pub(crate) qkv_bias: bool,
+    /// The name of the FFN's pre-norm: `ffn_norm`, or `post_attention_norm` where a family
+    /// without [`Self::post_norms`] calls it that.
+    pub(crate) ffn_norm: &'static str,
     /// Sandwich norms on each block's output (`post_attention_norm`, `post_ffw_norm`).
     pub(crate) post_norms: bool,
     /// Token embeddings scaled by `√n_embd` (gemma).
@@ -92,6 +102,9 @@ pub(crate) struct Family {
     /// `rope.freq_base_swa` (gemma3: 10 000).
     pub(crate) swa_rope_base: f32,
     pub(crate) query_scale: QueryScale,
+    /// How the layers with experts route; `None` for a dense family. Experts are SwiGLU and
+    /// have no post norm, so a family with them has [`Act::SwiGlu`] and no [`Self::post_norms`].
+    pub(crate) moe: Option<MoeRules>,
 }
 
 /// A family's header, parsed: the shared attention config plus what the family adds.
@@ -107,22 +120,32 @@ pub(crate) struct FamilyConfig {
     pub(crate) logit_softcap: Option<f32>,
     /// Q's pre-attention factor under [`Family::query_scale`] (`None` = untouched).
     pub(crate) q_scale: Option<f32>,
+    /// The experts of a [`Family::moe`] family.
+    pub(crate) moe: Option<MoeSpec>,
 }
 
 impl Family {
     /// Parse `h` (whose `general.architecture` is this family) into its config, first
-    /// refusing what the forward pass would ignore and so give wrong logits: any bias (no
-    /// layer here adds one). RoPE frequency factors are refused with the config
-    /// (`crate::rope_scaling`).
+    /// refusing what the forward pass would ignore and so give wrong logits: any bias the
+    /// family does not add. RoPE frequency factors are refused with the config
+    /// (`crate::rope_scaling`). `base.n_layer` counts the blocks that run, without MTP ones.
     pub(crate) fn parse(&self, h: &ModelHeader) -> anyhow::Result<FamilyConfig> {
-        refuse_biases(h, self.name, |_| false)?;
+        let trunk = trunk_layers(h, self.name);
+        refuse_biases(h, self.name, |name| is_mtp_name(name, trunk) || self.adds_bias(name))?;
         let mut base = parse_attention_config(h, self.name)?;
+        base.n_layer = run_layers(h, self.name, base.n_layer)?;
         if h.arch_f64("rope.freq_base").is_none() {
             base.rope_freq_base = self.default_rope_base;
         }
-        if let Some(n) = h.arch_u64("expert_count") {
-            ensure!(n == 0, "{} with experts (expert_count={n}) is not implemented; dense only", self.name);
-        }
+        self.refuse_rope(h, &base)?;
+        let moe = match &self.moe {
+            Some(rules) => Some(MoeSpec::parse(h, self.name, rules, base.n_ff)?),
+            None => {
+                let n = h.arch_u64("expert_count").unwrap_or(0);
+                ensure!(n == 0, "{} with experts (expert_count={n}) is not implemented; dense only", self.name);
+                None
+            }
+        };
         let window = match self.swa {
             SwaLayers::None => None,
             SwaLayers::AllButEveryNth(_) => h.arch_u64("attention.sliding_window").map(|w| w as usize).filter(|&w| w > 0),
@@ -134,7 +157,27 @@ impl Family {
         let q_scale = self.query_scale.q_factor(base.n_layer, base.n_embd, base.n_head, base.head_dim);
         let swa_rope_base = h.arch_f64("rope.freq_base_swa").map_or(self.swa_rope_base, |b| b as f32);
         let logit_softcap = h.arch_f64("final_logit_softcapping").map(|c| c as f32).filter(|&c| c > 0.0);
-        Ok(FamilyConfig { base, window, local, swa_rope_base, logit_softcap, q_scale })
+        Ok(FamilyConfig { base, window, local, swa_rope_base, logit_softcap, q_scale, moe })
+    }
+
+    /// Whether the forward pass adds the bias tensor `name`.
+    fn adds_bias(&self, name: &str) -> bool {
+        let qkv = [".attn_q.bias", ".attn_k.bias", ".attn_v.bias"];
+        (self.qkv_bias && qkv.iter().any(|bias| name.ends_with(bias)))
+            || (self.moe.is_some_and(|rules| rules.bias) && name.ends_with(".exp_probs_b.bias"))
+    }
+
+    /// Refuse a rotation no family here runs: by sections (a vision model's positions in time,
+    /// height and width), or over more dims than a head has.
+    fn refuse_rope(&self, h: &ModelHeader, base: &Qwen3Config) -> anyhow::Result<()> {
+        let sections = match h.get(&format!("{}.rope.dimension_sections", self.name)) {
+            Some(MetaValue::Array(items)) => items.iter().any(|s| s.as_u64() != Some(0)),
+            Some(_) => true,
+            None => false,
+        };
+        ensure!(!sections, "{}: rope.dimension_sections (a vision model) is not implemented", self.name);
+        ensure!(base.n_rot <= base.head_dim, "rope.dimension_count {} is wider than a head of {}", base.n_rot, base.head_dim);
+        Ok(())
     }
 
     /// Which of `n_layer` layers are local: the header's

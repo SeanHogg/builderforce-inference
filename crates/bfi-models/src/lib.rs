@@ -5,8 +5,9 @@
 //!
 //! M2: `qwen3` (dense, all full attention, Q/K-norm per head, GQA, SwiGLU).
 //! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, Hadamard-folded weights.
-//! Dense families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, all
-//! on the one config-driven decoder (`dense_model`).
+//! Families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, and with
+//! mixture-of-experts layers (`moe`) `qwen3moe` and `glm4moe`, all on the one config-driven
+//! decoder (`dense_model`).
 //! `layer_kinds`: which layers are recurrent, read once, by the load. [`sequence_shape`]: what
 //! the load keeps for a sequence, from the header alone, for a plan made before it.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
@@ -33,6 +34,7 @@ pub mod kv_cache;
 pub mod kv_plan;
 mod layer_kinds;
 pub mod lora;
+mod moe;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;

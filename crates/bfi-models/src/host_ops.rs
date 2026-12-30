@@ -1,12 +1,12 @@
 //! Host-side tensor steps the config-driven dense decoder needs and the [`bfi_core::Backend`]
-//! has no op for: GeGLU (llama.cpp's fp16-table GELU), a scalar scale, splitting a fused
-//! weight by rows, and sliding-window attention over a KV cache. Every backend keeps its
-//! tensors in host storage ([`Storage`]), so these run on any of them.
+//! has no op for: GeGLU (llama.cpp's fp16-table GELU), a scalar scale, an in-place sum,
+//! splitting a fused weight by rows, and sliding-window attention over a KV cache. Every backend
+//! keeps its tensors in host storage ([`Storage`]), so these run on any of them.
 
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, ensure};
-use bfi_core::{zip_map_step, Backend, KeyWindow, Pin, Storage, Tensor};
+use bfi_core::{for_each_row_step, zip_map_step, Backend, KeyWindow, Pin, Storage, Tensor};
 use bfi_gguf::{f16_to_f32, f32_to_f16};
 
 use crate::tutil;
@@ -80,6 +80,21 @@ pub(crate) fn scale_in_place(x: &mut Tensor, s: f32) -> anyhow::Result<()> {
     for v in x.as_f32_mut()? {
         *v *= s;
     }
+    Ok(())
+}
+
+/// `x + y`, in place (F32 only): `y` is as long as `x`, or one row that every row of `x` gets.
+/// Many rows are split over the step's threads.
+pub(crate) fn add_in_place(x: &mut Tensor, y: &Tensor) -> anyhow::Result<()> {
+    let row = x.shape.last().copied().unwrap_or(0);
+    let added = tutil::as_f32(y)?;
+    let one_for_all = added.len() == row;
+    ensure!(!added.is_empty() && (one_for_all || added.len() == x.n_elems()), "add_in_place: {:?} to {:?}", y.shape, x.shape);
+    let mut rows: Vec<(usize, &mut [f32])> = x.as_f32_mut()?.chunks_exact_mut(row).enumerate().collect();
+    for_each_row_step(&mut rows, row, |(i, sum)| {
+        let from = if one_for_all { added } else { &added[*i * row..][..row] };
+        sum.iter_mut().zip(from).for_each(|(v, a)| *v += a);
+    });
     Ok(())
 }
 

@@ -6,14 +6,9 @@ use bfi_core::{Backend, Tensor};
 
 use crate::arch::Parts;
 use crate::hadamard::{folded, Fold, Folding};
-use crate::streamed::Take;
+use crate::streamed::{required, Take};
 use crate::tutil;
 use crate::weights::check_in_out;
-
-/// Tensor `name` of `take`, which must have it.
-pub(super) fn required(take: &mut Take<'_>, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
-    take(backend, name)?.with_context(|| format!("missing tensor {name}"))
-}
 
 /// The tensors of block `layer`.
 pub(super) struct LayerSource<'a, 't> {

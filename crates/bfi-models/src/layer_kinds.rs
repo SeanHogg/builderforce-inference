@@ -13,8 +13,10 @@
 //! A missing key or an unreadable entry falls through to the next. The MTP blocks after
 //! the trunk ([`trunk_layers`]) are never recurrent.
 
+use anyhow::ensure;
 use bfi_gguf::{MetaValue, ModelHeader};
 
+use crate::family::registry::GLM4MOE_FAMILY;
 use crate::qwen35;
 
 /// `true` per layer that is recurrent, `false` per full-attention layer.
@@ -39,14 +41,34 @@ pub fn recurrent_layers(h: &ModelHeader, arch: &str, n_layer: usize) -> Vec<bool
         .collect()
 }
 
-/// The blocks a forward pass runs: `{arch}.block_count`, for `qwen35` without the MTP
-/// (`{arch}.nextn_predict_layers`) blocks it counts at the end. No other architecture's
-/// loader reads that key: it runs every block.
+/// The architectures whose `block_count` includes MTP blocks.
+const COUNT_MTP_BLOCKS: [&str; 2] = [qwen35::ARCH_NAME, GLM4MOE_FAMILY.name];
+
+/// The blocks a forward pass runs: `{arch}.block_count`, for [`COUNT_MTP_BLOCKS`] without the
+/// MTP (`{arch}.nextn_predict_layers`) blocks at the end. No other architecture's loader reads
+/// that key: it runs every block.
 pub fn trunk_layers(h: &ModelHeader, arch: &str) -> usize {
     let get = |field: &str| h.get(&format!("{arch}.{field}")).and_then(MetaValue::as_u64);
     let blocks = get("block_count").unwrap_or(u64::MAX);
-    let mtp = get("nextn_predict_layers").filter(|_| arch == qwen35::ARCH_NAME).unwrap_or(0);
+    let mtp = get("nextn_predict_layers").filter(|_| COUNT_MTP_BLOCKS.contains(&arch)).unwrap_or(0);
     usize::try_from(blocks.saturating_sub(mtp)).unwrap_or(usize::MAX)
+}
+
+/// How many of a header's `n_block` blocks a load of it runs ([`trunk_layers`]), refusing a
+/// file of MTP blocks alone.
+pub(crate) fn run_layers(h: &ModelHeader, arch: &str, n_block: usize) -> anyhow::Result<usize> {
+    let n_layer = trunk_layers(h, arch).min(n_block);
+    ensure!(n_layer > 0, "{arch}: every block is an MTP block, there is nothing to run");
+    Ok(n_layer)
+}
+
+/// Whether tensor `name` belongs to an MTP block of a model that runs `n_layer` blocks.
+pub(crate) fn is_mtp_name(name: &str, n_layer: usize) -> bool {
+    if name.starts_with("mtp.") || name.starts_with("nextn.") {
+        return true;
+    }
+    let block = name.strip_prefix("blk.").and_then(|rest| rest.split_once('.'));
+    block.and_then(|(index, _)| index.parse::<usize>().ok()).is_some_and(|i| i >= n_layer)
 }
 
 /// The kind one entry names, `None` when it names none.
@@ -107,6 +129,15 @@ mod tests {
     fn regression_the_mtp_blocks_a_header_counts_are_not_recurrent() {
         let keys = [("block_count", MetaValue::U32(5)), ("nextn_predict_layers", MetaValue::U32(1))];
         assert_eq!(kinds("qwen35", 5, &keys), [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn glm4moe_runs_its_blocks_without_the_mtp_ones_and_needs_one() {
+        let of = |mtp| header("glm4moe", &[("block_count", MetaValue::U32(5)), ("nextn_predict_layers", MetaValue::U32(mtp))]);
+        assert_eq!(run_layers(&of(1), "glm4moe", 5).unwrap(), 4);
+        assert_eq!(run_layers(&of(0), "glm4moe", 5).unwrap(), 5);
+        let err = run_layers(&of(5), "glm4moe", 5).unwrap_err().to_string();
+        assert_eq!(err, "glm4moe: every block is an MTP block, there is nothing to run");
     }
 
     #[test]

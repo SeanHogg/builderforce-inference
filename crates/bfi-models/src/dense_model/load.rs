@@ -1,19 +1,21 @@
 //! A family's GGUF into a [`DenseModel`]: the tensor names, the fused-tensor splits and
-//! the optional norms its [`Family`] entry asks for, every shape checked.
+//! the optional norms and biases its [`Family`] entry asks for, and each layer's FFN, dense or
+//! with experts, every shape checked.
 
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
-use super::{DenseLayer, DenseModel};
-use crate::dense::{DenseWeights, LayerDims};
+use super::{DenseLayer, DenseModel, LayerFfn};
+use crate::dense::{AttnWeights, Ffn, LayerDims};
 use crate::family::{Family, FamilyConfig, Fused};
 use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
+use crate::moe::{ExpertStore, MoeFfn, MoeSpec, ResidentExperts};
 use crate::qwen3::Qwen3Config;
-use crate::streamed::{Assemble, AssembleBoxed, StreamedConfig, Take};
+use crate::streamed::{required, Assemble, AssembleBoxed, StreamedConfig, Take};
 use crate::weights::WeightSource;
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
@@ -25,8 +27,14 @@ pub(crate) fn load(
 ) -> anyhow::Result<DenseModel> {
     let cfg = family.parse(file.header())?;
     let src = WeightSource::new(file, adapter);
-    assemble(family, cfg, backend, |b, name| src.optional(b, name))
+    let resident = |b: &dyn Backend, spec: &MoeSpec, base: &Qwen3Config| -> anyhow::Result<Arc<dyn ExpertStore>> {
+        Ok(Arc::new(ResidentExperts::load(&src, b, spec, base.n_layer, base.n_embd)?))
+    };
+    assemble(family, cfg, backend, Some(&resident), &mut |b, name| src.optional(b, name))
 }
+
+/// Opens the expert weights of a model of this config.
+type OpenExperts<'a> = dyn Fn(&dyn Backend, &MoeSpec, &Qwen3Config) -> anyhow::Result<Arc<dyn ExpertStore>> + 'a;
 
 /// A family's streamed header (a row of `crate::streamed`).
 struct Streamed {
@@ -49,77 +57,137 @@ impl Assemble for Streamed {
     type Built = DenseModel;
 
     fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> anyhow::Result<DenseModel> {
-        assemble(self.family, self.cfg, backend, take)
+        assemble(self.family, self.cfg, backend, None, take)
     }
 }
 
-/// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor and
-/// only `output.weight` may be absent (tied to `token_embd.weight`).
+/// Build the model from named weights; `take` yields `Ok(None)` for an absent tensor. Only
+/// `output.weight` (then tied to `token_embd.weight`) and what the [`Family`] entry calls
+/// optional may be absent. `open_experts` opens a MoE family's experts, which are most of the
+/// file: last, so that no other tensor is found wrong after them.
 pub(crate) fn assemble(
     family: &Family,
     mut cfg: FamilyConfig,
     backend: Arc<dyn Backend>,
-    mut take: impl FnMut(&dyn Backend, &str) -> anyhow::Result<Option<Tensor>>,
+    open_experts: Option<&OpenExperts<'_>>,
+    take: &mut Take<'_>,
 ) -> anyhow::Result<DenseModel> {
-    let b = Arc::clone(&backend);
-    let mut require = |name: &str| -> anyhow::Result<Tensor> {
-        take(b.as_ref(), name)?.ok_or_else(|| anyhow!("missing tensor {name}"))
-    };
-    let tok_embd = cfg.base.checked_embedding(require("token_embd.weight")?)?;
-    let c = &cfg.base;
-    let dims = c.layer_dims();
-
-    let mut layers = Vec::with_capacity(c.n_layer);
-    for i in 0..c.n_layer {
-        let dense = match family.fused {
-            Fused::None => DenseWeights::load(i, &mut require)?,
-            Fused::QkvAndGateUp => fused_weights(backend.as_ref(), &dims, i, &mut require)?,
-        };
-        dense.check(&dims, i)?;
-        let mut norm = |name: &str| require(&format!("blk.{i}.{name}.weight"));
-        let qk_norm = if family.qk_norm {
-            let (q, k) = (norm("attn_q_norm")?, norm("attn_k_norm")?);
-            dims.check_qk_norm(&q, &k, i)?;
-            Some((q, k))
-        } else {
-            None
-        };
-        let post = if family.post_norms {
-            Some((norm("post_attention_norm")?, norm("post_ffw_norm")?))
-        } else {
-            None
-        };
-        layers.push(DenseLayer { dense, qk_norm, post });
+    let b = backend.as_ref();
+    let tok_embd = cfg.base.checked_embedding(required(take, b, "token_embd.weight")?)?;
+    let dims = cfg.base.layer_dims();
+    let mut layers = Vec::with_capacity(cfg.base.n_layer);
+    for i in 0..cfg.base.n_layer {
+        layers.push(load_layer(family, &cfg, &dims, i, b, take)?);
     }
 
-    let output_norm = require("output_norm.weight")?;
-    let output = take(backend.as_ref(), "output.weight")?;
+    let output_norm = required(take, b, "output_norm.weight")?;
+    let output = take(b, "output.weight")?;
     cfg.base.check_output(output.as_ref())?;
+    let experts = match &cfg.moe {
+        Some(spec) => {
+            let open = open_experts.with_context(|| format!("{}: this load has no expert weights", family.name))?;
+            Some(open(b, spec, &cfg.base)?)
+        }
+        None => None,
+    };
     let ropes = (0..cfg.base.n_layer).map(|i| cfg.rope(family, i)).collect();
-    Ok(DenseModel { family: *family, backend, cfg, ropes, tok_embd, output_norm, output, layers })
+    Ok(DenseModel { family: *family, backend, cfg, ropes, tok_embd, output_norm, output, layers, experts })
 }
 
-/// Phi-3's layer `i`: `attn_qkv` split into Q, K, V rows and `ffn_up` into gate, up rows
-/// (llama.cpp `build_phi3`: Q at 0, K at `n_embd`, V after; `ggml_swiglu` silus the first
-/// half), the rest by their usual names.
-fn fused_weights(
+fn load_layer(
+    family: &Family,
+    cfg: &FamilyConfig,
+    dims: &LayerDims,
+    i: usize,
+    b: &dyn Backend,
+    take: &mut Take<'_>,
+) -> anyhow::Result<DenseLayer> {
+    let mut require = |name: &str| required(take, b, name);
+    let attn = match family.fused {
+        Fused::None => AttnWeights::load(i, &mut require)?,
+        Fused::QkvAndGateUp => fused_attention(b, dims, i, &mut require)?,
+    };
+    attn.check(dims, i)?;
+    let ffn = match cfg.moe.filter(|spec| spec.is_moe(i)) {
+        Some(spec) => LayerFfn::Moe(MoeFfn::load(spec, dims.n_embd, i, family.ffn_norm, &mut require)?),
+        None => {
+            let ffn = match family.fused {
+                Fused::None => Ffn::load(i, family.ffn_norm, &mut require)?,
+                Fused::QkvAndGateUp => fused_ffn(b, dims, i, family.ffn_norm, &mut require)?,
+            };
+            ffn.check(dims, i)?;
+            LayerFfn::Dense(ffn)
+        }
+    };
+    let post = if family.post_norms {
+        let mut norm = |name: &str| require(&format!("blk.{i}.{name}.weight"));
+        Some((norm("post_attention_norm")?, norm("post_ffw_norm")?))
+    } else {
+        None
+    };
+    let qk_norm = if family.qk_norm { load_qk_norm(family, dims, i, b, take)? } else { None };
+    let qkv_bias = if family.qkv_bias { load_qkv_bias(dims, i, b, take)? } else { [None, None, None] };
+    Ok(DenseLayer { attn, qkv_bias, qk_norm, ffn, post })
+}
+
+/// Layer `i`'s Q and K norms: both, or neither where the family allows it.
+fn load_qk_norm(family: &Family, dims: &LayerDims, i: usize, b: &dyn Backend, take: &mut Take<'_>) -> anyhow::Result<Option<(Tensor, Tensor)>> {
+    let names = ["attn_q_norm", "attn_k_norm"].map(|name| format!("blk.{i}.{name}.weight"));
+    let (q, k) = (take(b, &names[0])?, take(b, &names[1])?);
+    if family.qk_norm_optional && q.is_none() && k.is_none() {
+        return Ok(None);
+    }
+    let q = q.with_context(|| format!("missing tensor {}", names[0]))?;
+    let k = k.with_context(|| format!("missing tensor {}", names[1]))?;
+    dims.check_qk_norm(&q, &k, i)?;
+    Ok(Some((q, k)))
+}
+
+/// Layer `i`'s Q, K and V biases, those the file has.
+fn load_qkv_bias(dims: &LayerDims, i: usize, b: &dyn Backend, take: &mut Take<'_>) -> anyhow::Result<[Option<Tensor>; 3]> {
+    let mut bias = |name: &str, len: usize| -> anyhow::Result<Option<Tensor>> {
+        let bias = take(b, &format!("blk.{i}.{name}.bias"))?;
+        if let Some(bias) = &bias {
+            ensure!(bias.n_elems() == len, "blk.{i}.{name}.bias shape {:?} != [{len}]", bias.shape);
+        }
+        Ok(bias)
+    };
+    Ok([bias("attn_q", dims.q_out())?, bias("attn_k", dims.kv_out())?, bias("attn_v", dims.kv_out())?])
+}
+
+/// Phi-3's attention of layer `i`: `attn_qkv` split into Q, K, V rows (llama.cpp `build_phi3`:
+/// Q at 0, K at `n_embd`, V after), the rest by their usual names.
+fn fused_attention(
     b: &dyn Backend,
     dims: &LayerDims,
     i: usize,
     mut require: impl FnMut(&str) -> anyhow::Result<Tensor>,
-) -> anyhow::Result<DenseWeights> {
+) -> anyhow::Result<AttnWeights> {
     let mut w = |name: &str| require(&format!("blk.{i}.{name}.weight"));
-    let attn_norm = w("attn_norm")?;
+    let norm = w("attn_norm")?;
     let [wq, wk, wv]: [Tensor; 3] = split_rows(b, &w("attn_qkv")?, &dims.qkv_parts(dims.q_out()).1.map(|(_, rows)| rows))
         .map_err(|e| anyhow!("blk.{i}.attn_qkv: {e}"))?
         .try_into()
         .map_err(|_| anyhow!("blk.{i}.attn_qkv: expected 3 parts"))?;
     let wo = w("attn_output")?;
-    let ffn_norm = w("ffn_norm")?;
+    Ok(AttnWeights { norm, wq, wk, wv, wo })
+}
+
+/// Phi-3's FFN of layer `i`: `ffn_up` split into gate, up rows (`ggml_swiglu` silus the first
+/// half).
+fn fused_ffn(
+    b: &dyn Backend,
+    dims: &LayerDims,
+    i: usize,
+    norm: &str,
+    mut require: impl FnMut(&str) -> anyhow::Result<Tensor>,
+) -> anyhow::Result<Ffn<Tensor>> {
+    let mut w = |name: &str| require(&format!("blk.{i}.{name}.weight"));
+    let norm = w(norm)?;
     let [gate, up]: [Tensor; 2] = split_rows(b, &w("ffn_up")?, &[dims.n_ff, dims.n_ff])
         .map_err(|e| anyhow!("blk.{i}.ffn_up: {e}"))?
         .try_into()
         .map_err(|_| anyhow!("blk.{i}.ffn_up: expected 2 parts"))?;
     let down = w("ffn_down")?;
-    Ok(DenseWeights { attn_norm, wq, wk, wv, wo, ffn_norm, gate, up, down })
+    Ok(Ffn { norm, gate, up, down, folds: [None, None] })
 }

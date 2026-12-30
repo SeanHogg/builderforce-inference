@@ -9,14 +9,15 @@ use bfi_gguf::{MetaValue, ModelHeader};
 
 use super::delta::{DeltaAttn, DeltaDims};
 use super::full::FullAttn;
-use super::projections::{required, LayerSource};
+use super::projections::LayerSource;
 use super::{Attn, Qwen35Config, Qwen35Layer, Qwen35Model, ARCH_NAME};
 use crate::dense::{Ffn, LayerDims};
 use crate::hadamard::Folding;
 use crate::kv_plan::{KvShape, SequenceShape};
+use crate::layer_kinds::{is_mtp_name, run_layers};
 use crate::lora::LoraAdapter;
 use crate::qwen3::Qwen3Config;
-use crate::streamed::{Assemble, StreamedConfig, Take};
+use crate::streamed::{required, Assemble, StreamedConfig, Take};
 use crate::weights::refuse_biases;
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
@@ -47,9 +48,7 @@ pub(super) fn check_rope_sections(h: &ModelHeader, n_rot: usize) -> anyhow::Resu
 
 pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
     let mut base = crate::qwen3::parse_attention_config(h, ARCH_NAME)?;
-    // `block_count` includes the MTP blocks, which are not run.
-    base.n_layer = crate::layer_kinds::trunk_layers(h, ARCH_NAME).min(base.n_layer);
-    ensure!(base.n_layer > 0, "{ARCH_NAME}: every block is an MTP block, there is nothing to run");
+    base.n_layer = run_layers(h, ARCH_NAME, base.n_layer)?;
     ensure!(base.n_rot <= base.head_dim, "rope.dimension_count {} is wider than a head of {}", base.n_rot, base.head_dim);
     refuse_biases(h, ARCH_NAME, |name| name.ends_with(".ssm_dt.bias") || is_mtp_name(name, base.n_layer))?;
     check_rope_sections(h, base.n_rot)?;
@@ -133,20 +132,6 @@ fn load_layer(at: &mut LayerSource<'_, '_>, cfg: &Qwen35Config) -> anyhow::Resul
             folds: [at.fold(&["ffn_gate.weight", "ffn_up.weight"], n_embd)?, at.fold(&["ffn_down.weight"], n_ff)?],
         },
     })
-}
-
-fn is_mtp_name(name: &str, n_layer: usize) -> bool {
-    if name.starts_with("mtp.") || name.starts_with("nextn.") {
-        return true;
-    }
-    if let Some(rest) = name.strip_prefix("blk.") {
-        if let Some((idx, _)) = rest.split_once('.') {
-            if let Ok(i) = idx.parse::<usize>() {
-                return i >= n_layer;
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

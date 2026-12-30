@@ -1,7 +1,6 @@
-//! The weights every dense layer has: the two pre-norms,
-//! the Q/K/V/O projections and the SwiGLU gate/up/down. qwen3 and the dense families load
-//! and check them here once. The full-attention block and the gated FFN tail, which qwen35
-//! runs over its own weights too, live here.
+//! The full-attention block and the gated FFN tail of a pre-norm layer, which qwen3, the dense
+//! families and qwen35 all run. The weights of the first two (the pre-norms, the Q/K/V/O
+//! projections and the gate/up/down) are loaded and checked once, in [`layer_weights`].
 
 use std::borrow::Borrow;
 
@@ -12,7 +11,10 @@ use crate::arch::Parts;
 use crate::hadamard::{folded, Fold};
 use crate::state::SeqState;
 use crate::tutil;
-use crate::weights::{check_in_out, last_dim};
+use crate::weights::last_dim;
+
+mod layer_weights;
+pub(crate) use layer_weights::{check_gated, load_gated, AttnWeights, DenseWeights};
 
 /// A full-attention layer's per-head Q/K RMSNorm weights and their epsilon.
 pub(crate) struct QkNorm<'a> {
@@ -178,59 +180,16 @@ impl<T: Borrow<Tensor>> Ffn<T> {
         let input = folded(&self.folds[1], b, &hidden)?;
         let y = residual(b, self.down.borrow(), &input, x, post, eps)?;
         drop(input);
-        if let (true, Storage::F32(values)) = (reusable, hidden.storage) {
-            *spare = values;
-        }
+        keep_spare(spare, hidden, reusable);
         Ok(y)
     }
 }
 
-/// A layer's norms and projections, as the forward pass reads them.
-pub(crate) struct DenseWeights {
-    pub(crate) attn_norm: Tensor,
-    pub(crate) wq: Tensor,
-    pub(crate) wk: Tensor,
-    pub(crate) wv: Tensor,
-    pub(crate) wo: Tensor,
-    pub(crate) ffn_norm: Tensor,
-    pub(crate) gate: Tensor,
-    pub(crate) up: Tensor,
-    pub(crate) down: Tensor,
-}
-
-impl DenseWeights {
-    /// Layer `i`'s weights by GGUF name (`blk.{i}.attn_q.weight`, …) through `get`.
-    pub(crate) fn load(i: usize, mut get: impl FnMut(&str) -> anyhow::Result<Tensor>) -> anyhow::Result<Self> {
-        let mut w = |name: &str| get(&format!("blk.{i}.{name}.weight"));
-        Ok(Self {
-            attn_norm: w("attn_norm")?,
-            wq: w("attn_q")?,
-            wk: w("attn_k")?,
-            wv: w("attn_v")?,
-            wo: w("attn_output")?,
-            ffn_norm: w("ffn_norm")?,
-            gate: w("ffn_gate")?,
-            up: w("ffn_up")?,
-            down: w("ffn_down")?,
-        })
-    }
-
-    /// The FFN half of a layer ([`Ffn::run`]).
-    pub(crate) fn ffn_with(&self, b: &dyn Backend, x: &Tensor, eps: f32, act: Act, post: Option<&Tensor>, spare: &mut Vec<f32>) -> anyhow::Result<Tensor> {
-        let (norm, gate, up, down) = (&self.ffn_norm, &self.gate, &self.up, &self.down);
-        Ffn { norm, gate, up, down, folds: [None, None] }.run(b, x, eps, act, post, spare)
-    }
-
-    /// Every projection of layer `i` against `dims` (errors name `blk.{i}.*`).
-    pub(crate) fn check(&self, dims: &LayerDims, i: usize) -> anyhow::Result<()> {
-        let (e, ff, q_out, kv_out) = (dims.n_embd, dims.n_ff, dims.q_out(), dims.kv_out());
-        check_in_out(&self.wq, e, q_out, i, "attn_q")?;
-        check_in_out(&self.wk, e, kv_out, i, "attn_k")?;
-        check_in_out(&self.wv, e, kv_out, i, "attn_v")?;
-        check_in_out(&self.wo, q_out, e, i, "attn_output")?;
-        check_in_out(&self.gate, e, ff, i, "ffn_gate")?;
-        check_in_out(&self.up, e, ff, i, "ffn_up")?;
-        check_in_out(&self.down, ff, e, i, "ffn_down")
+/// Leave the values of `done`, a result the caller is done with, in `spare` when they are
+/// `reusable`: [`Backend::matmul_swiglu_in`] says so of its own.
+pub(crate) fn keep_spare(spare: &mut Vec<f32>, done: Tensor, reusable: bool) {
+    if let (true, Storage::F32(values)) = (reusable, done.storage) {
+        *spare = values;
     }
 }
 

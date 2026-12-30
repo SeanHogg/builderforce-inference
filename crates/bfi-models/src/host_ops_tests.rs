@@ -11,6 +11,20 @@ fn geglu_one(g: f32, u: f32) -> f32 {
 }
 
 #[test]
+fn a_sum_in_place_takes_as_many_rows_or_one_for_all() {
+    let x = || tutil::f32_tensor(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let sum = |y: Vec<f32>| {
+        let mut x = x();
+        add_in_place(&mut x, &tutil::f32_tensor(vec![y.len()], y)).map(|()| tutil::as_f32(&x).unwrap().to_vec())
+    };
+    assert_eq!(sum(vec![10.0, 20.0]).unwrap(), [11.0, 22.0, 13.0, 24.0]);
+    assert_eq!(sum(vec![10.0, 20.0, 30.0, 40.0]).unwrap(), [11.0, 22.0, 33.0, 44.0]);
+    for other in [vec![], vec![1.0], vec![1.0; 3], vec![1.0; 8]] {
+        assert!(sum(other).is_err());
+    }
+}
+
+#[test]
 fn geglu_matches_ggml_fp16_table_gelu_and_its_clamps() {
     assert_eq!(geglu_one(0.0, 3.0), 0.0);
     assert_eq!(geglu_one(-10.0, 3.0), 0.0, "≤ -10 is 0");

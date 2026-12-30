@@ -1,6 +1,6 @@
 # Mixture-of-experts models, and models larger than memory
 
-Status: design. Nothing here is built yet.
+Status: steps 1 to 3 are being built. Nothing here has run on a real model yet.
 
 Every figure is labelled **computed** (arithmetic on known sizes), **estimated** (a judgement) or **measured**.
 
@@ -39,7 +39,7 @@ A layer's FFN is `Dense(DenseFfn)` or `Moe(MoeFfn)`. For each token row `h` of t
 
 Rules:
 
-- **A token's bits do not depend on its batch.** Tokens are grouped by expert, so each expert runs once per layer over the rows that chose it. The results are kept apart and summed per token in the order its experts ranked, never in the order experts ran.
+- **A token's bits do not depend on its batch.** Tokens are grouped by expert, so each expert runs once per layer over the rows that chose it. Experts always run in ascending index, whatever the wave size, and each adds its weighted result straight into its tokens' rows. A token's sum is therefore always in ascending expert index, and no buffer grows with tokens × experts used. (llama.cpp sums in rank order, a difference of rounding only.) A whole prompt goes through a layer in one pass, so a paging store reads each expert at most once per layer.
 - `expert_group_count > 1`, a gating function other than the two, and any bias a family does not declare are refused by name from the header.
 - The router stays in the precision the file has. LoRA targets on expert tensors are refused by name.
 
@@ -65,10 +65,20 @@ An expert is one slice of each of `ffn_{gate,up,down}_exps.weight` (`[n_expert, 
 ### Paging
 
 - **Read with positioned reads, not a memory map.** The budget is then ours. A map leaves eviction to the system, which on Windows also evicts the KV cache and the dense weights.
-- One `get` reads all its missing experts at once, several reads in flight, because NVMe needs queue depth to reach its rated speed.
+- One `get` reads all its missing experts at once, several reads in flight, because NVMe needs queue depth to reach its rated speed. On Windows, reads through one ordinary file handle are expected to run one at a time (**unmeasured**), so the pager opens several handles to the same file up front, or uses overlapped reads. Step 5 measures read speed at 1 and several in flight before choosing.
 - Eviction is least-recently-used with a use count, so experts that are popular across topics survive one unusual prompt. An expert in use is never evicted.
 - Everything that is not an expert stays resident: embedding, attention, norms, routers, shared experts, dense layers.
 - A read error fails the request with the file and tensor named. It is never retried silently and never yields zeros.
+
+### Reading ahead
+
+A guess may only start a read early. The router still decides which experts run, so a wrong guess costs drive time and never changes output.
+
+- **Next layer.** While layer `l` computes, guess the experts of layer `l + 1` by applying its router to layer `l`'s hidden state, and start reading the ones not cached. This overlaps reading with computing. It does not reduce the bytes a token needs, so it helps little when the drive is already the limit.
+- **Drafted tokens.** Speculative decoding (`--spec-lookup`, `--draft-model`) checks several tokens in one pass, and a wave reads an expert they share once. This can reduce bytes per accepted token; rejected drafts add bytes.
+- Reads for a guess yield to reads a token is waiting for, and a guessed expert never evicts one in use.
+
+Both are **unmeasured**. Step 6 records, with each on and off: guess accuracy, bytes read per accepted token, tokens per second. A guess that does not pay stays off.
 
 ### Choosing
 
@@ -107,7 +117,7 @@ Large GGUFs come as `name-00001-of-0000N.gguf` with `split.count`, `split.no` an
 | 2 | Files in several parts; positioned reads of part of a tensor; `bfi pull` of every part |
 | 3 | Tokenizers and chat templates |
 | 4 | `deepseek2` with MLA |
-| 5 | `PagedExperts`, `BFI_EXPERT_MEMORY`, `/api/ps`, `bfi fit` |
+| 5 | `PagedExperts`, reading ahead, `BFI_EXPERT_MEMORY`, `/api/ps`, `bfi fit` |
 | 6 | Measure on a 64 GB PC with an NVMe drive: hit rate, tokens per second, memory held |
 
 Steps 1 to 3 touch different files and run in parallel. Step 5 is done when a model larger than the machine's memory answers correctly, with the memory it holds inside its budget.

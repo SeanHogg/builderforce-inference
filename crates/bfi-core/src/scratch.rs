@@ -49,7 +49,7 @@ pub(crate) fn with<T: Copy, R>(
 /// For a result that leaves the call, which [`with`] cannot hold: the caller hands back the
 /// one it is done with. Contents are UNSPECIFIED, as in [`with`]. Memory the system refuses
 /// is an error.
-pub(crate) fn reused(mut spare: Vec<f32>, len: usize) -> anyhow::Result<Vec<f32>> {
+pub fn reused(mut spare: Vec<f32>, len: usize) -> anyhow::Result<Vec<f32>> {
     if spare.capacity() < len {
         // Before the new one is made, so the two never take memory together.
         drop(spare);

@@ -90,6 +90,12 @@ pub trait Backend: Send + Sync {
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor>;
     /// `weights`: `[n_out, n_in]` quantized or F32; `x`: `[n_tokens, n_in]` F32; out: `[n_tokens, n_out]` F32.
     fn matmul_q(&self, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor>;
+    /// [`Self::matmul_q`], which may take `spare`, the values of a result the caller is done
+    /// with, for its output ([`Self::matmul_swiglu_in`]). The default frees `spare`.
+    fn matmul_q_in(&self, spare: Vec<f32>, weights: &Tensor, x: &Tensor) -> anyhow::Result<Tensor> {
+        drop(spare);
+        self.matmul_q(weights, x)
+    }
     fn rms_norm(&self, x: &Tensor, weight: &Tensor, eps: f32) -> anyhow::Result<Tensor>;
     /// `x` is `[n_tokens, n_heads, head_dim]`.
     fn rope(&self, x: &mut Tensor, pos: &[i32], params: &RopeParams) -> anyhow::Result<()>;

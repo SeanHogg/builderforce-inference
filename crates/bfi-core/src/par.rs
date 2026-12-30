@@ -15,6 +15,9 @@ use std::cell::Cell;
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use rayon::prelude::*;
 
+mod step;
+pub use step::{for_each_row_step, in_step, zip_map_step};
+
 thread_local! {
     static SEQUENTIAL: Cell<bool> = const { Cell::new(false) };
 }
@@ -110,9 +113,16 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// The pool for a region of a forward step over `n_tokens` tokens ([`decode_sized`]).
+    /// The pool for a region of a forward step over `n_tokens` tokens ([`decode_sized`]), or
+    /// for one over `n_tokens` rows of the longer step that [`in_step`] runs.
     pub fn for_tokens(n_tokens: usize) -> Self {
-        Pool { team: decode_sized(n_tokens) }
+        let pool = Pool { team: decode_sized(step::step_tokens(n_tokens)) };
+        #[cfg(test)]
+        PICKED.with(|p| {
+            let (team, rayon) = p.get();
+            p.set((team + usize::from(pool.team), rayon + usize::from(!pool.team)));
+        });
+        pool
     }
 
     /// Whether this region runs on the spinning team (`crate::team`; rayon elsewhere).
@@ -120,6 +130,20 @@ impl Pool {
     pub fn is_team(self) -> bool {
         self.team
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pools picked on this thread: the team's and rayon's count.
+    static PICKED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// How often `f` picked the team and rayon on this thread.
+#[cfg(test)]
+pub(crate) fn pools_picked(f: impl FnOnce()) -> (usize, usize) {
+    PICKED.with(|p| p.set((0, 0)));
+    f();
+    PICKED.with(Cell::get)
 }
 
 /// Tasks per thread a region is split into (load balance on a busy machine).
@@ -229,17 +253,6 @@ pub fn zip_map<A: Sync, B: Sync, U: Send + Copy + Default>(
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     let _ = pool;
     a.iter().zip(b.iter()).map(|(x, y)| f(x, y)).collect()
-}
-
-/// [`zip_map`] on the pool of an `n_tokens`-token step, for a crate whose elementwise step
-/// has no backend op.
-pub fn zip_map_step<A: Sync, B: Sync, U: Send + Copy + Default>(
-    n_tokens: usize,
-    a: &[A],
-    b: &[B],
-    f: impl Fn(&A, &B) -> U + Sync + Send,
-) -> Vec<U> {
-    zip_map(Pool::for_tokens(n_tokens), a, b, f)
 }
 
 /// An explicit thread request above `MAX_OVERSUBSCRIBE ×` the logical CPUs is clamped.

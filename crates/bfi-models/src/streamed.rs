@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use bfi_core::{resident_supports, Backend, DType, Tensor};
 use bfi_gguf::{ModelHeader, TYPES};
 
@@ -36,6 +36,11 @@ pub enum StreamBackend {
 
 /// Gives the named tensor, or `None` for one the GGUF does not carry.
 pub(crate) type Take<'a> = dyn FnMut(&dyn Backend, &str) -> anyhow::Result<Option<Tensor>> + 'a;
+
+/// Tensor `name` of `take`, which must have it.
+pub(crate) fn required(take: &mut Take<'_>, backend: &dyn Backend, name: &str) -> anyhow::Result<Tensor> {
+    take(backend, name)?.with_context(|| format!("missing tensor {name}"))
+}
 
 /// A family's parsed header, ready to become a model once its tensors have arrived.
 pub(crate) trait StreamedConfig: Send {

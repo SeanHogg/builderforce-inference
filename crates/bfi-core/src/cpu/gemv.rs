@@ -217,12 +217,17 @@ fn run_task(acts: &Acts<'_>, [k0, k1]: &[Option<Kernel<'_>>; 2], r0: usize, epil
 }
 
 /// The activation row of a one-token `x` and its length, checked against every weight;
-/// `None` for more than one token (the caller composes the unfused ops).
+/// `None` for more than one token (the caller composes the unfused ops), and for one row of a
+/// longer step (`par::in_step`): the multi-token path gives it the same bits on that step's
+/// pool, and its time says nothing about a decode's.
 fn one_token<'x>(ws: &[&Tensor], x: &'x Tensor) -> anyhow::Result<Option<&'x [f32]>> {
     for w in ws {
         if matmul_dims(w, x)?.0 != 1 {
             return Ok(None);
         }
+    }
+    if !par::Pool::for_tokens(1).is_team() {
+        return Ok(None);
     }
     Ok(Some(x.as_f32()?))
 }
