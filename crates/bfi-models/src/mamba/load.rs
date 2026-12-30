@@ -36,7 +36,7 @@ pub(super) fn config(h: &ModelHeader) -> Result<Config> {
     // Same per-layer guard as the hybrid decoder. Check the full allocation as
     // well, before shape() sizes its bytes or the backend touches any weights.
     let cells = inner.checked_mul(conv - 1 + state).context("mamba state size overflow")?;
-    ensure!(cells <= 1 << 24, "mamba: too many recurrent values per layer");
+    ensure!(cells <= 1 << 24, "mamba: too many recurrent state values per layer");
     ensure!(cells.checked_mul(layers).and_then(|n| n.checked_mul(4)).is_some_and(|n| n <= isize::MAX as usize),
         "mamba: recurrent state does not fit address space");
     let embedding = h.tensor("token_embd.weight")?;
