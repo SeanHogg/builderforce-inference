@@ -1,0 +1,68 @@
+name: Native CPU live cache check
+on:
+  push:
+    branches: ['bench/resident-p1']
+    paths: ['.github/workflows/resident-p1.yml', 'scripts/hybrid-p1/**']
+permissions:
+  contents: read
+env:
+  BASE: 6ebc3d5064663f4fe6d84d84d7a4bbe392d9b76f
+  CANDIDATE: f4a3bb00bc9d7347407b9258a982bf2f619b58df
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.100.1
+      - name: Verify the checkpoints and run the live cache regression tests
+        run: |
+          set -euo pipefail
+          echo "BFI_THREADS=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)" >> "$GITHUB_ENV"
+          node --test scripts/hybrid-p1/check.test.mjs
+          node scripts/hybrid-p1/resident.mjs models
+          (cd candidate && cargo test --locked --release -p bfi-engine --lib regression_live_rows)
+      - name: Time the unmodified addons, then check sampler bits in separate processes
+        run: |
+          set -euo pipefail
+          build_pair() {
+            for build in base candidate; do
+              (
+                cd "$build"
+                cargo build --locked --release -p bfi-node --no-default-features
+                cp target/release/libbfi_node.so target/release/p1.node
+              )
+            done
+          }
+          build_pair
+          node scripts/hybrid-p1/resident.mjs time
+          node scripts/hybrid-p1/resident.mjs instrument
+          build_pair
+          node scripts/hybrid-p1/resident.mjs verify
+      - name: Report observations
+        if: always()
+        run: if [[ -f resident-out/summary.md ]]; then cat resident-out/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: resident-p1
+          path: resident-out/
+          retention-days: 14
+          if-no-files-found: warn

@@ -1,6 +1,6 @@
 // One model, one process, one cache budget. The same three JSON strings run with both budgets.
 import assert from 'node:assert/strict';
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, statSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -44,7 +44,20 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     assert.equal(engine.backend, 'cpu');
     const answers = {};
     for (const [name, json] of Object.entries(turns(context))) {
-      answers[name] = await chat(engine, json);
+      const root = process.env.P1_TEMP;
+      if (root) {
+        process.env.P1_TRACE = root + '-' + name + '.raw';
+        process.env.P1_LIVE = root + '-' + name + '.live';
+      }
+      const row = answers[name] = await chat(engine, json);
+      if (root) {
+        const bytes = readFileSync(process.env.P1_TRACE);
+        assert(bytes.length >= row.generated * 4);
+        row.traceBytes = bytes.length;
+        row.traceHash = sha(bytes);
+        row.live = existsSync(process.env.P1_LIVE);
+        unlinkSync(process.env.P1_TRACE);
+      }
     }
     const peakBytes = process.resourceUsage().maxRSS * 1024;
     console.log(JSON.stringify({ loadMs, peakBytes, prefixCacheBudgetBytes, answers }));
