@@ -1,6 +1,6 @@
 {
   "name": "@seanhogg/bfi-web",
-  "version": "2026.12.29",
+  "version": "2026.12.30",
   "description": "Run GGUF models in the browser: 1-bit Bonsai on WebGPU, and Qwen3, Llama, Gemma 3 and Phi-3 on the CPU (wasm SIMD128).",
   "license": "MIT",
   "repository": {

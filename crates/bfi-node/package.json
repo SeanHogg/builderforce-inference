@@ -1,6 +1,6 @@
 {
   "name": "@seanhogg/bfi-node",
-  "version": "2026.12.29",
+  "version": "2026.12.30",
   "description": "Run GGUF models inside a Node process: Qwen3, Llama, Gemma 3, Phi-3 and 1-bit Bonsai on the CPU, with native GPU support for selected formats.",
   "license": "MIT",
   "repository": {
