@@ -79,7 +79,7 @@ fn regression_what_one_architecture_refuses_is_refused_for_it() {
         assert_eq!(refusal("qwen35", &[(key, None)]), format!("missing GGUF metadata qwen35.{key}"));
     }
     assert!(refusal("qwen35", &[("ssm.state_size", Some(1 << 40))]).contains("values a layer"));
-    assert!(refusal("mamba", &[]).starts_with("unsupported architecture 'mamba'"));
+    assert!(refusal("not_a_model", &[]).starts_with("unsupported architecture 'not_a_model'"));
 }
 
 #[test]
