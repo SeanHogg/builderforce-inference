@@ -15,14 +15,14 @@ test('the bundled bfi lives at <appRoot>/bfi/bfi[.exe] with its notices (the ext
   assert.equal(bfiBinaryName('win32'), 'bfi.exe');
   assert.equal(bfiBinaryName('darwin'), 'bfi');
   assert.equal(bfiBinaryName('linux'), 'bfi');
-  assert.deepEqual(bfiBundleFiles('win32'), ['bfi/bfi.exe', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES']);
-  assert.deepEqual(bfiBundleFiles('linux'), ['bfi/bfi', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES']);
+  assert.deepEqual(bfiBundleFiles('win32'), ['bfi/bfi.exe', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES', 'bfi/NOTICE.md']);
+  assert.deepEqual(bfiBundleFiles('linux'), ['bfi/bfi', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES', 'bfi/NOTICE.md']);
 });
 
 test('missingBfiFiles reports what is absent and accepts Windows separators', () => {
-  assert.deepEqual(missingBfiFiles('win32', ['bfi\\bfi.exe', 'bfi\\LICENSE', 'bfi\\THIRD_PARTY_NOTICES']), []);
-  assert.deepEqual(missingBfiFiles('linux', ['./bfi/bfi', 'bfi/LICENSE']), ['bfi/THIRD_PARTY_NOTICES']);
-  assert.deepEqual(missingBfiFiles('darwin', []), ['bfi/bfi', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES']);
+  assert.deepEqual(missingBfiFiles('win32', ['bfi\\bfi.exe', 'bfi\\LICENSE', 'bfi\\THIRD_PARTY_NOTICES', 'bfi\\NOTICE.md']), []);
+  assert.deepEqual(missingBfiFiles('linux', ['./bfi/bfi', 'bfi/LICENSE']), ['bfi/THIRD_PARTY_NOTICES', 'bfi/NOTICE.md']);
+  assert.deepEqual(missingBfiFiles('darwin', []), ['bfi/bfi', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES', 'bfi/NOTICE.md']);
   // A Windows binary name does not satisfy a Unix bundle.
-  assert.deepEqual(missingBfiFiles('linux', ['bfi/bfi.exe', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES']), ['bfi/bfi']);
+  assert.deepEqual(missingBfiFiles('linux', ['bfi/bfi.exe', 'bfi/LICENSE', 'bfi/THIRD_PARTY_NOTICES', 'bfi/NOTICE.md']), ['bfi/bfi']);
 });

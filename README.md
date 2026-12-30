@@ -343,8 +343,12 @@ Dispatch bfi-node or bfi-web to force a build. Only main can publish. Pushes to
 
 ## License
 
-MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
-keep the copyright notice and permission notice in [LICENSE](./LICENSE).
+MIT © 2026 Sean Hogg. You may use, change and sell this code.
+
+- **If you use the code, attribution is required.** Any copy, or substantial part of it, must keep the copyright notice and permission notice in [LICENSE](./LICENSE).
+- **If you read it and build on its ideas, please credit it** with a link to this project.
+
+[NOTICE.md](./NOTICE.md) has the wording to paste, and says where work by others is credited.
 
 Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
 the notices in [THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES), which cover the Rust crates in the shipped binaries too.

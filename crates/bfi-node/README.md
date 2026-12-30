@@ -122,9 +122,13 @@ feature, which must not unify into the native `bfi` binary in a bare `cargo buil
 
 ## License
 
-MIT © 2026 Sean Hogg. You may use, change and sell this code. Any copy, or substantial part of it, must
-keep the copyright notice and permission notice in [LICENSE](https://github.com/SeanHogg/builderforce-inference/blob/main/LICENSE).
+MIT © 2026 Sean Hogg. You may use, change and sell this code.
+
+- **If you use the code, attribution is required.** Any copy, or substantial part of it, must keep the copyright notice and permission notice in [LICENSE](https://github.com/SeanHogg/builderforce-inference/blob/main/LICENSE).
+- **If you read it and build on its ideas, please credit it** with a link to this project.
+
+[NOTICE.md](https://github.com/SeanHogg/builderforce-inference/blob/main/NOTICE.md) has the wording to paste, and says where work by others is credited.
 
 Parts are ported from ggml, llama.cpp and ik_llama.cpp: any copy must also keep
 the notices in [THIRD_PARTY_NOTICES](https://github.com/SeanHogg/builderforce-inference/blob/main/THIRD_PARTY_NOTICES),
-which cover the Rust crates in the binary too. Both files are in the npm package.
+which cover the Rust crates in the binary too. All three files are in the npm package.

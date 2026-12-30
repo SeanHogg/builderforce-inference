@@ -16,7 +16,8 @@
     "bfi_node.*.node",
     "README.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES"
+    "THIRD_PARTY_NOTICES",
+    "NOTICE.md"
   ],
   "engines": {
     "node": ">=18"

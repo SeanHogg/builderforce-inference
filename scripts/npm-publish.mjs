@@ -9,9 +9,9 @@
 // NPM_PROVENANCE=false drops `--provenance` (e.g. a private fork).
 // A package dir may hold `platforms.json` ({"platforms":[…]}); a `files` glob such as
 // `bfi_node.*.node` is then expanded to one required file per platform.
-// LICENSE and THIRD_PARTY_NOTICES are copied from the repository root into the package dir first
-// (gitignored there); package.json `files` names both, so the checks below require them. The second must be the one
-// the build jobs made (rust-std-notices.mjs collect), with the notices of the Rust standard library.
+// LICENSE, THIRD_PARTY_NOTICES and NOTICE.md are copied from the repository root into the package dir first
+// (gitignored there); package.json `files` names all three, so the checks below require them.
+// THIRD_PARTY_NOTICES must be the one the build jobs made (rust-std-notices.mjs collect), with the notices of the Rust standard library.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -96,7 +96,7 @@ export function resolveTagTarget({ alreadyPublished, spec, sha }, exec = runCapt
   return { target };
 }
 
-/** LICENSE and THIRD_PARTY_NOTICES of `from` in the package; throws when the second is the committed file, not a build's. */
+/** The BFI_NOTICES of `from` in the package; throws when THIRD_PARTY_NOTICES is the committed file, not a build's. */
 export function addNotices(dir, from = REPO_ROOT) {
   requireStd('THIRD_PARTY_NOTICES', readFileSync(join(from, 'THIRD_PARTY_NOTICES'), 'utf8'));
   copyNotices(dir, from);

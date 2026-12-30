@@ -137,7 +137,7 @@ function installVsix(vsix, extensionId, { platform, arch }) {
 
 /**
  * Step 5b: the `bfi` CLI at `<appRoot>/bfi/bfi[.exe]` (the path the Builderforce extension reads), with the
- * repository's LICENSE and THIRD_PARTY_NOTICES beside it. Copied into the packaged app, so the installers
+ * repository's LICENSE, THIRD_PARTY_NOTICES and NOTICE.md beside it. Copied into the packaged app, so the installers
  * (and, on macOS, the signing pass over every Mach-O file) pick it up.
  */
 function installBfi(bfi, { platform, arch }) {

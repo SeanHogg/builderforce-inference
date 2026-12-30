@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fails unless the bundled `bfi` CLI (with LICENSE and THIRD_PARTY_NOTICES) is at `<appRoot>/bfi/`, both in
+// Fails unless the bundled `bfi` CLI (with LICENSE, THIRD_PARTY_NOTICES and NOTICE.md) is at `<appRoot>/bfi/`, both in
 // the packaged app (where it is also run: `bfi --version`) and inside the installer made from it
 // (.deb listed with dpkg-deb; .dmg mounted read-only; the Windows setup .exe installed silently into a
 // scratch folder, as there is no Inno listing tool on the runner).

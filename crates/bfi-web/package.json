@@ -30,7 +30,8 @@
     "pkg-threads/snippets",
     "README.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES"
+    "THIRD_PARTY_NOTICES",
+    "NOTICE.md"
   ],
   "sideEffects": false,
   "keywords": ["webgpu", "wasm", "llm", "gguf", "bonsai", "inference"],

@@ -303,7 +303,7 @@ jobs:
         shell: pwsh
         run: ./app/scripts/sign-windows.ps1 -Config "$env:RUNNER_TEMP/sign.json" -Path "$env:SYNAPSE_BUILD_DIR/out" -Include '*.exe'
 
-      # Fails the leg (so nothing is uploaded or published) unless bfi, LICENSE and THIRD_PARTY_NOTICES
+      # Fails the leg (so nothing is uploaded or published) unless bfi, LICENSE, THIRD_PARTY_NOTICES and NOTICE.md
       # are at <appRoot>/bfi/ in the packaged app and inside the .deb / .dmg.
       - name: Verify the bundled bfi
         shell: bash

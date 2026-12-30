@@ -1,3 +1,4 @@
 # Copied from the repository root by scripts/npm-publish.mjs when the package is published.
 /LICENSE
 /THIRD_PARTY_NOTICES
+/NOTICE.md

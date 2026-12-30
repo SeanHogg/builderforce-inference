@@ -21,7 +21,7 @@ The first-run Welcome page offers **New Project from Starter** without a Copilot
 | `scripts/lib.mjs` | Pure helpers: `mergeProduct`, `installerName`, `gulpTask`, `appRootPath`, the bundled-`bfi` paths. |
 | `scripts/lib.test.mjs`, `scripts/bundle.test.mjs` | `node:test` tests for the helpers (`node --test app/scripts`). |
 | `scripts/build.mjs` | The build CLI. |
-| `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE` and `THIRD_PARTY_NOTICES` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg` / the silently installed Windows setup. |
+| `scripts/check-bundle.mjs` | CI gate: fails unless `bfi`, `LICENSE`, `THIRD_PARTY_NOTICES` and `NOTICE.md` are at `<appRoot>/bfi/` in the packaged app (and `bfi --version` runs) and inside the `.deb` / `.dmg` / the silently installed Windows setup. |
 | `scripts/sign-macos.mjs` | Inside-out macOS signing of the packaged `.app` (tested in `sign-macos.test.mjs`). |
 | `scripts/make-dmg.mjs` | Creates the `.dmg`. Repeats `hdiutil create`, three attempts at most, only for "Resource busy" (tested in `make-dmg.test.mjs`). |
 | `../.github/workflows/synapse.yml` | CI matrix: win32-x64, darwin-arm64, darwin-x64, linux-x64. |
@@ -50,7 +50,7 @@ The build runs in stages (`--stage fetch|package|installer|all`, default `all`) 
    icons, run `npm ci` and the upstream `-min` gulp task, then unpack both VSIX files into the PACKAGED app's built-in extensions folder
    (`VSCode-<plat>-<arch>/resources/app/extensions/<publisher>.<name>`; on macOS `BuilderForce Desktop.app/Contents/Resources/app/extensions/`),
    and copy the `--bfi` binary to `<appRoot>/bfi/bfi[.exe]` (`appRoot` = `resources/app`, `vscode.env.appRoot` at run time) with the
-   repository's `LICENSE` and `THIRD_PARTY_NOTICES` beside it. The Builderforce extension looks for `bfi` at exactly that path.
+   repository's `LICENSE`, `THIRD_PARTY_NOTICES` and `NOTICE.md` beside it. The Builderforce extension looks for `bfi` at exactly that path.
 3. CI signs the packaged app here: macOS `scripts/sign-macos.mjs` (every Mach-O file found by magic bytes, inside-out, then helper bundles, then the main bundle, then `codesign --verify --deep --strict`) with `build/darwin/entitlements.plist` (includes microphone access for dictation; one entitlements file signs the main app and every helper, whereas upstream's `build/darwin/sign.js` uses separate Renderer/GPU/Plugin sets, which are not reproduced offline); Windows
    `scripts/sign-windows.ps1` over every `.exe`/`.dll` (looks up `signtool.exe` in the Windows SDK for the `.pfx` path).
 4. `installer`: upstream's installer tasks in order (Windows `user-setup`, after `inno-updater` ran in the package stage so it is signed; Linux `prepare-deb` then `build-deb`), or on

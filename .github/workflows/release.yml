@@ -15,7 +15,7 @@
 # --latest=false, so releases/latest stays on Synapse.
 #
 # Assets are named `bfi-<target><ext>` and `bf-context-<target><ext>`, plus
-# `bf-teach-helper-<target><ext>` for Windows and macOS, LICENSE, THIRD_PARTY_NOTICES and
+# `bf-teach-helper-<target><ext>` for Windows and macOS, LICENSE, THIRD_PARTY_NOTICES, NOTICE.md and
 # SHA256SUMS (sha256sum format over every other asset).
 #
 # Dry run: dispatch with dry_run=true. It runs the tests and the four builds and uploads the
@@ -320,7 +320,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp LICENSE THIRD_PARTY_NOTICES dist/
+          cp LICENSE THIRD_PARTY_NOTICES NOTICE.md dist/
           # Actions artifacts drop the executable bit; restore it so the release files run as downloaded.
           chmod +x dist/bfi-* dist/bf-context-* dist/bf-teach-helper-*
           cd dist

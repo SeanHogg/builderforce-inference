@@ -84,7 +84,7 @@ export function builtinExtensionsPath(platform, arch) {
 }
 
 /**
- * The bundled `bfi` CLI: `<appRoot>/bfi/bfi[.exe]`, with LICENSE and THIRD_PARTY_NOTICES beside it.
+ * The bundled `bfi` CLI: `<appRoot>/bfi/bfi[.exe]`, with LICENSE, THIRD_PARTY_NOTICES and NOTICE.md beside it.
  * The Builderforce extension looks for the binary at exactly this path; do not move it.
  */
 export const BFI_DIR = 'bfi';

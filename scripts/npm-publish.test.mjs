@@ -140,7 +140,7 @@ test('regression: platforms.json matches the bfi-node.yml build matrix', () => {
   assert.deepEqual([...matrix].sort(), [...listed].sort());
 });
 
-test('copyNotices: both files byte for byte, and a missing one throws', () => {
+test('copyNotices: every file byte for byte, and a missing one throws', () => {
   const to = mkdtempSync(join(tmpdir(), 'bfi-notices-'));
   const from = mkdtempSync(join(tmpdir(), 'bfi-root-'));
   try {
@@ -162,6 +162,7 @@ test('regression: a package is not published with the committed notices, which l
     const built = `crates\n${STD_BEGIN}\nx\n${STD_END}\n`;
     writeFileSync(join(from, 'LICENSE'), 'MIT');
     writeFileSync(join(from, 'THIRD_PARTY_NOTICES'), built);
+    writeFileSync(join(from, 'NOTICE.md'), 'Keep it');
     addNotices(to, from);
     assert.equal(readFileSync(join(to, 'THIRD_PARTY_NOTICES'), 'utf8'), built);
   } finally {
@@ -169,8 +170,13 @@ test('regression: a package is not published with the committed notices, which l
   }
 });
 
+test('regression: NOTICE.md names the copyright holder of LICENSE', () => {
+  const [holder] = /^Copyright .+$/m.exec(readFileSync(join(REPO_ROOT, 'LICENSE'), 'utf8'));
+  assert.ok(readFileSync(join(REPO_ROOT, 'NOTICE.md'), 'utf8').split(/\r?\n/).includes(holder.trim()), holder);
+});
+
 for (const crate of ['bfi-node', 'bfi-web']) {
-  test(`regression: ${crate} ships LICENSE and THIRD_PARTY_NOTICES, and never commits the copies`, () => {
+  test(`regression: ${crate} ships LICENSE, THIRD_PARTY_NOTICES and NOTICE.md, and never commits the copies`, () => {
     // regression: both packages reached npm with neither file.
     const dir = join(REPO_ROOT, 'crates', crate);
     const { files } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
