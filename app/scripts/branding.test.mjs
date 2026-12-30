@@ -89,3 +89,18 @@ test('regression: gulp-electron names the Windows executable exactly as Inno exp
   assert.equal(product.nameShort + '.exe', 'BuilderForce Desktop.exe');
   assert.match(patch, /^\+\t\tconst packageJsonUpdates: Record<string, unknown> = \{ name: platform === 'win32' \? product\.nameShort : name, version \};$/m);
 });
+
+test('regression: only the Desktop .30 tag push pins the verified .357 VSIX before Marketplace lookup', () => {
+  const flow = read('../../.github/workflows/synapse.yml').replaceAll('\r\n', '\n');
+  const guard = 'elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/synapse-v2026.12.30 ]]; then';
+  const start = flow.indexOf(guard);
+  const end = flow.indexOf('elif [[ -n "$BF_URL" ]]');
+  assert.ok(flow.includes('inputs.builderforce_vsix_url || vars.BUILDERFORCE_VSIX_URL'));
+  assert.ok(flow.includes('if [[ "$VERIFY_ONLY" == true && -n "$BF_CI_TAG" ]]; then'));
+  const draft = flow.indexOf('gh release download "$BF_CI_TAG"');
+  assert.ok(draft >= 0 && draft < start && start < end);
+  const pin = flow.slice(start, end);
+  assert.ok(pin.includes('https://open-vsx.org/api/builderforce/builderforce-ai/2026.11.357/file/builderforce.builderforce-ai-2026.11.357.vsix'));
+  assert.ok(pin.includes('90a9fd24251784e34c5efa647ee005659f7b58129d5d762541925e0d22c7359e'));
+  assert.match(pin, /curl -fsSL --retry 3 --retry-all-errors .* -o "\$vsix"\n +node -e .*createHash\("sha256"\).*\.equal\(digest, process\.argv\[2\]\).* "\$vsix" "\$sha256"/);
+});

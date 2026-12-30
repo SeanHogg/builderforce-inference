@@ -180,6 +180,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/vsix"
           if [[ "$VERIFY_ONLY" == true && -n "$BF_CI_TAG" ]]; then
             gh release download "$BF_CI_TAG" --pattern builderforce.vsix --dir "$RUNNER_TEMP/vsix"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/synapse-v2026.12.30 ]]; then
+            # Marketplace still served .356 at release time. Bundle the verified .357 bytes.
+            vsix="$RUNNER_TEMP/vsix/builderforce.vsix"
+            sha256=90a9fd24251784e34c5efa647ee005659f7b58129d5d762541925e0d22c7359e
+            curl -fsSL --retry 3 --retry-all-errors https://open-vsx.org/api/builderforce/builderforce-ai/2026.11.357/file/builderforce.builderforce-ai-2026.11.357.vsix -o "$vsix"
+            node -e 'const digest = require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"); require("node:assert/strict").equal(digest, process.argv[2])' "$vsix" "$sha256"
           elif [[ -n "$BF_URL" ]]; then
             curl -fsSL --retry 3 --retry-all-errors "$BF_URL" -o "$RUNNER_TEMP/vsix/builderforce.vsix"
           else
