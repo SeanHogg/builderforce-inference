@@ -15,6 +15,7 @@ const CTX: usize = 128;
 /// Next-token logits are a function of the WHOLE history (and, for the recurrent toy, a
 /// running sum), so a wrongly restored state shows up as different logits.
 struct Toy {
+    ctx: usize,
     recurrent: bool,
     forwarded: Arc<AtomicUsize>,
     /// `n_vocab` (the speculative tests give a draft a different one).
@@ -38,7 +39,7 @@ impl Model for Toy {
         self.vocab
     }
     fn n_ctx(&self) -> usize {
-        CTX
+        self.ctx
     }
     fn n_head(&self) -> usize {
         1
@@ -50,7 +51,8 @@ impl Model for Toy {
         1
     }
     fn forward(&self, tokens: &[u32], _pos: &[i32], state: &mut SeqState) -> anyhow::Result<Logits> {
-        anyhow::ensure!(state.n + tokens.len() <= CTX, "toy KV overflow");
+        anyhow::ensure!(state.n + tokens.len() <= self.ctx, "toy KV overflow");
+        state.make_room(tokens.len(), self.ctx)?;
         self.forwarded.fetch_add(tokens.len(), Ordering::SeqCst);
         for &t in tokens {
             let n = state.n;
@@ -71,7 +73,7 @@ impl Model for Toy {
     fn state_layout(&self) -> StateLayout {
         StateLayout {
             n_layer: 1,
-            n_ctx: CTX,
+            n_ctx: self.ctx,
             n_head_kv: 1,
             head_dim: 1,
             kv_values: Default::default(),
@@ -96,7 +98,7 @@ fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {
 
 fn toy_runner(recurrent: bool, vocab: usize, skew: Option<usize>) -> (Runner, Arc<AtomicUsize>) {
     let forwarded = Arc::new(AtomicUsize::new(0));
-    let model = Toy { recurrent, forwarded: forwarded.clone(), vocab, skew };
+    let model = Toy { ctx: CTX, recurrent, forwarded: forwarded.clone(), vocab, skew };
     (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap(), crate::runner::CPU_PREFILL_YIELD_TOKENS), forwarded)
 }
 
@@ -387,5 +389,48 @@ fn regression_cpu_prefill_polls_for_abort_between_larger_groups_and_keeps_the_ta
         let actual = block_on(prefill(&mut model, &ids, &TestHost, &|| false)).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(model.n_past(), ids.len());
+    }
+}
+
+#[test]
+fn regression_small_qwen_reserves_once_after_abort_and_context_checks() {
+    let make = |params, group| {
+        let model = Toy {
+            ctx: 512, recurrent: false, forwarded: Arc::new(AtomicUsize::new(0)), vocab: V, skew: None,
+        };
+        Runner::Cpu(Session::try_new(Box::new(model), params).unwrap(), group)
+    };
+    let rows = |m: &Runner| match m {
+        Runner::Cpu(s, _) => s.state().host().unwrap().k[0].shape[0],
+        #[cfg(feature = "webgpu")]
+        Runner::Gpu(_) => unreachable!(),
+    };
+    let ids = prompt(300, 2);
+    let mut baseline = make(600_000_000, 4);
+    let expected = block_on(prefill(&mut baseline, &ids, &TestHost, &|| false)).unwrap();
+    assert_eq!(rows(&baseline), 512);
+    let mut bigger = make(1_700_000_000, 16);
+    block_on(prefill(&mut bigger, &ids, &TestHost, &|| false)).unwrap();
+    assert_eq!(rows(&bigger), 512);
+    for group in [16, 32] {
+        let mut m = make(600_000_000, group);
+        let err = block_on(prefill(&mut m, &ids, &TestHost, &|| true)).unwrap_err();
+        assert_eq!(err.kind, Kind::Aborted);
+        assert_eq!(rows(&m), 256);
+        let err = block_on(prefill(&mut m, &prompt(513, 2), &TestHost, &|| false)).unwrap_err();
+        assert_eq!(err.kind, Kind::ContextExceeded);
+        assert_eq!((m.n_past(), rows(&m)), (0, 256));
+        let logits = block_on(prefill(&mut m, &ids, &TestHost, &|| false)).unwrap();
+        assert_eq!(logits, expected);
+        assert_eq!(rows(&m), 316);
+        for _ in 0..16 {
+            block_on(m.logits(&[1], &TestHost)).unwrap();
+        }
+        assert_eq!((m.n_past(), rows(&m)), (316, 316));
+        block_on(m.logits(&[1], &TestHost)).unwrap();
+        assert_eq!((m.n_past(), rows(&m)), (317, 512));
+        let mut full = make(600_000_000, group);
+        block_on(prefill(&mut full, &prompt(509, 2), &TestHost, &|| false)).unwrap();
+        assert_eq!(rows(&full), 512);
     }
 }

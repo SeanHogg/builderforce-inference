@@ -228,7 +228,7 @@ async fn prefill(
         if stop() {
             return Err(error(Kind::Aborted, ""));
         }
-        model.prefill(part, host).await?;
+        model.prefill(part, prompt.len(), host).await?;
     }
     if stop() {
         return Err(error(Kind::Aborted, ""));

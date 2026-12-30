@@ -75,6 +75,16 @@ impl Session {
         self.state.rewind_or_clear(n);
     }
 
+    /// Reserve a known prompt on an empty sequence without advancing it. A short
+    /// reply can use the same rows. Longer replies keep the normal growth policy.
+    pub fn reserve_fresh_prompt(&mut self, tokens: usize) -> Result<()> {
+        const DECODE_HEADROOM: usize = 16;
+        let ctx = self.n_ctx();
+        ensure!(self.state.n == 0, "reserve_fresh_prompt needs an empty sequence");
+        ensure!(tokens <= ctx, "{CONTEXT_EXCEEDED}: {tokens} prompt tokens > {ctx} context");
+        self.state.make_room(tokens, ctx.min(tokens.saturating_add(DECODE_HEADROOM)))
+    }
+
     /// Append a leading prompt group and discard its output, which is not computed where the
     /// model can do without. The final group still needs [`Self::forward`] for the next-token
     /// logits.
