@@ -102,7 +102,7 @@ jobs:
           cargo check -p bfi -p bfi-server -p bfi-runtime --features bfi/webgpu --tests
       # The release build has a GPU feature, and its automatic choice is still the CPU.
       - name: Test that the release build tunes the CPU
-        run: cargo test -p bfi --features webgpu --lib tune::
+        run: 'cargo test -p bfi --features webgpu --lib tune::'
       - name: Install Teach test dependencies
         run: |
           sudo apt-get update

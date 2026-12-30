@@ -71,9 +71,9 @@ fn named_device(requested: Option<&str>) -> Result<Option<DeviceChoice>, CoreErr
 mod tests {
     use super::*;
 
-    fn host_name(choice: DeviceChoice) -> &'static str {
+    fn host_name(choice: DeviceChoice) -> String {
         match choice {
-            DeviceChoice::Host(b) => b.name(),
+            DeviceChoice::Host(b) => b.name().to_string(),
             DeviceChoice::Resident(kind) => panic!("{kind:?} is not a host backend"),
             DeviceChoice::Fastest => panic!("nothing asked for a measurement"),
         }
