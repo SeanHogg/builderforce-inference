@@ -168,7 +168,28 @@ async fn begin(
     }
     let logits = match cached_logits {
         Some(l) => l,
-        None => prefill(model, &ids[reused..], host, stop).await?,
+        None => {
+            let mut from = reused;
+            // Chat templates can change the assistant preamble when a reply
+            // becomes history. Save a complete recurrent boundary just before
+            // that suffix. Keep the same group boundaries as ordinary prefill.
+            if model.is_recurrent() && model.cheap_snapshot() && prefix.fits(1)
+                && ids.len() - reused >= bfi_prefix::BLOCK + 32
+            {
+                let group = model.prefill_group();
+                let cut = reused + (ids.len() - reused - 32) / group * group;
+                if cut > reused {
+                    let boundary = prefill(model, &ids[reused..cut], host, stop).await?;
+                    if let Runner::Cpu(s, ..) = &*model {
+                        if prefix.spare_checkpoint(s.state(), boundary.len()) {
+                            model.snapshot(prefix, &ids[..cut], &boundary).await?;
+                        }
+                    }
+                    from = cut;
+                }
+            }
+            prefill(model, &ids[from..], host, stop).await?
+        }
     };
     // Cache the prompt state too (the native engine does), so an aborted or regenerated
     // request and a recurrent model — which only resumes at an entry's end — can reuse
