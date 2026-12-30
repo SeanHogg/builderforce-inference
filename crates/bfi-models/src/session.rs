@@ -75,14 +75,15 @@ impl Session {
         self.state.rewind_or_clear(n);
     }
 
-    /// Reserve a known prompt on an empty sequence without advancing it. A short
+    /// Reserve remaining rows after the initial prompt capacity fills. A short
     /// reply can use the same rows. Longer replies keep the normal growth policy.
-    pub fn reserve_fresh_prompt(&mut self, tokens: usize) -> Result<()> {
+    pub fn reserve_prompt_tail(&mut self, tokens: usize) -> Result<()> {
         const DECODE_HEADROOM: usize = 16;
         let ctx = self.n_ctx();
-        ensure!(self.state.n == 0, "reserve_fresh_prompt needs an empty sequence");
+        let held = self.state.n;
+        ensure!(held <= tokens, "prompt shorter than the cached rows");
         ensure!(tokens <= ctx, "{CONTEXT_EXCEEDED}: {tokens} prompt tokens > {ctx} context");
-        self.state.make_room(tokens, ctx.min(tokens.saturating_add(DECODE_HEADROOM)))
+        self.state.make_room(tokens - held, ctx.min(tokens.saturating_add(DECODE_HEADROOM)))
     }
 
     /// Append a leading prompt group and discard its output, which is not computed where the

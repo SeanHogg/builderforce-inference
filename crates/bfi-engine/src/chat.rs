@@ -224,18 +224,28 @@ async fn prefill(
 ) -> Result<Vec<f32>, EngineError> {
     let group = model.prefill_group();
     let (lead, last) = bfi_models::prompt_groups(prompt, group);
-    for (index, part) in lead.chunks(group).enumerate() {
+    let boundary = model.fresh_prompt_boundary();
+    let before_group = |model: &mut Runner, fed: usize| {
         if stop() {
             return Err(error(Kind::Aborted, ""));
         }
-        if index == 0 {
-            model.reserve_fresh_prompt(prompt.len())?;
+        if let Some(cut) = boundary {
+            if fed == 0 && prompt.len() > model.n_ctx() {
+                return Err(error(Kind::ContextExceeded, "prompt exceeds model context"));
+            }
+            // Use the initial cache first. Early cancellation avoids committing
+            // any of the remaining prompt, even when only the final group is left.
+            if fed == cut {
+                model.reserve_prompt_tail(prompt.len())?;
+            }
         }
+        Ok(())
+    };
+    for (index, part) in lead.chunks(group).enumerate() {
+        before_group(model, index * group)?;
         model.prefill(part, host).await?;
     }
-    if stop() {
-        return Err(error(Kind::Aborted, ""));
-    }
+    before_group(model, lead.len())?;
     model.logits(last, host).await
 }
 
