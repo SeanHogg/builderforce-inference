@@ -55,6 +55,12 @@ pub fn copied<T: Copy>(values: &[T]) -> anyhow::Result<Vec<T>> {
     Ok(copy)
 }
 
+/// `spare` if it is `len` bytes and its allocation no more; what it holds stays. Any other is
+/// freed here, before its owner asks for a new one, so the two never take memory together.
+pub(crate) fn fitting(spare: Vec<u8>, len: usize) -> Option<Vec<u8>> {
+    (spare.len() == len && spare.capacity() == len).then_some(spare)
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context;

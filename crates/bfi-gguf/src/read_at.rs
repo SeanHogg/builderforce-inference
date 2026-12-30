@@ -17,6 +17,31 @@ pub(crate) fn reopen(file: &File) -> io::Result<File> {
 /// a new object. A file system that has none to give is reported, and its reads queue.
 #[cfg(windows)]
 pub(crate) fn reopen(file: &File) -> io::Result<File> {
+    reopen_with(file, 0).or_else(|why| {
+        eprintln!("bfi: the model file cannot be opened a second time ({why}), so its reads run one at a time");
+        file.try_clone()
+    })
+}
+
+/// A handle to the open `file` whose reads go past the system's file cache, straight into the
+/// memory they are given. `None` on a system where this reader has no such reads.
+#[cfg(not(windows))]
+pub(crate) fn reopen_uncached(_file: &File) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+/// A handle to the open `file` whose reads go past the system's file cache, straight into the
+/// memory they are given. Each such read starts at a whole sector of the file, has a length of
+/// whole sectors, and goes to an address on one.
+#[cfg(windows)]
+pub(crate) fn reopen_uncached(file: &File) -> io::Result<Option<File>> {
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    reopen_with(file, FILE_FLAG_NO_BUFFERING).map(Some)
+}
+
+/// A new file object for the open `file`, for reading, with these `FILE_FLAG_*`.
+#[cfg(windows)]
+fn reopen_with(file: &File, flags: u32) -> io::Result<File> {
     use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, HandleOrInvalid, OwnedHandle};
 
@@ -29,32 +54,29 @@ pub(crate) fn reopen(file: &File) -> io::Result<File> {
     const SHARE_ALL: u32 = 7;
 
     // SAFETY: `file` keeps its handle open for the call, and nothing else owns the result.
-    let opened = unsafe { HandleOrInvalid::from_raw_handle(ReOpenFile(file.as_raw_handle(), GENERIC_READ, SHARE_ALL, 0)) };
-    match OwnedHandle::try_from(opened) {
-        Ok(handle) => Ok(File::from(handle)),
-        Err(_) => {
-            let why = io::Error::last_os_error();
-            eprintln!("bfi: the model file cannot be opened a second time ({why}), so its reads run one at a time");
-            file.try_clone()
-        }
-    }
+    let opened = unsafe { HandleOrInvalid::from_raw_handle(ReOpenFile(file.as_raw_handle(), GENERIC_READ, SHARE_ALL, flags)) };
+    OwnedHandle::try_from(opened).map(File::from).map_err(|_| io::Error::last_os_error())
+}
+
+/// Read bytes of `file` from `offset` into `out`: how many, which is 0 at the file's end.
+#[cfg(unix)]
+pub(crate) fn read_at(file: &File, out: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, out, offset)
+}
+
+/// Read bytes of `file` from `offset` into `out`: how many, which is 0 at the file's end. This
+/// also moves the file's own position, which nothing uses.
+#[cfg(windows)]
+pub(crate) fn read_at(file: &File, out: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, out, offset)
 }
 
 /// Fill `out` with the bytes of `file` from `offset`. A file that ends before is an
 /// `UnexpectedEof`.
-#[cfg(unix)]
-pub(crate) fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
-}
-
-/// Fill `out` with the bytes of `file` from `offset`. A file that ends before is an
-/// `UnexpectedEof`. A read here also moves the file's own position, which nothing uses.
-#[cfg(windows)]
 pub(crate) fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
     while !out.is_empty() {
-        match file.seek_read(out, offset) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file ends before the bytes asked for")),
+        match read_at(file, out, offset) {
+            Ok(0) => return Err(ends_before()),
             Ok(n) => {
                 out = &mut std::mem::take(&mut out)[n..];
                 offset += n as u64;
@@ -64,4 +86,9 @@ pub(crate) fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) ->
         }
     }
     Ok(())
+}
+
+/// The error of a file that ends before the bytes asked for.
+pub(crate) fn ends_before() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "the file ends before the bytes asked for")
 }

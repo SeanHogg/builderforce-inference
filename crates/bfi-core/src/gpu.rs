@@ -7,7 +7,8 @@
 
 use anyhow::Context;
 
-use crate::backend::{Backend, DeviceKind, GatedDeltaParams, RopeParams};
+use crate::backend::{Backend, GatedDeltaParams, RopeParams};
+use crate::backend_choice::DeviceKind;
 use crate::cpu::CpuBackend;
 use crate::tensor::{matmul_dims, Tensor};
 use crate::DType;
@@ -151,6 +152,10 @@ impl Backend for GpuBackend {
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.cpu.upload_quant(shape, dtype, bytes)
+    }
+
+    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        self.cpu.upload_quant_in(spare, shape, dtype, bytes)
     }
 
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {

@@ -28,6 +28,30 @@ impl ExpertStore for Held {
     }
 }
 
+/// The same, but each one is there only when the one before it has run and is dropped.
+struct OneByOne(Held);
+
+impl ExpertStore for OneByOne {
+    fn get(&self, _layer: usize, _experts: &[u32]) -> anyhow::Result<Vec<Arc<Expert>>> {
+        anyhow::bail!("a layer that waits for all of its experts computes nothing meanwhile")
+    }
+
+    fn each(&self, layer: usize, experts: &[u32], run: &mut dyn FnMut(Arc<Expert>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        assert!(experts.is_sorted(), "in the order they are added: {experts:?}");
+        for expert in self.0.get(layer, experts)? {
+            let left = Arc::downgrade(&expert);
+            let held = left.strong_count();
+            run(expert)?;
+            assert_eq!(left.strong_count(), held - 1, "it is dropped before the next is there");
+        }
+        Ok(())
+    }
+
+    fn capacity(&self, layer: usize) -> usize {
+        self.0.capacity(layer)
+    }
+}
+
 fn packed(n_in: usize, n_out: usize, seed: usize) -> Tensor {
     let bytes = synthetic_blocks(TYPE_Q8_0, n_in * n_out / 32, seed as u32).unwrap();
     CpuBackend.upload_quant(&[n_out, n_in], DType::Q8_0, &bytes).unwrap()
@@ -81,6 +105,40 @@ fn an_expert_of_one_row_of_a_prompt_is_not_timed_as_a_decode() {
     let row = |t: usize| tutil::f32_tensor(vec![1, N_EMBD], tutil::as_f32(&x).unwrap()[t * N_EMBD..][..N_EMBD].to_vec());
     let alone: Vec<u32> =(0..N_TOKENS).flat_map(|t| run(&row(t))).collect();
     assert_eq!(prompt, alone, "a token's bits are those of a step of its own");
+}
+
+#[test]
+fn experts_that_come_one_by_one_give_the_bits_of_all_at_once() {
+    let x = tokens();
+    for n_used in [1, 3] {
+        let (ffn, held) = layer(n_used);
+        let run = |experts: &dyn ExpertStore| -> Vec<u32> {
+            let y = ffn.run(&CpuBackend, &x, 1e-6, experts, &mut Vec::new()).unwrap();
+            tutil::as_f32(&y).unwrap().iter().map(|v| v.to_bits()).collect()
+        };
+        let want = run(&held);
+        assert_eq!(run(&OneByOne(held)), want, "{n_used} used");
+    }
+}
+
+#[test]
+fn a_store_that_runs_too_few_or_too_many_experts_is_an_error() {
+    /// Runs the first expert `times` times, whatever is asked for.
+    struct Times(Held, usize);
+    impl ExpertStore for Times {
+        fn get(&self, layer: usize, _experts: &[u32]) -> anyhow::Result<Vec<Arc<Expert>>> {
+            self.0.get(layer, &vec![0; self.1])
+        }
+        fn capacity(&self, layer: usize) -> usize {
+            self.0.capacity(layer)
+        }
+    }
+    let x = tokens();
+    for (times, why) in [(2, "blk.0: 2 experts instead of 3"), (4, "blk.0: more experts than the 3 asked for")] {
+        let (ffn, held) = layer(1);
+        let refused = ffn.run(&CpuBackend, &x, 1e-6, &Times(held, times), &mut Vec::new()).unwrap_err();
+        assert_eq!(refused.to_string(), why);
+    }
 }
 
 #[test]

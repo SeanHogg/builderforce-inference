@@ -59,6 +59,15 @@ fn regression_a_weight_there_is_no_memory_for_is_an_error() {
             assert!(read, "{dtype:?}: its GGUF rows are a new buffer");
             assert_eq!(clone.packed_bytes().unwrap(), &bytes[..], "{dtype:?}: a clone shares the groups");
         }
+
+        // A weight in the memory of another one asks for no buffer, and one that does not fit
+        // there does.
+        let other = synthetic_blocks(dtype.ggml_id(), rows * n_in / block, 4).unwrap();
+        let again = without(len, || CpuBackend.upload_quant_in(Some(w), &shape, dtype, &other));
+        assert_eq!(again.unwrap().packed_bytes().unwrap(), &other[..], "{dtype:?} in a spare one's memory");
+        let half = CpuBackend.upload_quant(&[rows / 2, n_in], dtype, &bytes[..len / 2]).unwrap();
+        let refused = without(len, || CpuBackend.upload_quant_in(Some(half), &shape, dtype, &other));
+        assert!(refused.is_err(), "{dtype:?}: a spare one of half the size");
     }
     if in_groups == 0 {
         bfi_core::skip_test("no weight is stored in groups here; only GGUF rows were refused");

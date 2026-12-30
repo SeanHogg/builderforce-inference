@@ -33,8 +33,14 @@ impl Expert {
 pub(crate) trait ExpertStore: Send + Sync {
     /// The weights of `experts` of `layer`, in that order, all usable until the handles drop.
     fn get(&self, layer: usize, experts: &[u32]) -> anyhow::Result<Vec<Arc<Expert>>>;
-    /// How many experts of `layer` [`Self::get`] can hand out at once. A layer asks for no
-    /// more, and drops the handles before it asks again.
+    /// Run `run` on the weights of each of `experts` of `layer`, in that order. All of them are
+    /// asked for at once, and a store that has to fetch some runs each as soon as it is there,
+    /// while later ones are on their way. The first error, of a fetch or of `run`, ends it.
+    fn each(&self, layer: usize, experts: &[u32], run: &mut dyn FnMut(Arc<Expert>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.get(layer, experts)?.into_iter().try_for_each(run)
+    }
+    /// How many experts of `layer` [`Self::get`] and [`Self::each`] can ask for at once. A layer
+    /// asks for no more, and drops the handles before it asks again.
     fn capacity(&self, layer: usize) -> usize;
 }
 

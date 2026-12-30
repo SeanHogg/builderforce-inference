@@ -12,12 +12,15 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static MOST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Fewer bytes than this are never refused: what a test does not ask about cannot fail.
 const LARGE: usize = 64 << 10;
+/// How often that many or more were asked for.
+static LARGE_ASKED: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every answer is the system allocator's own, or null, which is a refusal; `alloc_zeroed`
 // and `realloc` are the trait's, over these two.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let held = HELD.fetch_add(layout.size(), Relaxed) + layout.size();
+        LARGE_ASKED.fetch_add(usize::from(layout.size() >= LARGE), Relaxed);
         if layout.size() >= LARGE && held > MOST.load(Relaxed) {
             HELD.fetch_sub(layout.size(), Relaxed);
             return std::ptr::null_mut();
@@ -53,6 +56,13 @@ impl Alone {
         PEAK.store(before, Relaxed);
         let got = run();
         (got, PEAK.load(Relaxed) - before)
+    }
+
+    /// What `run` gives, and how often it asked for a buffer of [`LARGE`] bytes or more.
+    pub fn large<T>(&self, run: impl FnOnce() -> T) -> (T, usize) {
+        let before = LARGE_ASKED.load(Relaxed);
+        let got = run();
+        (got, LARGE_ASKED.load(Relaxed) - before)
     }
 
     /// The bytes held now.

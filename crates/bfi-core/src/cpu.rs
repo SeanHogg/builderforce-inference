@@ -1,14 +1,10 @@
-use std::borrow::Cow;
-use std::sync::Arc;
-
 use crate::backend::{Backend, GatedDeltaParams, KeyWindow, RopeParams};
 use crate::error::CoreError;
-use crate::interleaved::Interleaved;
 use crate::tensor::{n_elems_of, Pin, Storage, Tensor};
 use crate::DType;
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, Context};
 use bfi_gguf::{dequant_tensor, lookup_type, GgmlType};
-use crate::zeroed::{copied, zeroed_vec};
+use crate::zeroed::zeroed_vec;
 use crate::{compose, par, scratch};
 use elementwise::{binary, sigmoid_f, silu_f, softmax_row, softplus_f, swiglu_into, unary};
 
@@ -37,44 +33,18 @@ mod recurrent;
 mod rope;
 #[cfg(test)]
 mod step_pool_tests;
+mod upload;
 mod weight_rows;
 mod rope_angles;
 
 use crate::tensor::matmul_dims;
 use matmul::{matmul_f32, matmul_fused, matmul_fused_in, matmul_interleaved, matmul_quant};
+use upload::upload_packed;
 
 /// Fewest elements a `swiglu` task covers: a decode step's row stays one inline task.
 const SWIGLU_TASK_ELEMS: usize = 1 << 13;
 
 pub struct CpuBackend;
-
-/// Validate before either reordering matrix rows or retaining their GGUF storage.
-fn upload_packed(shape: &[usize], dtype: DType, bytes: Cow<'_, [u8]>, table: bool) -> anyhow::Result<Tensor> {
-    if dtype == DType::F32 {
-        bail!("upload_quant: use upload_f32 for F32");
-    }
-    let n = nbytes(shape, dtype)?;
-    if bytes.len() != n {
-        return Err(shape_err("upload_quant", format!("bytes {} != expected {n}", bytes.len())));
-    }
-    if let (false, &[n_out, n_in]) = (table, shape) {
-        if let Some(w) = Interleaved::for_weight(dtype.ggml_id(), &bytes, n_out, n_in)? {
-            return Ok(Tensor { shape: shape.to_vec(), dtype, storage: Storage::Interleaved(Arc::new(w)) });
-        }
-    }
-    // TensorStream reserves the exact tensor size. Never retain a larger backing
-    // buffer for a small tensor. File slices and oversized buffers need a fallible copy.
-    let resident = match bytes {
-        Cow::Owned(v) if v.capacity() == n => v,
-        other => copied(&other)?,
-    };
-    let pin = Pin::new(bfi_gguf::lock_if_requested(&resident));
-    Ok(Tensor {
-        shape: shape.to_vec(),
-        dtype,
-        storage: Storage::Quant { ggml_id: dtype.ggml_id(), pin, bytes: resident },
-    })
-}
 
 impl Backend for CpuBackend {
     fn name(&self) -> &str {
@@ -115,19 +85,23 @@ impl Backend for CpuBackend {
     }
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), false)
+        self.upload_quant_in(None, shape, dtype, bytes)
+    }
+
+    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
+        upload_packed(shape, dtype, bytes.into(), false, spare)
     }
 
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), true)
+        upload_packed(shape, dtype, bytes.into(), true, None)
     }
 
     fn upload_quant_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), false)
+        upload_packed(shape, dtype, bytes.into(), false, None)
     }
 
     fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), true)
+        upload_packed(shape, dtype, bytes.into(), true, None)
     }
 
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {

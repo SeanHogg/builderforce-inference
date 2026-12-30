@@ -6,6 +6,7 @@
 //!   `BfiEngine` on a GPU: WebGPU in a browser (`bfi-web`), native wgpu in Node (`bfi-node`).
 
 mod backend;
+mod backend_choice;
 mod compose;
 mod cpu;
 mod dtype;
@@ -29,10 +30,9 @@ mod resident_types;
 mod tensor;
 mod zeroed;
 
-pub use backend::{
-    device_available, open_backend, select_backend_from, Backend, DeviceKind, GatedDeltaParams, KeyWindow, RopeParams,
-    DEVICE_PROBE_ORDER,
-};
+pub use backend::{Backend, GatedDeltaParams, KeyWindow, RopeParams};
+pub use backend_choice::{device_available, open_backend, select_backend_from, DeviceKind, DEVICE_PROBE_ORDER};
+pub use bfi_gguf::skip_test;
 pub use cpu::{activation_block, decode_step_report, row_gemv, unpacked_kv_bytes, CpuBackend};
 pub use dtype::DType;
 pub use error::CoreError;
@@ -76,12 +76,6 @@ pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 /// into a failure instead of a pass that never touched the GPU.
 pub fn gpu_required() -> bool {
     std::env::var_os("BFI_REQUIRE_GPU").is_some()
-}
-
-/// A test that skips itself says so on stdout: `SKIPPED <test>: <why>`, which
-/// scripts/cargo-test-at-least.sh counts. The harness still calls it passed.
-pub fn skip_test(why: &str) {
-    println!("SKIPPED {}: {why}", std::thread::current().name().unwrap_or("a test"));
 }
 
 /// The skip gate every GPU test shares: `Some` passes through, `None` skips by name — or

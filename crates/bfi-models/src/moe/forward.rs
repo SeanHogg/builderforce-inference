@@ -2,11 +2,11 @@
 //! layer over the rows that chose it, and its weights are asked for once.
 //!
 //! A token's bits do not depend on its batch, nor on how many experts the store hands out at
-//! once: experts run in ascending index and each adds its weighted rows straight into its
-//! tokens' sums, so every sum is in that order. No buffer holds more than one row per token,
-//! however many experts a token uses.
+//! once or when each of them comes: experts run in ascending index and each adds its weighted
+//! rows straight into its tokens' sums, so every sum is in that order. No buffer holds more than
+//! one row per token, however many experts a token uses.
 
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use bfi_core::{for_each_row_step, in_step, reused, Backend, DType, Tensor};
 
 use super::route::{Router, Routes};
@@ -97,9 +97,9 @@ impl MoeFfn {
         ensure!(at_once > 0, "blk.{}: there is no room for one expert", self.layer);
         for wave in groups.chunks(at_once) {
             let wanted: Vec<u32> = wave.iter().map(|group| expert_of(&group[0])).collect();
-            let held = experts.get(self.layer, &wanted)?;
-            ensure!(held.len() == wanted.len(), "blk.{}: {} experts instead of {}", self.layer, held.len(), wanted.len());
-            for (group, expert) in wave.iter().zip(held) {
+            let mut left = wave.iter();
+            experts.each(self.layer, &wanted, &mut |expert| {
+                let group = left.next().with_context(|| format!("blk.{}: more experts than the {} asked for", self.layer, wanted.len()))?;
                 // A token has an expert once at most, so a group of all of them is `h` itself.
                 let picked = if group.len() == n_tokens {
                     None
@@ -112,7 +112,10 @@ impl MoeFfn {
                 if let Some(picked) = picked {
                     keep_spare(&mut work.picked, picked, true);
                 }
-            }
+                Ok(())
+            })?;
+            let missing = left.len();
+            ensure!(missing == 0, "blk.{}: {} experts instead of {}", self.layer, wanted.len() - missing, wanted.len());
         }
         Ok(())
     }

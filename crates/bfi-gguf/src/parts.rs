@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use crate::error::{GgufError, Result};
 use crate::header::ModelHeader;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::read_at::{read_exact_at, reopen};
+use crate::read_at::{read_exact_at, reopen, reopen_uncached};
 use crate::source::ByteSource;
 
 /// A model's files, in the order their tensors have in the model's header.
@@ -44,6 +44,9 @@ struct Opened {
     len: usize,
     /// `None` where the file system keeps no such time.
     modified: Option<SystemTime>,
+    /// Another handle, whose reads go past the system's file cache. Only a
+    /// [`crate::TensorReader`] asks for it.
+    uncached: Option<File>,
 }
 
 impl Parts {
@@ -58,7 +61,7 @@ impl Parts {
         let header = ModelHeader::from_bytes(&map)?;
         let len = map.len();
         let whole = if keep_map { OnceLock::from(map) } else { OnceLock::new() };
-        self.add(path, &header, whole).file = Some(Opened { file, len, modified });
+        self.add(path, &header, whole).file = Some(Opened { file, len, modified, uncached: None });
         Ok(header)
     }
 
@@ -79,14 +82,23 @@ impl Parts {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reopened(&self) -> io::Result<Self> {
         let again = |part: &Part| -> io::Result<Part> {
-            let Some(Opened { file, len, modified }) = &part.file else {
+            let Some(Opened { file, len, modified, .. }) = &part.file else {
                 let why = format!("{} was given as bytes: there is no file to open again", part.path.display());
                 return Err(io::Error::new(io::ErrorKind::Unsupported, why));
             };
-            let file = Some(Opened { file: reopen(file)?, len: *len, modified: *modified });
+            let file = Some(Opened { file: reopen(file)?, len: *len, modified: *modified, uncached: None });
             Ok(Part { path: part.path.clone(), first_tensor: part.first_tensor, data_offset: part.data_offset, whole: OnceLock::new(), file })
         };
         Ok(Self { files: self.files.iter().map(again).collect::<io::Result<_>>()?, tensors: self.tensors })
+    }
+
+    /// Ask for a handle past the system's file cache for every file ([`Part::uncached`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_uncached(&mut self) -> io::Result<()> {
+        for Opened { file, uncached, .. } in self.files.iter_mut().filter_map(|part| part.file.as_mut()) {
+            *uncached = reopen_uncached(file)?;
+        }
+        Ok(())
     }
 
     fn add(&mut self, path: &Path, header: &ModelHeader, whole: OnceLock<ByteSource>) -> &mut Part {
@@ -152,12 +164,18 @@ impl Part {
     /// last change. Bytes a caller gave do not change.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn check_unchanged(&self) -> io::Result<()> {
-        let Some(Opened { file, len, modified }) = &self.file else { return Ok(()) };
+        let Some(Opened { file, len, modified, .. }) = &self.file else { return Ok(()) };
         let now = file.metadata()?;
         if now.len() == *len as u64 && now.modified().ok() == *modified {
             return Ok(());
         }
         Err(io::Error::other("the file has changed since the model was loaded; load the model again"))
+    }
+
+    /// The handle past the system's file cache, where [`Parts::open_uncached`] got one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn uncached(&self) -> Option<&File> {
+        self.file.as_ref()?.uncached.as_ref()
     }
 
     /// Fill `out` from `offset`: a read of the open file, not of a map, or a copy of owned bytes.

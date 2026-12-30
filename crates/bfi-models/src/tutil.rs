@@ -10,7 +10,7 @@
 //! If bfi-core lands with a different layout, this is the only file to patch.
 
 use anyhow::{bail, ensure};
-use bfi_core::{zeroed_vec, DType, Storage, Tensor};
+use bfi_core::{reused, DType, Storage, Tensor};
 use bfi_gguf::{lookup_type, TYPE_F32};
 
 pub fn f32_tensor(shape: Vec<usize>, data: Vec<f32>) -> Tensor {
@@ -69,12 +69,17 @@ pub fn logical_shape(dims: &[u64]) -> Vec<usize> {
 }
 
 pub fn f32_from_le_bytes(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
+    f32_from_le_bytes_in(Vec::new(), bytes)
+}
+
+/// [`f32_from_le_bytes`] in the memory of `spare`, where that has room.
+pub fn f32_from_le_bytes_in(spare: Vec<f32>, bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
     ensure!(
         bytes.len().is_multiple_of(4),
         "F32 tensor byte length {} is not a multiple of 4",
         bytes.len()
     );
-    let mut values: Vec<f32> = zeroed_vec(bytes.len() / 4)?;
+    let mut values = reused(spare, bytes.len() / 4)?;
     bfi_gguf::dequant_tensor(bfi_gguf::require_type(TYPE_F32, "of f32 values")?, bytes, &mut values)?;
     Ok(values)
 }

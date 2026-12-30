@@ -122,6 +122,50 @@ fn what_is_dropped_for_the_system_is_idle_and_goes_in_the_same_order() {
 }
 
 #[test]
+fn the_weights_of_an_expert_that_goes_are_handed_out_once() {
+    let mut cache = cache(2, 100);
+    use_once(&mut cache, 0);
+    let held = cache.admit(0, &[0], BYTES).unwrap().0;
+    let expert = ready(&held[0]);
+    let mut weights = [&expert.gate, &expert.up, &expert.down].map(|t| t.as_f32().unwrap().as_ptr());
+    use_once(&mut cache, 1);
+    assert!(cache.take_evicted().is_empty(), "both fit");
+    drop(held);
+    use_once(&mut cache, 1);
+
+    let memory = |evicted: Vec<Tensor>| -> Vec<*const f32> { evicted.iter().map(|t| t.as_f32().unwrap().as_ptr()).collect() };
+    let _in_use = cache.admit(0, &[2], BYTES).unwrap();
+    let mut evicted = memory(cache.take_evicted());
+    weights.sort_unstable();
+    evicted.sort_unstable();
+    assert_eq!(evicted, weights, "0 made room for 2");
+    assert!(cache.take_evicted().is_empty());
+    assert_eq!((cache.drop_idle(1), cache.take_evicted().len()), (BYTES, 3), "1, for the system");
+}
+
+#[test]
+fn regression_nobody_gets_the_room_of_weights_that_are_not_free_yet() {
+    // regression: a caller that dropped a large expert for a small one freed it without the lock,
+    // and another could fill the difference before that.
+    let mut cache = Cache::new(2 * BYTES, 100);
+    drop(cache.admit(0, &[0], 2 * BYTES).unwrap());
+    for part in 0..3 {
+        cache.put((0, 0), part, Ok(zeros_f32(vec![2])));
+    }
+    // The first caller, for an expert of a layer whose experts are half as large.
+    let _first = cache.admit(1, &[0], BYTES).unwrap();
+    let (evicted, leaving) = (cache.take_evicted(), cache.take_leaving());
+    assert_eq!((evicted.len(), leaving), (3, BYTES), "one takes the place of half of the other");
+    assert_eq!((cache.used(), cache.taken()), (BYTES, 2 * BYTES), "as much as before");
+    // The second, before the first has freed anything.
+    assert!(cache.admit(1, &[1], BYTES).is_none(), "both would take more than the budget");
+    drop(evicted);
+    cache.freed(leaving);
+    let _second = cache.admit(1, &[1], BYTES).expect("room, now that it is free");
+    assert_eq!((cache.taken(), cache.take_leaving()), (2 * BYTES, 0), "nothing was dropped for it");
+}
+
+#[test]
 fn an_expert_asked_for_twice_is_read_once() {
     let mut cache = cache(2, 100);
     let (first, missing) = cache.admit(0, &[7, 7], BYTES).unwrap();

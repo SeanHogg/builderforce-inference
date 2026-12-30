@@ -4,6 +4,8 @@
 use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, ensure, Context};
+#[cfg(not(target_arch = "wasm32"))]
+use bfi_core::Storage;
 use bfi_core::{for_each_chunk_at_load, zeroed_vec, Backend, DType, Tensor};
 use bfi_gguf::{GgmlType, GgufFile, ModelHeader, TensorInfo};
 
@@ -191,19 +193,61 @@ pub(crate) fn placed_type(name: &str, ggml_type: u32) -> anyhow::Result<(&'stati
 /// A matrix's `bytes` of type `ty` as the type it is held as ([`GgmlType::held`]): the same
 /// bytes, unless that is another.
 pub(crate) fn held_blocks<'a>(ty: &'static GgmlType, bytes: Cow<'a, [u8]>) -> anyhow::Result<Cow<'a, [u8]>> {
+    let Some(len) = converted_len(ty, &bytes)? else { return Ok(bytes) };
+    let mut out: Vec<u8> = zeroed_vec(len)?;
+    convert(ty, &bytes, &mut out);
+    Ok(out.into())
+}
+
+/// What `bytes` of type `ty` take as another type; `None` when they are held as they are.
+fn converted_len(ty: &'static GgmlType, bytes: &[u8]) -> anyhow::Result<Option<usize>> {
+    let held = ty.held();
+    Ok(if held.id == ty.id { None } else { Some(ty.whole_blocks(bytes)? * held.block_bytes) })
+}
+
+/// Rewrite `bytes` of type `ty` as the type it is held as, all of `out` ([`converted_len`]).
+fn convert(ty: &'static GgmlType, bytes: &[u8], out: &mut [u8]) {
     /// Blocks one thread rewrites at a time.
     const TASK: usize = 4096;
     let held = ty.held();
-    if held.id == ty.id {
-        return Ok(bytes);
-    }
-    let mut out: Vec<u8> = zeroed_vec(ty.whole_blocks(&bytes)? * held.block_bytes)?;
-    for_each_chunk_at_load(&mut out, TASK * held.block_bytes, |task, out| {
+    for_each_chunk_at_load(out, TASK * held.block_bytes, |task, out| {
         let start = task * TASK * ty.block_bytes;
         let len = out.len() / held.block_bytes * ty.block_bytes;
         ty.convert_held(&bytes[start..start + len], out).expect("whole blocks into room for them");
     });
-    Ok(out.into())
+}
+
+/// One matrix of a [`stacked_info`] tensor, as [`place_stacked`] places it, for a caller that
+/// places many: into the memory of `spare`, a weight nobody uses, where that fits. A type that is
+/// held as another is converted in `converted`, which has room for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn place_matrix_in(
+    backend: &dyn Backend,
+    name: &str,
+    ggml_type: u32,
+    dims: [u64; 2],
+    bytes: &[u8],
+    spare: Option<Tensor>,
+    converted: &mut [u8],
+) -> anyhow::Result<Tensor> {
+    let shape = tutil::logical_shape(&dims);
+    if tutil::is_f32(ggml_type) {
+        let spare = match spare.map(|spare| spare.storage) {
+            Some(Storage::F32(values)) => values,
+            _ => Vec::new(),
+        };
+        return backend.upload_f32_vec(&shape, tutil::f32_from_le_bytes_in(spare, bytes)?);
+    }
+    let (ty, dtype) = placed_type(name, ggml_type)?;
+    let bytes: &[u8] = match converted_len(ty, bytes)? {
+        Some(len) => {
+            let out = converted.get_mut(..len).with_context(|| format!("{name}: no room to convert {len} bytes"))?;
+            convert(ty, bytes, out);
+            out
+        }
+        None => bytes,
+    };
+    backend.upload_quant_in(spare, &shape, dtype, bytes)
 }
 
 /// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added

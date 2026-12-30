@@ -120,7 +120,8 @@ fn the_sizes_are_those_of_the_layers_that_run() {
     let sizes = sizes(&file);
     assert_eq!((sizes.total_bytes, sizes.token_bytes), (layers, layers / n_expert * n_used));
     let largest_read = of("blk.1.ffn_up_exps.weight") / n_expert;
-    assert_eq!(sizes.min_budget, layers / 2 / n_expert * n_used + largest_read);
+    // A read takes whole blocks of the file, more than the projection's own bytes.
+    assert_eq!(sizes.min_budget, layers / 2 / n_expert * n_used + bfi_gguf::read_room(largest_read));
 }
 
 #[test]

@@ -68,6 +68,9 @@ impl Backend for Timed {
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
         self.inner.upload_quant(shape, dtype, bytes)
     }
+    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
+        self.inner.upload_quant_in(spare, shape, dtype, bytes)
+    }
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
         self.inner.upload_table(shape, dtype, bytes)
     }

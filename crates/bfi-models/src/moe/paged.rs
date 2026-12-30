@@ -11,19 +11,20 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context};
 use bfi_core::Backend;
+use bfi_gguf::TensorReader;
 
-use self::cache::{Cache, Held};
+use self::cache::Cache;
 use self::reader::{Layer, Projection, Shared, State};
 use super::paged_sizes::{ExpertSize, ExpertSizes};
 use super::paged_stats::ExpertStats;
 use super::spec::MoeSpec;
 use super::store::{checked_stacks, Expert, ExpertStore, Stack};
-use crate::weights::{placed_type, Tables, WeightSource};
+use crate::weights::{placed_type, WeightSource};
 
 /// The most reads in flight. An NVMe drive needs several to reach its speed; how many is not
 /// measured yet.
 const MAX_READERS: u64 = 8;
-/// The share of a budget that read buffers may take, unless one buffer alone is more.
+/// The share of a budget that the readers' buffers may take, unless those of one are more.
 const BUFFER_SHARE: u64 = 8;
 /// The passes over the model after which a use of an expert counts half. Not measured yet.
 const HALF_LIFE_PASSES: usize = 32;
@@ -33,7 +34,7 @@ const HALF_LIFE_PASSES: usize = 32;
 pub(crate) struct Room {
     budget: u64,
     readers: u64,
-    /// For what the readers read into, one projection each.
+    /// For what the readers read and convert into, one projection each.
     buffers: u64,
 }
 
@@ -48,10 +49,11 @@ impl Room {
                 mib(sizes.min_budget)
             );
         };
-        // The least budget has one buffer in it.
-        let affordable = 1 + spare / sizes.largest_read;
-        let readers = (budget / BUFFER_SHARE / sizes.largest_read).min(affordable).clamp(1, MAX_READERS);
-        Ok(Self { budget, readers, buffers: readers * sizes.largest_read })
+        // The least budget has one reader's in it.
+        let each = sizes.buffers.total();
+        let affordable = 1 + spare / each;
+        let readers = (budget / BUFFER_SHARE / each).min(affordable).clamp(1, MAX_READERS);
+        Ok(Self { budget, readers, buffers: readers * each })
     }
 }
 
@@ -82,21 +84,21 @@ impl PagedExperts {
         };
         let stacks = checked_stacks(src.header(), spec, n_layer, n_embd)?;
         let layers = stacks.into_iter().zip(&sizes.layers).map(layer).collect::<anyhow::Result<Vec<_>>>()?;
-        let files = (0..room.readers).map(|_| src.file.reopened()).collect::<Result<Vec<_>, _>>();
-        let files = files.with_context(|| format!("opening {} again to read experts", src.file.path.display()))?;
+        let readers = (0..room.readers).map(|_| TensorReader::new(src.file)).collect::<Result<Vec<_>, _>>();
+        let readers = readers.with_context(|| format!("opening {} again to read experts", src.file.path.display()))?;
 
         let cache_bytes = room.budget - room.buffers;
         let half_life = HALF_LIFE_PASSES * layers.iter().flatten().count();
         let cache = Cache::new(cache_bytes, half_life as u64);
         // One token's experts of one layer always have room.
-        let spare = cache_bytes.saturating_sub(sizes.min_budget - sizes.largest_read);
+        let spare = cache_bytes.saturating_sub(sizes.min_budget - sizes.buffers.total());
         let shared = Arc::new(Shared {
             layers,
             backend,
-            tables: Tables::of(src.header()),
             stats: Arc::new(ExpertStats::new(room.budget, sizes.token_bytes).with_spare(spare).with_readers(room.readers)),
             cache_bytes,
             buffers: room.buffers,
+            buffer_sizes: sizes.buffers,
             state: Mutex::new(State::new(cache)),
             work: Condvar::new(),
             arrived: Condvar::new(),
@@ -105,11 +107,11 @@ impl PagedExperts {
         });
         // Made first: dropped after a thread that did not start, it ends those that did.
         let mut paged = Self { shared, n_expert: spec.n_expert, readers: Vec::new() };
-        for (i, file) in files.into_iter().enumerate() {
+        for (i, reader) in readers.into_iter().enumerate() {
             let shared = Arc::clone(&paged.shared);
-            let reader = std::thread::Builder::new().name(format!("bfi-experts-{i}"));
-            let reader = reader.spawn(move || shared.read_until_closed(&file)).context("starting a thread that reads experts")?;
-            paged.readers.push(reader);
+            let thread = std::thread::Builder::new().name(format!("bfi-experts-{i}"));
+            let thread = thread.spawn(move || shared.read_until_closed(reader)).context("starting a thread that reads experts")?;
+            paged.readers.push(thread);
         }
         Ok(paged)
     }
@@ -138,15 +140,24 @@ impl PagedExperts {
 /// One expert's part, of `bytes`, of the checked stack `name`.
 fn projection(src: &WeightSource<'_>, (name, [n_in, n_out, _]): Stack, bytes: u64) -> anyhow::Result<Projection> {
     let ggml_type = src.file.tensor_info(&name)?.ggml_type;
-    // Now, and not when a token first needs it.
-    placed_type(&name, ggml_type)?;
-    Ok(Projection { name, ggml_type, dims: [n_in as u64, n_out as u64], bytes })
+    // A type nobody reads is refused now, and not when a token first needs it.
+    let (_, dtype) = placed_type(&name, ggml_type)?;
+    Ok(Projection { name, ggml_type, dtype, dims: [n_in as u64, n_out as u64], bytes })
 }
 
 impl ExpertStore for PagedExperts {
+    fn get(&self, layer: usize, experts: &[u32]) -> anyhow::Result<Vec<Arc<Expert>>> {
+        let mut got = Vec::with_capacity(experts.len());
+        self.each(layer, experts, &mut |expert| {
+            got.push(expert);
+            Ok(())
+        })?;
+        Ok(got)
+    }
+
     /// Every missing expert's read is ordered before the first is waited for. A read that fails
     /// is the error of each caller that waits for it, and the next to ask reads again.
-    fn get(&self, layer: usize, experts: &[u32]) -> anyhow::Result<Vec<Arc<Expert>>> {
+    fn each(&self, layer: usize, experts: &[u32], run: &mut dyn FnMut(Arc<Expert>) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let placed = self.layer(layer).with_context(|| format!("blk.{layer} has no experts"))?.placed;
         if let Some(e) = experts.iter().find(|&&e| e as usize >= self.n_expert) {
             bail!("blk.{layer} has no expert {e}");
@@ -154,15 +165,14 @@ impl ExpertStore for PagedExperts {
         // Of the whole budget: some may have been given up since the caller saw the capacity.
         let room = self.fitting(layer, self.shared.cache_bytes);
         ensure!(experts.len() <= room, "blk.{layer}: {} experts asked for at once, with room for {room}", experts.len());
-        let asked = Instant::now();
-        let held: Vec<Held> = self.shared.ask(layer, experts, placed);
-        // Without a read there was nothing to wait for, but room that other callers hold: not counted.
-        let waits = held.iter().any(|held| matches!(held, Held::Arriving(_)));
-        let got = held.into_iter().map(|held| self.shared.wait_for(held)).collect();
-        if waits {
-            self.shared.stats.clocks().waited(asked.elapsed());
+        // `since` is when the caller began to stand still: once there was room for what it asked, or
+        // once it had run an expert.
+        let (asked, mut since) = self.shared.ask(layer, experts, placed);
+        for held in asked {
+            run(self.shared.wait_for(held, since)?)?;
+            since = Instant::now();
         }
-        got
+        Ok(())
     }
 
     fn capacity(&self, layer: usize) -> usize {

@@ -113,6 +113,20 @@ impl Tensor {
         }
     }
 
+    /// The memory of a packed tensor its owner is done with, for another weight; what it holds
+    /// is not specified. A lock on its pages is released first. None (an empty buffer) for F32
+    /// values, and for groups that a clone still reads.
+    pub(crate) fn into_packed_memory(self) -> Vec<u8> {
+        match self.storage {
+            Storage::F32(_) => Vec::new(),
+            Storage::Quant { pin, bytes, .. } => {
+                drop(pin);
+                bytes
+            }
+            Storage::Interleaved(w) => Arc::into_inner(w).map(Interleaved::into_memory).unwrap_or_default(),
+        }
+    }
+
     pub fn as_f32_mut(&mut self) -> anyhow::Result<&mut [f32]> {
         match &mut self.storage {
             Storage::F32(v) => Ok(v),

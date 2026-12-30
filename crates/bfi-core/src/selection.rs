@@ -5,7 +5,7 @@
 //! measurement and the GPU wins it. The automatic choice is [`select_backend_from`]'s, and
 //! touches no adapter in a build whose only GPU feature is `webgpu`.
 
-use crate::backend::{env_request, known_kind, named_backend, requested_name, select_backend_from, unavailable};
+use crate::backend_choice::{env_request, known_kind, named_backend, requested_name, select_backend_from, unavailable};
 use crate::gpu::probe_resident;
 use crate::{Backend, CoreError, DeviceKind};
 

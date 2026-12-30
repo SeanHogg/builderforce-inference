@@ -24,7 +24,7 @@ use cubecl::prelude::Runtime;
     feature = "metal"
 ))]
 use super::CubeClient;
-use crate::backend::DeviceKind;
+use crate::backend_choice::DeviceKind;
 
 /// Compiled-feature + live-device probe. Cached per kind.
 pub(crate) fn probe(kind: DeviceKind) -> bool {

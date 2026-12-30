@@ -111,13 +111,30 @@ impl GgufFile {
     /// pages of the model in this process, and any number of threads may read at once. Bytes
     /// the caller gave ([`Self::from_bytes`]) are copied.
     pub fn read_tensor_range(&self, name: &str, range: Range<u64>, out: &mut [u8]) -> Result<()> {
+        let (part, offset, _) = self.place_of(name, range, |len| len == out.len(), out.len())?;
+        part.read_exact(offset, out).map_err(|e| unread(part, name, e))
+    }
+
+    /// The file with the bytes at `range` of the tensor `name`, where in it they start, and how
+    /// many they are. Refused when the tensor does not have them, or a buffer of `room` bytes
+    /// does not suit that many.
+    pub(crate) fn place_of(&self, name: &str, range: Range<u64>, suits: impl FnOnce(usize) -> bool, room: usize) -> Result<(&Part, u64, usize)> {
         let (part, (start, end)) = self.locate(name)?;
         let len = end - start;
-        if range.end > len || range.end.checked_sub(range.start) != Some(out.len() as u64) {
-            let tensor = name.to_string();
-            return Err(GgufError::TensorRange { tensor, len, start: range.start, end: range.end, room: out.len() });
+        let asked = range.end.checked_sub(range.start).and_then(|n| usize::try_from(n).ok());
+        match asked {
+            Some(asked) if range.end <= len && suits(asked) => Ok((part, start + range.start, asked)),
+            _ => Err(GgufError::TensorRange { tensor: name.to_string(), len, start: range.start, end: range.end, room }),
         }
-        part.read_exact(start + range.start, out).map_err(|e| unread(part, name, e))
+    }
+
+    /// The same open files for a [`crate::TensorReader`], and why their reads go through the
+    /// system's file cache, if a file was refused another way.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reopened_uncached(&self) -> Result<(Self, io::Result<()>)> {
+        let mut again = self.reopened()?;
+        let uncached = again.bytes.open_uncached();
+        Ok((again, uncached))
     }
 
     /// Refuses a file that was written to since the model was opened, which then may hold other
@@ -141,7 +158,7 @@ impl GgufFile {
 }
 
 /// Why the bytes of the tensor `name` in `part` cannot be used.
-fn unread(part: &Part, name: &str, source: io::Error) -> GgufError {
+pub(crate) fn unread(part: &Part, name: &str, source: io::Error) -> GgufError {
     GgufError::TensorRead { file: part.path.display().to_string(), tensor: name.to_string(), source }
 }
 

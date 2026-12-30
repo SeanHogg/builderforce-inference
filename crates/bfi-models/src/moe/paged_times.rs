@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 /// they may grow faster than the clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertTimes {
-    /// Callers waited for experts that were not in memory, each on its own thread.
+    /// Callers stood still for experts that were not there yet, each on its own thread. While one
+    /// computes with an expert and the next is on its way, it does not wait.
     pub waited_ns: u64,
     /// Jobs waited for a reader.
     pub queued_ns: u64,
-    /// Readers read the file, or the system's copy of it in memory.
+    /// Readers read the file, or the system's copy of it in memory where reads go through that
+    /// ([`bfi_gguf::TensorReader`]).
     pub read_ns: u64,
     /// Readers converted, regrouped and stored what they read.
     pub placed_ns: u64,
@@ -67,7 +69,7 @@ impl Clocks {
         Self { readers, ..Self::default() }
     }
 
-    /// A caller has its experts, or an error, `time` after it asked for them.
+    /// A caller stood still for `time` until an expert, or an error, came.
     pub(super) fn waited(&self, time: Duration) {
         add(&self.waited, time);
     }

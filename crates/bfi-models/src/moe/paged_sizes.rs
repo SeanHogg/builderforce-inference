@@ -2,7 +2,7 @@
 //! before the load, and for the cache that holds a part of them.
 
 use anyhow::{ensure, Context};
-use bfi_gguf::ModelHeader;
+use bfi_gguf::{read_room, require_type, ModelHeader};
 
 use super::store::{stack_name, PARTS};
 use crate::check_header;
@@ -17,10 +17,28 @@ const PLACED_ROWS: u64 = 16;
 pub(super) struct ExpertSize {
     /// Its gate, up and down bytes in the file.
     pub(super) parts: [u64; 3],
+    /// The most one of them takes that is converted before it is placed; 0 when none is.
+    converted: u64,
     /// What the three take in memory.
     held: u64,
     /// The most they take once placed.
     pub(super) placed: u64,
+}
+
+/// What one reader of experts keeps beside them, for the largest projection it may get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReaderBuffers {
+    /// To read into: whole blocks of the file, from a whole one in memory
+    /// ([`bfi_gguf::read_room`]).
+    pub(super) read: u64,
+    /// To convert into; 0 when every projection is placed as it is in the file.
+    pub(super) converted: u64,
+}
+
+impl ReaderBuffers {
+    pub(super) fn total(self) -> u64 {
+        self.read.saturating_add(self.converted)
+    }
 }
 
 /// The experts of the layers a forward pass runs.
@@ -33,14 +51,14 @@ pub struct ExpertSizes {
     /// Bytes of the file one token reads when none of its experts is in memory.
     pub token_bytes: u64,
     /// The least memory they can be paged through: one token's experts of the largest layer,
-    /// and the buffer that one projection is read into.
+    /// and the buffers of one reader.
     pub min_budget: u64,
     /// By layer; a dense one has none.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) layers: Vec<Option<ExpertSize>>,
-    /// The largest projection of one expert in the file.
+    /// Those of each reader.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(super) largest_read: u64,
+    pub(super) buffers: ReaderBuffers,
 }
 
 impl ExpertSizes {
@@ -56,14 +74,16 @@ impl ExpertSizes {
         let parts = || layers.iter().flatten().flat_map(|size| size.parts);
         let largest_expert = layers.iter().flatten().map(|size| size.placed).max();
         let (Some(largest_read), Some(largest_expert)) = (parts().max(), largest_expert) else { return Ok(None) };
+        let converted = layers.iter().flatten().map(|size| size.converted).max().unwrap_or(0);
+        let buffers = ReaderBuffers { read: read_room(largest_read), converted };
         let one_each = parts().fold(0, u64::saturating_add);
         let one_each_held = layers.iter().flatten().map(|size| size.held).fold(0, u64::saturating_add);
         Ok(Some(Self {
             total_bytes: one_each.saturating_mul(n_expert),
             memory_bytes: one_each_held.saturating_mul(n_expert),
             token_bytes: one_each.saturating_mul(n_used),
-            min_budget: largest_expert.saturating_mul(n_used).saturating_add(largest_read),
-            largest_read,
+            min_budget: largest_expert.saturating_mul(n_used).saturating_add(buffers.total()),
+            buffers,
             layers,
         }))
     }
@@ -83,7 +103,7 @@ impl ExpertSizes {
 /// One expert of layer `i`; `None` when the layer has not all three projections, which is a
 /// dense layer, or a file whose load names what is missing.
 fn layer_size(header: &ModelHeader, i: usize, n_expert: u64) -> anyhow::Result<Option<ExpertSize>> {
-    let mut size = ExpertSize { parts: [0; 3], held: 0, placed: 0 };
+    let mut size = ExpertSize { parts: [0; 3], converted: 0, held: 0, placed: 0 };
     for (bytes, part) in size.parts.iter_mut().zip(PARTS) {
         let name = stack_name(i, part);
         let Ok(info) = header.tensor(&name) else { return Ok(None) };
@@ -94,6 +114,10 @@ fn layer_size(header: &ModelHeader, i: usize, n_expert: u64) -> anyhow::Result<O
         let rows = info.dims.get(1).copied().unwrap_or(1);
         let padded = rows.checked_next_multiple_of(PLACED_ROWS).with_context(|| format!("{name} has {rows} rows"))?;
         let held = held_bytes(info)? / n_expert;
+        let ty = require_type(info.ggml_type, &name)?;
+        if ty.held().id != ty.id {
+            size.converted = size.converted.max(held);
+        }
         size.held = size.held.saturating_add(held);
         size.placed = size.placed.saturating_add((held / rows).saturating_mul(padded));
     }

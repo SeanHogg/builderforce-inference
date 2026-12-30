@@ -168,13 +168,13 @@ fn select_backend_is_cpu() {
     // compiled and a device is present.
     assert_eq!(select_backend_from(Some("cpu")).unwrap().name(), "cpu");
     let gpu_present = [
-        crate::backend::DeviceKind::Cuda,
-        crate::backend::DeviceKind::Rocm,
-        crate::backend::DeviceKind::Metal,
-        crate::backend::DeviceKind::Vulkan,
+        crate::DeviceKind::Cuda,
+        crate::DeviceKind::Rocm,
+        crate::DeviceKind::Metal,
+        crate::DeviceKind::Vulkan,
     ]
     .into_iter()
-    .any(crate::backend::device_available);
+    .any(crate::device_available);
     if !gpu_present {
         assert_eq!(select_backend_from(None).unwrap().name(), "cpu");
         assert!(select_backend_from(Some("cuda")).is_err(), "a GPU that is not there is refused");

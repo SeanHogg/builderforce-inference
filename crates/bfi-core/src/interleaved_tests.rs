@@ -52,6 +52,12 @@ fn groups_start_on_a_line_and_give_back_any_rows_with_a_padded_last_group() {
                 w.copy_rows(rows.clone(), &mut out);
                 assert_eq!(out, &bytes[rows.start * row..rows.end * row], "{dtype:?} {rows:?} of {n}");
             }
+            // In memory that is not zeros, every byte of every group is written.
+            let spare = vec![0xAB; w.n_bytes() + LINE];
+            let memory = spare.as_ptr();
+            let again = Interleaved::new_in(spare, kernel, &bytes, n, N_IN / kernel.layout.block_elems).unwrap();
+            assert_eq!(again.groups(), w.groups(), "{dtype:?} of {n}, in a spare one's memory");
+            assert_eq!(again.into_memory().as_ptr(), memory);
         }
     }
 }

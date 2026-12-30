@@ -3,7 +3,8 @@
 //!
 //! It is the only resident copy of the weight, the same size as its GGUF rows but for the
 //! last group, which is filled up with zero rows. Every group is written once, straight
-//! from the source rows, in parallel; the buffer starts as untouched zero pages.
+//! from the source rows, in parallel; the buffer starts as untouched zero pages, or is that of
+//! a weight nobody reads any more.
 
 use std::fmt;
 use std::ops::Range;
@@ -12,7 +13,7 @@ use crate::par;
 use crate::scratch::{line_start, LINE};
 use crate::simd::layout::{self, GroupRows, LayoutKernel, LAYOUT_ROWS};
 use crate::tensor::Pin;
-use crate::zeroed::zeroed_vec;
+use crate::zeroed::{fitting, zeroed_vec};
 
 /// See the module doc. `pin` is declared before `buf`, so a lock is released before its
 /// buffer is freed.
@@ -31,21 +32,31 @@ impl Interleaved {
     /// The `n_out` GGUF rows `bytes` (`n_in` values each, type `type_id`) interleaved, or
     /// `None` when this weight stays in GGUF rows: no layout for the type on this CPU, rows
     /// that are not whole blocks, or too few rows to fill a group. An error when its memory
-    /// cannot be had.
-    pub(crate) fn for_weight(type_id: u32, bytes: &[u8], n_out: usize, n_in: usize) -> anyhow::Result<Option<Self>> {
+    /// cannot be had. An interleaved one takes `spare`, and its memory where that fits.
+    pub(crate) fn for_weight(type_id: u32, bytes: &[u8], n_out: usize, n_in: usize, spare: &mut Vec<u8>) -> anyhow::Result<Option<Self>> {
         let Some(kernel) = layout::of_type(type_id) else { return Ok(None) };
         let l = kernel.layout;
         let fits = n_out >= LAYOUT_ROWS && n_in > 0 && n_in.is_multiple_of(l.block_elems);
-        fits.then(|| Self::new(kernel, bytes, n_out, n_in / l.block_elems)).transpose()
+        fits.then(|| Self::new_in(std::mem::take(spare), kernel, bytes, n_out, n_in / l.block_elems)).transpose()
     }
 
+    #[cfg(test)]
     fn new(kernel: &'static LayoutKernel, bytes: &[u8], n_rows: usize, blocks: usize) -> anyhow::Result<Self> {
+        Self::new_in(Vec::new(), kernel, bytes, n_rows, blocks)
+    }
+
+    fn new_in(spare: Vec<u8>, kernel: &'static LayoutKernel, bytes: &[u8], n_rows: usize, blocks: usize) -> anyhow::Result<Self> {
         let l = kernel.layout;
         let row = blocks * l.block_bytes;
         assert_eq!(bytes.len(), n_rows * row, "interleaved: {n_rows} rows of {row} B");
         let zero = zeroed_vec(if n_rows.is_multiple_of(LAYOUT_ROWS) { 0 } else { row })?;
-        // Room for the groups, line-aligned.
-        let buf = zeroed_vec(n_rows.div_ceil(LAYOUT_ROWS) * blocks * l.group_bytes() + LINE)?;
+        // Room for the groups, line-aligned. Each group is written whole, its padding rows too,
+        // so nothing of what a spare one held stays.
+        let room = n_rows.div_ceil(LAYOUT_ROWS) * blocks * l.group_bytes() + LINE;
+        let buf = match fitting(spare, room) {
+            Some(buf) => buf,
+            None => zeroed_vec(room)?,
+        };
         let start = line_start(&buf);
         let mut out = Self { kernel, n_rows, blocks, pin: Pin::NONE, buf, start };
         let (group, start, len) = (LAYOUT_ROWS * row, out.start, out.n_bytes());
@@ -58,6 +69,13 @@ impl Interleaved {
         });
         out.pin = Pin::new(bfi_gguf::lock_if_requested(out.groups()));
         Ok(out)
+    }
+
+    /// Its memory, for another weight: unlocked, and of no specified contents.
+    pub(crate) fn into_memory(self) -> Vec<u8> {
+        let Self { pin, buf, .. } = self;
+        drop(pin);
+        buf
     }
 
     pub(crate) fn kernel(&self) -> &'static LayoutKernel {

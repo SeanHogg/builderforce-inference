@@ -37,6 +37,12 @@ pub(super) struct Cache {
     clock: u64,
     /// After this many of them a use counts half.
     half_life: u64,
+    /// The weights of the experts dropped since [`Self::take_evicted`].
+    evicted: Vec<Tensor>,
+    /// Bytes that are no entry's and are not free yet: see [`Self::take_leaving`].
+    leaving: u64,
+    /// Those of them that came since [`Self::take_leaving`].
+    leaving_now: u64,
 }
 
 struct Entry {
@@ -81,11 +87,18 @@ impl Entry {
 
 impl Cache {
     pub(super) fn new(budget: u64, half_life: u64) -> Self {
-        Self { budget, used: 0, entries: HashMap::new(), clock: 0, half_life: half_life.max(1) }
+        let half_life = half_life.max(1);
+        Self { budget, used: 0, entries: HashMap::new(), clock: 0, half_life, evicted: Vec::new(), leaving: 0, leaving_now: 0 }
     }
 
+    /// What the entries take.
     pub(super) fn used(&self) -> u64 {
         self.used
+    }
+
+    /// What of the budget is taken: [`Self::used`], and what is not free yet.
+    pub(super) fn taken(&self) -> u64 {
+        self.used + self.leaving
     }
 
     /// Another budget from the next [`Self::admit`] on, which drops what is over it.
@@ -100,6 +113,7 @@ impl Cache {
         // Held from here, so that room is not made with them.
         let kept: Vec<Arc<Expert>> = experts.iter().filter_map(|&e| self.ready((layer, e))).collect();
         let missing: BTreeSet<Key> = experts.iter().map(|&e| (layer, e)).filter(|key| !self.entries.contains_key(key)).collect();
+        let before = self.used;
         if !self.make_room(bytes.saturating_mul(missing.len() as u64)) {
             return None;
         }
@@ -109,6 +123,9 @@ impl Cache {
             self.entries.insert(*key, Entry { slot: Slot::Loading(Box::new(loading)), bytes, uses: 0, last: self.clock });
             self.used += bytes;
         }
+        let leaving = before.saturating_sub(self.used);
+        self.leaving += leaving;
+        self.leaving_now += leaving;
         let held = experts.iter().map(|&e| self.use_now((layer, e))).collect();
         drop(kept);
         Some((held, missing.into_iter().collect()))
@@ -132,22 +149,46 @@ impl Cache {
         }
     }
 
+    /// The weights of the experts that [`Self::admit`] or [`Self::drop_idle`] dropped, which nobody
+    /// else has.
+    ///
+    /// After `admit`, each goes to one of the experts admitted, or is freed before anything is taken
+    /// for those: until then they stand for the bytes counted for the experts admitted, and what
+    /// they take beyond that is [`Self::take_leaving`]'s. So the lock need not be held meanwhile.
+    /// After `drop_idle` they are counted no more, and are freed with the lock held.
+    #[must_use]
+    pub(super) fn take_evicted(&mut self) -> Vec<Tensor> {
+        std::mem::take(&mut self.evicted)
+    }
+
+    /// The bytes by which the experts that [`Self::admit`] dropped take more than those it admitted.
+    /// Nobody else gets them before [`Self::freed`] is told that they are free.
+    #[must_use]
+    pub(super) fn take_leaving(&mut self) -> u64 {
+        std::mem::take(&mut self.leaving_now)
+    }
+
+    /// `bytes` that [`Self::take_leaving`] gave are free.
+    pub(super) fn freed(&mut self, bytes: u64) {
+        self.leaving -= bytes;
+    }
+
     /// Drop idle experts until `bytes` more fit. False, with none dropped, when they never do.
     fn make_room(&mut self, bytes: u64) -> bool {
-        let over = self.used.saturating_add(bytes).saturating_sub(self.budget);
+        let over = self.taken().saturating_add(bytes).saturating_sub(self.budget);
         let (victims, freed) = self.first_to_go(over);
         if freed < over {
             return false;
         }
-        victims.into_iter().for_each(|key| self.remove(key));
+        victims.into_iter().for_each(|key| self.evict(key));
         true
     }
 
     /// Drop idle experts of `bytes` or a little more, or all of them when they take less. What
-    /// that gave back.
+    /// that gives back once [`Self::take_evicted`]'s are freed.
     pub(super) fn drop_idle(&mut self, bytes: u64) -> u64 {
         let (victims, freed) = self.first_to_go(bytes);
-        victims.into_iter().for_each(|key| self.remove(key));
+        victims.into_iter().for_each(|key| self.evict(key));
         freed
     }
 
@@ -168,9 +209,17 @@ impl Cache {
         (victims, freed)
     }
 
-    fn remove(&mut self, key: Key) {
-        if let Some(entry) = self.entries.remove(&key) {
-            self.used -= entry.bytes;
+    fn remove(&mut self, key: Key) -> Option<Entry> {
+        let entry = self.entries.remove(&key)?;
+        self.used -= entry.bytes;
+        Some(entry)
+    }
+
+    /// Remove an idle expert and keep its weights for [`Self::take_evicted`].
+    fn evict(&mut self, key: Key) {
+        let Some(Entry { slot: Slot::Ready(expert), .. }) = self.remove(key) else { return };
+        if let Some(Expert { gate, up, down }) = Arc::into_inner(expert) {
+            self.evicted.extend([gate, up, down]);
         }
     }
 
