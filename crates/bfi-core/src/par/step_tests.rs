@@ -38,6 +38,18 @@ fn every_row_is_visited_once_by_one_thread_or_many() {
 }
 
 #[test]
+fn parts_run_on_the_pool_of_their_steps_tokens_not_of_their_own_count() {
+    for (n_tokens, team) in [(1, true), (DECODE_MAX_TOKENS + 1, false)] {
+        for n_parts in [2, 4 * DECODE_MAX_TOKENS] {
+            let mut parts = vec![0; n_parts];
+            let picked = pools_picked(|| for_each_part_step(n_tokens, &mut parts, 1 << 15, |i, part| *part += i + 1));
+            assert_eq!(parts, (1..=n_parts).collect::<Vec<_>>());
+            assert_eq!((picked.0 > 0, picked.1 > 0), (team, !team), "{n_parts} parts of {n_tokens} tokens");
+        }
+    }
+}
+
+#[test]
 fn few_elements_are_not_worth_a_region() {
     let mut rows = [0u8; 4];
     assert_eq!(pools_picked(|| for_each_row_step(&mut rows, 64, |r| *r += 1)), (0, 0));

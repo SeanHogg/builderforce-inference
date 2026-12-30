@@ -2,18 +2,26 @@
 //! the optional norms and biases its [`Family`] entry asks for, and each layer's FFN, dense or
 //! with experts, every shape checked.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context};
 use bfi_core::{Backend, Tensor};
 use bfi_gguf::{GgufFile, ModelHeader};
 
-use super::{DenseLayer, DenseModel, LayerFfn};
+use super::{DenseLayer, DenseModel, HeadsAttn, LayerAttn, LayerFfn};
 use crate::dense::{AttnWeights, Ffn, LayerDims};
 use crate::family::{Family, FamilyConfig, Fused};
 use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
+use crate::mla::LatentAttn;
 use crate::moe::{ExpertStore, MoeFfn, MoeSpec, ResidentExperts};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    arch::no_experts,
+    moe::{ExpertSizes, ExpertStats, PagedExperts, Room},
+};
 use crate::qwen3::Qwen3Config;
 use crate::streamed::{required, Assemble, AssembleBoxed, StreamedConfig, Take};
 use crate::weights::WeightSource;
@@ -31,6 +39,28 @@ pub(crate) fn load(
         Ok(Arc::new(ResidentExperts::load(&src, b, spec, base.n_layer, base.n_embd)?))
     };
     assemble(family, cfg, backend, Some(&resident), &mut |b, name| src.optional(b, name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Family {
+    /// [`load`] with the experts read when they are needed, through `budget` bytes, and their
+    /// counters. A budget they cannot run in is refused before any weight is placed.
+    pub(crate) fn load_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<(DenseModel, Arc<ExpertStats>)> {
+        let sizes = ExpertSizes::of(file.header())?.ok_or_else(|| no_experts(self.name))?;
+        let room = Room::of(&sizes, budget)?;
+        let cfg = self.parse(file.header())?;
+        let src = WeightSource::new(file, None);
+        let (placer, stats) = (Arc::clone(&backend), OnceCell::new());
+        let paged = |_: &dyn Backend, spec: &MoeSpec, base: &Qwen3Config| -> anyhow::Result<Arc<dyn ExpertStore>> {
+            let experts = PagedExperts::open(&src, Arc::clone(&placer), spec, (base.n_layer, base.n_embd), &sizes, room)?;
+            // Opened once.
+            let _ = stats.set(experts.stats());
+            Ok(Arc::new(experts))
+        };
+        let model = assemble(self, cfg, backend, Some(&paged), &mut |b, name| src.optional(b, name))?;
+        let stats = stats.get().cloned().ok_or_else(|| no_experts(self.name))?;
+        Ok((model, stats))
+    }
 }
 
 /// Opens the expert weights of a model of this config.
@@ -79,6 +109,9 @@ pub(crate) fn assemble(
     for i in 0..cfg.base.n_layer {
         layers.push(load_layer(family, &cfg, &dims, i, b, take)?);
     }
+    if layers.iter().any(|layer| layer.attn.converted()) {
+        eprintln!("bfi: {}: an older file without attn_k_b: that half of attn_kv_b is kept as f32, which takes more memory than the file", family.name);
+    }
 
     let output_norm = required(take, b, "output_norm.weight")?;
     let output = take(b, "output.weight")?;
@@ -102,12 +135,8 @@ fn load_layer(
     b: &dyn Backend,
     take: &mut Take<'_>,
 ) -> anyhow::Result<DenseLayer> {
+    let attn = load_attention(family, cfg, dims, i, b, take)?;
     let mut require = |name: &str| required(take, b, name);
-    let attn = match family.fused {
-        Fused::None => AttnWeights::load(i, &mut require)?,
-        Fused::QkvAndGateUp => fused_attention(b, dims, i, &mut require)?,
-    };
-    attn.check(dims, i)?;
     let ffn = match cfg.moe.filter(|spec| spec.is_moe(i)) {
         Some(spec) => LayerFfn::Moe(MoeFfn::load(spec, dims.n_embd, i, family.ffn_norm, &mut require)?),
         None => {
@@ -125,9 +154,30 @@ fn load_layer(
     } else {
         None
     };
+    Ok(DenseLayer { attn, ffn, post })
+}
+
+/// Layer `i`'s attention, of the kind its config has.
+fn load_attention(
+    family: &Family,
+    cfg: &FamilyConfig,
+    dims: &LayerDims,
+    i: usize,
+    b: &dyn Backend,
+    take: &mut Take<'_>,
+) -> anyhow::Result<LayerAttn> {
+    if let Some(spec) = cfg.latent {
+        return Ok(LayerAttn::Latent(LatentAttn::load(spec, i, b, take)?));
+    }
+    let mut require = |name: &str| required(take, b, name);
+    let weights = match family.fused {
+        Fused::None => AttnWeights::load(i, &mut require)?,
+        Fused::QkvAndGateUp => fused_attention(b, dims, i, &mut require)?,
+    };
+    weights.check(dims, i)?;
     let qk_norm = if family.qk_norm { load_qk_norm(family, dims, i, b, take)? } else { None };
     let qkv_bias = if family.qkv_bias { load_qkv_bias(dims, i, b, take)? } else { [None, None, None] };
-    Ok(DenseLayer { attn, qkv_bias, qk_norm, ffn, post })
+    Ok(LayerAttn::Heads(HeadsAttn { weights, qkv_bias, qk_norm }))
 }
 
 /// Layer `i`'s Q and K norms: both, or neither where the family allows it.

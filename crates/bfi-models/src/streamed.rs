@@ -126,7 +126,7 @@ pub fn streamed_weight_types(backend: StreamBackend) -> Vec<&'static str> {
         StreamBackend::Cpu => |id| DType::from_ggml(id).is_some(),
         StreamBackend::WebGpu => resident_supports,
     };
-    TYPES.iter().filter(|t| runs(t.id)).map(|t| t.name).collect()
+    TYPES.iter().filter(|t| runs(t.held().id)).map(|t| t.name).collect()
 }
 
 /// The family of a streamed `header`, refusing one `backend` does not accept: the check both

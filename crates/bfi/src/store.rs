@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+pub use bfi_runtime::format_bytes;
 use bfi_runtime::{
     models_dir, options_with_adapter, scan_store, EngineOptions, LoraDir, Resolved, StoreRefusal, Unresolved,
     BASE_MISSING_HINT,
@@ -63,22 +64,6 @@ fn remove_files(files: &[PathBuf]) -> Result<PathBuf> {
         fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
     }
     files.first().cloned().context("the model's files are gone")
-}
-
-pub fn format_bytes(n: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let x = n as f64;
-    if x >= GIB {
-        format!("{:.2} GiB", x / GIB)
-    } else if x >= MIB {
-        format!("{:.2} MiB", x / MIB)
-    } else if x >= KIB {
-        format!("{:.2} KiB", x / KIB)
-    } else {
-        format!("{n} B")
-    }
 }
 
 /// One `bfi ls` row: name and size, plus a tenant artifact's provenance.

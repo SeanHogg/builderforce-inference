@@ -6,11 +6,13 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
 
 use crate::error::{GgufError, Result};
 use crate::header::ModelHeader;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::read_at::read_exact_at;
+use crate::read_at::{read_exact_at, reopen};
 use crate::source::ByteSource;
 
 /// A model's files, in the order their tensors have in the model's header.
@@ -30,9 +32,18 @@ pub(crate) struct Part {
     pub(crate) data_offset: u64,
     /// The whole file: owned bytes, or a map, which a windowed file has only once asked.
     whole: OnceLock<ByteSource>,
-    /// The handle it was opened with, and its length then; none for bytes a caller gave.
+    /// None for bytes a caller gave.
     #[cfg(not(target_arch = "wasm32"))]
-    file: Option<(File, usize)>,
+    file: Option<Opened>,
+}
+
+/// A file as it was when it was opened.
+#[cfg(not(target_arch = "wasm32"))]
+struct Opened {
+    file: File,
+    len: usize,
+    /// `None` where the file system keeps no such time.
+    modified: Option<SystemTime>,
 }
 
 impl Parts {
@@ -41,11 +52,13 @@ impl Parts {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(&mut self, path: &Path, keep_map: bool) -> Result<ModelHeader> {
         let file = File::open(path)?;
+        // Before the header is read, so a change from there on is noticed.
+        let modified = file.metadata()?.modified().ok();
         let map = ByteSource::map(&file)?;
         let header = ModelHeader::from_bytes(&map)?;
         let len = map.len();
         let whole = if keep_map { OnceLock::from(map) } else { OnceLock::new() };
-        self.add(path, &header, whole).file = Some((file, len));
+        self.add(path, &header, whole).file = Some(Opened { file, len, modified });
         Ok(header)
     }
 
@@ -60,6 +73,20 @@ impl Parts {
         let header = ModelHeader::from_bytes(&bytes)?;
         self.add(path, &header, OnceLock::from(ByteSource::Owned(bytes)));
         Ok(header)
+    }
+
+    /// The same files over other handles ([`reopen`]), none of them mapped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reopened(&self) -> io::Result<Self> {
+        let again = |part: &Part| -> io::Result<Part> {
+            let Some(Opened { file, len, modified }) = &part.file else {
+                let why = format!("{} was given as bytes: there is no file to open again", part.path.display());
+                return Err(io::Error::new(io::ErrorKind::Unsupported, why));
+            };
+            let file = Some(Opened { file: reopen(file)?, len: *len, modified: *modified });
+            Ok(Part { path: part.path.clone(), first_tensor: part.first_tensor, data_offset: part.data_offset, whole: OnceLock::new(), file })
+        };
+        Ok(Self { files: self.files.iter().map(again).collect::<io::Result<_>>()?, tensors: self.tensors })
     }
 
     fn add(&mut self, path: &Path, header: &ModelHeader, whole: OnceLock<ByteSource>) -> &mut Part {
@@ -101,7 +128,7 @@ impl Part {
     /// The bytes at `span`, for as long as the file is open: the whole file is mapped for them.
     pub(crate) fn slice(&self, span: (u64, u64)) -> Result<&[u8]> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let (None, Some((file, _))) = (self.whole.get(), &self.file) {
+        if let (None, Some(Opened { file, .. })) = (self.whole.get(), &self.file) {
             // A concurrent request may have installed the same map first.
             let _ = self.whole.set(ByteSource::map(file)?);
         }
@@ -113,7 +140,7 @@ impl Part {
     /// [`Self::slice`] has it then.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn view(&self, span: (u64, u64)) -> Result<Option<ByteSource>> {
-        let (None, Some((file, len))) = (self.whole.get(), &self.file) else { return Ok(None) };
+        let (None, Some(Opened { file, len, .. })) = (self.whole.get(), &self.file) else { return Ok(None) };
         let range = inside(span, *len)?;
         if range.is_empty() {
             return Ok(Some(ByteSource::Owned(Vec::new())));
@@ -121,10 +148,22 @@ impl Part {
         Ok(ByteSource::map_range(file, range.start as u64, range.len()).ok())
     }
 
+    /// Refuses a file that was written to since it was opened, by its length and the time of its
+    /// last change. Bytes a caller gave do not change.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn check_unchanged(&self) -> io::Result<()> {
+        let Some(Opened { file, len, modified }) = &self.file else { return Ok(()) };
+        let now = file.metadata()?;
+        if now.len() == *len as u64 && now.modified().ok() == *modified {
+            return Ok(());
+        }
+        Err(io::Error::other("the file has changed since the model was loaded; load the model again"))
+    }
+
     /// Fill `out` from `offset`: a read of the open file, not of a map, or a copy of owned bytes.
     pub(crate) fn read_exact(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((file, _)) = &self.file {
+        if let Some(Opened { file, .. }) = &self.file {
             return read_exact_at(file, out, offset);
         }
         let bytes: &[u8] = self.whole.get().expect("bytes without a file are owned");

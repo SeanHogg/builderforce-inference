@@ -8,6 +8,7 @@ mod byte_level;
 mod chat;
 mod draft_sync;
 mod engine;
+mod expert_memory;
 mod fit;
 mod jinja_compat;
 mod json_scan;
@@ -49,7 +50,17 @@ pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 pub use bfi_models::{lora::ADAPTER_CONFIG_FILE, LoraError};
 /// The architectures that take one.
 pub use bfi_models::lora::LORA_ARCHITECTURES;
-pub use fit::{fit, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
+/// Where the experts of a mixture-of-experts model are: in memory, or read from disk.
+pub use expert_memory::{Experts, CPU_MEMORY_EXCEEDED};
+/// Whether a model needs the memory of the one a host holds, and why one that does not fit was
+/// refused.
+#[cfg(not(target_arch = "wasm32"))]
+pub use expert_memory::choice::{needs_the_room, MemoryRefusal};
+/// For a host to check when it starts, as [`check_backend_env`].
+#[cfg(not(target_arch = "wasm32"))]
+pub use expert_memory::setting::check_expert_memory_env;
+pub use bfi_models::{ExpertSizes, ExpertStats, ExpertUse};
+pub use fit::{fit, format_bytes, FitBreakdown, FitReport, FitShape, RUNTIME_OVERHEAD_BYTES};
 pub use prompt_error::PromptError;
 /// For a host to check when it starts, before a model needs the backend.
 pub use bfi_core::check_backend_env;

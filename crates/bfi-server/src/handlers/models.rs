@@ -81,7 +81,8 @@ pub async fn api_ps(State(state): State<AppState>) -> Json<Value> {
 }
 
 /// One `/api/ps` row: `context_length` is the loaded engine's window, `vramBytes` the most
-/// GPU memory its last run held (null when not measured), and the keys of [`device_into`].
+/// GPU memory its last run held (null when not measured), `experts` (only of a model that has
+/// some) where they are and what was read of them, and the keys of [`device_into`].
 fn ps_model_entry(m: &Published) -> Value {
     let mut entry = json!({
         "name": m.name,
@@ -90,6 +91,9 @@ fn ps_model_entry(m: &Published) -> Value {
         "vramBytes": m.vram_bytes,
     });
     device_into(&m.device, &mut entry);
+    if let Some(experts) = &m.experts {
+        entry["experts"] = experts.to_json();
+    }
     entry
 }
 

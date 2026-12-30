@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 #[path = "../../../bfi-runtime/src/fit/header_fixture.rs"]
 mod header_fixture;
-use header_fixture::{f32_tensor, gguf, header, sizes};
+use header_fixture::{f32_tensor, gguf, header, moe_gguf, sizes};
 
 fn tiny_header() -> ModelHeader {
     let mut meta = BTreeMap::new();
@@ -184,6 +184,40 @@ fn bonsai_27b_fit_json_ctx_32768_budget_36gib() {
     assert_eq!(v["fits"], true);
     assert_eq!(v["budgetBytes"], BUDGET_36_GIB);
     assert!(v["maxCtxThatFits"].as_u64().unwrap() >= CTX as u64);
+}
+
+#[test]
+fn regression_a_model_with_experts_larger_than_the_budget_is_read_from_disk() {
+    // regression: "does not fit", though a load reads its experts from the file.
+    let moe = ModelHeader::from_bytes(&moe_gguf()).unwrap();
+    let experts = ExpertSizes::of(&moe).unwrap().expect("a model with experts");
+    let draft = qwen3_draft_header(None);
+    let alone = |budget: u64| fit_from_header(&moe, 1024, budget, "cpu");
+    let drafted = |budget: u64| fit_with_draft(&moe, &draft, 1024, budget, "cpu");
+    let estimates: [&dyn Fn(u64) -> Result<FitJson>; 2] = [&alone, &drafted];
+    for estimate in estimates {
+        let need = estimate(10 << 30).unwrap().need_bytes;
+        let whole = fit_or_page(&moe, need, estimate).unwrap();
+        assert_eq!(whole, estimate(need).unwrap(), "nothing changes for a model that fits");
+        assert!(serde_json::to_value(&whole).unwrap().get("experts").is_none());
+        assert_eq!(verdict(&whole), "yes");
+
+        let least = need - experts.total_bytes + experts.min_budget;
+        let paged = fit_or_page(&moe, least, estimate).unwrap();
+        assert_eq!((paged.fits, paged.need_bytes, paged.budget_bytes), (true, need, least));
+        assert_eq!(paged.max_ctx_that_fits, 1024, "at the least budget only the context asked for fits");
+        let want = FitExpertsJson { budget_bytes: experts.min_budget, bytes_per_token: experts.token_bytes };
+        assert_eq!(paged.experts, Some(want));
+        let said = verdict(&paged);
+        assert!(said.contains("read from disk") && said.contains(&format!("{} per token", format_bytes(experts.token_bytes))), "{said}");
+
+        let rule = budget(&paged);
+        assert!(rule.starts_with(&format_bytes(least)) && rule.contains("75%") && rule.contains("available then"), "{rule}");
+
+        let short = fit_or_page(&moe, least - 1, estimate).unwrap();
+        assert_eq!((short.fits, short.experts.is_none(), verdict(&short).as_str()), (false, true, "no"));
+        assert_eq!(short.max_ctx_that_fits, 1023, "a shorter context would fit, with experts on disk");
+    }
 }
 
 #[test]

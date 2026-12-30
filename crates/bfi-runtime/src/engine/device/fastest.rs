@@ -41,7 +41,7 @@ pub(super) fn place(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options:
     }
     let gpu = match screen(file.header(), adapter.clone(), options) {
         Ok(gpu) => gpu,
-        Err(e) => return on_cpu(file, adapter.as_deref(), format!("{e:#}")),
+        Err(e) => return on_cpu(file, adapter.as_deref(), options, format!("{e:#}")),
     };
     let key = key(file.header(), adapter.as_deref(), &gpu);
     if options.reprobe {
@@ -55,7 +55,7 @@ pub(super) fn place(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options:
     if outcome.device == ChosenDevice::Cpu {
         return match two.into_cpu() {
             Some(cpu) => Ok(because(cpu, reason)),
-            None => on_cpu(file, adapter.as_deref(), reason),
+            None => on_cpu(file, adapter.as_deref(), options, reason),
         };
     }
     // No model is on the GPU yet when the answer is the cache's.
@@ -66,7 +66,7 @@ pub(super) fn place(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options:
             placed.placement.on_loss = Some(marks_failed(cache, key));
             Ok(placed)
         }
-        Err(cpu) => on_cpu(file, adapter.as_deref(), cpu.explained()),
+        Err(cpu) => on_cpu(file, adapter.as_deref(), options, cpu.explained()),
     }
 }
 
@@ -112,7 +112,7 @@ fn screen(header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>, options: &Eng
     let gpu = device_choice::on_adapter(cache(), || bfi_models::measurable_gpu(header, adapter.clone()))?;
     // Only a discrete GPU surely has memory of its own.
     if gpu.adapter.kind != AdapterKind::Discrete {
-        let weights = header.weight_bytes()? + merged_bytes(header, adapter.as_deref());
+        let weights = bfi_models::weight_memory(header)? + merged_bytes(header, adapter.as_deref());
         let kv = kv_bytes_per_token(&shape, gpu.kv_f16) * CONTEXT_FLOOR.min(trained) as u64;
         check_shared_memory(weights.saturating_add(kv), bfi_core::memory_budget_bytes())?;
     }

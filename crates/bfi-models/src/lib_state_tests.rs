@@ -142,7 +142,7 @@ impl Model for Endless {
     }
     fn state_layout(&self) -> StateLayout {
         let (n_ctx, kv_dtype) = (self.n_ctx(), DType::F32);
-        StateLayout { n_layer: 1, n_ctx, n_head_kv: 1, head_dim: 32, n_recurrent: 0, recurrent_shape: [0; 3], kv_dtype }
+        StateLayout { n_layer: 1, n_ctx, n_head_kv: 1, head_dim: 32, kv_values: KvValues::Separate, n_recurrent: 0, recurrent_shape: [0; 3], kv_dtype }
     }
 }
 

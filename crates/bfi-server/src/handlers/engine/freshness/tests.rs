@@ -124,7 +124,7 @@ impl Store {
             Ok((Box::new(engine) as Box<dyn ServeEngine>, 1.0))
         };
         let mut slot = self.state.inner.engine.lock();
-        ensure_loaded_by(&mut slot, &self.state.inner, name, resolve, load)?;
+        ensure_loaded_by(&mut slot, &self.state.inner, name, resolve, |_, _, _| false, load)?;
         Ok(slot.as_ref().unwrap().name.clone())
     }
 

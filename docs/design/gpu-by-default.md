@@ -25,7 +25,7 @@ There are two engines:
 | Area | bfi-runtime (CPU) | Resident GPU |
 |---|---|---|
 | Architectures | qwen3, qwen35 hybrid, llama/Mistral, gemma3, phi3 | qwen3 |
-| Weight formats | F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q1_0, PQ2_0, PTQ1_0 | Q1_0, Q8_0, F16, F32; natively also Q4_K and Q6_K (so Q4_K_M) |
+| Weight formats | F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q1_0, PQ2_0, PTQ1_0, and Q5_0 held as Q8_0 | Q1_0, Q8_0, F16, F32, and Q5_0 held as Q8_0; natively also Q4_K and Q6_K (so Q4_K_M) |
 | KV types | f32, f16, q8_0 | f32, f16 |
 | Sequences | one `SeqState` per slot | one, held inside the model |
 | `forward_each` | one batched pass | none; one forward per token |

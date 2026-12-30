@@ -1,5 +1,5 @@
-//! The CPU's sequence memory: one K and one V tensor a layer, plus the recurrent tensors of
-//! a hybrid model. [`HostRows`] is its snapshot.
+//! The CPU's sequence memory: one K and one V tensor a layer (K alone where it holds the
+//! values too), plus the recurrent tensors of a hybrid model. [`HostRows`] is its snapshot.
 
 use std::any::Any;
 use std::ops::Range;
@@ -10,10 +10,13 @@ use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 use super::kept::{copied_memories, tensor_bytes, Kept};
 use super::store::{Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 use super::{SeqState, StateLayout};
+use crate::kv_plan::KvValues;
 
 pub struct HostState {
     /// One per layer: `[n_ctx, n_head_kv, head_dim]`, with no rows for a recurrent layer.
     pub k: Vec<Tensor>,
+    /// As [`Self::k`]; empty for a model whose values are in its key rows
+    /// ([`KvValues::InKeyRow`]).
     pub v: Vec<Tensor>,
     /// Per-layer recurrent state; `None` for full-attention layers. A gated-delta layer
     /// with a causal conv adds a second entry, `n_layer` further on: the conv's last input
@@ -46,7 +49,10 @@ impl HostState {
         let allocate = || -> anyhow::Result<Self> {
             Ok(Self {
                 k: layers().map(cache).collect::<anyhow::Result<_>>()?,
-                v: layers().map(cache).collect::<anyhow::Result<_>>()?,
+                v: match layout.kv_values {
+                    KvValues::Separate => layers().map(cache).collect::<anyhow::Result<_>>()?,
+                    KvValues::InKeyRow => Vec::new(),
+                },
                 recurrent: layers().map(memory).collect::<anyhow::Result<_>>()?,
             })
         };
@@ -168,7 +174,7 @@ impl StateRows for HostRows {
         };
         let layers = self.k.len();
         let k = (0..layers).map(|l| lay(|page| &page.k, l)).collect::<anyhow::Result<Vec<_>>>()?;
-        let v = (0..layers).map(|l| lay(|page| &page.v, l)).collect::<anyhow::Result<Vec<_>>>()?;
+        let v = (0..self.v.len()).map(|l| lay(|page| &page.v, l)).collect::<anyhow::Result<Vec<_>>>()?;
         Ok(SeqState::from_host(n, k, v, vec![None; layers]))
     }
 }

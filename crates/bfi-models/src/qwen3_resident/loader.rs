@@ -12,6 +12,8 @@ use super::{Layer, Qwen3Resident};
 use crate::kv_plan::KvShape;
 use crate::lora::{LoraAdapter, MergedType, StreamMerge};
 use crate::qwen3::{streamed_base, Qwen3Config};
+use crate::weight_memory::held_bytes;
+use crate::weights::held_blocks;
 
 /// The engine named when a streamed header is refused ([`streamed_base`]).
 const ENGINE: &str = "WebGPU engine";
@@ -59,7 +61,8 @@ impl Qwen3ResidentLoader {
     pub fn check(header: &ModelHeader, adapter: Option<Arc<LoraAdapter>>) -> Result<()> {
         streamed_base(header, ENGINE, adapter.clone())?;
         for (t, merged) in matrices(header, adapter.as_deref()) {
-            check_weight_type(&t.name, if merged { Self::merged_type().ggml_type() } else { t.ggml_type })?;
+            let ggml_type = if merged { Self::merged_type().ggml_type() } else { t.ggml_type };
+            check_weight_type(&t.name, lookup_type(ggml_type).map_or(ggml_type, |ty| ty.held().id))?;
         }
         Ok(())
     }
@@ -77,8 +80,7 @@ impl Qwen3ResidentLoader {
     /// adapter target is not in the file as it is uploaded: [`LoraAdapter::largest_merged`].
     pub fn check_buffers(header: &ModelHeader, adapter: Option<&LoraAdapter>, max_buffer_bytes: u64) -> Result<(), ResidentError> {
         for (t, _) in matrices(header, adapter).filter(|(_, merged)| !merged) {
-            let bytes = lookup_type(t.ggml_type).and_then(|ty| ty.bytes_for_elems(t.n_elems()));
-            check_buffer_size(&t.name, bytes.unwrap_or(0), max_buffer_bytes)?;
+            check_buffer_size(&t.name, held_bytes(t).unwrap_or(0), max_buffer_bytes)?;
         }
         Ok(())
     }
@@ -107,9 +109,11 @@ impl Qwen3ResidentLoader {
             self.device_bytes += (v.len() * 4) as u64;
             Slot::Vector(self.gpu.upload_f32(&v))
         } else {
+            let ty = require_type(info.ggml_type, &info.name)?;
+            let bytes = held_blocks(ty, t.bytes.into()).with_context(|| format!("placing {}", info.name))?;
             let w = self
                 .gpu
-                .upload_weight(&info.name, info.ggml_type, &info.dims, &t.bytes)?;
+                .upload_weight(&info.name, ty.held().id, &info.dims, &bytes)?;
             self.device_bytes += w.device_bytes() as u64;
             Slot::Matrix(w)
         };

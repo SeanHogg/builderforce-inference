@@ -19,6 +19,7 @@ fn layout(n_ctx: usize) -> StateLayout {
         n_ctx,
         n_head_kv: 1,
         head_dim: 1,
+        kv_values: Default::default(),
         n_recurrent: 0,
         recurrent_shape: [0, 0, 0],
         kv_dtype: DType::F32,

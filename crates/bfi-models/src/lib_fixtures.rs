@@ -344,7 +344,7 @@ fn regression_streaming_loaders_share_one_architecture_check_and_kv_shape() {
     let cfg = crate::qwen3::streamed_dense_config(q3.header(), "browser engine").unwrap();
     assert_eq!(
         cfg.kv_shape(),
-        crate::kv_plan::KvShape { n_layer: 1, n_head_kv: 1, head_dim: 4, trained_ctx: 8 }
+        crate::kv_plan::KvShape { n_layer: 1, n_head_kv: 1, head_dim: 4, values: Default::default(), trained_ctx: 8 }
     );
     let (_d35, q35) = open_bytes(&synthetic_qwen35());
     let err = crate::qwen3::streamed_dense_config(q35.header(), "WebGPU engine").err().expect("qwen35 is refused");

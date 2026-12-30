@@ -232,6 +232,7 @@ impl Engine {
             }
         }
         while !slot.done {
+            self.leave_room(slot.state.n + 1, 1);
             self.step(slot, params)?;
             let generated = &slot.all_ids[slot.prompt_len..];
             for &t in &generated[reported.min(generated.len())..] {

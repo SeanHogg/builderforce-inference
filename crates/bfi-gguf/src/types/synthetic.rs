@@ -5,8 +5,8 @@
 use crate::f16::f32_to_f16;
 
 use super::{
-    lookup_type, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_0, TYPE_Q4_K, TYPE_Q5_K, TYPE_Q6_K,
-    TYPE_Q8_0,
+    lookup_type, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_0, TYPE_Q4_K, TYPE_Q5_0, TYPE_Q5_K,
+    TYPE_Q6_K, TYPE_Q8_0,
 };
 
 /// Deterministic xorshift32 stream.
@@ -31,7 +31,7 @@ pub fn synthetic_floats(n: usize, seed: u32) -> Vec<f32> {
 /// Byte offsets of a block's f16 fields (`d`, and `dmin` for Q4_K / Q5_K).
 fn f16_fields(type_id: u32) -> Option<&'static [usize]> {
     Some(match type_id {
-        TYPE_Q4_0 | TYPE_Q8_0 | TYPE_Q1_0 | TYPE_PQ2_0 => &[0],
+        TYPE_Q4_0 | TYPE_Q5_0 | TYPE_Q8_0 | TYPE_Q1_0 | TYPE_PQ2_0 => &[0],
         TYPE_Q4_K | TYPE_Q5_K => &[0, 2],
         TYPE_Q6_K => &[208],
         TYPE_PTQ1_0 => &[26],

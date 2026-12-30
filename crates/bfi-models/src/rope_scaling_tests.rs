@@ -108,6 +108,10 @@ fn regression_a_scaling_that_is_not_implemented_is_refused_by_every_architecture
     }
     for key in ["rope.scaling.alpha", "rope.scaling.yarn_log_multiplier", "rope.scaling.yarn_truncate"] {
         for (arch, err) in refusals(&[(key, MetaValue::F32(1.0))], &[]) {
+            if arch == "deepseek2" && key.ends_with("yarn_log_multiplier") {
+                assert!(!err.contains(key), "its attention reads it: {err}");
+                continue;
+            }
             assert!(err.contains(&format!("{arch}.{key} = F32(1.0) is not implemented")), "{arch}: {err}");
         }
     }
@@ -116,6 +120,34 @@ fn regression_a_scaling_that_is_not_implemented_is_refused_by_every_architecture
             assert!(err.contains(tensor), "{arch}: {err}");
         }
     }
+}
+
+#[test]
+fn a_log_multiplier_moves_yarns_magnitude_from_the_rotation_to_the_scores() {
+    let ln4 = 4f32.ln();
+    let read = |keys: &[(&str, MetaValue)]| {
+        let file = gguf("deepseek2", keys, &[]);
+        let scaling = RopeScaling::parse(file.header(), "deepseek2", 32_768).unwrap();
+        let magnitude = scaling.params(10_000.0, 64, 64, false).magnitude();
+        (magnitude, scaling.score_magnitude(log_multiplier(file.header(), "deepseek2").unwrap()))
+    };
+    let near = |got: (f32, f32), want: (f32, f32)| {
+        assert!((got.0 - want.0).abs() < 1e-5 && (got.1 - want.1).abs() < 1e-5, "{got:?} != {want:?}");
+    };
+    // The converter writes a tenth of DeepSeek's `mscale_all_dim`: 0.707 for V2, 1 for V3.
+    for (written, multiplier) in [(0.0707, 0.707), (0.1, 1.0)] {
+        let mut keys = bonsai();
+        keys.push(("rope.scaling.yarn_log_multiplier", MetaValue::F32(written)));
+        near(read(&keys), (1.0, 1.0 + 0.1 * multiplier * ln4));
+        keys.push(("rope.scaling.attn_factor", MetaValue::F32(1.5)));
+        near(read(&keys), (1.5, 1.5 * (1.0 + 0.1 * multiplier * ln4)));
+    }
+    let own = 1.0 + 0.1 * ln4;
+    near(read(&bonsai()), (own, own));
+    near(read(&[]), (1.0, 1.0));
+    // Linear: the rotation has no magnitude of its own to take back, the scores have both.
+    let linear = [("rope.scaling.factor", MetaValue::F32(4.0)), ("rope.scaling.yarn_log_multiplier", MetaValue::F32(0.1))];
+    near(read(&linear), (1.0, own * own));
 }
 
 #[test]

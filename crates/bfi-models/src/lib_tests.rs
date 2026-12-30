@@ -32,6 +32,19 @@ mod moe_fixtures;
 mod moe_reference;
 #[path = "lib_moe_tests.rs"]
 mod moe_tests;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lib_moe_paged_tests.rs"]
+mod moe_paged_tests;
+
+#[path = "lib_mla_fixtures.rs"]
+mod mla_fixtures;
+#[path = "lib_mla_reference.rs"]
+mod mla_reference;
+#[path = "lib_mla_tests.rs"]
+mod mla_tests;
+
+#[path = "lib_q5_0_tests.rs"]
+mod q5_0_tests;
 
 #[path = "lib_padded_dims_tests.rs"]
 mod padded_dims_tests;
@@ -67,7 +80,7 @@ fn registry_lookup_by_architecture_name() {
         .collect();
     known.sort();
     // COM-G042: the families register beside qwen3 / qwen35.
-    assert_eq!(known, vec!["gemma3", "glm4moe", "llama", "phi3", "qwen3", "qwen35", "qwen3moe"]);
+    assert_eq!(known, vec!["deepseek2", "gemma3", "glm4moe", "llama", "phi3", "qwen3", "qwen35", "qwen3moe"]);
 }
 
 #[test]

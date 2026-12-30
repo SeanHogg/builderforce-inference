@@ -5,8 +5,10 @@ use bfi_core::Backend;
 use bfi_gguf::{GgufFile, ModelHeader};
 
 use crate::decoder::{self, Decoder};
-use crate::kv_plan::{KvShape, SequenceShape};
+use crate::kv_plan::{KvShape, SequenceShape, StepMemory};
 use crate::lora::LoraAdapter;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::moe::ExpertStats;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 
 /// A tensor that may hold several weights, one below the other: its name in `blk.{i}.`, then
@@ -36,6 +38,18 @@ pub trait Architecture: Send + Sync {
     /// What a load of `header` keeps for a sequence, each layer by its kind: the load's own
     /// config (`crate::streamed::StreamedConfig`) says it. Refuses what [`Self::kv_shape`] does.
     fn sequence_shape(&self, header: &ModelHeader) -> anyhow::Result<SequenceShape>;
+    /// What the attention of a load of `header` holds during a step. The default, zero, says
+    /// that nobody counted it. Refuses what [`Self::kv_shape`] does.
+    fn attention_memory(&self, header: &ModelHeader) -> anyhow::Result<StepMemory> {
+        let _ = header;
+        Ok(StepMemory::default())
+    }
+    /// The bytes by which a load of `header` widens a part of a tensor: what that part takes in
+    /// memory over what it would as the type its tensor is held as ([`crate::weight_memory()`]).
+    fn widened_bytes(&self, header: &ModelHeader) -> anyhow::Result<u64> {
+        let _ = header;
+        Ok(0)
+    }
     /// Whether the load cuts tensor `name` into several weights: it is then read by row, and
     /// never multiplied by itself.
     fn splits(&self, name: &str) -> bool {
@@ -65,6 +79,24 @@ pub trait Architecture: Send + Sync {
         backend: Arc<dyn Backend>,
         adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>>;
+    /// Load everything but the experts, which are read from `file` when a token needs them and
+    /// take at most `budget` bytes. The default refuses: an architecture without experts has
+    /// none to read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_gguf_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<PagedModel> {
+        let _ = (file, backend, budget);
+        Err(no_experts(self.name()))
+    }
+}
+
+/// A model that reads its experts when it needs them, and the counters of those reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub type PagedModel = (Box<dyn Model>, Arc<ExpertStats>);
+
+/// Why a model of architecture `name` is not paged.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn no_experts(name: &str) -> anyhow::Error {
+    anyhow!("architecture '{name}': expert paging needs a mixture-of-experts model")
 }
 
 /// Loaded weights + a forward that writes last-token logits (or every position's).
@@ -201,6 +233,12 @@ pub fn sequence_shape(header: &ModelHeader) -> anyhow::Result<SequenceShape> {
     registered(header)?.sequence_shape(header)
 }
 
+/// [`Architecture::attention_memory`] of the model `header` describes. Refuses what
+/// [`check_header`] refuses.
+pub fn attention_memory(header: &ModelHeader) -> anyhow::Result<StepMemory> {
+    registered(header)?.attention_memory(header)
+}
+
 /// Dispatch on `general.architecture`.
 pub fn load_model(
     file: &GgufFile,
@@ -220,11 +258,23 @@ pub fn load_model_with(
 ) -> anyhow::Result<Box<dyn Model>> {
     let header = file.header();
     let arch = registered(header);
-    let loading = |arch: &dyn Architecture| format!("loading architecture '{}' from {}", arch.name(), file.path.display());
+    let loading = |arch: &dyn Architecture| loading(arch, file);
     if let (Some(_), Ok(arch)) = (adapter, &arch) {
         arch.kv_shape(header).with_context(|| loading(*arch))?;
     }
     let adapter = adapter.map(|a| a.stored_in(header)).transpose()?;
     let arch = arch?;
     arch.load_gguf_adapted(file, backend, adapter.as_deref()).with_context(|| loading(arch))
+}
+
+/// [`load_model`] for a model with experts that is larger than memory
+/// ([`Architecture::load_gguf_paged`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_model_paged(file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<PagedModel> {
+    let arch = registered(file.header())?;
+    arch.load_gguf_paged(file, backend, budget).with_context(|| loading(arch, file))
+}
+
+fn loading(arch: &dyn Architecture, file: &GgufFile) -> String {
+    format!("loading architecture '{}' from {}", arch.name(), file.path.display())
 }

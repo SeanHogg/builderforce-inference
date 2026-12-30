@@ -22,6 +22,7 @@ pub fn one_layer_state(n_head_kv: usize, head_dim: usize, recurrent: [usize; 3])
         n_ctx: 16,
         n_head_kv,
         head_dim,
+        kv_values: Default::default(),
         n_recurrent: usize::from(recurrent[0] > 0),
         recurrent_shape: recurrent,
         kv_dtype: bfi_core::DType::F32,

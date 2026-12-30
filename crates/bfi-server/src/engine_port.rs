@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use bfi_runtime::{DeviceReport, DeviceUsage, EmbedInput, Engine, SampleParams, TextEvent, TokenEvent};
+use bfi_runtime::{DeviceReport, DeviceUsage, EmbedInput, Engine, Experts, SampleParams, TextEvent, TokenEvent};
 
 use crate::streaming::Usage;
 
@@ -14,6 +14,8 @@ pub(crate) trait ServeEngine: Send {
     fn n_ctx(&self) -> usize;
     /// [`Engine::device_report`]: the device this engine runs on, and why.
     fn device_report(&self) -> &DeviceReport;
+    /// [`Engine::experts`]: where they are, of a model that has some.
+    fn experts(&self) -> Option<Experts>;
     /// [`Engine::last_device_usage`]: what the last generation measured on the device.
     fn last_device_usage(&self) -> DeviceUsage;
     /// [`Engine::outlived_its_gpu`]: the next request loads the model again.
@@ -68,6 +70,10 @@ impl ServeEngine for Engine {
 
     fn device_report(&self) -> &DeviceReport {
         Engine::device_report(self)
+    }
+
+    fn experts(&self) -> Option<Experts> {
+        Engine::experts(self).cloned()
     }
 
     fn last_device_usage(&self) -> DeviceUsage {
@@ -159,6 +165,8 @@ pub(crate) mod scripted {
         pub refuse: Option<fn() -> PromptError>,
         /// The device it reports; [`plain_report`] when `None`.
         pub report: Option<DeviceReport>,
+        /// Where its experts are, if it has some.
+        pub experts: Option<Experts>,
         /// What every generation measures on that device.
         pub device_usage: DeviceUsage,
         /// The GPU a measurement chose for it is gone.
@@ -243,6 +251,10 @@ pub(crate) mod scripted {
         fn device_report(&self) -> &DeviceReport {
             static PLAIN: OnceLock<DeviceReport> = OnceLock::new();
             self.report.as_ref().unwrap_or_else(|| PLAIN.get_or_init(plain_report))
+        }
+
+        fn experts(&self) -> Option<Experts> {
+            self.experts.clone()
         }
 
         fn last_device_usage(&self) -> DeviceUsage {

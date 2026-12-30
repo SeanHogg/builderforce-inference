@@ -23,9 +23,10 @@ mod stream;
 use std::collections::BTreeMap;
 
 use bfi_core::Tensor;
-use bfi_gguf::{lookup_type, ModelHeader};
+use bfi_gguf::ModelHeader;
 
 use crate::tutil;
+use crate::weight_memory::{held_bytes, weight_memory};
 
 pub use config::LoraConfig;
 pub use error::{LoraError, ADAPTER_ARCHITECTURE_MISMATCH, ADAPTER_BASE_MISSING, ADAPTER_CONFIG_INVALID, ADAPTER_REFUSED};
@@ -163,7 +164,8 @@ impl LoraAdapter {
         Ok(())
     }
 
-    /// Extra host bytes the merged targets take over `header`'s packed tensors (held f32).
+    /// Extra host bytes the merged targets take over `header`'s tensors as they are held packed
+    /// (a target is held f32): on top of [`crate::weight_memory()`].
     pub fn extra_bytes(&self, header: &ModelHeader) -> u64 {
         self.extra_bytes_as(header, 4)
     }
@@ -174,7 +176,7 @@ impl LoraAdapter {
         layout::holders(header, self.merged().map(|(tensor, _)| tensor))
             .into_iter()
             .filter_map(|info| {
-                let packed = lookup_type(info.ggml_type)?.bytes_for_elems(info.n_elems())?;
+                let packed = held_bytes(info).ok()?;
                 Some((info.n_elems() * bytes_per_weight).saturating_sub(packed))
             })
             .sum()
@@ -195,7 +197,7 @@ impl LoraAdapter {
                 bytes,
                 ty,
                 limit: max_buffer_bytes,
-                weights: header.weight_bytes().unwrap_or(0) + self.extra_bytes_as(header, ty.bytes_per_weight()),
+                weights: weight_memory(header).unwrap_or(0) + self.extra_bytes_as(header, ty.bytes_per_weight()),
             }),
             _ => Ok(()),
         }

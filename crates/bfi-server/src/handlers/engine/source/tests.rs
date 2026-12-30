@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use bfi_runtime::{scan_store, EngineOptions};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use bfi_runtime::{scan_store, EngineOptions, MemoryRefusal};
 
 use super::super::{ensure_loaded_by, resolve_in_at};
 use super::*;
@@ -23,8 +25,16 @@ struct Served {
     memory: Arc<()>,
     /// The engines that lived when the last load began.
     beside: Cell<usize>,
+    /// The engines there is memory for.
+    room: Cell<usize>,
     /// The next load fails.
     fail_next: Cell<bool>,
+    /// The models asked for do not fit in the machine, whatever else is in memory.
+    too_large: Cell<bool>,
+    /// Whether the engines it loads read their experts from disk.
+    pages: Cell<bool>,
+    /// Whether the models asked for have no experts.
+    dense: Cell<bool>,
 }
 
 impl Served {
@@ -44,7 +54,11 @@ impl Served {
             on_gpu: Cell::new(false),
             memory: Arc::new(()),
             beside: Cell::new(0),
+            room: Cell::new(usize::MAX),
             fail_next: Cell::new(false),
+            too_large: Cell::new(false),
+            pages: Cell::new(false),
+            dense: Cell::new(false),
         }
     }
 
@@ -75,9 +89,12 @@ impl Served {
         };
         let load = |_: &Path, _| {
             self.loads.set(self.loads.get() + 1);
-            self.beside.set(Arc::strong_count(&self.memory) - 1);
+            self.beside.set(self.living());
             anyhow::ensure!(!self.fail_next.take(), "out of memory");
+            anyhow::ensure!(!self.too_large.get(), MemoryRefusal::NotEvenPaged { needs: 3 << 30, may_take: 1 << 30 });
+            let paged = Experts::Paged { file_bytes: 4000, memory_bytes: 4000, stats: Arc::default() };
             let engine = Scripted {
+                experts: self.pages.get().then_some(paged),
                 gpu_lost: self.gpu_lost.get(),
                 on_gpu: self.on_gpu.get(),
                 memory: Some(Arc::clone(&self.memory)),
@@ -85,9 +102,73 @@ impl Served {
             };
             Ok((Box::new(engine) as Box<dyn crate::engine_port::ServeEngine>, 1.0))
         };
+        // The answers of `bfi_runtime::needs_the_room`, without the sizes.
+        let needs_room = |path: &Path, _: &EngineOptions, held_pages: bool| {
+            assert!(path.is_file(), "{}", path.display());
+            let asks = !self.too_large.get() && (held_pages || !self.dense.get());
+            asks && self.living() >= self.room.get()
+        };
         let mut slot = self.state.inner.engine.lock();
-        ensure_loaded_by(&mut slot, &self.state.inner, name, resolve, load)
+        ensure_loaded_by(&mut slot, &self.state.inner, name, resolve, needs_room, load)
     }
+
+    /// The engines in memory.
+    fn living(&self) -> usize {
+        Arc::strong_count(&self.memory) - 1
+    }
+}
+
+#[test]
+fn regression_a_model_that_leaves_the_next_too_little_memory_goes_first() {
+    // regression: it stayed until the other one was loaded, which paged its experts for good, or
+    // was refused.
+    for (room, beside) in [(2, 1), (1, 0)] {
+        let served = Served::with_two_models();
+        served.room.set(room);
+        served.ask("Q4");
+        assert_eq!(served.ask("Q8"), (2, 2, "Q8".into()));
+        assert_eq!((served.beside.get(), served.living()), (beside, 1), "room for {room}");
+    }
+}
+
+#[test]
+fn regression_a_model_too_large_for_the_machine_does_not_drop_the_one_that_answers() {
+    // regression: each request for it dropped the model that worked.
+    let served = Served::with_two_models();
+    served.room.set(1);
+    served.ask("Q4");
+    served.too_large.set(true);
+    let refused = served.try_ask("Q8").unwrap_err();
+    assert!(refused.message().starts_with("cpu_memory_exceeded: "), "{}", refused.message());
+    assert_eq!(refused.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!((served.beside.get(), served.living(), served.published().as_deref()), (1, 1, Some("Q4")));
+    assert_eq!(served.ask("Q4"), (2, 2, "Q4".into()), "neither loaded nor resolved again");
+}
+
+#[test]
+fn regression_a_model_without_experts_takes_the_place_of_one_that_pages() {
+    // regression: the one that pages fills the memory, and stayed until the other was loaded.
+    for (pages, beside) in [(true, 0), (false, 1)] {
+        let served = Served::with_two_models();
+        served.room.set(1);
+        served.pages.set(pages);
+        served.ask("Q4");
+        served.dense.set(true);
+        assert_eq!(served.ask("Q8"), (2, 2, "Q8".into()));
+        assert_eq!((served.beside.get(), served.living()), (beside, 1), "the held one pages: {pages}");
+    }
+}
+
+#[test]
+fn a_model_that_made_room_in_memory_answers_again_when_the_other_did_not_load() {
+    let served = Served::with_two_models();
+    served.room.set(1);
+    served.ask("Q4");
+    served.fail_next.set(true);
+    assert!(served.try_ask("Q8").is_err());
+    assert_eq!((served.beside.get(), served.living()), (0, 0));
+    assert_eq!(served.state.inner.made_room.lock().as_deref(), Some("Q4"));
+    assert_eq!(served.ask(""), (3, 3, "Q4".into()));
 }
 
 #[test]

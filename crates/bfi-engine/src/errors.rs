@@ -9,7 +9,7 @@ use std::fmt::{self, Display};
 use bfi_core::resident::ResidentError;
 use bfi_gguf::GgufError;
 use bfi_models::gpu_codes;
-use bfi_runtime::{EmbedRefusal, PromptError};
+use bfi_runtime::{EmbedRefusal, PromptError, CPU_MEMORY_EXCEEDED};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -66,7 +66,7 @@ impl Kind {
             Kind::NotLoaded => "not_loaded",
             Kind::Busy => "busy",
             Kind::LoadFailed => "load_failed",
-            Kind::CpuMemoryExceeded => "cpu_memory_exceeded",
+            Kind::CpuMemoryExceeded => CPU_MEMORY_EXCEEDED,
             Kind::DraftMismatch => "draft_vocab_mismatch",
             Kind::AdapterRefused => bfi_models::lora::ADAPTER_REFUSED,
             Kind::EmbeddingRefused => "embedding_refused",

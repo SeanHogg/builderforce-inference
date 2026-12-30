@@ -6,26 +6,34 @@ use std::collections::BTreeMap;
 use super::moe_fixtures::{MoeToy, HEAD_DIM, N_EMBD, N_HEAD, N_USED};
 
 const EPS: f32 = 1e-6;
-const ROPE_BASE: f32 = 10_000.0;
+pub(super) const ROPE_BASE: f32 = 10_000.0;
 
-struct Reference<'a> {
+pub(super) struct Reference<'a> {
     toy: &'a MoeToy,
     weights: BTreeMap<String, Vec<f32>>,
 }
 
 /// The logits after each of `tokens`.
 pub(super) fn logits(toy: &MoeToy, tokens: &[u32]) -> Vec<Vec<f32>> {
+    logits_by(toy, tokens, |r, i, rows| {
+        let qkv: Vec<[Vec<f32>; 3]> = rows.iter().enumerate().map(|(pos, x)| r.qkv(i, pos, x)).collect();
+        (0..rows.len()).map(|t| r.attention(i, &qkv[..=t])).collect()
+    })
+}
+
+/// [`logits`] where `attention` gives what layer `i`'s adds to each of its rows.
+pub(super) fn logits_by(toy: &MoeToy, tokens: &[u32], attention: impl Fn(&Reference<'_>, usize, &[Vec<f32>]) -> Vec<Vec<f32>>) -> Vec<Vec<f32>> {
     let weights = toy.tensors.iter().map(|t| (t.name.clone(), bfi_gguf::f32s_from_le(&t.data))).collect();
     let r = Reference { toy, weights };
     let embedding = |&t: &u32| r.weights["token_embd.weight"][t as usize * N_EMBD..][..N_EMBD].to_vec();
     let mut rows: Vec<Vec<f32>> = tokens.iter().map(embedding).collect();
     for i in 0..toy.n_layer {
-        let qkv: Vec<[Vec<f32>; 3]> = rows.iter().enumerate().map(|(pos, x)| r.qkv(i, pos, x)).collect();
-        let layer = |(t, x): (usize, &Vec<f32>)| {
-            let x = add(x, &r.attention(i, &qkv[..=t]));
+        let attended = attention(&r, i, &rows);
+        let layer = |(x, attended): (&Vec<f32>, &Vec<f32>)| {
+            let x = add(x, attended);
             add(&x, &r.ffn(i, &x))
         };
-        let next = rows.iter().enumerate().map(layer).collect();
+        let next = rows.iter().zip(&attended).map(layer).collect();
         rows = next;
     }
     let head = |x: &Vec<f32>| mat(&r.weights["output.weight"], &rms(x, &r.weights["output_norm.weight"]));
@@ -33,11 +41,11 @@ pub(super) fn logits(toy: &MoeToy, tokens: &[u32]) -> Vec<Vec<f32>> {
 }
 
 impl Reference<'_> {
-    fn optional(&self, i: usize, name: &str) -> Option<&Vec<f32>> {
+    pub(super) fn optional(&self, i: usize, name: &str) -> Option<&Vec<f32>> {
         self.weights.get(&format!("blk.{i}.{name}"))
     }
 
-    fn weight(&self, i: usize, name: &str) -> &Vec<f32> {
+    pub(super) fn weight(&self, i: usize, name: &str) -> &Vec<f32> {
         self.optional(i, name).unwrap_or_else(|| panic!("blk.{i}.{name}"))
     }
 
@@ -112,25 +120,25 @@ impl Reference<'_> {
     }
 }
 
-fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
+pub(super) fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(a, b)| a + b).collect()
 }
 
-fn scaled(a: &[f32], s: f32) -> Vec<f32> {
+pub(super) fn scaled(a: &[f32], s: f32) -> Vec<f32> {
     a.iter().map(|a| a * s).collect()
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 /// `w`, rows of `x`'s length, times `x`.
-fn mat(w: &[f32], x: &[f32]) -> Vec<f32> {
+pub(super) fn mat(w: &[f32], x: &[f32]) -> Vec<f32> {
     w.chunks_exact(x.len()).map(|row| dot(row, x)).collect()
 }
 
-fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
+pub(super) fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
     let mean = dot(x, x) / x.len() as f32;
     x.iter().zip(w).map(|(x, w)| x / (mean + EPS).sqrt() * w).collect()
 }
@@ -139,7 +147,7 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn softmax(x: Vec<f32>) -> Vec<f32> {
+pub(super) fn softmax(x: Vec<f32>) -> Vec<f32> {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let e: Vec<f32> = x.iter().map(|x| (x - max).exp()).collect();
     let sum: f32 = e.iter().sum();

@@ -6,8 +6,8 @@
 //! M2: `qwen3` (dense, all full attention, Q/K-norm per head, GQA, SwiGLU).
 //! M3: `qwen35` (Bonsai): hybrid gated-delta + full attention, Hadamard-folded weights.
 //! Families as data (`family`): `llama` (also Mistral GGUFs), `gemma3`, `phi3`, and with
-//! mixture-of-experts layers (`moe`) `qwen3moe` and `glm4moe`, all on the one config-driven
-//! decoder (`dense_model`).
+//! mixture-of-experts layers (`moe`) `qwen3moe`, `glm4moe` and `deepseek2` (whose attention
+//! compresses its cache: `mla`), all on the one config-driven decoder (`dense_model`).
 //! `layer_kinds`: which layers are recurrent, read once, by the load. [`sequence_shape`]: what
 //! the load keeps for a sequence, from the header alone, for a plan made before it.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
@@ -34,6 +34,7 @@ pub mod kv_cache;
 pub mod kv_plan;
 mod layer_kinds;
 pub mod lora;
+mod mla;
 mod moe;
 mod qwen3;
 #[cfg(feature = "webgpu")]
@@ -51,12 +52,17 @@ mod test_fixtures;
 #[cfg(test)]
 mod test_recording;
 mod tutil;
+mod weight_memory;
 mod weights;
 
 pub use arch::{
-    architecture_for, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, FusedTensor, Model,
+    architecture_for, attention_memory, check_header, load_model, load_model_with, sequence_shape, ArchReg, Architecture, FusedTensor,
+    Model,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use arch::{load_model_paged, PagedModel};
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
+pub use moe::{ExpertSizes, ExpertStats, ExpertUse};
 pub use decoder::Decoder;
 pub use embed_recipes::{EmbedRecipe, EMBED_RECIPES};
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
@@ -69,12 +75,13 @@ pub use resident_model::{
 };
 pub use stream_loader::StreamLoader;
 pub use session::{prompt_groups, Session, CONTEXT_EXCEEDED};
-pub use kv_plan::{served_context, KvShape, SequenceShape};
+pub use kv_plan::{served_context, KvShape, KvValues, SequenceShape, StepMemory};
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use streamed::{streamed_architectures, streamed_weight_types, StreamBackend};
 pub use state::{
     Checkpoint, HostState, Logits, Rewind, Saved, SeqState, SeqStore, Snapshot, StateCaps, StateLayout, StateRows,
 };
+pub use weight_memory::weight_memory;
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]

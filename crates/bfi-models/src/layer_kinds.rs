@@ -16,7 +16,7 @@
 use anyhow::ensure;
 use bfi_gguf::{MetaValue, ModelHeader};
 
-use crate::family::registry::GLM4MOE_FAMILY;
+use crate::family::registry::{DEEPSEEK2_FAMILY, GLM4MOE_FAMILY};
 use crate::qwen35;
 
 /// `true` per layer that is recurrent, `false` per full-attention layer.
@@ -42,7 +42,7 @@ pub fn recurrent_layers(h: &ModelHeader, arch: &str, n_layer: usize) -> Vec<bool
 }
 
 /// The architectures whose `block_count` includes MTP blocks.
-const COUNT_MTP_BLOCKS: [&str; 2] = [qwen35::ARCH_NAME, GLM4MOE_FAMILY.name];
+const COUNT_MTP_BLOCKS: [&str; 3] = [qwen35::ARCH_NAME, GLM4MOE_FAMILY.name, DEEPSEEK2_FAMILY.name];
 
 /// The blocks a forward pass runs: `{arch}.block_count`, for [`COUNT_MTP_BLOCKS`] without the
 /// MTP (`{arch}.nextn_predict_layers`) blocks at the end. No other architecture's loader reads

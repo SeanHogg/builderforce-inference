@@ -41,7 +41,7 @@ pub(super) struct MoeToy {
 }
 
 /// Tensor `name` of `dims` (innermost first), its values picked by the name.
-fn tensor(name: &str, dims: &[usize]) -> TensorWrite {
+pub(super) fn tensor(name: &str, dims: &[usize]) -> TensorWrite {
     let seed = name.bytes().fold(7usize, |seed, b| (seed * 31 + usize::from(b)) % 9973);
     let mut values = pattern(dims.iter().product(), seed);
     if name.ends_with("norm.weight") {
@@ -61,9 +61,14 @@ fn gated(i: usize, suffix: &str, n_ff: usize, stack: &[usize]) -> [TensorWrite; 
     [part("ffn_gate", N_EMBD, n_ff), part("ffn_up", N_EMBD, n_ff), part("ffn_down", n_ff, N_EMBD)]
 }
 
+/// The weights of block `i` by name, each with its dims.
+pub(super) fn block(i: usize, parts: &[(&str, &[usize])]) -> Vec<TensorWrite> {
+    parts.iter().map(|(name, dims)| tensor(&format!("blk.{i}.{name}.weight"), dims)).collect()
+}
+
 fn attention(i: usize) -> Vec<TensorWrite> {
     let (q, kv) = (N_HEAD * HEAD_DIM, HEAD_DIM);
-    let parts: [(&str, &[usize]); 7] = [
+    block(i, &[
         ("attn_norm", &[N_EMBD]),
         ("attn_q", &[N_EMBD, q]),
         ("attn_k", &[N_EMBD, kv]),
@@ -71,13 +76,26 @@ fn attention(i: usize) -> Vec<TensorWrite> {
         ("attn_output", &[q, N_EMBD]),
         ("attn_q_norm", &[HEAD_DIM]),
         ("attn_k_norm", &[HEAD_DIM]),
-    ];
-    parts.iter().map(|(name, dims)| tensor(&format!("blk.{i}.{name}.weight"), dims)).collect()
+    ])
 }
 
 fn experts(i: usize) -> Vec<TensorWrite> {
     let router = tensor(&format!("blk.{i}.ffn_gate_inp.weight"), &[N_EMBD, N_EXPERT]);
     [router].into_iter().chain(gated(i, "_exps", N_FF_EXP, &[N_EXPERT])).collect()
+}
+
+/// Block `i`'s FFN and its pre-norm, called `norm`: a dense one in block 0, else routed experts
+/// with a selection bias, and shared ones.
+pub(super) fn mixed_ffn(i: usize, norm: &str) -> Vec<TensorWrite> {
+    let mut tensors = vec![tensor(&format!("blk.{i}.{norm}.weight"), &[N_EMBD])];
+    if i == 0 {
+        tensors.extend(gated(i, "", N_FF, &[]));
+        return tensors;
+    }
+    tensors.extend(experts(i));
+    tensors.push(tensor(&format!("blk.{i}.exp_probs_b.bias"), &[N_EXPERT]));
+    tensors.extend(gated(i, "_shexp", N_SHARED * N_FF_EXP, &[]));
+    tensors
 }
 
 fn head() -> Vec<TensorWrite> {
@@ -114,28 +132,14 @@ impl MoeToy {
         Self::new(&QWEN3MOE, 2, HEAD_DIM, tensors)
     }
 
-    /// A dense layer, two of routed and shared experts, and an MTP block whose tensors no
-    /// layer could load.
-    pub(super) fn glm4moe() -> Self {
-        let mut tensors = head();
-        for i in 0..3 {
-            tensors.extend(attention(i));
-            for (name, len) in [("attn_q", N_HEAD * HEAD_DIM), ("attn_k", HEAD_DIM), ("attn_v", HEAD_DIM)] {
-                tensors.push(tensor(&format!("blk.{i}.{name}.bias"), &[len]));
-            }
-            tensors.push(tensor(&format!("blk.{i}.post_attention_norm.weight"), &[N_EMBD]));
-            if i == 0 {
-                tensors.extend(gated(i, "", N_FF, &[]));
-                continue;
-            }
-            tensors.extend(experts(i));
-            tensors.push(tensor(&format!("blk.{i}.exp_probs_b.bias"), &[N_EXPERT]));
-            tensors.extend(gated(i, "_shexp", N_SHARED * N_FF_EXP, &[]));
-        }
+    /// Three layers with [`mixed_ffn`]s, whose other tensors are `tensors`, routed by a sigmoid;
+    /// and an MTP block whose tensors no layer could load.
+    pub(super) fn mixed(family: &'static Family, n_rot: usize, mut tensors: Vec<TensorWrite>) -> Self {
+        tensors.extend(head());
         tensors.push(tensor("blk.3.nextn.eh_proj.weight", &[2 * N_EMBD, N_EMBD]));
         tensors.push(tensor("blk.3.attn_output.bias", &[N_EMBD]));
         tensors.push(tensor("blk.3.ffn_gate_exps.weight", &[N_EMBD, 1, 2]));
-        let mut toy = Self::new(&GLM4MOE, 4, HEAD_DIM / 2, tensors);
+        let mut toy = Self::new(family, 4, n_rot, tensors);
         (toy.n_layer, toy.softmax, toy.scale) = (3, false, 1.5);
         toy.set("nextn_predict_layers", MetaValue::U32(1));
         toy.set("leading_dense_block_count", MetaValue::U32(1));
@@ -144,6 +148,18 @@ impl MoeToy {
         toy.set("expert_weights_norm", MetaValue::Bool(true));
         toy.set("expert_weights_scale", MetaValue::F32(1.5));
         toy
+    }
+
+    pub(super) fn glm4moe() -> Self {
+        let mut tensors = Vec::new();
+        for i in 0..3 {
+            tensors.extend(attention(i));
+            for (name, len) in [("attn_q", N_HEAD * HEAD_DIM), ("attn_k", HEAD_DIM), ("attn_v", HEAD_DIM)] {
+                tensors.push(tensor(&format!("blk.{i}.{name}.bias"), &[len]));
+            }
+            tensors.extend(mixed_ffn(i, "post_attention_norm"));
+        }
+        Self::mixed(&GLM4MOE, HEAD_DIM / 2, tensors)
     }
 
     /// Set the header's `{arch}.{key}`.

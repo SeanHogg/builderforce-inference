@@ -21,6 +21,7 @@ fn state_at(n: usize) -> SeqState {
         n_ctx: 8,
         n_head_kv: 1,
         head_dim: 2,
+        kv_values: Default::default(),
         n_recurrent: 0,
         recurrent_shape: [0; 3],
         kv_dtype: bfi_core::DType::F32,

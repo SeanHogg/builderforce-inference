@@ -65,7 +65,7 @@ fn api_tag_entry_details_is_provenance_for_tenant_only() {
 
 /// The row of the scripted engine loaded as `name` with the window `n_ctx`.
 fn ps_row(name: &str, n_ctx: usize) -> Value {
-    ps_model_entry(&Published { name: name.into(), n_ctx, device: crate::engine_port::scripted::plain_report(), vram_bytes: None })
+    ps_model_entry(&Published { name: name.into(), n_ctx, device: crate::engine_port::scripted::plain_report(), experts: None, vram_bytes: None })
 }
 
 #[test]
@@ -230,4 +230,21 @@ async fn regression_api_ps_reports_the_model_a_switch_loaded() {
     install(&state, "a", Scripted { n_ctx: 2048, ..Scripted::default() });
     install(&state, "b", Scripted { n_ctx: 8192, ..Scripted::default() });
     assert_eq!(ps(&state).await["models"], json!([ps_row("b", 8192)]));
+}
+
+#[tokio::test]
+async fn api_ps_says_where_the_experts_of_the_loaded_model_are() {
+    use crate::engine_port::scripted::Scripted;
+    use crate::test_support::install;
+    use bfi_runtime::{ExpertStats, Experts};
+    let state = AppState::new(crate::ServerConfig::default());
+    let experts = Experts::Paged { file_bytes: 4000, memory_bytes: 4000, stats: std::sync::Arc::new(ExpertStats::new(1000, 200)) };
+    install(&state, "moe", Scripted { experts: Some(experts), ..Scripted::default() });
+    let paged = json!({
+        "memory": "paged", "fileBytes": 4000, "bytesPerToken": 200, "budgetBytes": 1000, "heldBytes": 0, "hitRate": null, "bytesRead": 0
+    });
+    assert_eq!(ps(&state).await["models"][0]["experts"], paged);
+
+    install(&state, "dense", Scripted::default());
+    assert!(ps(&state).await["models"][0].get("experts").is_none(), "a model without experts says nothing of them");
 }

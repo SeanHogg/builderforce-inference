@@ -25,6 +25,16 @@ const MIN_TASK_ELEMS: usize = 1 << 14;
 pub(super) struct Unpacked {
     pub k: Option<Vec<f32>>,
     pub v: Option<Vec<f32>>,
+    /// The V rows are the K rows (one cache given as both), so `k` is the copy of both.
+    pub v_is_k: bool,
+}
+
+impl Unpacked {
+    /// What the call reads its V rows from, `values` being what it was given.
+    pub(super) fn values<'a>(&'a self, values: Values<'a>) -> Values<'a> {
+        let copy = if self.v_is_k { &self.k } else { &self.v };
+        copy.as_deref().map_or(values, Values::F32)
+    }
 }
 
 /// The copies for `tq` queries over `rows` K/V rows of `d` values, or `None` when the
@@ -34,12 +44,17 @@ pub(super) fn once(keys: Kernel<'_>, values: Values<'_>, (tq, rows, d): (usize, 
     if d == 0 || tq <= unit_tokens || rows * d * std::mem::size_of::<f32>() > MAX_COPY_BYTES {
         return None;
     }
-    let k = keys.whole_row_dequant().map(|(ty, w, rb)| unpack(tq, ty, w, rb, rows, d));
-    let v = match values {
-        Values::Packed { ty, bytes, row_bytes } => Some(unpack(tq, ty, bytes, row_bytes, rows, d)),
-        Values::F32(_) => None,
+    let keys = keys.whole_row_dequant();
+    let v_is_k = match (keys, values) {
+        (Some((kt, w, _)), Values::Packed { ty, bytes, .. }) => kt.id == ty.id && std::ptr::eq(w.as_ptr(), bytes.as_ptr()),
+        _ => false,
     };
-    (k.is_some() || v.is_some()).then_some(Unpacked { k, v })
+    let k = keys.map(|(ty, w, rb)| unpack(tq, ty, w, rb, rows, d));
+    let v = match values {
+        Values::Packed { ty, bytes, row_bytes } if !v_is_k => Some(unpack(tq, ty, bytes, row_bytes, rows, d)),
+        _ => None,
+    };
+    (k.is_some() || v.is_some()).then_some(Unpacked { k, v, v_is_k })
 }
 
 /// Rows `0..rows` of `bytes` (`row_bytes` each, whole blocks of `ty`) as F32, whole rows
@@ -102,6 +117,27 @@ mod tests {
                 assert_eq!(&v32[r * d..(r + 1) * d], &row[..]);
             }
         }
+    }
+
+    #[test]
+    fn one_cache_given_as_both_is_copied_once_and_attends_as_two_equal_ones() {
+        let (hq, d, tq) = (4, 64, MAX_UNIT_TOKENS + 3);
+        let q = synthetic_floats(tq * hq * d, 41);
+        let rows: Vec<u8> = synthetic_floats(tq * d, 42).iter().flat_map(|&x| f32_to_f16(x).to_le_bytes()).collect();
+        let again = rows.clone();
+        let ty = lookup_type(TYPE_F16).unwrap();
+        let keys = Kernel::packed(TYPE_F16, &rows, d).unwrap().unwrap();
+        let [one, two] = [&rows, &again].map(|bytes| Values::Packed { ty, bytes, row_bytes: 2 * d });
+        let copies = |values| {
+            let un = once(keys, values, (tq, tq, d), MAX_UNIT_TOKENS).unwrap();
+            (un.k.is_some(), un.v.is_some(), un.values(values).is_packed())
+        };
+        assert_eq!(copies(one), (true, false, false));
+        assert_eq!(copies(two), (true, true, false));
+        let bits = |values| -> Vec<u32> {
+            attend(&q, keys, values, (tq, hq, d), (tq, 1), true).iter().map(|x| x.to_bits()).collect()
+        };
+        assert_eq!(bits(one), bits(two));
     }
 
     #[test]

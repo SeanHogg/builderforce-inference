@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, ensure};
 use bfi_core::RopeParams;
 use bfi_gguf::{MetaValue, ModelHeader};
 
+use crate::family::registry::DEEPSEEK2_FAMILY;
 use crate::qwen3::MAX_CONTEXT;
 
 /// The keys under `{arch}.rope.scaling.` that are read here.
@@ -23,15 +24,21 @@ const BETA_FAST: &str = "yarn_beta_fast";
 const BETA_SLOW: &str = "yarn_beta_slow";
 /// Whether the weights were tuned with the scaling: it changes no computation.
 const FINETUNED: &str = "finetuned";
+/// How much of YaRN's magnitude the scores have rather than the rotated values, for
+/// [`READ_LOG_MULTIPLIER`].
+const LOG_MULTIPLIER: &str = "yarn_log_multiplier";
 const KEYS: &[&str] =
     &[TYPE, FACTOR, ATTN_FACTOR, ORIGINAL_CONTEXT, EXT_FACTOR, YARN_ATTN_FACTOR, BETA_FAST, BETA_SLOW, FINETUNED];
+
+/// The architectures whose attention scales its scores by [`log_multiplier`].
+const READ_LOG_MULTIPLIER: [&str; 1] = [DEEPSEEK2_FAMILY.name];
 
 /// Whether an unread key's value asks for what is computed anyway: the pairs YaRN blends
 /// between are rounded outwards, and there is no NTK alpha and no multiplier of the magnitude.
 fn asks_for_nothing(key: &str, value: &MetaValue) -> bool {
     match key {
         "yarn_truncate" => matches!(value, MetaValue::Bool(true)),
-        "alpha" | "yarn_log_multiplier" => value.as_f64() == Some(0.0),
+        "alpha" | LOG_MULTIPLIER => value.as_f64() == Some(0.0),
         _ => false,
     }
 }
@@ -59,7 +66,7 @@ impl RopeScaling {
             ensure!(h.tensor(name).is_err(), "{arch}: tensor {name} (RoPE frequency factors) is not supported yet");
         }
         let keys = Keys { h, prefix: format!("{arch}.rope.scaling.") };
-        keys.refuse_unread()?;
+        keys.refuse_unread(READ_LOG_MULTIPLIER.contains(&arch))?;
 
         // Without a type a factor scales linearly.
         let kind = match keys.get(TYPE) {
@@ -97,6 +104,10 @@ impl RopeScaling {
                 _ => bail!("{}{ORIGINAL_CONTEXT}: {v:?} is not a context length", keys.prefix),
             },
         };
+        // With a log multiplier the scores carry the magnitude ([`Self::score_magnitude`]), so
+        // the rotation's own is taken back.
+        let in_scores = ext_factor != 0.0 && log_multiplier(h, arch)? != 0.0;
+        let own = if in_scores { own / (1.0 + 0.1 * factor.ln()) } else { own };
         let scaling = Self {
             freq_scale: (1.0 / factor) as f32,
             ext_factor,
@@ -119,6 +130,13 @@ impl RopeScaling {
             }
         }
         Ok(scaling)
+    }
+
+    /// The magnitude of a query and of a key under an attention that reads `log_multiplier`:
+    /// its scores are multiplied by the square (llama.cpp's `mscale`, `deepseek2.cpp`).
+    pub(crate) fn score_magnitude(self, log_multiplier: f32) -> f32 {
+        let stretch = (1.0 / self.freq_scale).ln();
+        self.attn_factor * (1.0 + 0.1 * stretch) * (1.0 + 0.1 * log_multiplier * stretch)
     }
 
     /// The scaling of layers that keep their trained context (gemma3's sliding-window ones).
@@ -158,14 +176,22 @@ impl Keys<'_> {
         finite(self.h, &format!("{}{key}", self.prefix))
     }
 
-    fn refuse_unread(&self) -> anyhow::Result<()> {
+    fn refuse_unread(&self, reads_log_multiplier: bool) -> anyhow::Result<()> {
         for (name, value) in &self.h.metadata {
             if let Some(key) = name.strip_prefix(&self.prefix) {
-                ensure!(KEYS.contains(&key) || asks_for_nothing(key, value), "{name} = {value:?} is not implemented");
+                let read = KEYS.contains(&key) || (key == LOG_MULTIPLIER && reads_log_multiplier);
+                ensure!(read || asks_for_nothing(key, value), "{name} = {value:?} is not implemented");
             }
         }
         Ok(())
     }
+}
+
+/// `arch`'s multiplier of the logarithm in YaRN's magnitude, 0 without one. The converter
+/// writes a tenth of it.
+pub(crate) fn log_multiplier(h: &ModelHeader, arch: &str) -> anyhow::Result<f32> {
+    let written = finite(h, &format!("{arch}.rope.scaling.{LOG_MULTIPLIER}"))?;
+    Ok(written.unwrap_or(0.0) as f32 / 0.1)
 }
 
 /// The finite number under `key`; `None` when the header has no such key.

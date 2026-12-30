@@ -20,6 +20,9 @@
 //!
 //! A model with recurrent layers has no K/V for them: `n_layer` counts its full-attention
 //! layers, and what the others keep comes off the budget first ([`SequenceShape`]).
+//!
+//! A model whose values are a part of its key rows has one tensor a layer, not two: the 2 of
+//! `per_token` is [`KvValues::tensors`].
 
 use bfi_core::DType;
 
@@ -33,12 +36,34 @@ pub const CONTEXT_STEP: usize = 256;
 /// context, if smaller), never below.
 pub const CONTEXT_FLOOR: usize = 2048;
 
+/// Where a layer's cache keeps its value rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KvValues {
+    /// In a tensor of their own, as long as the key rows.
+    #[default]
+    Separate,
+    /// They are the first numbers of the key rows, and stored nowhere else (`crate::mla`).
+    InKeyRow,
+}
+
+impl KvValues {
+    /// The tensors a layer's cache is made of.
+    pub fn tensors(self) -> u64 {
+        match self {
+            KvValues::Separate => 2,
+            KvValues::InKeyRow => 1,
+        }
+    }
+}
+
 /// The KV-relevant shape of a decoder (from GGUF metadata).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvShape {
     pub n_layer: usize,
     pub n_head_kv: usize,
+    /// The length of one key row.
     pub head_dim: usize,
+    pub values: KvValues,
     pub trained_ctx: usize,
 }
 
@@ -75,6 +100,23 @@ impl SequenceShape {
     }
 }
 
+/// What a layer's attention holds at once during a step, besides the K/V. All of it is given
+/// back before the next layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepMemory {
+    /// Bytes for each token of the step.
+    pub per_token: u64,
+    /// Bytes whatever the step's length.
+    pub fixed: u64,
+}
+
+impl StepMemory {
+    /// The bytes of a step of `n_tokens`.
+    pub fn bytes(&self, n_tokens: u64) -> u64 {
+        self.per_token.saturating_mul(n_tokens).saturating_add(self.fixed)
+    }
+}
+
 /// The GPU cache type: f16 or f32.
 fn gpu_kv(f16: bool) -> DType {
     if f16 {
@@ -87,7 +129,7 @@ fn gpu_kv(f16: bool) -> DType {
 /// K + V bytes per token across all layers, the cache stored as `kv`
 /// (`crate::kv_cache::row_bytes`: `Q8_0` is 34 bytes per 32 values).
 pub fn kv_bytes_per_token_as(s: &KvShape, kv: DType) -> u64 {
-    2 * s.n_layer as u64 * crate::kv_cache::row_bytes(kv, s.n_head_kv, s.head_dim)
+    s.values.tensors() * s.n_layer as u64 * crate::kv_cache::row_bytes(kv, s.n_head_kv, s.head_dim)
 }
 
 /// K + V bytes per token across all layers (f16 or f32).
@@ -207,11 +249,24 @@ mod tests {
     // Shapes from the HF configs of prism-ml/Bonsai-{8B,4B,1.7B}-unpacked
     // (num_hidden_layers, num_key_value_heads, head_dim, max_position_embeddings).
     /// Bonsai 8B: 36 layers, 8 KV heads, head_dim 128, 65 536 trained.
-    const B8: KvShape = KvShape { n_layer: 36, n_head_kv: 8, head_dim: 128, trained_ctx: 65_536 };
+    const B8: KvShape = KvShape { n_layer: 36, n_head_kv: 8, head_dim: 128, values: KvValues::Separate, trained_ctx: 65_536 };
     /// Bonsai 4B: 36 layers, 8 KV heads, head_dim 128, 32 768 trained.
-    const B4: KvShape = KvShape { n_layer: 36, n_head_kv: 8, head_dim: 128, trained_ctx: 32_768 };
+    const B4: KvShape = KvShape { n_layer: 36, n_head_kv: 8, head_dim: 128, values: KvValues::Separate, trained_ctx: 32_768 };
     /// Bonsai 1.7B: 28 layers, 8 KV heads, head_dim 128, 32 768 trained.
-    const B17: KvShape = KvShape { n_layer: 28, n_head_kv: 8, head_dim: 128, trained_ctx: 32_768 };
+    const B17: KvShape = KvShape { n_layer: 28, n_head_kv: 8, head_dim: 128, values: KvValues::Separate, trained_ctx: 32_768 };
+
+    #[test]
+    fn values_kept_in_the_key_row_are_counted_once() {
+        // DeepSeek V3: 61 layers, rows of 512 compressed and 64 position numbers.
+        let v3 = KvShape { n_layer: 61, n_head_kv: 1, head_dim: 576, values: KvValues::InKeyRow, trained_ctx: 163_840 };
+        assert_eq!(kv_bytes_per_token_as(&v3, DType::F16), 61 * 576 * 2);
+        assert_eq!(kv_bytes_per_token_as(&v3, DType::Q8_0), 61 * 576 / 32 * 34);
+        let twice = KvShape { values: KvValues::Separate, ..v3 };
+        assert_eq!(kv_bytes_per_token(&twice, false), 2 * kv_bytes_per_token(&v3, false));
+        assert_eq!(kv_buffer_bytes(&twice, true, 10), kv_buffer_bytes(&v3, true, 10), "one tensor is as large");
+        assert_eq!(cpu_memory_bytes(0, &v3, 8192, DType::F16) - CPU_WORKING_SET_BYTES, 8192 * 70_272);
+        assert_eq!(cpu_served_context(&v3, 70_272 * 1024, DType::F16), 1024);
+    }
 
     #[test]
     fn bonsai_served_contexts_at_default_budget() {
@@ -293,7 +348,7 @@ mod tests {
     fn regression_a_recurrent_layer_is_planned_as_its_memory_not_as_kv() {
         // regression: only a K/V cache for every layer could be planned.
         // Qwen3.5-0.8B's shape: 6 of 24 layers have K/V, the other 18 a fixed memory.
-        let (kv, memory) = (KvShape { n_layer: 6, n_head_kv: 2, head_dim: 256, trained_ctx: 262_144 }, 20 << 20);
+        let (kv, memory) = (KvShape { n_layer: 6, n_head_kv: 2, head_dim: 256, values: KvValues::Separate, trained_ctx: 262_144 }, 20 << 20);
         let shape = SequenceShape { kv, recurrent_bytes: memory };
         let budget = DEFAULT_CPU_KV_BUDGET_BYTES;
         let ctx = shape.cpu_served_context(budget, DType::F32);

@@ -85,7 +85,7 @@ fn phi3_ignores_its_sliding_window_like_llama_cpp() {
 fn a_header_check_is_the_parse_of_the_architecture_it_names() {
     for arch in ["llama", "gemma3", "phi3", "qwen3"] {
         let shape = check_header(&header(arch, 3, &[])).unwrap();
-        assert_eq!(shape, KvShape { n_layer: 3, n_head_kv: 2, head_dim: 16, trained_ctx: 2048 }, "{arch}");
+        assert_eq!(shape, KvShape { n_layer: 3, n_head_kv: 2, head_dim: 16, values: Default::default(), trained_ctx: 2048 }, "{arch}");
         let moe = check_header(&header(arch, 3, &[("expert_count", MetaValue::U32(8))])).unwrap_err();
         assert!(moe.to_string().contains("expert_count=8"), "{moe}");
     }

@@ -23,9 +23,9 @@ fn regression_support_lists_the_architectures_of_each_backend() {
     let gpu = AdapterInfo { supported: true, reason: None, max_buffer_bytes: 8.0, max_binding_bytes: 4.0, f16: true };
     let backends = &support(gpu)["backends"];
     #[cfg(not(target_family = "wasm"))]
-    let weights = ["F32", "F16", "Q8_0", "Q4_K", "Q6_K", "Q1_0"];
+    let weights = ["F32", "F16", "Q5_0", "Q8_0", "Q4_K", "Q6_K", "Q1_0"];
     #[cfg(target_family = "wasm")]
-    let weights = ["F32", "F16", "Q8_0", "Q1_0"];
+    let weights = ["F32", "F16", "Q5_0", "Q8_0", "Q1_0"];
     assert_eq!(
         backends["webgpu"],
         json!({
@@ -38,7 +38,7 @@ fn regression_support_lists_the_architectures_of_each_backend() {
         json!({
             "supported": true, "simd": true, "threads": 4, "kvBudgetBytes": 1, "maxMemoryBytes": 2,
             "architectures": ["qwen3", "llama", "gemma3", "phi3", "qwen35"],
-            "weightTypes": ["F32", "F16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0", "Q1_0"],
+            "weightTypes": ["F32", "F16", "Q4_0", "Q5_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0", "Q1_0"],
         })
     );
     let none = support(AdapterInfo::unsupported("no adapter"));

@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 
 use anyhow::{anyhow, bail, ensure, Context};
-use bfi_core::{Backend, DType, Tensor};
-use bfi_gguf::{GgufFile, ModelHeader, TensorInfo};
+use bfi_core::{for_each_chunk_at_load, Backend, DType, Tensor};
+use bfi_gguf::{GgmlType, GgufFile, ModelHeader, TensorInfo};
 
 use crate::arch::{architecture_for, Architecture};
 use crate::lora::LoraAdapter;
@@ -147,10 +147,11 @@ pub(crate) fn adapted_weight(
 }
 
 /// One GGUF tensor onto `backend` — the one seam the file loaders and the streaming one
-/// share. F32 as is, a 1-D vector widened to F32, any other matrix uploaded packed. A
-/// tensor `adapter` targets is dequantized, merged (`W += scale · B @ A`) and uploaded as
-/// F32 instead (see `crate::lora` for the memory cost); every other tensor, and a target
-/// whose delta is exactly zero, is placed exactly as without an adapter.
+/// share. F32 as is, a 1-D vector widened to F32, any other matrix uploaded packed, as the
+/// type it is held as ([`placed_type`]). A tensor `adapter` targets is dequantized, merged
+/// (`W += scale · B @ A`) and uploaded as F32 instead (see `crate::lora` for the memory cost);
+/// every other tensor, and a target whose delta is exactly zero, is placed exactly as without
+/// an adapter.
 fn place_weight(
     backend: &dyn Backend,
     name: &str,
@@ -167,14 +168,37 @@ fn place_weight(
     if tutil::is_f32(ggml_type) || dims.len() <= 1 {
         return backend.upload_f32_vec(&shape, dequantized(name, ggml_type, &shape, &bytes)?);
     }
-    let dtype = DType::from_ggml(ggml_type)
-        .ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))?;
-    match (table, bytes) {
+    let (ty, dtype) = placed_type(name, ggml_type)?;
+    match (table, held_blocks(ty, bytes).with_context(|| format!("placing {name}"))?) {
         (true, Cow::Owned(v)) => backend.upload_table_vec(&shape, dtype, v),
         (false, Cow::Owned(v)) => backend.upload_quant_vec(&shape, dtype, v),
         (true, Cow::Borrowed(b)) => backend.upload_table(&shape, dtype, b),
         (false, Cow::Borrowed(b)) => backend.upload_quant(&shape, dtype, b),
     }
+}
+
+/// The type of tensor `name` in the file, and the one a matrix of it is placed as.
+pub(crate) fn placed_type(name: &str, ggml_type: u32) -> anyhow::Result<(&'static GgmlType, DType)> {
+    let placed = bfi_gguf::lookup_type(ggml_type).and_then(|ty| Some((ty, DType::from_ggml(ty.held().id)?)));
+    placed.ok_or_else(|| anyhow!("unsupported ggml type {ggml_type} for tensor {name}"))
+}
+
+/// A matrix's `bytes` of type `ty` as the type it is held as ([`GgmlType::held`]): the same
+/// bytes, unless that is another.
+pub(crate) fn held_blocks<'a>(ty: &'static GgmlType, bytes: Cow<'a, [u8]>) -> anyhow::Result<Cow<'a, [u8]>> {
+    /// Blocks one thread rewrites at a time.
+    const TASK: usize = 4096;
+    let held = ty.held();
+    if held.id == ty.id {
+        return Ok(bytes);
+    }
+    let mut out = vec![0u8; ty.whole_blocks(&bytes)? * held.block_bytes];
+    for_each_chunk_at_load(&mut out, TASK * held.block_bytes, |task, out| {
+        let start = task * TASK * ty.block_bytes;
+        let len = out.len() / held.block_bytes * ty.block_bytes;
+        ty.convert_held(&bytes[start..start + len], out).expect("whole blocks into room for them");
+    });
+    Ok(out.into())
 }
 
 /// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added

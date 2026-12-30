@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::serve_metrics::{device_lines, timed_load};
+use bfi_runtime::serve_metrics::{load_lines, timed_load};
 
 mod embed;
 mod freshness;
@@ -19,8 +19,8 @@ use source::ensure_loaded_by;
 pub(crate) use source::Source;
 use bfi_runtime::manifest::{is_tenant_dir_name, tenant_artifact_id};
 use bfi_runtime::{
-    list_models_in, models_dir, scan_store, EngineOptions, InstalledModel, LoraError, PromptError, SampleParams, StoreRefusal,
-    StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
+    list_models_in, models_dir, needs_the_room, scan_store, EngineOptions, InstalledModel, LoraError, MemoryRefusal, PromptError, SampleParams,
+    StoreRefusal, StoreScan, TokenEvent, Unresolved, BASE_MISSING_HINT,
 };
 
 use crate::engine_port::{stop_if, ServeEngine};
@@ -47,6 +47,9 @@ pub(crate) enum ApiError {
     /// exactly `adapter_base_missing: <base ref>`, the leading code the TS hosts read
     /// (`bfiErrors.ts`) to offer the base's download.
     BaseMissing(String),
+    /// The model does not fit in the memory there is now (503): `cpu_memory_exceeded: <why>`,
+    /// the code `bfi-engine` gives such a refusal.
+    NoMemory(String),
     Generate(String),
     /// The client left before the engine was free; nothing was generated.
     ClientGone,
@@ -62,6 +65,7 @@ impl ApiError {
             | ApiError::AdapterRefused(msg)
             | ApiError::EmbeddingRefused(msg)
             | ApiError::BaseMissing(msg)
+            | ApiError::NoMemory(msg)
             | ApiError::Generate(msg) => msg.clone(),
             ApiError::ClientGone => "client closed the request".into(),
         }
@@ -71,7 +75,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::NoModel | ApiError::BaseMissing(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::NoModel | ApiError::BaseMissing(_) | ApiError::NoMemory(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::AdapterRefused(_) | ApiError::EmbeddingRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ClientGone => StatusCode::from_u16(CLIENT_CLOSED_REQUEST).expect("499 is in 100..=999"),
@@ -200,9 +204,9 @@ pub(super) async fn generate(
 }
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
-    ensure_loaded_by(slot, inner, model, resolve_model, |path, options| {
+    ensure_loaded_by(slot, inner, model, resolve_model, needs_the_room, |path, options| {
         let (engine, load_ms) = timed_load(path, options)?;
-        for line in device_lines(engine.device_report()) {
+        for line in load_lines(&engine) {
             eprintln!("bfi serve: {line}");
         }
         Ok((Box::new(engine) as Box<dyn ServeEngine>, load_ms))
@@ -218,16 +222,15 @@ fn named_model_options(serve: &EngineOptions) -> EngineOptions {
 }
 
 /// What a request gets when its model fails to load: a refused LoRA adapter is a 422
-/// `adapter_refused:` (the one classification, [`LoraError::in_chain`]); anything else
-/// stays "no model loaded", with the cause written to the server log.
+/// `adapter_refused:` (the one classification, [`LoraError::in_chain`]); one that does not fit
+/// in memory a 503 that says what it needs ([`MemoryRefusal`]); anything else stays "no model
+/// loaded". The cause of the last two is written to the server log.
 fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
-    match LoraError::in_chain(e) {
-        Some(refusal) => ApiError::AdapterRefused(refusal.refused_message()),
-        None => {
-            eprintln!("bfi serve: load {}: {e:#}", path.display());
-            ApiError::NoModel
-        }
+    if let Some(refusal) = LoraError::in_chain(e) {
+        return ApiError::AdapterRefused(refusal.refused_message());
     }
+    eprintln!("bfi serve: load {}: {e:#}", path.display());
+    MemoryRefusal::in_chain(e).map_or(ApiError::NoModel, |refusal| ApiError::NoMemory(refusal.refused_message()))
 }
 
 /// What a name resolves to: its GGUF, the options it loads under, and what it resolved by.

@@ -6,8 +6,8 @@ fn registry_has_exactly_the_supported_types() {
     assert_eq!(
         names,
         [
-            "F32", "F16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0",
-            "Q1_0"
+            "F32", "F16", "Q4_0", "Q5_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0",
+            "PTQ1_0", "Q1_0"
         ]
     );
 }

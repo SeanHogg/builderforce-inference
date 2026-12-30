@@ -27,6 +27,7 @@ static QWEN3_LIKE: Family = Family {
     swa_rope_base: 1_000_000.0,
     query_scale: crate::family::QueryScale::HeadDim,
     moe: None,
+    attention: crate::family::FamilyAttention::Heads,
 };
 
 /// llama with NEOX RoPE: phi3's settings without the fused tensors.

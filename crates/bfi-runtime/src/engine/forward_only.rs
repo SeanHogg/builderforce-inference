@@ -25,6 +25,7 @@ impl Engine {
     pub fn time_forward_only(&self, n: usize) -> Result<ForwardOnlyRun> {
         ensure!(n <= self.model.n_ctx(), "{n} forwards do not fit the {}-token context", self.model.n_ctx());
         let token = self.tokenizer.bos().unwrap_or(0);
+        self.leave_room(n, 1);
         let mut state = self.model.new_state(self.model.n_ctx())?;
         let t0 = Instant::now();
         for _ in 0..n {

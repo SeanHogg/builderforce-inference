@@ -1,17 +1,26 @@
 //! The mixture-of-experts FFN every MoE family runs (`docs/design/moe.md`): the header's
 //! routing data ([`spec`]), which experts a token gets ([`route`]), the layer itself
-//! ([`forward`]) and where expert weights live ([`store`]). A family differs from another only
-//! by its [`MoeRules`].
+//! ([`forward`]) and where expert weights live ([`store`], and `paged` for a model larger than
+//! memory). A family differs from another only by its [`MoeRules`].
 //!
 //! The reference is llama.cpp's `build_moe_ffn` (`src/llama-graph.cpp`).
 
 mod forward;
+// Reads files, from threads: a browser has neither.
+#[cfg(not(target_arch = "wasm32"))]
+mod paged;
+mod paged_sizes;
+mod paged_stats;
 mod route;
 mod spec;
 mod store;
 
 pub(crate) use forward::MoeFfn;
-pub(crate) use spec::{Gating, MoeRules, MoeSpec};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use paged::{PagedExperts, Room};
+pub use paged_sizes::ExpertSizes;
+pub use paged_stats::{ExpertStats, ExpertUse};
+pub(crate) use spec::{Gating, MoeRules, MoeSpec, SelectionBias};
 pub(crate) use store::{ExpertStore, ResidentExperts};
 
 #[cfg(test)]

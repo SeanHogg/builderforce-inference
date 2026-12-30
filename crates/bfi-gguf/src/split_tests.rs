@@ -320,6 +320,33 @@ fn ranges_are_read_from_the_files_that_were_opened_whatever_their_paths_hold_now
 }
 
 #[test]
+fn a_model_opened_again_is_the_same_files_whatever_their_paths_hold_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = GgufFile::open_windowed(write(dir.path(), &split(&[2]))).unwrap();
+    for no in [1, 2] {
+        let path = dir.path().join(name(no, 2));
+        std::fs::rename(&path, dir.path().join(format!("moved-{no}"))).unwrap();
+        std::fs::write(&path, vec![0xee; 4096]).unwrap();
+    }
+    let again = [file.reopened().unwrap(), file.reopened().unwrap()];
+    drop(file);
+    std::thread::scope(|scope| {
+        for file in &again {
+            scope.spawn(move || check_ranges(file));
+        }
+    });
+    assert!(again[0].header().metadata.is_empty(), "a vocabulary is not kept once per handle");
+    check_ranges(&again[0].reopened().unwrap());
+}
+
+#[test]
+fn a_model_given_as_bytes_has_no_file_to_open_again() {
+    let file = GgufFile::from_bytes("m.gguf", write_gguf(&metadata(), &tensors()).unwrap()).unwrap();
+    let why = file.reopened().err().expect("no file").to_string();
+    assert!(why.contains("m.gguf was given as bytes"), "{why}");
+}
+
+#[test]
 fn a_read_the_file_is_too_short_for_names_the_file_and_the_tensor() {
     let dir = tempfile::tempdir().unwrap();
     let file = GgufFile::open_windowed(write(dir.path(), &split(&[2]))).unwrap();
@@ -330,4 +357,26 @@ fn a_read_the_file_is_too_short_for_names_the_file_and_the_tensor() {
     assert!(matches!(&e, GgufError::TensorRead { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof), "{e}");
     assert!(e.to_string().starts_with(&format!("{}: tensor e: ", second.display())), "{e}");
     assert_eq!(read(&file, "e", 0, 19).unwrap(), tensors()[4].data[..19]);
+}
+
+#[test]
+fn a_part_that_was_written_to_is_refused_and_the_others_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write(dir.path(), &split(&[2]));
+    let second = dir.path().join(name(2, 2));
+    // Older than the write below, whatever the file system's clock can tell apart.
+    let on_disk = std::fs::OpenOptions::new().write(true).open(&second).unwrap();
+    on_disk.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    drop(on_disk);
+
+    let file = GgufFile::open_windowed(&first).unwrap();
+    let again = file.reopened().unwrap();
+    file.check_unchanged("e").unwrap();
+    let len = std::fs::metadata(&second).unwrap().len() as usize;
+    std::fs::write(&second, vec![0xee; len]).unwrap();
+    for file in [&file, &again] {
+        let e = file.check_unchanged("e").unwrap_err().to_string();
+        assert_eq!(e, format!("{}: tensor e: the file has changed since the model was loaded; load the model again", second.display()));
+        file.check_unchanged("a").unwrap();
+    }
 }

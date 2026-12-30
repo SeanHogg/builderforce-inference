@@ -17,6 +17,7 @@ import { publishedFile } from './http-range.mjs';
 // (gguf-head.mjs): its result is about those, never about the whole model. With `ranges` too, the
 // file is too large for a CI runner and only the bytes of the cut are downloaded (http-range.mjs):
 // `sha256` is then what Hugging Face says the whole file has, and `cutSha256` the cut's own.
+// `says` are keys written into the cut: what engines tell by the whole model's number of blocks.
 export const MODELS = [
   { name: 'qwen3', repo: 'unsloth/Qwen3-0.6B-GGUF', rev: '50968a4468ef4233ed78cd7c3de230dd1d61a56b', file: 'Qwen3-0.6B-Q8_0.gguf', sha256: 'e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c' },
   { name: 'llama', repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', rev: '09816acd5d99df7be770d85ea30822623dab342c', file: 'SmolLM2-135M-Instruct-Q8_0.gguf', sha256: '5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83' },
@@ -38,12 +39,28 @@ export const MODELS = [
   // reference of all 32 blocks is 18 GB; every 4th block has full attention, so 8 hold two.
   { name: 'qwen35-bonsai2-9b-first8', repo: 'prism-ml/Ternary-Bonsai-2-9B-gguf', rev: '82265ccc78ddaac4700286a35e9badcc32376dd9', file: 'Ternary-Bonsai-2-9B-PTQ1_0.gguf', sha256: '3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b', blocks: 8 },
   // Mixture of experts, whole: 28 layers of 4 experts, 2 per token, softmax and normalised.
-  // Apache-2.0. As floats 6.2 GB. The smaller qwen3moe files with a licence have Q5_0 tensors, which bfi does not read.
+  // Apache-2.0. As floats 6.2 GB. The smaller qwen3moe files with a licence have Q5_0 tensors, which bfi could not read when this was chosen.
   { name: 'qwen3moe', repo: 'mradermacher/Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder-GGUF', rev: '7bde5ba921ce6969f494d75b6c98b8c211ca4d45', file: 'Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder.Q4_K_M.gguf', sha256: '91148406848e4d4c5a8845d44a94a6c349cc32efbf80440d7935124235ca10c0' },
   // GLM 4.5 Air with half its experts pruned: 64, 8 per token, by sigmoid and bias, and a shared
   // one. MIT. Block 0 is dense, so 3 hold two with experts: 2.8 GB of 37.4, and 7.9 GB as F16.
   // The same blocks of the unpruned model would be 12.3 GB as F16, too near what a runner has.
-  { name: 'glm4moe-first3', repo: 'mradermacher/ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative-GGUF', rev: '6a0fd9c6f50c3d89d3e74cac9143c2e89800e290', file: 'ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative.Q4_K_M.gguf', sha256: '29dd51b433e98b2d6cdbe0c184790138ff215def6ee9d548150b27d9d3880fd6', blocks: 3, ranges: true },
+  { name: 'glm4moe-first3', repo: 'mradermacher/ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative-GGUF', rev: '6a0fd9c6f50c3d89d3e74cac9143c2e89800e290', file: 'ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative.Q4_K_M.gguf', sha256: '29dd51b433e98b2d6cdbe0c184790138ff215def6ee9d548150b27d9d3880fd6', cutSha256: '2f261b6541603db7c11ac4970e66b2e2bfbd20688e928bc7086158824c58846e', blocks: 3, ranges: true },
+  // Compressed attention (deepseek2), in its two forms. Block 0 of both is dense, so 3 hold two
+  // with experts. GLM 4.7 Flash: queries in two steps, 64 experts, 4 per token, scaled by 1.8, and
+  // no MTP blocks. MIT. 1.3 GB of 18.5, and 4.0 GB as F16. Its header names no gating: 47 blocks
+  // and its vocabulary mean a sigmoid.
+  {
+    name: 'deepseek2-glm-first3', repo: 'bartowski/zai-org_GLM-4.7-Flash-GGUF', rev: '464d07505b441959737cd04d900f047469614c8d', file: 'zai-org_GLM-4.7-Flash-Q4_K_M.gguf', sha256: '42c0c1a30fe2f30097ffedd554a94c2d6abc5f95b8a35ce99cd523f78ef6711b', blocks: 3, ranges: true,
+    says: { 'deepseek2.expert_gating_func': 2 },
+  },
+  // DeepSeek V2 Lite: queries by one matrix, softmax, YaRN by 40 with a log multiplier, and the
+  // older attn_kv_b, whose values llama.cpp caches uncompressed. DeepSeek's model licence. 1.2 GB of
+  // 10.4, and 3.3 GB as F16; its fourth block is the first with a Q5_0 tensor, which no model here has. 27 blocks
+  // mean one matrix: with 3, llama.cpp does not load a file without a q_lora_rank, and 0 is none.
+  {
+    name: 'deepseek2-lite-first3', repo: 'mradermacher/DeepSeek-V2-Lite-Chat-GGUF', rev: '9ee9f1f8f39f673e1022e176d586aef4228f630d', file: 'DeepSeek-V2-Lite-Chat.Q4_K_M.gguf', sha256: '5d33e5f045c7a03351c319aafc8afdad94b69d07bb68f36dc9bb5af340b343a4', blocks: 3, ranges: true,
+    says: { 'deepseek2.attention.q_lora_rank': 0, 'deepseek2.expert_gating_func': 1 },
+  },
 ];
 
 /** The MODELS called `names`, in that order. */
@@ -72,19 +89,19 @@ const curl = (url, path) => execFileSync('curl', ['-fL', '--retry', '5', '-C', '
  * and a cut file has no pinned hash to check it by. One with `ranges` is cut out of the published
  * file that `open` reads.
  */
-export async function fetchModel({ blocks, ...model }, dir, download = curl, open = publishedFile) {
+export async function fetchModel({ blocks, says, ...model }, dir, download = curl, open = publishedFile) {
   if (!blocks) return fetchPinned(model, dir, download);
   const work = `${dir}-cut`;
   mkdirSync(work, { recursive: true });
   const path = join(work, `first${blocks}-${model.file}`);
   if (model.ranges) {
     const { size, read } = open(urlOf(model), model.sha256);
-    cutRead(read, size, path, blocks);
+    cutRead(read, size, path, blocks, says);
     await checkCut(path, model.cutSha256);
     return path;
   }
   const whole = await fetchPinned(model, work, download);
-  cutGguf(whole, statSync(whole).size, path, blocks);
+  cutGguf(whole, statSync(whole).size, path, blocks, says);
   rmSync(whole);
   return path;
 }

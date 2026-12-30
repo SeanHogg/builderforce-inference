@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use bfi_core::{Backend, CpuBackend, DType};
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::{LoraAdapter, SequenceShape, StreamLoader};
+use bfi_models::{weight_memory, LoraAdapter, SequenceShape, StreamLoader};
 use bfi_runtime::Tokenizer;
 
-use crate::errors::{classify, error, gguf, EngineError, Kind};
+use crate::errors::{classify, error, EngineError, Kind};
 use crate::fallback::Fallback;
 use crate::host::HostProfile;
 use crate::loader::{tokenizer_for, LoadOptions, Loaded};
@@ -79,7 +79,7 @@ impl CpuSink {
         let planned = shape.cpu_served_context(self.kv_budget, self.kv_dtype);
         // Merged adapter targets are held as f32, not packed.
         let merged = self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header));
-        let weights = header.weight_bytes().map_err(gguf)? + merged;
+        let weights = weight_memory(header).map_err(|e| classify(Kind::LoadFailed, &e))? + merged;
         let need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
         if need > self.memory_cap {
             return Err(error(
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn regression_a_memory_refusal_names_the_recurrent_state_too() {
         // regression: qwen35's refusal gave the KV cache alone for what both parts need.
-        let kv = KvShape { n_layer: 1, n_head_kv: 1, head_dim: 8, trained_ctx: 512 };
+        let kv = KvShape { n_layer: 1, n_head_kv: 1, head_dim: 8, values: Default::default(), trained_ctx: 512 };
         assert_eq!(kept(&kv.into(), 512), "a 512-token KV cache");
         assert_eq!(kept(&SequenceShape { kv, recurrent_bytes: 37_376 }, 512), "a 512-token KV cache + 37376 bytes of recurrent state");
     }

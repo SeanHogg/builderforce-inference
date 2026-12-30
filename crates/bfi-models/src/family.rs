@@ -1,5 +1,5 @@
 //! The decoder-only families (llama — which Mistral GGUFs also use —, gemma3, phi3, and with
-//! mixture-of-experts layers qwen3moe and glm4moe) as DATA: one [`Family`] per
+//! mixture-of-experts layers qwen3moe, glm4moe and deepseek2) as DATA: one [`Family`] per
 //! `general.architecture`, read by the one config-driven model in [`crate::dense_model`]. A
 //! family differs from another only by these fields; none of them has its own forward pass.
 //! Entries and their registration: [`registry`].
@@ -15,7 +15,8 @@ use bfi_gguf::{MetaValue, ModelHeader};
 
 use crate::dense::Act;
 use crate::layer_kinds::{is_mtp_name, run_layers, trunk_layers};
-use crate::moe::{MoeRules, MoeSpec};
+use crate::mla::{self, LatentRules, LatentSpec};
+use crate::moe::{MoeRules, MoeSpec, SelectionBias};
 use crate::qwen3::{parse_attention_config, Qwen3Config};
 use crate::weights::refuse_biases;
 
@@ -73,6 +74,29 @@ impl QueryScale {
     }
 }
 
+/// How a family's layers attend.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FamilyAttention {
+    /// Each head, or group of heads, has keys and values of its own.
+    Heads,
+    /// Every head reads one compressed row a position ([`crate::mla`]). [`Family::qk_norm`],
+    /// [`Family::qkv_bias`], [`Family::fused`], [`Family::swa`] and [`Family::query_scale`] say
+    /// nothing of it.
+    Latent(LatentRules),
+}
+
+impl FamilyAttention {
+    /// Whether the loader splits tensor `name` into several weights.
+    pub(crate) fn splits(&self, name: &str) -> bool {
+        matches!(self, FamilyAttention::Latent(_)) && mla::is_stack(name)
+    }
+
+    /// Whether `h` has a tensor the loader keeps a part of as F32, whatever its type.
+    pub(crate) fn widens(&self, h: &ModelHeader) -> bool {
+        matches!(self, FamilyAttention::Latent(_)) && h.tensors.iter().any(|t| mla::holds_both(&t.name))
+    }
+}
+
 /// One dense family. Every field is a fact llama.cpp's graph for the architecture encodes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Family {
@@ -105,6 +129,7 @@ pub(crate) struct Family {
     /// How the layers with experts route; `None` for a dense family. Experts are SwiGLU and
     /// have no post norm, so a family with them has [`Act::SwiGlu`] and no [`Self::post_norms`].
     pub(crate) moe: Option<MoeRules>,
+    pub(crate) attention: FamilyAttention,
 }
 
 /// A family's header, parsed: the shared attention config plus what the family adds.
@@ -122,6 +147,8 @@ pub(crate) struct FamilyConfig {
     pub(crate) q_scale: Option<f32>,
     /// The experts of a [`Family::moe`] family.
     pub(crate) moe: Option<MoeSpec>,
+    /// The attention of a [`FamilyAttention::Latent`] family, whose cache row is `base`'s head.
+    pub(crate) latent: Option<LatentSpec>,
 }
 
 impl Family {
@@ -138,8 +165,15 @@ impl Family {
             base.rope_freq_base = self.default_rope_base;
         }
         self.refuse_rope(h, &base)?;
+        let latent = match &self.attention {
+            FamilyAttention::Heads => None,
+            FamilyAttention::Latent(rules) => Some(LatentSpec::parse(h, self.name, rules, &base)?),
+        };
+        if let Some(spec) = &latent {
+            spec.set_cache(&mut base);
+        }
         let moe = match &self.moe {
-            Some(rules) => Some(MoeSpec::parse(h, self.name, rules, base.n_ff)?),
+            Some(rules) => MoeSpec::of(h, self.name, rules, base.n_ff, base.n_layer)?,
             None => {
                 let n = h.arch_u64("expert_count").unwrap_or(0);
                 ensure!(n == 0, "{} with experts (expert_count={n}) is not implemented; dense only", self.name);
@@ -157,14 +191,14 @@ impl Family {
         let q_scale = self.query_scale.q_factor(base.n_layer, base.n_embd, base.n_head, base.head_dim);
         let swa_rope_base = h.arch_f64("rope.freq_base_swa").map_or(self.swa_rope_base, |b| b as f32);
         let logit_softcap = h.arch_f64("final_logit_softcapping").map(|c| c as f32).filter(|&c| c > 0.0);
-        Ok(FamilyConfig { base, window, local, swa_rope_base, logit_softcap, q_scale, moe })
+        Ok(FamilyConfig { base, window, local, swa_rope_base, logit_softcap, q_scale, moe, latent })
     }
 
     /// Whether the forward pass adds the bias tensor `name`.
     fn adds_bias(&self, name: &str) -> bool {
         let qkv = [".attn_q.bias", ".attn_k.bias", ".attn_v.bias"];
         (self.qkv_bias && qkv.iter().any(|bias| name.ends_with(bias)))
-            || (self.moe.is_some_and(|rules| rules.bias) && name.ends_with(".exp_probs_b.bias"))
+            || (self.moe.is_some_and(|rules| rules.bias != SelectionBias::Never) && name.ends_with(".exp_probs_b.bias"))
     }
 
     /// Refuse a rotation no family here runs: by sections (a vision model's positions in time,

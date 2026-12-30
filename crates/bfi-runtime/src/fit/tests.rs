@@ -54,6 +54,19 @@ fn qwen3_all_full_attn_kv_formula() {
 }
 
 #[test]
+fn deepseek2_counts_one_compressed_row_a_position() {
+    let mut keys = sizes([2, 16, 4, 1, 24]).to_vec();
+    keys.extend([("attention.key_length_mla", 12), ("attention.value_length_mla", 8), ("attention.kv_lora_rank", 16)]);
+    keys.extend([("rope.dimension_count", 8), ("leading_dense_block_count", 2)]);
+    let header = ModelHeader::from_bytes(&gguf("deepseek2", &keys, None)).unwrap();
+    // 16 compressed numbers and 8 of the key's, for all four heads, in each of two layers.
+    for (kv_dtype, value) in [(DType::F32, 4), (DType::F16, 2)] {
+        let shape = FitShape::from_header_as(&header, 10, kv_dtype).unwrap();
+        assert_eq!(shape.kv_cache_bytes(), 2 * 10 * (16 + 8) * value, "{kv_dtype:?}");
+    }
+}
+
+#[test]
 fn qwen35_layer_types_splits_kv_and_state() {
     let h = header_qwen35_types();
     let ctx = 8usize;
@@ -109,18 +122,24 @@ fn synthetic_shape_1gib_kv_matches_closed_form() {
         delta_net_layers: 0,
         n_kv_heads: 8,
         head_dim: 128,
+        kv_values: KvValues::Separate,
         n_embd: 1024,
         n_ctx: 4096,
         kv_dtype: DType::F32,
         delta_layer_values: None,
+        attention: StepMemory::default(),
     };
     assert_eq!(shape.kv_cache_bytes(), 1_073_741_824);
+    let in_key_row = FitShape { kv_values: KvValues::InKeyRow, ..shape };
+    assert_eq!(in_key_row.kv_cache_bytes(), 1_073_741_824 / 2, "values that are a part of the key rows");
     let b = shape.breakdown();
     assert_eq!(b.kv_cache, 1_073_741_824);
     assert_eq!(b.recurrent_state, 0);
     // decode 4*1024*4 = 16_384; prefill 1024*4096*4 = 16_777_216
     assert_eq!(b.activations, 16_384 + 16_777_216);
     assert_eq!(b.total(), shape.rss_bytes());
+    let rebuilds = FitShape { attention: StepMemory { per_token: 10, fixed: 3 }, ..shape };
+    assert_eq!(rebuilds.rss_bytes(), b.total() + 4096 * 10 + 3, "what an attention that rebuilds its rows holds");
     // 4 KiB allocator rounding is << 5% of ~3 GiB
     let observed = b.total().saturating_add(4096);
     assert!(b.rss_error_pct(observed) < 5.0);
@@ -137,10 +156,12 @@ fn regression_fit_sizes_a_q8_0_cache_at_34_of_128_f32_bytes() {
         delta_net_layers: 2,
         n_kv_heads: 8,
         head_dim: 128,
+        kv_values: KvValues::Separate,
         n_embd: 1024,
         n_ctx: 4096,
         kv_dtype,
         delta_layer_values: None,
+        attention: StepMemory::default(),
     };
     let f32_kv = shape(DType::F32).kv_cache_bytes();
     assert_eq!(f32_kv, 28 * 2 * 4096 * 8 * 128 * 4);
@@ -164,10 +185,12 @@ fn synthetic_hybrid_shape_splits_kv_and_state() {
         delta_net_layers: 3,
         n_kv_heads: 2,
         head_dim: 8,
+        kv_values: KvValues::Separate,
         n_embd: 16,
         n_ctx: 1024,
         kv_dtype: DType::F32,
         delta_layer_values: None,
+        attention: StepMemory::default(),
     };
     // KV = 1 × 2 × 2 × 8 × 1024 × 4 = 131_072
     assert_eq!(shape.kv_cache_bytes(), 131_072);
@@ -195,10 +218,12 @@ fn bonsai_27b_shape(weights: u64, n_ctx: usize) -> FitShape {
         delta_net_layers: 36,
         n_kv_heads: 8,
         head_dim: 128,
+        kv_values: KvValues::Separate,
         n_embd: 5120,
         n_ctx,
         kv_dtype: DType::F32,
         delta_layer_values: None,
+        attention: StepMemory::default(),
     }
 }
 

@@ -68,7 +68,8 @@ pub struct Engine {
     last_finish: Finish,
     /// The speculative draft model ([`EngineOptions::spec_draft`]).
     draft: Option<DraftModel>,
-    /// [`Engine::weight_bytes`].
+    /// Of the whole file as placed, experts on disk included: [`Engine::weight_bytes`] leaves
+    /// those out.
     weight_bytes: u64,
 }
 
@@ -93,7 +94,7 @@ impl Engine {
 
         let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?.map(Arc::new);
         let Placed { model, extra_bytes, placement, backend } = place(&gguf, device, adapter, &options)?;
-        let weight_bytes = gguf.header().weight_bytes()? + extra_bytes;
+        let weight_bytes = bfi_models::weight_memory(gguf.header())? + extra_bytes;
         let tokenizer = Tokenizer::from_header(gguf.header())?;
         drop(gguf);
         let draft = match (&options.spec_draft, backend) {
@@ -120,12 +121,6 @@ impl Engine {
             draft,
             weight_bytes,
         })
-    }
-
-    /// Bytes of weights the loaded model holds: the GGUF's tensors as placed, plus what
-    /// merged LoRA targets add by not being packed (the KV cache and prefix cache are extra).
-    pub fn weight_bytes(&self) -> u64 {
-        self.weight_bytes
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -304,6 +299,7 @@ impl Engine {
     /// The vector for `ids` as they are. The sequence state is sized to the input, not to
     /// the model's whole context.
     fn embed_ids(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.leave_room(ids.len(), ids.len());
         let mut state = self.model.new_state(ids.len())?;
         bfi_models::embed_ids(self.model.as_ref(), ids, &mut state)
     }

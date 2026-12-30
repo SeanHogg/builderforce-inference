@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 
 use super::round3;
-use crate::{DeviceReport, DeviceUsage};
+use crate::{DeviceReport, DeviceUsage, Engine, Experts};
 
 /// The device one generation ran on, and what it measured there. What was not measured is
 /// `None`, never 0. `Copy`, so it rides on a served response's usage.
@@ -40,9 +40,16 @@ fn interned(name: &str) -> &'static str {
     kept
 }
 
-/// What a host logs once a model is loaded: its device and why, then one line per feature
-/// that was asked for and is off.
-pub fn device_lines(report: &DeviceReport) -> Vec<String> {
+/// What a host logs once a model is loaded: its device and why, each feature that was asked for
+/// and is off, then where its experts are, if it has some.
+pub fn load_lines(engine: &Engine) -> Vec<String> {
+    let mut lines = device_lines(engine.device_report());
+    lines.extend(engine.experts().map(Experts::line));
+    lines
+}
+
+/// The device and why, then one line per feature that was asked for and is off.
+fn device_lines(report: &DeviceReport) -> Vec<String> {
     let adapter = report.adapter.as_ref().map(|a| format!(" ({a})")).unwrap_or_default();
     let mut lines = vec![format!("device {}{adapter}{}", report.device, because(&report.reason))];
     lines.extend(report.features.iter().filter(|f| f.asked && !f.on).map(|f| format!("{} off{}", f.name, because(&f.reason))));

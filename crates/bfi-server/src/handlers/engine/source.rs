@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use bfi_gguf::{model_files, model_name};
-use bfi_runtime::{EngineOptions, LoraDir, OnceReport, SpecDraft};
+use bfi_runtime::{EngineOptions, Experts, LoraDir, OnceReport, SpecDraft};
 
 use super::freshness::{adapter_files, Artifact, Origin, StampedFile};
 use super::{load_error, named_model_options, reaches_tenant, spans, ApiError, ToLoad};
@@ -102,15 +102,17 @@ fn reported_name(asked: &str, path: &Path) -> String {
     if asked.is_empty() { model_name(path).unwrap_or_else(|| "default".to_string()) } else { asked.to_string() }
 }
 
-/// [`super::ensure_loaded`] over `resolve` ([`super::resolve_model`]) and `load`
-/// ([`bfi_runtime::serve_metrics::timed_load`]). A name the engine does not answer to, or
-/// that may lead to other files since ([`Loaded::is_fresh_for`]), is resolved; one that comes
-/// to what is already loaded keeps it ([`Loaded::keep_for`]).
+/// [`super::ensure_loaded`] over `resolve` ([`super::resolve_model`]), `needs_room`
+/// ([`bfi_runtime::needs_the_room`]) and `load` ([`bfi_runtime::serve_metrics::timed_load`]). A name
+/// the engine does not answer to, or that may lead to other files since
+/// ([`Loaded::is_fresh_for`]), is resolved; one that comes to what is already loaded keeps it
+/// ([`Loaded::keep_for`]).
 pub(super) fn ensure_loaded_by(
     slot: &mut Option<Loaded>,
     inner: &Inner,
     model: &str,
     resolve: impl Fn(&str, &EngineOptions) -> Result<ToLoad, ApiError>,
+    needs_room: impl Fn(&Path, &EngineOptions, bool) -> bool,
     load: impl Fn(&Path, EngineOptions) -> anyhow::Result<(Box<dyn ServeEngine>, f64)>,
 ) -> Result<(), ApiError> {
     let configured = inner.model_path.as_deref();
@@ -155,10 +157,15 @@ pub(super) fn ensure_loaded_by(
             (None, Some(_)) => {
                 // Nothing asks for an outdated engine again, and both may not fit in memory.
                 // One on the GPU always goes first: what it holds there is not swapped out, so
-                // the new model would get a shorter context, or no room at all.
+                // the new model would get a shorter context, or no room at all. So does one that
+                // leaves the new model too little memory: that would read its experts from disk
+                // for as long as it is loaded, or be refused. One that would be refused even
+                // without it does not get its place. The load asks again what is available,
+                // after this.
                 if let Some(held) = slot.as_ref() {
                     let unwanted = outdated || held.is_outdated();
-                    if unwanted || held.engine.is_on_gpu() {
+                    let pages = matches!(held.engine.experts(), Some(Experts::Paged { .. }));
+                    if unwanted || held.engine.is_on_gpu() || needs_room(&path, &options, pages) {
                         let made_room = (!unwanted).then(|| held.name.clone());
                         inner.evict(slot, made_room);
                     }

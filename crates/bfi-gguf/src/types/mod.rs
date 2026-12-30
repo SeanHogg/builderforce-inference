@@ -10,12 +10,14 @@ mod codes;
 mod dot;
 mod f16;
 mod f32;
+mod held;
 mod k_scale;
 mod pq2_0;
 mod ptq1_0;
 mod q1_0;
 mod q4_0;
 mod q4_k;
+mod q5_0;
 mod q5_k;
 mod q6_k;
 mod q8_0;
@@ -30,12 +32,14 @@ pub use codes::{
 };
 pub use f16::dequant_f16;
 pub use f32::dequant_f32;
+pub use held::HeldAs;
 pub use k_scale::{get_scale_min_k4, unpack_scale_min_k4};
 pub use pq2_0::{dequantize_row_pq2_0, quantize_row_pq2_0, vec_dot_pq2_0, BLOCK_PQ2_0_BYTES, QK_PQ2_0};
 pub use ptq1_0::{dequantize_row_ptq1_0, vec_dot_ptq1_0, BLOCK_PTQ1_0_BYTES, QK_PTQ1_0};
 pub use q1_0::{dequantize_row_q1_0, BLOCK_Q1_0_BYTES, QK1_0, quantize_row_q1_0, vec_dot_q1_0};
 pub use q4_0::{dequant_q4_0, vec_dot_q4_0};
 pub use q4_k::{dequant_q4_k, vec_dot_q4_k};
+pub use q5_0::{dequant_q5_0, q5_0_codes, vec_dot_q5_0, BLOCK_Q5_0_BYTES};
 pub use q5_k::{dequant_q5_k, vec_dot_q5_k};
 pub use q6_k::{dequant_q6_k, vec_dot_q6_k};
 pub use q8_0::{dequant_q8_0, vec_dot_q8_0};
@@ -46,6 +50,7 @@ use crate::error::{GgufError, Result};
 pub const TYPE_F32: u32 = 0;
 pub const TYPE_F16: u32 = 1;
 pub const TYPE_Q4_0: u32 = 2;
+pub const TYPE_Q5_0: u32 = 6;
 pub const TYPE_Q8_0: u32 = 8;
 pub const TYPE_Q4_K: u32 = 12;
 pub const TYPE_Q5_K: u32 = 13;
@@ -84,6 +89,8 @@ pub struct GgmlType {
     /// One block's weights; any number of them for a type of one weight a block.
     pub dequant_row: fn(&[u8], &mut [f32]),
     pub vec_dot: Option<VecDot>,
+    /// What a matrix of this type is in memory, for a type no kernel reads ([`GgmlType::held`]).
+    pub held_as: Option<HeldAs>,
 }
 
 impl std::fmt::Debug for GgmlType {
@@ -122,6 +129,7 @@ const fn t(
         block_bytes,
         dequant_row,
         vec_dot,
+        held_as: None,
     }
 }
 
@@ -151,6 +159,17 @@ pub static TYPES: &[GgmlType] = &[
         crate::types::q4_0::dequant_q4_0,
         Some(crate::types::q4_0::vec_dot_q4_0),
     ),
+    GgmlType {
+        held_as: Some(HeldAs { id: TYPE_Q8_0, convert: crate::types::q5_0::q5_0_to_q8_0 }),
+        ..t(
+            TYPE_Q5_0,
+            "Q5_0",
+            32,
+            BLOCK_Q5_0_BYTES,
+            crate::types::q5_0::dequant_q5_0,
+            Some(crate::types::q5_0::vec_dot_q5_0),
+        )
+    },
     t(
         TYPE_Q8_0,
         "Q8_0",
@@ -234,16 +253,7 @@ pub fn require_type(id: u32, tensor: &str) -> Result<&'static GgmlType> {
 
 /// Dequantize a whole tensor (or a contiguous row-group) into `out`.
 pub fn dequant_tensor(ty: &GgmlType, data: &[u8], out: &mut [f32]) -> Result<()> {
-    if !data.len().is_multiple_of(ty.block_bytes) {
-        return Err(GgufError::UnevenBlocks {
-            tensor: ty.name.to_string(),
-            ty: ty.name.to_string(),
-            block_bytes: ty.block_bytes,
-            len: data.len(),
-        });
-    }
-    let n_blocks = data.len() / ty.block_bytes;
-    let need = n_blocks * ty.block_elems;
+    let need = ty.whole_blocks(data)? * ty.block_elems;
     if out.len() < need {
         return Err(GgufError::Truncated);
     }

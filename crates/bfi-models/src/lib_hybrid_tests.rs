@@ -263,7 +263,7 @@ fn regression_a_loaders_sequence_shape_is_what_its_sequence_keeps() {
     let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
     let (stream, _) = crate::test_fixtures::streamed_whole(&bytes);
     let shape = StreamLoader::new(Arc::new(CpuBackend), stream.header().unwrap()).unwrap().sequence_shape();
-    assert_eq!(shape.kv, KvShape { n_layer: 1, n_head_kv: 1, head_dim: WIDTH / 2, trained_ctx: 16 });
+    assert_eq!(shape.kv, KvShape { n_layer: 1, n_head_kv: 1, head_dim: WIDTH / 2, values: KvValues::Separate, trained_ctx: 16 });
     let mut session = toy.stream(None).unwrap();
     decode(&mut session);
     let kv = TOKENS.len() as u64 * kv_plan::kv_bytes_per_token(&shape.kv, false);

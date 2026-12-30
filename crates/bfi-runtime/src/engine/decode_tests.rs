@@ -99,6 +99,7 @@ impl Model for Toy {
             n_ctx: CTX,
             n_head_kv: 1,
             head_dim: 1,
+            kv_values: Default::default(),
             n_recurrent: usize::from(self.recurrent),
             recurrent_shape: if self.recurrent { [1, 1, 1] } else { [0, 0, 0] },
             kv_dtype: bfi_core::DType::F32,

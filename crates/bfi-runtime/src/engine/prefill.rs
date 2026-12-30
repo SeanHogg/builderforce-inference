@@ -26,6 +26,11 @@ impl Engine {
     }
 
     pub(super) fn prefill_ids(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool) -> Result<GenSlot> {
+        self.prefill_beside(ids, params, share, 0)
+    }
+
+    /// [`Self::prefill_ids`] while other sequences keep `beside` tokens.
+    pub(super) fn prefill_beside(&mut self, ids: Vec<u32>, params: &SampleParams, share: bool, beside: usize) -> Result<GenSlot> {
         let prompt_len = ids.len();
         let max_tokens = params.token_budget(prompt_len, self.model.n_ctx())?;
         let all_ids = ids.clone();
@@ -33,6 +38,8 @@ impl Engine {
 
         let hit = self.prefix_cache.lookup(&ids);
         let restored = hit.and_then(|h| self.prefix_cache.restore(h).map(|r| (h, r)));
+        let computed = prompt_len - restored.as_ref().map_or(0, |(h, _)| h.restore);
+        self.leave_room(beside + prompt_len, computed);
         let (state, logits, cached) = match restored {
             Some((h, (state, Some(logits)))) if h.restore == ids.len() => {
                 self.prefix_cache.note_forward(0);

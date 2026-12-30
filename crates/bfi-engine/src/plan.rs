@@ -3,7 +3,7 @@
 //! predict the served context before downloading a model — the same function `load`
 //! plans with.
 
-use bfi_models::kv_plan::{kv_buffer_limit, served_context, KvShape, SequenceShape, DEFAULT_KV_BUDGET_BYTES};
+use bfi_models::kv_plan::{kv_buffer_limit, served_context, KvShape, KvValues, SequenceShape, DEFAULT_KV_BUDGET_BYTES};
 use serde_json::Value;
 
 use crate::host::HostProfile;
@@ -40,6 +40,8 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
             n_layer: layers as usize - recurrent as usize,
             n_head_kv: kv_heads as usize,
             head_dim: head_dim as usize,
+            // Every family a `load` here accepts has a value tensor.
+            values: KvValues::Separate,
             trained_ctx: trained as usize,
         },
         recurrent_bytes: (recurrent as u64).saturating_mul(num(o, "recurrentLayerBytes").unwrap_or(0.0) as u64),

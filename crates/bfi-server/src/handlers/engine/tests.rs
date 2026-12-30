@@ -117,6 +117,17 @@ fn regression_a_refused_adapter_is_a_422_adapter_refused_not_no_model() {
 }
 
 #[test]
+fn regression_a_model_that_does_not_fit_in_memory_says_what_it_needs() {
+    // regression: the client read "no model loaded", and only the log had the reason.
+    let e = anyhow::Error::from(MemoryRefusal::NotEvenPaged { needs: 3 << 30, may_take: 1 << 30 }).context("load moe");
+    let api = load_error(Path::new("moe.gguf"), &e);
+    let said = api.message();
+    assert!(said.starts_with("cpu_memory_exceeded: the model does not fit"), "{said}");
+    assert!(said.contains("needs 3.00 GiB, and it may take 1.00 GiB now"), "{said}");
+    assert_eq!(api.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
 fn regression_a_tenant_model_whose_base_is_missing_is_a_503_leading_with_adapter_base_missing() {
     let missing = LoraError::BaseMissing("tenant/b1".into());
     let refused = |reason: String| StoreScan {

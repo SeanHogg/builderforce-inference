@@ -12,7 +12,7 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use crate::arch::{ArchReg, Architecture, Model};
 use crate::decoder::{self, Decoder};
 use crate::dense::{Act, DenseWeights, LayerDims, QkNorm};
-use crate::kv_plan::{KvShape, SequenceShape};
+use crate::kv_plan::{KvShape, KvValues, SequenceShape};
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::lora::LoraAdapter;
 #[cfg(any(test, feature = "webgpu"))]
@@ -43,7 +43,9 @@ pub(crate) struct Qwen3Config {
     pub(crate) n_ctx: usize,
     pub(crate) n_head: usize,
     pub(crate) n_head_kv: usize,
+    /// Values of one key row in the cache; of a query head too, except under `crate::mla`.
     pub(crate) head_dim: usize,
+    pub(crate) kv_values: KvValues,
     pub(crate) rms_eps: f32,
     pub(crate) rope_freq_base: f32,
     pub(crate) rope_scaling: RopeScaling,
@@ -158,6 +160,7 @@ impl Qwen3Config {
             n_layer: self.n_layer,
             n_head_kv: self.n_head_kv,
             head_dim: self.head_dim,
+            values: self.kv_values,
             trained_ctx: self.n_ctx,
         }
     }
@@ -215,6 +218,7 @@ impl Qwen3Config {
             n_ctx: self.n_ctx,
             n_head_kv: self.n_head_kv,
             head_dim: self.head_dim,
+            kv_values: self.kv_values,
             n_recurrent: 0,
             recurrent_shape: [0, 0, 0],
             kv_dtype: self.kv_dtype,

@@ -29,7 +29,7 @@ pub use discovery::{
 pub use net::bind_next_free;
 
 use auth::require_api_key;
-use bfi_runtime::{DeviceReport, EngineOptions, OnceReport};
+use bfi_runtime::{DeviceReport, EngineOptions, Experts, OnceReport};
 use engine_port::ServeEngine;
 use handlers::{
     api_chat, api_delete, api_generate, api_ps, api_pull, api_show, api_tags, api_version, health,
@@ -55,6 +55,8 @@ pub(crate) struct Published {
     pub n_ctx: usize,
     /// The device its engine runs on, and why.
     pub device: DeviceReport,
+    /// Where its experts are, if it has some. What was read of them is counted as it happens.
+    pub experts: Option<Experts>,
     /// The most GPU memory its last run held; `None` when not measured.
     pub vram_bytes: Option<u64>,
 }
@@ -80,6 +82,7 @@ impl Inner {
             name: loaded.name.clone(),
             n_ctx: loaded.engine.n_ctx(),
             device: loaded.engine.device_report().clone(),
+            experts: loaded.engine.experts(),
             vram_bytes: None,
         });
         *self.made_room.lock() = None;
@@ -155,6 +158,7 @@ pub(crate) async fn serve_at(
     cfg.apply_env();
     // Found out at the first load instead, a client would only see "no model loaded".
     bfi_runtime::check_backend_env()?;
+    bfi_runtime::check_expert_memory_env()?;
     let host = resolve_host(None, &cfg.host);
     let (listener, addr) = bind_next_free(&host, cfg.port).await?;
     let token = cfg.api_key.clone().unwrap_or_default();

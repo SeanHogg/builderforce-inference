@@ -12,6 +12,7 @@ fn layout(n_recurrent: usize) -> StateLayout {
         n_ctx: CTX,
         n_head_kv: 1,
         head_dim: 2,
+        kv_values: KvValues::Separate,
         n_recurrent,
         recurrent_shape: if n_recurrent > 0 { [1, 2, 2] } else { [0, 0, 0] },
         kv_dtype: DType::F32,
@@ -176,6 +177,27 @@ fn pages_join_into_the_sequence_they_were_cut_from() {
     assert_eq!((back.n, kv(&back)), (6, kv(&s)));
     let start = pages[1].join(&pages[..2], 4).unwrap();
     assert_eq!((start.n, kv(&start)), (4, kv(&filled(4, 0))), "a run that stops early");
+}
+
+#[test]
+fn a_state_whose_values_are_in_its_key_rows_has_no_value_tensor_anywhere() {
+    let alone = StateLayout { kv_values: KvValues::InKeyRow, ..layout(0) };
+    assert_eq!(alone.bytes(2, 0).unwrap() * 2, layout(0).bytes(2, 0).unwrap());
+    let mut s = SeqState::allocate(&alone);
+    s.n = 6;
+    for (l, k) in s.host_mut().unwrap().k.iter_mut().enumerate() {
+        k.as_f32_mut().unwrap()[..12].iter_mut().enumerate().for_each(|(i, x)| *x = (100 * l + i) as f32);
+    }
+    let want = kv(&s);
+    assert_eq!(want.len(), 2, "a tensor a layer");
+    assert_eq!(s.snapshot_bytes(6), 2 * 6 * 2 * 4);
+    assert_eq!(kv(&s.snapshot().unwrap().restore(6).unwrap()), want);
+    assert!(s.can_page());
+    let pages = [0..2, 2..4, 4..6].map(|r| s.page(r).unwrap());
+    let pages: Vec<&dyn StateRows> = pages.iter().map(|p| &**p).collect();
+    assert_eq!(kv(&pages[2].join(&pages, 6).unwrap()), want);
+    assert!(s.rewind(4));
+    assert_eq!(kv(&s.into_snapshot().unwrap().restore(4).unwrap())[1][..8], want[1][..8]);
 }
 
 #[test]

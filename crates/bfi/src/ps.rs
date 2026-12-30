@@ -28,8 +28,26 @@ fn table(body: &Value) -> String {
     if models.is_empty() {
         lines.push("(no models loaded)".into());
     }
-    lines.extend(models.iter().map(row));
+    lines.extend(models.iter().flat_map(|m| std::iter::once(row(m)).chain(m.get("experts").and_then(experts))));
     lines.join("\n")
+}
+
+/// The line under a model with experts: where they are, and what was read of them.
+fn experts(e: &Value) -> Option<String> {
+    let bytes = |key: &str| e.get(key).and_then(Value::as_u64).map_or_else(|| "-".into(), format_bytes);
+    Some(match e.get("memory")?.as_str()? {
+        "paged" => {
+            let hits = e.get("hitRate").and_then(Value::as_f64).map_or_else(|| "-".into(), |rate| format!("{:.1}%", rate * 100.0));
+            format!(
+                "  experts paged: {} of a {} budget held, hit rate {hits}, {} read; one token uses {}",
+                bytes("heldBytes"),
+                bytes("budgetBytes"),
+                bytes("bytesRead"),
+                bytes("bytesPerToken")
+            )
+        }
+        memory => format!("  experts {memory}: {}; one token uses {}", bytes("fileBytes"), bytes("bytesPerToken")),
+    })
 }
 
 /// One loaded model. Its device is the server's to say: a server too old to say it leaves
@@ -79,6 +97,25 @@ mod tests {
         let shown = table(&json!({ "models": [{ "name": "m", "device": "vulkan", "deviceReason": "BFI_BACKEND names it" }, { "name": "n", "deviceReason": null }] }));
         let lines: Vec<&str> = shown.lines().collect();
         assert!(lines[0].ends_with("  WHY") && lines[1].ends_with("  BFI_BACKEND names it") && lines[2].ends_with("  -"), "{shown}");
+    }
+
+    #[test]
+    fn a_model_with_experts_has_a_line_for_them() {
+        let stats = std::sync::Arc::new(bfi_runtime::ExpertStats::new(2 << 30, 3 << 20));
+        let paged = bfi_runtime::Experts::Paged { file_bytes: 8 << 30, memory_bytes: 8 << 30, stats }.to_json();
+        let resident = bfi_runtime::Experts::Resident { file_bytes: 8 << 30, token_bytes: 3 << 20 }.to_json();
+        let mut used = paged.clone();
+        (used["hitRate"], used["bytesRead"]) = (json!(0.625), json!(5u64 << 30));
+        let models = [paged, used, resident].map(|experts| json!({ "name": "m", "experts": experts }));
+        let shown = table(&json!({ "models": models }));
+        let lines: Vec<&str> = shown.lines().skip(1).filter(|line| line.starts_with("  ")).collect();
+        let want = [
+            "  experts paged: 0 B of a 2.00 GiB budget held, hit rate -, 0 B read; one token uses 3.00 MiB",
+            "  experts paged: 0 B of a 2.00 GiB budget held, hit rate 62.5%, 5.00 GiB read; one token uses 3.00 MiB",
+            "  experts resident: 8.00 GiB; one token uses 3.00 MiB",
+        ];
+        assert_eq!(lines, want, "{shown}");
+        assert_eq!(shown.lines().count(), 7, "a row and a line for each: {shown}");
     }
 
     #[test]

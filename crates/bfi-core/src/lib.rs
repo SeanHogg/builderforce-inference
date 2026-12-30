@@ -41,12 +41,12 @@ pub use interleaved::Interleaved;
 pub use rope::RopePairs;
 pub use selection::{check_backend_env, device_from_env, fastest_from_env, select_device_from, DeviceChoice};
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{cpu_load, cpu_name, memory_budget_bytes};
+pub use host::{available_memory_bytes, cpu_load, cpu_name, memory_budget_bytes, total_memory_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 pub use par::init_global_pool_with_hint;
 pub use par::{
-    choose_threads, current_threads, empty_region, for_each_chunk_at_load, for_each_row_step, in_step, init_global_pool, with_sequential,
-    zip_map_step, MAX_OVERSUBSCRIBE,
+    choose_threads, current_threads, empty_region, for_each_chunk_at_load, for_each_part_step, for_each_row_step, in_step, init_global_pool,
+    with_sequential, zip_map_step, MAX_OVERSUBSCRIBE,
 };
 pub use resident_types::{resident_supports, RESIDENT_WEIGHT_TYPES};
 pub use scratch::reused;

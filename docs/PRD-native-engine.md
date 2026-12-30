@@ -112,7 +112,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 
 ### 5.1 `bfi-gguf`
 - GGUF v2/v3 reader. Header, metadata KV (all value types including arrays) and tensor infos are read from a `memmap2` mapping. Tensor data is zero-copy (`&[u8]` slices with the 32-byte default alignment, or `general.alignment`).
-- **The type registry is data.** It is a table of `GgmlType { id, name, block_elems, block_bytes, dequant_row: fn, vec_dot: Option<fn> }`. Supported at M2: `F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, PQ2_0, PTQ1_0`. Adding a type means adding one table row and one file, with no edits elsewhere.
+- **The type registry is data.** It is a table of `GgmlType { id, name, block_elems, block_bytes, dequant_row: fn, vec_dot: Option<fn> }`. Supported at M2: `F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, PQ2_0, PTQ1_0`; later also `Q1_0`, and `Q5_0`, whose row says that it is held in memory as `Q8_0` (`held_as`). Adding a type means adding one table row and one file, with no edits elsewhere.
 - An unknown type gives an error that names the type id and the tensor. It must never produce silent garbage (stock llama.cpp's failure mode on Bonsai).
 - `ModelHeader::bytes_by_tensor()` is the exact source of truth for `bfi fit`.
 
@@ -189,7 +189,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 - `KV(ctx) = full_attn_layers × 2 × n_kv_heads × head_dim × ctx × kv_dtype_bytes`
 - `recurrent_state` = the delta-net layers × the per-head state size
 
-The available budget is VRAM when a GPU backend is chosen (from CubeCL device info), or system RAM × 0.75 when on CPU. The `--json` output is `{ fits, needBytes, budgetBytes, device, maxCtxThatFits, breakdown{weights,kv,state,activations,overhead} }`. `maxCtxThatFits` lets the Models view offer the largest context that fits instead of refusing the model.
+The available budget is VRAM when a GPU backend is chosen (from CubeCL device info), or system RAM × 0.75 when on CPU. The `--json` output is `{ fits, needBytes, budgetBytes, device, maxCtxThatFits, breakdown{weights,kv,state,activations,overhead} }`. A mixture-of-experts model that fits only with its experts on disk has `fits: true` and `experts{budgetBytes,bytesPerToken}` ([design/moe.md](design/moe.md)). `maxCtxThatFits` lets the Models view offer the largest context that fits instead of refusing the model.
 
 ## 6. Synapse integration (`app/`)
 

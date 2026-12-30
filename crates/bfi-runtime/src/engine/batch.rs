@@ -32,10 +32,12 @@ impl Engine {
         let (mut steps, mut generated_total, mut unforwarded) = (0, 0, 0);
         let mut out = Vec::with_capacity(prompts.len());
         for group in prompts.chunks(at_once) {
-            let mut slots = Vec::with_capacity(group.len());
+            let mut slots: Vec<GenSlot> = Vec::with_capacity(group.len());
             for p in group {
+                let beside: usize = slots.iter().map(|s| s.state.n).sum();
+                let ids = self.tokenizer.encode(p, true)?;
                 // Shared only with a sequence that runs beside it.
-                let mut slot = self.prefill(p, &params, at_once > 1)?;
+                let mut slot = self.prefill_beside(ids, &params, at_once > 1, beside)?;
                 slot.rng = Rng(seeds.next_u64());
                 slots.push(slot);
             }
@@ -63,6 +65,8 @@ impl Engine {
                 break;
             }
             steps += 1;
+            // One pass at a time, of one token.
+            self.leave_room(slots.iter().map(|s| s.state.n + 1).sum(), 1);
             for slot in slots.iter_mut() {
                 if slot.done {
                     continue;

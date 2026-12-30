@@ -22,16 +22,77 @@ pub fn cpu_load() -> Option<f32> {
     (!system.cpus().is_empty() && load.is_finite()).then(|| load.clamp(0.0, 1.0))
 }
 
-/// Three quarters of the system's memory: what a model may plan to take of it.
+/// The memory this process can have: the machine's, or that of the container it runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Memory {
+    total: u64,
+    /// `None` when the system does not say.
+    available: Option<u64>,
+}
+
+impl Memory {
+    fn now() -> Self {
+        let mut system = System::new();
+        system.refresh_memory();
+        let machine = Self { total: system.total_memory(), available: said(system.available_memory()) };
+        machine.inside(system.cgroup_limits().map(|group| (group.total_memory, group.rss)))
+    }
+
+    /// The lower of the machine's figures and those of a Linux control group: its limit, and what
+    /// its processes hold. The files the system keeps for the group are not counted as held, since
+    /// it drops them when a process needs the memory: a model file read once would fill the group.
+    /// Nor are its tmpfs files and kernel memory, which it cannot drop: `rss` has neither.
+    fn inside(self, group: Option<(u64, u64)>) -> Self {
+        let Some((limit, held)) = group else { return self };
+        let left = limit.saturating_sub(held);
+        Self { total: self.total.min(limit), available: Some(self.available.map_or(left, |bytes| bytes.min(left))) }
+    }
+}
+
+/// The system's memory, or the container's: more than any program can have.
+pub fn total_memory_bytes() -> u64 {
+    Memory::now().total
+}
+
+/// Three quarters of [`total_memory_bytes`]: what a model may plan to take of it.
 pub fn memory_budget_bytes() -> u64 {
-    let mut system = System::new();
-    system.refresh_memory();
-    (system.total_memory() as f64 * 0.75) as u64
+    (total_memory_bytes() as f64 * 0.75) as u64
+}
+
+/// The memory a program can take now without another being swapped out: what is free, and what
+/// the system holds only to save reading a file again (Linux's `MemAvailable`), inside the
+/// container's limit if there is one. `None` when the system does not say.
+///
+/// On macOS the figure is too high: `sysinfo` also counts the pages that programs use now
+/// ("active"), and has no figure between that and the free pages alone, which are few on any Mac.
+pub fn available_memory_bytes() -> Option<u64> {
+    Memory::now().available
+}
+
+/// `sysinfo` gives 0 for a figure it could not read.
+fn said(bytes: u64) -> Option<u64> {
+    (bytes > 0).then_some(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memory_figure_nobody_gave_is_none_and_not_zero() {
+        assert_eq!((said(0), said(1)), (None, Some(1)));
+    }
+
+    #[test]
+    fn a_container_has_what_its_limit_leaves_and_never_more_than_the_machine() {
+        let machine = Memory { total: 64, available: Some(40) };
+        assert_eq!(machine.inside(None), machine);
+        assert_eq!(machine.inside(Some((16, 6))), Memory { total: 16, available: Some(10) });
+        assert_eq!(machine.inside(Some((64, 1))), machine, "a group without a limit has the machine's");
+        assert_eq!(machine.inside(Some((16, 20))).available, Some(0), "full, which is not unknown");
+        let silent = Memory { available: None, ..machine };
+        assert_eq!(silent.inside(Some((16, 6))).available, Some(10));
+    }
 
     #[test]
     fn the_load_is_a_share_and_a_name_is_never_blank() {

@@ -48,17 +48,17 @@ pub use header::{
     align_up, MetaValue, ModelHeader, TensorInfo, DEFAULT_ALIGNMENT, GGUF_MAGIC, HEADER_HINT_BYTES,
 };
 pub use types::{
-    dequant_bf16, dequant_f16, dequant_f32, dequant_q4_0, dequant_q4_k, dequant_q5_k, dequant_q6_k,
-    dequant_q8_0, dequant_tensor, dequantize_row_pq2_0, dequantize_row_ptq1_0, dequantize_row_q1_0,
+    dequant_bf16, dequant_f16, dequant_f32, dequant_q4_0, dequant_q4_k, dequant_q5_0, dequant_q5_k,
+    dequant_q6_k, dequant_q8_0, dequant_tensor, dequantize_row_pq2_0, dequantize_row_ptq1_0, dequantize_row_q1_0,
     get_scale_min_k4, lookup_type, quantize_row_pq2_0, quantize_row_q1_0, require_type,
-    pq2_0_codes, ptq1_0_codes, q1_0_codes, q8_0_codes, unpack_q4_k, unpack_q5_k, unpack_q6_k,
+    pq2_0_codes, ptq1_0_codes, q1_0_codes, q5_0_codes, q8_0_codes, unpack_q4_k, unpack_q5_k, unpack_q6_k,
     synthetic_blocks, synthetic_floats, type_by_name, unpack_scale_min_k4, vec_dot_pq2_0, vec_dot_ptq1_0, vec_dot_q1_0,
-    vec_dot_q4_0, vec_dot_q4_k, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0, GgmlType, TYPES,
+    vec_dot_q4_0, vec_dot_q4_k, vec_dot_q5_0, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0, GgmlType, HeldAs, TYPES,
     CodesFn, KBlock, KUnpackFn, BLOCK_PQ2_0_BYTES, BLOCK_PTQ1_0_BYTES, BLOCK_Q1_0_BYTES,
-    BLOCK_Q4_K_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, BLOCK_Q8_0_BYTES, QK1_0, QK8_0, QK_K,
+    BLOCK_Q4_K_BYTES, BLOCK_Q5_0_BYTES, BLOCK_Q5_K_BYTES, BLOCK_Q6_K_BYTES, BLOCK_Q8_0_BYTES, QK1_0, QK8_0, QK_K,
     QK_PQ2_0, QK_PTQ1_0,
     TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_PQ2_0, TYPE_PTQ1_0, TYPE_Q1_0, TYPE_Q4_0, TYPE_Q4_K,
-    TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
+    TYPE_Q5_0, TYPE_Q5_K, TYPE_Q6_K, TYPE_Q8_0,
 };
 
 #[cfg(test)]

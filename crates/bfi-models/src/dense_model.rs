@@ -1,22 +1,25 @@
-//! The ONE config-driven decoder: every [`Family`] (llama, gemma3, phi3, qwen3moe, glm4moe)
-//! loads into a [`DenseModel`] and runs this forward pass. What differs between families is
-//! data read from the [`Family`] entry and its [`FamilyConfig`]: the Q/K norm, the Q/K/V bias,
-//! the sandwich norms, the activation, the embedding scale, the per-layer RoPE and the sliding
-//! window. The attention block and dense FFN are the ones qwen3 runs ([`crate::dense`]); a
-//! layer with experts runs [`crate::moe`] instead of the latter ([`LayerFfn`]).
+//! The ONE config-driven decoder: every [`Family`] (llama, gemma3, phi3, qwen3moe, glm4moe,
+//! deepseek2) loads into a [`DenseModel`] and runs this forward pass. What differs between
+//! families is data read from the [`Family`] entry and its [`FamilyConfig`]: the Q/K norm, the
+//! Q/K/V bias, the sandwich norms, the activation, the embedding scale, the per-layer RoPE and
+//! the sliding window. The attention block and dense FFN are the ones qwen3 runs
+//! ([`crate::dense`]); deepseek2 runs [`crate::mla`] instead of the former ([`LayerAttn`]), and
+//! a layer with experts [`crate::moe`] instead of the latter ([`LayerFfn`]).
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use bfi_core::{Backend, RopeParams, Tensor};
 
 use crate::arch::Model;
 use crate::decoder::{self, Decoder};
-use crate::dense::{residual, Attend, AttnWeights, Ffn, LayerDims, QkNorm};
+use crate::dense::{residual, Ffn, LayerDims};
 use crate::family::{Family, FamilyConfig};
 use crate::moe::{ExpertStore, MoeFfn};
 use crate::state::{Logits, SeqState, StateLayout};
 
+mod attention;
+use attention::{HeadsAttn, LayerAttn, Step};
 mod load;
 #[cfg(test)]
 pub(crate) use load::assemble;
@@ -28,13 +31,9 @@ pub(crate) enum LayerFfn {
     Moe(MoeFfn),
 }
 
-/// One layer: its two halves plus the family's optional norms and biases.
+/// One layer: its two halves plus the family's optional norms on what they give.
 pub(crate) struct DenseLayer {
-    pub(crate) attn: AttnWeights,
-    /// Q's, K's and V's bias, for a family with [`Family::qkv_bias`].
-    pub(crate) qkv_bias: [Option<Tensor>; 3],
-    /// `(attn_q_norm, attn_k_norm)` when [`Family::qk_norm`].
-    pub(crate) qk_norm: Option<(Tensor, Tensor)>,
+    pub(crate) attn: LayerAttn,
     pub(crate) ffn: LayerFfn,
     /// `(post_attention_norm, post_ffw_norm)` when [`Family::post_norms`].
     pub(crate) post: Option<(Tensor, Tensor)>,
@@ -82,27 +81,14 @@ impl Decoder for DenseModel {
         let (dims, eps) = (self.dims(), cfg.rms_eps);
         let mut spare = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
-            let w = &layer.attn;
-            let h = b.rms_norm(&x, &w.norm, eps)?;
-            let mut qkv: [Tensor; 3] = b
-                .matmul_many(&[&w.wq, &w.wk, &w.wv], &h)?
-                .try_into()
-                .map_err(|_| anyhow!("matmul_many: expected 3 outputs"))?;
-            for (rows, bias) in qkv.iter_mut().zip(&layer.qkv_bias) {
-                if let Some(bias) = bias {
-                    crate::host_ops::add_in_place(rows, bias)?;
-                }
-            }
-            let norm = layer.qk_norm.as_ref().map(|(q, k)| QkNorm { q, k, eps });
-            let opts = Attend { norm, window: self.cfg.window_of(i), q_scale: self.cfg.q_scale };
-            let params = &self.ropes[i];
-            let rope = |t: &mut Tensor| b.rope(t, pos, params);
-            let attn = dims.attend(b, qkv, opts, rope, state, i)?;
+            let (window, q_scale) = (self.cfg.window_of(i), self.cfg.q_scale);
+            let step = Step { b, dims: &dims, eps, pos, rope: &self.ropes[i], window, q_scale, layer: i };
+            let attn = layer.attn.run(&step, &x, state)?;
             let (post_attn, post_ffn) = match &layer.post {
                 Some((a, f)) => (Some(a), Some(f)),
                 None => (None, None),
             };
-            x = residual(b, &w.wo, &attn, &x, post_attn, eps)?;
+            x = residual(b, layer.attn.wo(), &attn, &x, post_attn, eps)?;
             x = match &layer.ffn {
                 LayerFfn::Dense(ffn) => ffn.run(b, &x, eps, self.family.act, post_ffn, &mut spare)?,
                 LayerFfn::Moe(ffn) => ffn.run(b, &x, eps, self.experts()?, &mut spare)?,

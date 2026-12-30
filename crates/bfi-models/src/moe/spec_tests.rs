@@ -6,7 +6,7 @@ use bfi_gguf::writer::{write_gguf, TensorWrite};
 use bfi_gguf::{lookup_type, MetaValue, TYPE_F32};
 
 use super::*;
-use crate::family::registry::{GLM4MOE, QWEN3MOE};
+use crate::family::registry::{DEEPSEEK2, GLM4MOE, QWEN3MOE};
 use crate::family::Family;
 
 const N_FF: usize = 96;
@@ -70,6 +70,51 @@ fn qwen3moe_routes_by_a_normalised_softmax_whatever_the_header_says() {
     keys[0].1 = MetaValue::U32(2);
     keys[1].1 = MetaValue::Bool(false);
     assert_eq!(parse(&QWEN3MOE, &keys).unwrap(), plain, "llama.cpp's graph reads none of them");
+}
+
+#[test]
+fn deepseek2_names_its_gating_or_is_known_by_its_size() {
+    let gating = |change: &[(&str, u32)]| {
+        let change: Vec<_> = change.iter().map(|&(key, n)| (key, MetaValue::U32(n))).collect();
+        parse(&DEEPSEEK2, &change).unwrap().gating
+    };
+    assert_eq!(gating(&[("block_count", 60)]), Gating::Softmax);
+    for (blocks, mtp) in [(47, 0), (48, 0), (48, 1)] {
+        let size = [("block_count", blocks), ("nextn_predict_layers", mtp), ("vocab_size", 154_880)];
+        assert_eq!(gating(&size), Gating::Sigmoid, "GLM 4.7 Flash, {blocks} blocks, {mtp} of them MTP");
+        assert_eq!(gating(&size[..2]), Gating::Softmax, "of another vocabulary");
+        assert_eq!(gating(&[size[0], size[1], size[2], ("expert_gating_func", 1)]), Gating::Softmax, "named");
+    }
+    assert_eq!(gating(&[("block_count", 60), ("expert_gating_func", 2)]), Gating::Sigmoid);
+    let shared = header(&DEEPSEEK2, &[("expert_shared_count", MetaValue::String("1".into()))], None);
+    let err = MoeSpec::parse(&shared, "deepseek2", &DEEPSEEK2.moe.unwrap(), N_FF).unwrap_err();
+    assert_eq!(err.to_string(), "missing GGUF metadata deepseek2.expert_shared_count");
+}
+
+#[test]
+fn deepseek2_has_a_selection_bias_where_a_block_that_runs_has_one() {
+    let blocks = [("block_count", MetaValue::U32(4)), ("nextn_predict_layers", MetaValue::U32(1))];
+    let bias = |tensor| MoeSpec::parse(&header(&DEEPSEEK2, &blocks, tensor), "deepseek2", &DEEPSEEK2.moe.unwrap(), N_FF).unwrap().bias;
+    assert_eq!([None, Some("blk.3.exp_probs_b.bias"), Some("blk.2.exp_probs_b.bias")].map(bias), [false, false, true]);
+}
+
+#[test]
+fn a_deepseek2_without_experts_has_only_dense_blocks() {
+    let of = |family: &Family, lead: u32| {
+        let change = [("expert_count", MetaValue::U32(0)), ("leading_dense_block_count", MetaValue::U32(lead))];
+        MoeSpec::of(&header(family, &change, None), family.name, &family.moe.unwrap(), N_FF, 3).map_err(|e| e.to_string())
+    };
+    assert_eq!([3, 9].map(|lead| of(&DEEPSEEK2, lead)), [Ok(None), Ok(None)]);
+    assert_eq!(of(&DEEPSEEK2, 2).unwrap_err(), "deepseek2: no expert_count, though only 2 of 3 blocks are dense");
+    assert!(of(&GLM4MOE, 3).unwrap_err().contains("glm4moe.expert_count 0 is not in"));
+}
+
+#[test]
+fn a_width_by_layer_must_be_the_same_in_all() {
+    let widths = |ns: &[u32]| ("expert_feed_forward_length", MetaValue::Array(ns.iter().copied().map(MetaValue::U32).collect()));
+    assert_eq!(parse(&DEEPSEEK2, &[widths(&[24, 24, 24])]).unwrap().n_ff_exp, 24);
+    let err = parse(&DEEPSEEK2, &[widths(&[24, 24, 32])]).unwrap_err().to_string();
+    assert_eq!(err, "deepseek2.expert_feed_forward_length: experts of different widths by layer are not implemented");
 }
 
 #[test]

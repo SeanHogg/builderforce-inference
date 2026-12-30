@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use bfi_gguf::{ModelHeader, HEADER_HINT_BYTES};
-use bfi_runtime::{FitReport, FitShape};
+use bfi_runtime::{ExpertSizes, FitReport, FitShape};
 use serde::Serialize;
 
 use crate::hf::{self, looks_like_path, parse_spec, RemoteFile};
@@ -25,6 +25,19 @@ pub struct FitJson {
     pub device: String,
     pub max_ctx_that_fits: usize,
     pub breakdown: FitBreakdownJson,
+    /// Of a model that fits only when its experts are read from disk ([`fit_or_page`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experts: Option<FitExpertsJson>,
+}
+
+/// How the experts of a model larger than the budget are read.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FitExpertsJson {
+    /// The part of the budget left for experts in memory.
+    pub budget_bytes: u64,
+    /// The most one token reads from disk: its experts, when none is in memory.
+    pub bytes_per_token: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -67,7 +80,28 @@ pub fn fit_from_header(
             overhead: report.breakdown.overhead,
             draft: 0,
         },
+        experts: None,
     })
+}
+
+/// What `estimate` says of the model `header` describes at `budget`. One with experts that does
+/// not fit whole is estimated again with the least of them in memory, as a load reads the rest
+/// from disk: `need_bytes` stays that of the whole model.
+pub fn fit_or_page(header: &ModelHeader, budget: u64, estimate: impl Fn(u64) -> Result<FitJson>) -> Result<FitJson> {
+    let whole = estimate(budget)?;
+    if whole.fits {
+        return Ok(whole);
+    }
+    let Some(sizes) = ExpertSizes::of(header)? else { return Ok(whole) };
+    // A load goes by the same two figures (`bfi_runtime`'s `expert_memory`).
+    let (others, least) = (sizes.others(whole.need_bytes), sizes.least(whole.need_bytes));
+    let on_disk = whole.need_bytes.saturating_sub(least);
+    let max_ctx_that_fits = estimate(budget.saturating_add(on_disk))?.max_ctx_that_fits;
+    if budget < least {
+        return Ok(FitJson { max_ctx_that_fits, ..whole });
+    }
+    let experts = FitExpertsJson { budget_bytes: budget - others, bytes_per_token: sizes.token_bytes };
+    Ok(FitJson { fits: true, max_ctx_that_fits, experts: Some(experts), ..whole })
 }
 
 /// [`fit_from_header`] with a speculative draft model resident beside the target: its
@@ -83,10 +117,7 @@ pub fn fit_with_draft(
 ) -> Result<FitJson> {
     let trained = draft.arch_u64("context_length").map_or(usize::MAX, |n| n as usize);
     let (target_shape, draft_shape) = (FitShape::from_header(target, ctx)?, FitShape::from_header(draft, 1)?);
-    let draft_at = |c: usize| {
-        let b = FitShape { n_ctx: c.min(trained).max(1), ..draft_shape }.breakdown();
-        b.weights.saturating_add(b.kv_cache)
-    };
+    let draft_at = |c: usize| FitShape { n_ctx: c.min(trained).max(1), ..draft_shape }.weights_and_kv();
     anyhow::ensure!(
         draft_shape.recurrent_bytes() == 0,
         "draft architecture '{}' has recurrent state and cannot roll back a rejected draft",
@@ -160,12 +191,9 @@ pub fn print_fit(report: &FitJson, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
     }
-    println!(
-        "fits:           {}",
-        if report.fits { "yes" } else { "no" }
-    );
+    println!("fits:           {}", verdict(report));
     println!("need:           {}", format_bytes(report.need_bytes));
-    println!("budget:         {}", format_bytes(report.budget_bytes));
+    println!("budget:         {}", budget(report));
     println!("device:         {}", report.device);
     println!("max ctx:        {}", report.max_ctx_that_fits);
     println!("  weights:      {}", format_bytes(report.breakdown.weights));
@@ -180,6 +208,26 @@ pub fn print_fit(report: &FitJson, json: bool) -> Result<()> {
         println!("  draft model:  {}", format_bytes(report.breakdown.draft));
     }
     Ok(())
+}
+
+/// The budget and its rule ([`cpu_budget_bytes`]). It is not the one a load of a model with
+/// experts goes by, so the two may differ on whether they stay in memory.
+fn budget(report: &FitJson) -> String {
+    let rule = "75% of this machine's or container's memory; to keep experts in memory, a load goes by what is available then";
+    format!("{} ({rule})", format_bytes(report.budget_bytes))
+}
+
+/// Whether it fits, and what of it is read from disk.
+fn verdict(report: &FitJson) -> String {
+    match &report.experts {
+        Some(experts) => format!(
+            "not whole: its experts are read from disk, up to {} per token, through {} of memory",
+            format_bytes(experts.bytes_per_token),
+            format_bytes(experts.budget_bytes)
+        ),
+        None if report.fits => "yes".into(),
+        None => "no".into(),
+    }
 }
 
 #[cfg(test)]

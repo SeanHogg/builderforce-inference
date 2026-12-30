@@ -14,6 +14,8 @@ use std::ops::Range;
 use anyhow::{ensure, Context};
 use bfi_core::{DType, Tensor};
 
+use crate::kv_plan::KvValues;
+
 pub use host::HostState;
 pub use store::{Checkpoint, Rewind, Saved, SeqStore, Snapshot, StateCaps, StateRows};
 
@@ -41,6 +43,8 @@ pub struct StateLayout {
     pub n_ctx: usize,
     pub n_head_kv: usize,
     pub head_dim: usize,
+    /// Whether the K/V layers have value tensors.
+    pub kv_values: KvValues,
     /// Gated-delta layers. Always 0 for qwen3.
     pub n_recurrent: usize,
     /// `[v_heads, d, d]` per recurrent layer. Unused for qwen3.
@@ -61,7 +65,7 @@ impl StateLayout {
     fn bytes(&self, caches: usize, memories: usize) -> Option<u64> {
         let row = crate::kv_cache::row_bytes(self.kv_dtype, self.n_head_kv, self.head_dim);
         let product = |factors: &[u64]| factors.iter().try_fold(1u64, |n, &f| n.checked_mul(f));
-        let kv = product(&[2, caches as u64, self.n_ctx as u64, row])?;
+        let kv = product(&[self.kv_values.tensors(), caches as u64, self.n_ctx as u64, row])?;
         let [heads, a, b] = self.recurrent_shape.map(|d| d as u64);
         kv.checked_add(product(&[4, memories as u64, heads, a, b])?)
     }
@@ -213,6 +217,7 @@ mod tests {
             n_ctx: 8,
             n_head_kv: 1,
             head_dim: 2,
+            kv_values: KvValues::Separate,
             n_recurrent,
             recurrent_shape: if n_recurrent > 0 { [1, 2, 2] } else { [0, 0, 0] },
             kv_dtype: DType::F32,

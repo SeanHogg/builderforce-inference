@@ -46,14 +46,22 @@ pub fn zip_map_step<A: Sync, B: Sync, U: Send + Copy + Default>(
 /// many tokens as there are rows (or [`in_step`]'s): split across threads only from
 /// `MIN_PAR_ELEMS` elements, as [`zip_map`]. A row's result does not depend on the split.
 pub fn for_each_row_step<T: Send>(rows: &mut [T], row_len: usize, f: impl Fn(&mut T) + Sync + Send) {
+    for_each_part_step(rows.len(), rows, row_len, |_, row| f(row));
+}
+
+/// `f(i, parts[i])` for every part, each `part_len` elements of work, on the pool of a step of
+/// `n_tokens` tokens: for work cut by something other than tokens, as the heads of a layer are.
+/// Split across threads as [`for_each_row_step`]'s rows. An `f` that calls a backend does so
+/// under [`super::with_sequential`]: a part is one thread's.
+pub fn for_each_part_step<T: Send>(n_tokens: usize, parts: &mut [T], part_len: usize, f: impl Fn(usize, &mut T) + Sync + Send) {
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
-    if super::parallel() && rows.len().saturating_mul(row_len) >= super::MIN_PAR_ELEMS {
-        super::for_each_chunk_indexed(Pool::for_tokens(rows.len()), rows, 1, |_, row| f(&mut row[0]));
+    if super::parallel() && parts.len().saturating_mul(part_len) >= super::MIN_PAR_ELEMS {
+        super::for_each_chunk_indexed(Pool::for_tokens(n_tokens), parts, 1, |i, part| f(i, &mut part[0]));
         return;
     }
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    let _ = row_len;
-    rows.iter_mut().for_each(f);
+    let _ = (n_tokens, part_len);
+    parts.iter_mut().enumerate().for_each(|(i, part)| f(i, part));
 }
 
 #[cfg(test)]

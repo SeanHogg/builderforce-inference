@@ -86,8 +86,20 @@ const blockOf = (name) => Number(/^blk\.(\d+)\./.exec(name)?.[1] ?? -1);
 /**
  * The metadata of a model cut to `blocks`: the count, how many of them are MTP blocks (a model's
  * last ones, which llama.cpp does not run), lists with an item per block, and lists of tensor names.
+ * `says` are u32 keys the cut is given, `{ key: number }`: what engines know of the whole model by
+ * its number of blocks, and would no longer know. One the model has with another value is refused.
  */
-export function cutMeta(meta, blocks) {
+export function cutMeta(meta, blocks, says = {}) {
+  const given = Object.entries(says).filter(([key, n]) => {
+    const own = meta.find((m) => m.key === key);
+    if (own && !(own.type === U32 && own.raw.readUInt32LE() === n)) throw new Error(`the model has a ${key} of its own, which is not ${n}`);
+    return !own;
+  });
+  return [...cutKeys(meta, blocks), ...given.map(([key, n]) => ({ key, type: U32, raw: u32(n) }))];
+}
+
+/** The keys of `meta`, as a model of its first `blocks` blocks has them. */
+function cutKeys(meta, blocks) {
   const arch = meta.find((m) => m.key === 'general.architecture').raw.subarray(8).toString('utf8');
   const count = meta.find((m) => m.key === `${arch}.block_count`);
   if (count?.type !== U32) throw new Error(`no u32 ${arch}.block_count`);
@@ -116,18 +128,18 @@ function headerOf(read, size) {
   }
 }
 
-/** Write the first `blocks` blocks of the file `source`, `size` bytes long, and every tensor outside the blocks to `target`. */
-export function cutGguf(source, size, target, blocks) {
+/** Write the first `blocks` blocks of the file `source`, `size` bytes long, and every tensor outside the blocks to `target`; `says` as in cutMeta. */
+export function cutGguf(source, size, target, blocks, says) {
   const from = openSync(source, 'r');
   try {
-    cutRead((at, length) => bytesAt(from, at, length), size, target, blocks);
+    cutRead((at, length) => bytesAt(from, at, length), size, target, blocks, says);
   } finally {
     closeSync(from);
   }
 }
 
 /** The same for a GGUF that `read(at, length)` gives the bytes of, no more than COPY of the tensors at a time. */
-export function cutRead(read, size, target, blocks) {
+export function cutRead(read, size, target, blocks, says) {
   const to = openSync(target, 'w');
   try {
     const header = headerOf(read, size);
@@ -143,7 +155,7 @@ export function cutRead(read, size, target, blocks) {
       offset = up(offset + length);
       return moved;
     });
-    const head = writeHeader({ ...header, meta: cutMeta(header.meta, blocks), tensors: kept });
+    const head = writeHeader({ ...header, meta: cutMeta(header.meta, blocks, says), tensors: kept });
     const base = up(head.length);
     writeSync(to, Buffer.concat([head, Buffer.alloc(base - head.length)]));
     for (const t of kept) {

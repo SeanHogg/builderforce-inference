@@ -1,6 +1,8 @@
 //! Where a loaded model runs: the placement `BFI_BACKEND` decided (`fastest.rs`: by a
 //! measurement), what of the engine it switches off, and what a generation took of the GPU.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod by_memory;
 #[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
 mod fastest;
 
@@ -15,7 +17,10 @@ use bfi_gguf::{GgufFile, ModelHeader};
 use bfi_models::Meter;
 use bfi_models::{LoraAdapter, Model, Snapshot};
 
+#[cfg(not(target_arch = "wasm32"))]
+use self::by_memory::host_by_memory;
 use super::{Engine, EngineOptions};
+use crate::expert_memory::{Conversation, Experts};
 use crate::tokenize::EmbedRefusal;
 
 /// The device a loaded model runs on, why, and which features it runs with.
@@ -71,6 +76,10 @@ pub(super) struct Placement {
     last: DeviceUsage,
     /// Only for a GPU that a measurement chose: the model can move to the CPU.
     on_loss: Option<OnLoss>,
+    /// Where its experts are, if it has some.
+    experts: Option<Experts>,
+    /// For experts read from disk through a budget that `auto` chose.
+    conversation: Option<Conversation>,
 }
 
 /// What [`place`] loaded.
@@ -92,7 +101,7 @@ pub(super) fn place(
     options: &EngineOptions,
 ) -> Result<Placed> {
     let mut placed = match device {
-        DeviceChoice::Host(backend) => host(file, Arc::from(backend), adapter.as_deref())?,
+        DeviceChoice::Host(backend) => host_by_memory(file, Arc::from(backend), adapter.as_deref(), options)?,
         DeviceChoice::Resident(kind) => {
             check_undrafted(options, kind.as_str())?;
             resident(file, kind.as_str(), adapter)?
@@ -113,17 +122,23 @@ fn host(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&LoraAdapter
     })
 }
 
+/// A browser has no file to read experts from.
+#[cfg(target_arch = "wasm32")]
+fn host_by_memory(file: &GgufFile, backend: Arc<dyn Backend>, adapter: Option<&LoraAdapter>, _options: &EngineOptions) -> Result<Placed> {
+    host(file, backend, adapter)
+}
+
 #[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
 use fastest::place as fastest;
 
 #[cfg(not(all(feature = "webgpu", not(target_family = "wasm"))))]
-fn fastest(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, _options: &EngineOptions) -> Result<Placed> {
-    on_cpu(file, adapter.as_deref(), "this build has no GPU engine".into())
+fn fastest(file: &GgufFile, adapter: Option<Arc<LoraAdapter>>, options: &EngineOptions) -> Result<Placed> {
+    on_cpu(file, adapter.as_deref(), options, "this build has no GPU engine".into())
 }
 
 /// The CPU that a measured choice ends on, and why.
-fn on_cpu(file: &GgufFile, adapter: Option<&LoraAdapter>, reason: String) -> Result<Placed> {
-    let mut placed = host(file, Arc::new(CpuBackend), adapter)?;
+fn on_cpu(file: &GgufFile, adapter: Option<&LoraAdapter>, options: &EngineOptions, reason: String) -> Result<Placed> {
+    let mut placed = host_by_memory(file, Arc::new(CpuBackend), adapter, options)?;
     placed.placement.report.reason = Some(reason);
     Ok(placed)
 }
@@ -147,7 +162,8 @@ fn resident(file: &GgufFile, device: &str, adapter: Option<Arc<LoraAdapter>>) ->
         reason: Some("asked for by BFI_BACKEND".into()),
         features: Vec::new(),
     };
-    let placement = Placement { report, meter: Some(model.meter()), last: DeviceUsage::default(), on_loss: None };
+    let meter = Some(model.meter());
+    let placement = Placement { report, meter, last: DeviceUsage::default(), on_loss: None, experts: None, conversation: None };
     Ok(Placed { model: Box::new(model), extra_bytes, placement, backend: None })
 }
 
@@ -187,7 +203,7 @@ impl Placement {
     /// On the host-tensor backend called `name`.
     pub(super) fn host(name: &str) -> Self {
         let report = DeviceReport { device: name.into(), adapter: None, reason: None, features: Vec::new() };
-        Self { report, meter: None, last: DeviceUsage::default(), on_loss: None }
+        Self { report, meter: None, last: DeviceUsage::default(), on_loss: None, experts: None, conversation: None }
     }
 }
 
@@ -200,6 +216,27 @@ impl Engine {
     /// The device, why, and what runs there.
     pub fn device_report(&self) -> &DeviceReport {
         &self.placement.report
+    }
+
+    /// Where the experts of a mixture-of-experts model are; `None` for any other.
+    pub fn experts(&self) -> Option<&Experts> {
+        self.placement.experts.as_ref()
+    }
+
+    /// Before a pass of `pass` tokens that leaves `kept` in all running sequences together:
+    /// experts read from disk make room for what these and the prefix cache take beyond the
+    /// plan, and take back what is free.
+    pub(super) fn leave_room(&self, kept: usize, pass: usize) {
+        if let Some(conversation) = &self.placement.conversation {
+            conversation.takes(kept, pass, self.prefix_cache.used_bytes());
+        }
+    }
+
+    /// Bytes of weights the loaded model holds: the GGUF's tensors as placed, plus what
+    /// merged LoRA targets add by not being packed (the KV cache and prefix cache are extra).
+    /// Of experts read from disk, those in memory now.
+    pub fn weight_bytes(&self) -> u64 {
+        self.experts().map_or(self.weight_bytes, |experts| experts.weights_held(self.weight_bytes))
     }
 
     /// What the last generate call took of the GPU, one that failed included.

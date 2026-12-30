@@ -7,30 +7,34 @@ use crate::lora::{write_f32_tensors, LoraAdapter, LoraConfig, LoraError};
 use crate::weights::WeightSource;
 use bfi_core::max_rel_err;
 
-const TOKENS: [u32; 7] = [1, 7, 0, 11, 3, 3, 9];
+pub(super) const TOKENS: [u32; 7] = [1, 7, 0, 11, 3, 3, 9];
 
 fn toys() -> [MoeToy; 2] {
     [MoeToy::qwen3moe(), MoeToy::glm4moe()]
 }
 
 /// The logits after each of [`TOKENS`], forwarded `chunk` at a time.
-fn logits(model: &dyn Model, chunk: usize) -> Vec<Vec<f32>> {
-    let mut state = SeqState::allocate(&model.state_layout());
+pub(super) fn logits(model: &dyn Model, chunk: usize) -> Vec<Vec<f32>> {
+    logits_onto(model, &mut SeqState::allocate(&model.state_layout()), chunk)
+}
+
+/// [`logits`] of the tokens that `state` does not hold yet.
+pub(super) fn logits_onto(model: &dyn Model, state: &mut SeqState, chunk: usize) -> Vec<Vec<f32>> {
     let mut rows = Vec::new();
-    for tokens in TOKENS.chunks(chunk) {
+    for tokens in TOKENS[state.n..].chunks(chunk) {
         let pos: Vec<i32> = (0..tokens.len()).map(|i| (state.n + i) as i32).collect();
-        rows.extend(model.forward_each(tokens, &pos, &mut state).unwrap().into_iter().map(|l| l.values));
+        rows.extend(model.forward_each(tokens, &pos, state).unwrap().into_iter().map(|l| l.values));
     }
     rows
 }
 
-fn bits(rows: &[Vec<f32>]) -> Vec<Vec<u32>> {
+pub(super) fn bits(rows: &[Vec<f32>]) -> Vec<Vec<u32>> {
     rows.iter().map(|row| row.iter().map(|v| v.to_bits()).collect()).collect()
 }
 
 /// Every row of `got` is within 1e-3 of the largest logit of `want`'s: the kernels' `exp` is
 /// an approximation, and sums run in another order.
-fn assert_near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
+pub(super) fn assert_near(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
     assert_eq!(got.len(), want.len(), "{what}");
     for (t, (got, want)) in got.iter().zip(want).enumerate() {
         let err = max_rel_err(got, want);
@@ -191,7 +195,7 @@ fn no_expert_is_placed_before_the_whole_file_is_checked() {
 fn only_the_blocks_that_run_are_counted_and_loaded() {
     let toy = MoeToy::glm4moe();
     let (_dir, file) = toy.open();
-    assert_eq!(check_header(file.header()).unwrap(), KvShape { n_layer: 3, n_head_kv: 1, head_dim: 16, trained_ctx: 16 });
+    assert_eq!(check_header(file.header()).unwrap(), KvShape { n_layer: 3, n_head_kv: 1, head_dim: 16, values: KvValues::Separate, trained_ctx: 16 });
     assert_eq!(sequence_shape(file.header()).unwrap().kv.n_layer, 3);
     let model = load_model(&file, Arc::new(CpuBackend)).unwrap();
     assert_eq!((model.n_layer(), model.state_layout().n_layer), (3, 3));
@@ -249,27 +253,39 @@ fn a_rope_no_family_runs_is_refused_by_key() {
 
 #[test]
 fn a_streamed_load_refuses_both_families() {
-    for toy in toys() {
-        let err = crate::test_fixtures::stream_session(&write_gguf(&toy.meta, &toy.tensors).unwrap(), None, 8);
-        let err = err.err().expect("a streamed load").to_string();
+    toys().iter().for_each(assert_not_streamed);
+}
+
+/// A browser loads the family neither for its CPU nor for its GPU, and says its name.
+pub(super) fn assert_not_streamed(toy: &MoeToy) {
+    let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
+    let cpu = crate::test_fixtures::stream_session(&bytes, None, 8).err().expect("a streamed load");
+    let header = bfi_gguf::ModelHeader::from_bytes(&bytes).unwrap();
+    let gpu = crate::qwen3::streamed_dense_config(&header, "WebGPU engine").err().expect("a load onto a GPU");
+    for err in [cpu.to_string(), gpu.to_string()] {
         assert!(err.starts_with(&format!("architecture '{}' is not supported", toy.family.name)), "{err}");
     }
 }
 
 #[test]
 fn an_adapter_is_refused_by_its_expert_target_or_the_models_family() {
-    let adapter = |module: &str| {
-        let [a, b] = ["A", "B"].map(|half| format!("model.layers.1.{module}.lora_{half}.weight"));
-        let bytes = write_f32_tensors(&[(a.as_str(), vec![1, N_EMBD], vec![1.0; N_EMBD]), (b.as_str(), vec![N_EMBD, 1], vec![1.0; N_EMBD])]);
-        let config = LoraConfig { r: 1, alpha: 1.0, rslora: false, target_modules: None, base_model: None };
-        LoraAdapter::from_parts(config, &bytes)
-    };
     let err = adapter("mlp.experts.3.gate_proj").err().expect("an expert target");
     assert!(matches!(&err, LoraError::UnsupportedTarget { module, .. } if module == "mlp.experts.3.gate_proj"), "{err}");
+    toys().iter().for_each(assert_no_adapter);
+}
+
+/// An adapter of layer 1's `module`.
+fn adapter(module: &str) -> Result<LoraAdapter, LoraError> {
+    let [a, b] = ["A", "B"].map(|half| format!("model.layers.1.{module}.lora_{half}.weight"));
+    let bytes = write_f32_tensors(&[(a.as_str(), vec![1, N_EMBD], vec![1.0; N_EMBD]), (b.as_str(), vec![N_EMBD, 1], vec![1.0; N_EMBD])]);
+    let config = LoraConfig { r: 1, alpha: 1.0, rslora: false, target_modules: None, base_model: None };
+    LoraAdapter::from_parts(config, &bytes)
+}
+
+/// The family takes no adapter, and says its name.
+pub(super) fn assert_no_adapter(toy: &MoeToy) {
     let adapter = adapter("self_attn.q_proj").unwrap();
-    for toy in toys() {
-        let (_dir, file) = toy.open();
-        let err = load_model_with(&file, Arc::new(CpuBackend), Some(&adapter)).err().expect("an adapter on a MoE base");
-        assert!(matches!(LoraError::in_chain(&err), Some(LoraError::UnsupportedArchitecture { base, .. }) if base == toy.family.name), "{err:#}");
-    }
+    let (_dir, file) = toy.open();
+    let err = load_model_with(&file, Arc::new(CpuBackend), Some(&adapter)).err().expect("an adapter on a MoE base");
+    assert!(matches!(LoraError::in_chain(&err), Some(LoraError::UnsupportedArchitecture { base, .. }) if base == toy.family.name), "{err:#}");
 }

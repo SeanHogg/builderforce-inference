@@ -68,7 +68,7 @@ impl Values<'_> {
         }
     }
 
-    fn is_packed(&self) -> bool {
+    pub(super) fn is_packed(&self) -> bool {
         matches!(self, Values::Packed { .. })
     }
 }
@@ -114,7 +114,7 @@ pub(super) fn attend_window(
     // A prefill reads its packed K/V rows from an F32 copy made once (same bits).
     if let Some(un) = super::attention_dequant::once(keys, values, (tq, tk * hkv, d), MAX_UNIT_TOKENS) {
         let keys = un.k.as_deref().map_or(keys, |k| Kernel::F32(k, d));
-        let values = un.v.as_deref().map_or(values, Values::F32);
+        let values = un.values(values);
         return attend_window(q, keys, values, (tq, hq, d), (tk, hkv), causal, window);
     }
     let mut out = vec![0.0f32; tq * hq * d];

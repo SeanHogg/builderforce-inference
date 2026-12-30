@@ -47,24 +47,45 @@ impl ResidentExperts {
     /// The experts of the `n_layer` layers of `src`'s model, whose rows are `n_embd` wide. They
     /// are most of the file, so none is placed until every one's name and dims are checked.
     pub(crate) fn load(src: &WeightSource<'_>, b: &dyn Backend, spec: &MoeSpec, n_layer: usize, n_embd: usize) -> anyhow::Result<Self> {
-        let (n_ff, n) = (spec.n_ff_exp, spec.n_expert);
-        let stacks = |i: usize| {
-            [("gate", [n_embd, n_ff, n]), ("up", [n_embd, n_ff, n]), ("down", [n_ff, n_embd, n])]
-                .map(|(part, dims)| (format!("blk.{i}.ffn_{part}_exps.weight"), dims))
-        };
-        for (name, dims) in (0..n_layer).filter(|&i| spec.is_moe(i)).flat_map(stacks) {
-            src.stacked_info(&name, dims)?;
-        }
-        let layer = |i: usize| -> anyhow::Result<Vec<Arc<Expert>>> {
-            if !spec.is_moe(i) {
-                return Ok(Vec::new());
-            }
-            let [gates, ups, downs] = stacks(i).map(|(name, dims)| src.load_stacked(b, &name, dims));
+        let layer = |stacks: Option<[Stack; 3]>| -> anyhow::Result<Vec<Arc<Expert>>> {
+            let Some(stacks) = stacks else { return Ok(Vec::new()) };
+            let [gates, ups, downs] = stacks.map(|(name, dims)| src.load_stacked(b, &name, dims));
             let parts = gates?.into_iter().zip(ups?).zip(downs?);
             Ok(parts.map(|((gate, up), down)| Arc::new(Expert { gate, up, down })).collect())
         };
-        Ok(Self { layers: (0..n_layer).map(layer).collect::<anyhow::Result<_>>()? })
+        let stacks = checked_stacks(src, spec, n_layer, n_embd)?;
+        Ok(Self { layers: stacks.into_iter().map(layer).collect::<anyhow::Result<_>>()? })
     }
+}
+
+/// One projection of all of a layer's experts: its tensor, and that one's
+/// `[n_in, n_out, n_expert]`.
+pub(super) type Stack = (String, [usize; 3]);
+
+/// The projections an expert has, in the order [`Stack`]s are listed.
+pub(super) const PARTS: [&str; 3] = ["gate", "up", "down"];
+
+/// The tensor with the projection `part` of layer `i`'s experts.
+pub(super) fn stack_name(i: usize, part: &str) -> String {
+    format!("blk.{i}.ffn_{part}_exps.weight")
+}
+
+/// The gate, up and down stacks of each layer, `None` for a dense one, every tensor's name and
+/// dims checked against the header.
+pub(super) fn checked_stacks(src: &WeightSource<'_>, spec: &MoeSpec, n_layer: usize, n_embd: usize) -> anyhow::Result<Vec<Option<[Stack; 3]>>> {
+    let (n_ff, n) = (spec.n_ff_exp, spec.n_expert);
+    let layer = |i: usize| -> anyhow::Result<Option<[Stack; 3]>> {
+        if !spec.is_moe(i) {
+            return Ok(None);
+        }
+        let [gate, up, down] = PARTS.map(|part| stack_name(i, part));
+        let stacks = [(gate, [n_embd, n_ff, n]), (up, [n_embd, n_ff, n]), (down, [n_ff, n_embd, n])];
+        for (name, dims) in &stacks {
+            src.stacked_info(name, *dims)?;
+        }
+        Ok(Some(stacks))
+    };
+    (0..n_layer).map(layer).collect()
 }
 
 impl ExpertStore for ResidentExperts {

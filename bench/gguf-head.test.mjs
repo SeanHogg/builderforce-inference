@@ -83,6 +83,16 @@ test('the MTP count of a cut leaves out the blocks that were cut off, which are 
   assert.equal(mtp(0, 3), 0);
 });
 
+test('a cut says what its model was known by, and never against the header', () => {
+  const { meta } = readHeader(model());
+  const said = cutMeta(meta, 2, { 'toy.rank': 0, 'toy.gating': 2 }).slice(meta.length);
+  assert.deepEqual(said.map((m) => [m.key, m.type, m.raw.readUInt32LE()]), [['toy.rank', 4, 0], ['toy.gating', 4, 2]]);
+  const own = [...meta, { key: 'toy.gating', type: 4, raw: u32(2) }];
+  assert.equal(cutMeta(own, 2, { 'toy.gating': 2 }).length, own.length, 'a key it has is not written twice');
+  assert.throws(() => cutMeta(own, 2, { 'toy.gating': 1 }), /a toy.gating of its own, which is not 1/);
+  assert.throws(() => cutMeta(meta, 2, { 'toy.per_block': 5 }), /a toy.per_block of its own/);
+});
+
 test('one part of a model in several is refused, a single part is not', () => {
   const split = (count) => cutMeta([...readHeader(model()).meta, { key: 'split.count', type: 2, raw: Buffer.from(Uint16Array.of(count).buffer) }], 2);
   assert.throws(() => split(3), /one of 3 parts/);

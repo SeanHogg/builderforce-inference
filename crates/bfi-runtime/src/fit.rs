@@ -10,11 +10,16 @@
 //!     + RUNTIME_OVERHEAD_BYTES
 //!
 //! KV          = full_attn_layers × 2 × n_ctx × row_bytes(kv_dtype, n_kv_heads, head_dim)
-//!               (f32: n_kv_heads × head_dim × 4; q8_0: 34 bytes per 32 values)
+//!               (f32: n_kv_heads × head_dim × 4; q8_0: 34 bytes per 32 values;
+//!               1 instead of 2 where the values are a part of the key rows)
 //! recurrent   = delta_net_layers × 4 × delta_layer_values   // as the load says, conv history included
 //! activations = (4 × n_embd × 4)           // reused decode buffers
 //!             + (n_embd × n_ctx × 4)       // prefill residual of n_ctx tokens
+//!             + attention_memory(n_ctx)    // of a family whose attention rebuilds its rows
 //! ```
+//!
+//! The weights are counted as they are held in memory (`bfi_models::weight_memory`), where a
+//! type that is converted takes more than in the file.
 //!
 //! What a sequence keeps, the layers with a KV cache and the bytes of the others, is
 //! `bfi_models::sequence_shape`: the load's own config of any architecture, so the estimate has
@@ -36,7 +41,7 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use bfi_core::DType;
 use bfi_gguf::ModelHeader;
-use bfi_models::{check_header, kv_cache, sequence_shape, SequenceShape};
+use bfi_models::{attention_memory, check_header, kv_cache, sequence_shape, weight_memory, KvValues, SequenceShape, StepMemory};
 
 /// Bytes per value of the recurrent (gated-delta) state, always f32 in `SeqState`.
 const RECURRENT_STATE_BYTES: u64 = 4;
@@ -94,6 +99,7 @@ pub struct FitShape {
     pub delta_net_layers: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
+    pub kv_values: KvValues,
     pub n_embd: usize,
     pub n_ctx: usize,
     /// The KV cache type (`kv_cache::effective` applies: a head dim that is not whole
@@ -102,6 +108,8 @@ pub struct FitShape {
     /// The f32 values one delta layer keeps, state and conv history; `None` for a model
     /// without delta layers, or `n_kv_heads × head_dim²` in a shape made by hand.
     pub delta_layer_values: Option<u64>,
+    /// What the attention of a prefill holds beside the K/V, in a family that rebuilds its rows.
+    pub attention: StepMemory,
 }
 
 impl FitShape {
@@ -114,7 +122,7 @@ impl FitShape {
 
     /// [`FitShape::from_header`] with the KV cache in `kv_dtype`.
     fn from_header_as(header: &ModelHeader, n_ctx: usize, kv_dtype: DType) -> Result<Self> {
-        let weights = header.weight_bytes().map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
+        let weights = weight_memory(header).map_err(|e| anyhow!("tensor sizes from header: {e}"))?;
         // The load's own parse: a header it refuses gets no estimate.
         let n_layer = check_header(header)?.n_layer;
         let SequenceShape { kv, recurrent_bytes } = sequence_shape(header)?;
@@ -126,17 +134,19 @@ impl FitShape {
             delta_net_layers,
             n_kv_heads: kv.n_head_kv,
             head_dim: kv.head_dim,
+            kv_values: kv.values,
             n_embd: usize::try_from(n_embd).unwrap_or(usize::MAX),
             n_ctx,
             kv_dtype,
             // Every delta layer of a model keeps the same.
             delta_layer_values: recurrent_bytes.checked_div(delta_net_layers as u64 * RECURRENT_STATE_BYTES),
+            attention: attention_memory(header)?,
         })
     }
 
     pub fn kv_cache_bytes(&self) -> u64 {
         (self.full_attn_layers as u64)
-            .saturating_mul(2)
+            .saturating_mul(self.kv_values.tensors())
             .saturating_mul(self.n_ctx as u64)
             .saturating_mul(kv_cache::row_bytes(self.kv_dtype, self.n_kv_heads, self.head_dim))
     }
@@ -157,11 +167,17 @@ impl FitShape {
         let prefill_ws = (self.n_embd as u64)
             .saturating_mul(self.n_ctx as u64)
             .saturating_mul(ACTIVATION_BYTES);
-        decode_ws.saturating_add(prefill_ws)
+        decode_ws.saturating_add(prefill_ws).saturating_add(self.attention.bytes(self.n_ctx as u64))
     }
 
     pub fn rss_bytes(&self) -> u64 {
         self.breakdown().total()
+    }
+
+    /// What this model, a draft, adds to its target: one pass runs at a time, so the two share
+    /// the rest.
+    pub fn weights_and_kv(&self) -> u64 {
+        self.weights.saturating_add(self.kv_cache_bytes())
     }
 
     pub fn breakdown(&self) -> FitBreakdown {
@@ -234,6 +250,23 @@ pub fn fit(path: &Path, ctx: usize, budget_bytes: u64) -> Result<FitReport> {
     FitReport::from_header(&header, ctx, budget_bytes, "cpu")
 }
 
+/// `n` bytes for a person: `18.35 GiB`.
+pub fn format_bytes(n: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let x = n as f64;
+    if x >= GIB {
+        format!("{:.2} GiB", x / GIB)
+    } else if x >= MIB {
+        format!("{:.2} MiB", x / MIB)
+    } else if x >= KIB {
+        format!("{:.2} KiB", x / KIB)
+    } else {
+        format!("{n} B")
+    }
+}
+
 /// The largest context at which `shape` needs at most `budget` bytes, 0 when none does.
 fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
     let fits = |n_ctx: usize| FitShape { n_ctx, ..shape }.rss_bytes() <= budget;
@@ -255,7 +288,7 @@ fn find_max_ctx(shape: FitShape, budget: u64) -> usize {
 
 #[cfg(test)]
 #[path = "fit/header_fixture.rs"]
-mod header_fixture;
+pub(crate) mod header_fixture;
 #[cfg(test)]
 #[path = "fit/tests.rs"]
 mod tests;

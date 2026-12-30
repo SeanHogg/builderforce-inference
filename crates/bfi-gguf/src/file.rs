@@ -53,6 +53,22 @@ impl GgufFile {
         Ok(Self { path: path.to_path_buf(), header, bytes })
     }
 
+    /// The same open files over handles of their own, for a thread that reads beside others with
+    /// [`Self::read_tensor_range`]. It knows the tensors, and none of the metadata.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reopened(&self) -> Result<Self> {
+        let ModelHeader { version, alignment, tensors, tensor_data_offset, .. } = &self.header;
+        let header = ModelHeader {
+            version: *version,
+            alignment: *alignment,
+            metadata: Default::default(),
+            tensors: tensors.clone(),
+            tensor_data_offset: *tensor_data_offset,
+            index: Default::default(),
+        };
+        Ok(Self { path: self.path.clone(), header: header.sealed(), bytes: self.bytes.reopened()? })
+    }
+
     /// Every tensor of the model. In a model in several parts, a tensor's `offset` counts from
     /// the tensor data of its own file, which only this reader knows.
     pub fn header(&self) -> &ModelHeader {
@@ -101,11 +117,16 @@ impl GgufFile {
             let tensor = name.to_string();
             return Err(GgufError::TensorRange { tensor, len, start: range.start, end: range.end, room: out.len() });
         }
-        part.read_exact(start + range.start, out).map_err(|source| GgufError::TensorRead {
-            file: part.path.display().to_string(),
-            tensor: name.to_string(),
-            source,
-        })
+        part.read_exact(start + range.start, out).map_err(|e| unread(part, name, e))
+    }
+
+    /// Refuses a file that was written to since the model was opened, which then may hold other
+    /// weights in the tensor `name`'s place. Asked after a read, this vouches for what was read,
+    /// as far as the file system notes the time of each change.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_unchanged(&self, name: &str) -> Result<()> {
+        let (part, _) = self.locate(name)?;
+        part.check_unchanged().map_err(|e| unread(part, name, e))
     }
 
     pub fn dequant_f32(&self, name: &str) -> Result<Vec<f32>> {
@@ -117,6 +138,11 @@ impl GgufFile {
         dequant_tensor(ty, bytes, &mut out)?;
         Ok(out)
     }
+}
+
+/// Why the bytes of the tensor `name` in `part` cannot be used.
+fn unread(part: &Part, name: &str, source: io::Error) -> GgufError {
+    GgufError::TensorRead { file: part.path.display().to_string(), tensor: name.to_string(), source }
 }
 
 #[cfg(test)]

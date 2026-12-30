@@ -12,6 +12,9 @@ use bfi_runtime::serve_metrics::{
 use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, SampleParams, SpecStats};
 use serde_json::json;
 
+mod paging;
+
+use self::paging::{cold_run, peak_memory_bytes, peak_memory_line, ExpertRun};
 use crate::cli::EngineFlags;
 use crate::store::{format_bytes, resolve_local_model};
 
@@ -44,12 +47,12 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     engine.set_draft_len(0)?;
     let prompt: String = "The ".repeat(pp.max(1));
 
-    let pp_run = timed_generate(&mut engine, &prompt, greedy(1))?;
+    let (pp_run, pp_read) = cold_run(&mut engine, &prompt, greedy(1))?;
     // The tg run starts from an empty prefix cache, so it is a cold serve-style call: with
     // `--metrics-json` it IS the `own_model.serve` sample (its cacheHit and firstTokenMs
     // describe a first request, and decodeTokensPerSec is the tg rate, not a second run's).
-    engine.clear_prefix_cache();
-    let tg_run = timed_generate(&mut engine, "Hi", greedy(tg))?;
+    // Paged experts that the pp run read may still be in memory.
+    let (tg_run, tg_read) = cold_run(&mut engine, "Hi", greedy(tg))?;
     let r = rates(&pp_run.timing, &tg_run.timing, tg);
 
     if metrics_json {
@@ -66,7 +69,9 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
             ("tgTokensPerSec", json!(r.tg_ts)),
             ("ppPromptTokens", json!(pp_run.timing.prompt_tokens)),
             ("prefillGroups", json!(bfi_core::prefill_groups())),
+            ("peakMemoryBytes", json!(peak_memory_bytes())),
         ]);
+        extra.extend(tg_read.iter().flat_map(ExpertRun::metrics));
         println!("{}", ServeMetrics::of(load_ms, &engine, &tg_run).to_json(&extra));
         return Ok(());
     }
@@ -93,6 +98,12 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     if let Some(line) = r.shortfall {
         println!("{line}");
     }
+    for (test, read) in [(format!("pp{pp}"), pp_read), (format!("tg{tg}"), tg_read)] {
+        if let Some(read) = read {
+            println!("{}", read.line(&test));
+        }
+    }
+    println!("{}", peak_memory_line());
 
     if let Some(spec) = lookup {
         let prompts = [copy_heavy_prompt()];

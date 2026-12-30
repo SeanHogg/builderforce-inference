@@ -102,6 +102,19 @@ fn regression_a_matrix_over_the_devices_buffer_limit_is_refused_at_the_header_by
 }
 
 #[test]
+fn a_type_that_is_uploaded_as_another_is_checked_as_that_one_at_the_header() {
+    let file = GgufFile::from_bytes("toy.gguf", typed_toy(bfi_gguf::lookup_type(bfi_gguf::TYPE_Q5_0).unwrap())).unwrap();
+    Qwen3ResidentLoader::check(file.header(), None).unwrap();
+    // The largest matrix is 256 by 256, in blocks of 32 that take 34 bytes as Q8_0.
+    let largest = 256 * 256 / 32 * 34;
+    Qwen3ResidentLoader::check_buffers(file.header(), None, largest).unwrap();
+    assert!(matches!(
+        Qwen3ResidentLoader::check_buffers(file.header(), None, largest - 1),
+        Err(ResidentError::BufferLimit { bytes, .. }) if bytes == largest
+    ));
+}
+
+#[test]
 fn a_family_the_gpu_does_not_list_is_refused_at_the_header_by_name() {
     let Some(gpu) = bfi_core::gpu_or_skip(open_native(), "the resident qwen3 tests") else { return };
     let listed = crate::streamed_architectures(crate::StreamBackend::WebGpu);
@@ -128,7 +141,7 @@ fn context_budget_is_bounded_by_kv_binding_and_training() {
     let loader = Qwen3ResidentLoader::new(gpu, stream.header().unwrap()).unwrap();
     // toy: 2 layers, 1 kv head × 64; trained ctx 32.
     let shape = loader.kv_shape();
-    assert_eq!(shape, KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, trained_ctx: 32 });
+    assert_eq!(shape, KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, values: Default::default(), trained_ctx: 32 });
     assert_eq!(crate::kv_plan::kv_bytes_per_token(&shape, false), 2 * 2 * 64 * 4);
     assert_eq!(crate::served_context(&shape, false, u64::MAX, u64::MAX), 32);
     assert_eq!(crate::served_context(&shape, false, 10 * 1024, u64::MAX), 10);

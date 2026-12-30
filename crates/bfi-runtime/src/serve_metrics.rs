@@ -18,7 +18,7 @@ use crate::{Engine, EngineOptions, SampleParams};
 
 mod device;
 
-pub use device::{device_lines, RunDevice};
+pub use device::{load_lines, RunDevice};
 
 /// The `serve` stage's required metric keys, in the contract's order.
 pub const SERVE_METRIC_KEYS: &[&str] =

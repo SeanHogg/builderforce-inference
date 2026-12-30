@@ -86,6 +86,8 @@ jobs:
           - { name: arch-parity-bonsai2-9b-first8, models: qwen35-bonsai2-9b-first8 }
           - { name: arch-parity-qwen3moe, models: qwen3moe }
           - { name: arch-parity-glm4moe-first3, models: glm4moe-first3 }
+          - { name: arch-parity-deepseek2-glm-first3, models: deepseek2-glm-first3 }
+          - { name: arch-parity-deepseek2-lite-first3, models: deepseek2-lite-first3 }
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180

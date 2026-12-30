@@ -5,6 +5,7 @@ use bfi_gguf::ModelHeader;
 
 use super::{Qwen3Config, Qwen3Layer};
 use crate::header_shape::check_header_shape;
+use crate::kv_plan::KvValues;
 use crate::rope_scaling::RopeScaling;
 use crate::weights::arch_usize;
 
@@ -48,6 +49,7 @@ pub(crate) fn parse_attention_config(h: &ModelHeader, arch: &str) -> anyhow::Res
         n_head,
         n_head_kv,
         head_dim,
+        kv_values: KvValues::Separate,
         rms_eps,
         rope_freq_base,
         rope_scaling,

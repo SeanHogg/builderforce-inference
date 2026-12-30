@@ -1,8 +1,10 @@
 //! What a header says of a model's experts, read by one parser for every family.
 
 use anyhow::{bail, ensure, Context};
-use bfi_gguf::ModelHeader;
+use bfi_gguf::{MetaValue, ModelHeader};
 
+use crate::header_shape::ModelSize;
+use crate::layer_kinds::{is_mtp_name, trunk_layers};
 use crate::weights::arch_usize;
 
 /// The most experts a header may ask for (llama.cpp's `LLAMA_MAX_EXPERTS`).
@@ -26,10 +28,36 @@ pub(crate) struct MoeRules {
     pub(crate) reads_header: bool,
     /// The gating of a header that names none.
     pub(crate) gating: Gating,
+    /// The sizes that are gated by [`Gating::Sigmoid`] when their header names none.
+    pub(crate) sigmoid: &'static [ModelSize],
     /// Whether the chosen weights are normalised when the header does not say.
     pub(crate) normalise: bool,
-    /// The scores experts are chosen by have `exp_probs_b.bias` added.
-    pub(crate) bias: bool,
+    pub(crate) bias: SelectionBias,
+    /// The family has files without experts: every layer is a leading dense one.
+    pub(crate) may_be_dense: bool,
+}
+
+/// Whether the scores experts are chosen by have the layer's `exp_probs_b.bias` added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionBias {
+    Never,
+    Always,
+    /// In files that have the tensors.
+    WhereStored,
+}
+
+impl SelectionBias {
+    /// Whether the layers of `h`, a header of `arch`, have one.
+    fn is_in(self, h: &ModelHeader, arch: &str) -> bool {
+        match self {
+            SelectionBias::Never => false,
+            SelectionBias::Always => true,
+            SelectionBias::WhereStored => {
+                let trunk = trunk_layers(h, arch);
+                h.tensors.iter().any(|t| t.name.ends_with(".exp_probs_b.bias") && !is_mtp_name(&t.name, trunk))
+            }
+        }
+    }
 }
 
 /// The routing of one model.
@@ -55,6 +83,17 @@ pub(crate) struct MoeSpec {
 }
 
 impl MoeSpec {
+    /// [`Self::parse`] for a model that runs `n_layer` blocks; `None` for one of a
+    /// [`MoeRules::may_be_dense`] family that has no experts.
+    pub(crate) fn of(h: &ModelHeader, arch: &str, rules: &MoeRules, n_ff: usize, n_layer: usize) -> anyhow::Result<Option<Self>> {
+        if rules.may_be_dense && h.arch_u64("expert_count").unwrap_or(0) == 0 {
+            let dense = h.arch_u64("leading_dense_block_count").unwrap_or(0);
+            ensure!(dense >= n_layer as u64, "{arch}: no expert_count, though only {dense} of {n_layer} blocks are dense");
+            return Ok(None);
+        }
+        Self::parse(h, arch, rules, n_ff).map(Some)
+    }
+
     /// The experts of a model of `arch`, whose dense FFN has `n_ff` hidden values, refusing a
     /// routing or a tensor layout this module does not run.
     pub(crate) fn parse(h: &ModelHeader, arch: &str, rules: &MoeRules, n_ff: usize) -> anyhow::Result<Self> {
@@ -67,7 +106,7 @@ impl MoeSpec {
         if let Some(t) = h.tensors.iter().find(|t| t.name.ends_with(".ffn_gate_up_exps.weight")) {
             bail!("{arch}: tensor {} (gate and up experts in one tensor) is not supported yet", t.name);
         }
-        let n_ff_exp = h.arch_u64("expert_feed_forward_length").map_or(0, |n| n as usize);
+        let n_ff_exp = one_width(h, arch)?;
         let n_ff_exp = if n_ff_exp == 0 { n_ff / n_used } else { n_ff_exp };
         ensure!(n_ff_exp > 0, "{arch}: experts of no hidden values (expert_feed_forward_length)");
         let fixed = Self {
@@ -76,7 +115,7 @@ impl MoeSpec {
             gating: rules.gating,
             normalise: rules.normalise,
             scale: 0.0,
-            bias: rules.bias,
+            bias: rules.bias.is_in(h, arch),
             n_shared: 0,
             n_dense_lead: 0,
             n_ff_exp,
@@ -84,8 +123,9 @@ impl MoeSpec {
         if !rules.reads_header {
             return Ok(fixed);
         }
+        let sigmoid = rules.sigmoid.iter().any(|size| size.is_of(h, arch));
         let spec = Self {
-            gating: gating(h, arch, rules.gating)?,
+            gating: gating(h, arch, if sigmoid { Gating::Sigmoid } else { rules.gating })?,
             normalise: h.arch_u64("expert_weights_norm").map_or(rules.normalise, |v| v != 0),
             scale: h.arch_f64("expert_weights_scale").unwrap_or(0.0) as f32,
             n_shared: arch_usize(h, arch, "expert_shared_count")?,
@@ -106,6 +146,19 @@ impl MoeSpec {
     pub(crate) fn n_ff_shared(&self) -> Option<usize> {
         (self.n_shared > 0).then_some(self.n_shared * self.n_ff_exp)
     }
+}
+
+/// The header's `expert_feed_forward_length`, 0 without one: a number, or a list with one a
+/// layer, which must all be the same.
+fn one_width(h: &ModelHeader, arch: &str) -> anyhow::Result<usize> {
+    const KEY: &str = "expert_feed_forward_length";
+    let Some(MetaValue::Array(widths)) = h.get(&format!("{arch}.{KEY}")) else {
+        return Ok(h.arch_u64(KEY).map_or(0, |n| n as usize));
+    };
+    let first = widths.first().and_then(MetaValue::as_u64);
+    let same = widths.iter().all(|w| w.as_u64() == first);
+    let first = first.filter(|_| same).with_context(|| format!("{arch}.{KEY}: experts of different widths by layer are not implemented"))?;
+    Ok(first as usize)
 }
 
 /// The header's `expert_gating_func` (llama.cpp's `llama_expert_gating_func_type`), `default`

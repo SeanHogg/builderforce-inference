@@ -62,6 +62,19 @@ test('a model with blocks is cut from a verified download, outside the cached di
   }
 });
 
+test('every cut deepseek2 names its gating, and the lite one that it has no q_lora_rank', () => {
+  const says = Object.fromEntries(MODELS.filter((m) => m.name.startsWith('deepseek2')).map((m) => [m.name, m.blocks && m.says]));
+  assert.deepEqual(says, {
+    'deepseek2-glm-first3': { 'deepseek2.expert_gating_func': 2 },
+    'deepseek2-lite-first3': { 'deepseek2.attention.q_lora_rank': 0, 'deepseek2.expert_gating_func': 1 },
+  });
+});
+
+test('every model with ranges has a job of its own in arch-parity.yml', () => {
+  const jobs = readFileSync(new URL('../.github/workflows/arch-parity.yml', import.meta.url), 'utf8');
+  for (const { name } of MODELS.filter((m) => m.ranges)) assert.ok(jobs.includes(`{ name: arch-parity-${name}, models: ${name} }`), name);
+});
+
 /** A model of two blocks, as `open` gives a published file. */
 function publishedToy() {
   const name = Buffer.from('\x03\0\0\0\0\0\0\0toy');
@@ -92,6 +105,8 @@ test('a model with ranges is cut out of the published file, never downloaded who
     await fetch({ ...model, cutSha256 });
     assert.equal(said.mock.callCount(), 1, 'a pinned cut has no warning');
     await assert.rejects(fetch({ ...model, cutSha256: '0' }), /has SHA256 .*, not 0/);
+    const { meta } = readHeader(readFileSync(await fetch({ ...model, says: { 'toy.gating': 2 } })));
+    assert.deepEqual([meta.at(-1).key, meta.at(-1).raw.readUInt32LE()], ['toy.gating', 2], 'what its row says is in the cut');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

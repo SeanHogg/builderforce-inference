@@ -12,8 +12,12 @@ Run open models on your own machine, and give coding agents fast local code cont
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
 | BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
-The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` GGUF files (the last two are not yet compared with llama.cpp on a real model). Llama 3.1+ and
-long-context Phi-3 RoPE scaling are refused for now. The engine status and Ollama import details are
+The CPU engine loads `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` is compared with llama.cpp on the first three blocks of a real model, `deepseek2` not yet). Llama 3.1+ and
+long-context Phi-3 RoPE scaling are refused for now. It reads tensors in `F32`, `F16`, `BF16`, `Q4_0`,
+`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the 1-bit and ternary Bonsai types, which covers the
+`Q4_K_M` files of these families whose headers were checked.
+`Q5_0` tensors are held in memory as `Q8_0`, with the same values and 1.5 times the bytes. Not read yet: `Q4_1`, `Q5_1`
+(in the `Q5_K_M` file of DeepSeek V2 Lite, for example), `Q2_K`, `Q3_K` and the `IQ` types. The engine status and Ollama import details are
 in the [native engine specification](docs/PRD-native-engine.md).
 
 ## BuilderForce Desktop
@@ -178,8 +182,11 @@ bfi import-ollama [--ollama-dir DIR]     # link Ollama's GGUF blobs into the sto
 completion to stderr; `bfi bench` reports its cold tg run (prefix cache emptied first) and adds
 `ppTokensPerSec` and `tgTokensPerSec` (equal to `decodeTokensPerSec`: one clock, one rate —
 the forwards in the window from the first token chosen to the last token's forward),
-`ppPromptTokens` (the prompt tokens the pp run read) and `prefillGroups` (the CPU kernels a long
-prompt runs on: `amx-int8`, `avx512-vnni`, `i8mm` or `none`).
+`ppPromptTokens` (the prompt tokens the pp run read), `prefillGroups` (the CPU kernels a long
+prompt runs on: `amx-int8`, `avx512-vnni`, `i8mm` or `none`) and `peakMemoryBytes` (the most memory
+the process held, on Windows and Linux; `null` on macOS). For a model whose
+[experts are read from disk](#models-larger-than-memory) it also adds `expertHitRate`,
+`expertBytesReadPerToken`, `expertBytesPerToken`, `expertBudgetBytes` and `expertPeakBytes`.
 
 ### Tenant models and LoRA adapters
 
@@ -258,7 +265,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 |---|---|
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
-| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`); PEFT LoRA adapters merged at load |
+| `crates/bfi-models` | Architecture registry (`qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`; `deepseek2` is not yet compared with llama.cpp on a real model); PEFT LoRA adapters merged at load |
 | `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
 | `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |
@@ -362,6 +369,51 @@ there. The server reports the same:
   run) and `gpuPeakBytes` (the most GPU memory it held).
 
 A figure that was not measured is `null`, never 0.
+
+### Models larger than memory
+
+A mixture-of-experts model uses only a few of its experts for each token. On the CPU, bfi can leave the
+experts in the file and read them when a token needs them, keeping the ones used most in memory. The
+answer is the same; it takes longer, by how much depends on the drive and has not been measured yet.
+
+`BFI_EXPERT_MEMORY` decides, for every command that loads a model:
+
+| `BFI_EXPERT_MEMORY` | Experts |
+|---|---|
+| unset, `auto` | In memory when the whole model fits, else on disk with the memory that is left. |
+| `all` | All in memory, without checking that they fit |
+| a size, such as `24GiB` or `24GB` | On disk, through this much memory |
+
+`auto` gives a model what is available now less 2 GiB, or less half of it where that is less. On a PC with
+64 GiB, 58 of them available, a model of 50 GiB is all in memory. It counts the weights, a draft model, a
+conversation of 4,096 tokens and a prefix cache of the size you gave (`--prefix-cache-mb`), if you gave one.
+A conversation that grows longer takes memory from the experts on disk, down to what one token's experts
+need; after that the machine has to find it. Only where the system does not say what is available, `auto`
+goes by the machine's memory: half of 75% of it. Everything but the experts is always in memory.
+
+A model is refused only when it does not fit with its experts on disk, before any conversation. The error says
+what it needs, and `bfi serve` answers it as a 503 that starts with `cpu_memory_exceeded:`. A size too small
+for one token's experts is such an error too. In a Linux container, the container's limit counts. On macOS the
+system's figure includes memory that other programs are using, so `auto` may keep too much in memory there:
+give a size if the machine starts to swap.
+
+When a request to `bfi serve` names another model, the one in memory is dropped first if the new one has
+experts and would not fit whole beside it. A new one without experts takes the place of a model that reads its
+experts from disk in the same way. If the new one does not load, the next request that names no model gets the
+old one back. A model with experts that could not load on this machine even alone is refused, and the one in
+memory stays.
+
+A model file must not change while it is loaded with experts on disk: a request then fails and names the file.
+
+- `bfi` says at each load where the experts are, the memory for them and how much of them one token uses.
+- `bfi fit` says when a model fits only with its experts on disk, and the most it then reads per
+  token. It compares with 75% of the machine's memory, not with what is available now, and says so. So a load
+  may keep in memory what `bfi fit` counts as read from disk, or the reverse. In `--json` the experts are
+  `experts: {budgetBytes, bytesPerToken}`, with `fits` true and `needBytes` still that of the whole model.
+- `/api/ps` has `experts` for such a model: `memory` (`resident` or `paged`), `fileBytes`, `bytesPerToken`
+  and, when paged, `budgetBytes`, `heldBytes`, `hitRate` and `bytesRead`. `bfi ps` shows them on a line
+  under the model.
+- `bfi bench` prints the hit rate, the bytes read per token and the peak memory.
 
 ### `bfi` engine options
 

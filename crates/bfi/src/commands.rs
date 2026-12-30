@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bfi_runtime::serve_metrics::{device_lines, timed_generate, timed_load, ServeMetrics};
+use bfi_runtime::serve_metrics::{load_lines, timed_generate, timed_load, ServeMetrics};
 use bfi_runtime::{
     models_dir, reported_aliases, scan_store, Engine, EngineOptions, LoraDir, LoraError, SampleParams, SpecDraft, SpecLookup,
 };
@@ -121,10 +121,10 @@ pub(crate) fn load_error(path: &Path, e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Say on stderr, each line led by `who`, which device `engine` runs on and why, and what is
-/// off there.
+/// Say on stderr, each line led by `who`, which device `engine` runs on and why, what is off
+/// there, and where its experts are.
 pub(crate) fn report_device(who: &str, engine: &Engine) {
-    for line in device_lines(engine.device_report()) {
+    for line in load_lines(engine) {
         eprintln!("{who}: {line}");
     }
 }
@@ -249,11 +249,12 @@ fn api_key_for_auth() -> String {
 
 fn cmd_fit(model: &str, ctx: usize, json: bool, draft: Option<&str>) -> Result<()> {
     let header = fit::resolve_header(model)?;
-    let report = match draft {
-        Some(d) => fit::fit_with_draft(&header, &fit::resolve_header(d)?, ctx, cpu_budget_bytes(), ESTIMATE_DEVICE)?,
-        None => fit::fit_from_header(&header, ctx, cpu_budget_bytes(), ESTIMATE_DEVICE)?,
+    let draft = draft.map(fit::resolve_header).transpose()?;
+    let estimate = |budget: u64| match &draft {
+        Some(draft) => fit::fit_with_draft(&header, draft, ctx, budget, ESTIMATE_DEVICE),
+        None => fit::fit_from_header(&header, ctx, budget, ESTIMATE_DEVICE),
     };
-    fit::print_fit(&report, json)
+    fit::print_fit(&fit::fit_or_page(&header, cpu_budget_bytes(), estimate)?, json)
 }
 
 fn cmd_ls() -> Result<()> {

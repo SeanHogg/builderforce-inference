@@ -2,6 +2,9 @@
 //! fit (`bfi_runtime::fit`, by [`crate::check_header`]): `qwen3::parse_attention_config` applies it.
 
 use anyhow::ensure;
+use bfi_gguf::{MetaValue, ModelHeader};
+
+use crate::layer_kinds::trunk_layers;
 
 /// The most blocks a header may ask for (llama.cpp's `LLAMA_MAX_LAYERS`): the loaders
 /// reserve per block before any tensor is found.
@@ -28,9 +31,49 @@ pub(crate) fn check_header_shape(n_block: u64, n_head: u64, n_head_kv: u64, head
     Ok(())
 }
 
+/// A model by its size, for what llama.cpp knows of some models that their headers do not say.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelSize {
+    /// The blocks a forward pass runs.
+    pub(crate) n_layer: usize,
+    /// `None` for any vocabulary.
+    pub(crate) n_vocab: Option<usize>,
+}
+
+impl ModelSize {
+    /// Whether `h`, a header of `arch`, is of a model this large. The vocabulary is
+    /// `{arch}.vocab_size`, else the length of the tokenizer's list.
+    pub(crate) fn is_of(&self, h: &ModelHeader, arch: &str) -> bool {
+        let tokens = || match h.get("tokenizer.ggml.tokens") {
+            Some(MetaValue::Array(tokens)) => Some(tokens.len()),
+            _ => None,
+        };
+        let n_vocab = || h.arch_u64("vocab_size").map(|n| n as usize).or_else(tokens);
+        trunk_layers(h, arch) == self.n_layer && self.n_vocab.is_none_or(|n| n_vocab() == Some(n))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_is_the_blocks_that_run_and_the_vocabulary_wherever_it_is_said() {
+        let header = |keys: &[(&str, MetaValue)]| {
+            let mut meta: std::collections::BTreeMap<_, _> = keys.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            meta.insert("general.architecture".into(), MetaValue::String("glm4moe".into()));
+            meta.insert("glm4moe.block_count".into(), MetaValue::U32(5));
+            meta.insert("glm4moe.nextn_predict_layers".into(), MetaValue::U32(1));
+            ModelHeader::from_bytes(&bfi_gguf::writer::write_gguf(&meta, &[]).unwrap()).unwrap()
+        };
+        let is = |keys: &[(&str, MetaValue)], n_layer, n_vocab| ModelSize { n_layer, n_vocab }.is_of(&header(keys), "glm4moe");
+        assert_eq!([4, 5].map(|n| is(&[], n, None)), [true, false], "four of its five blocks run");
+        assert!(!is(&[], 4, Some(3)), "a vocabulary nobody states is not the one asked for");
+        let list = ("tokenizer.ggml.tokens", MetaValue::Array(["a", "b", "c"].map(|t| MetaValue::String(t.into())).to_vec()));
+        assert_eq!([3, 4].map(|n| is(std::slice::from_ref(&list), 4, Some(n))), [true, false]);
+        let both = [list, ("glm4moe.vocab_size", MetaValue::U32(4))];
+        assert_eq!([3, 4].map(|n| is(&both, 4, Some(n))), [false, true], "the key comes first");
+    }
 
     #[test]
     fn every_bound_is_accepted_and_one_past_it_is_refused() {

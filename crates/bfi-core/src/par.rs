@@ -16,7 +16,7 @@ use std::cell::Cell;
 use rayon::prelude::*;
 
 mod step;
-pub use step::{for_each_row_step, in_step, zip_map_step};
+pub use step::{for_each_part_step, for_each_row_step, in_step, zip_map_step};
 
 thread_local! {
     static SEQUENTIAL: Cell<bool> = const { Cell::new(false) };

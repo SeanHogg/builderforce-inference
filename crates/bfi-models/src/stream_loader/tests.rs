@@ -89,7 +89,7 @@ fn streamed_cpu_load_matches_the_file_load_exactly() {
             let loader = streamed(&bytes, chunk);
             assert_eq!(
                 loader.sequence_shape().kv,
-                KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, trained_ctx: 32 }
+                KvShape { n_layer: 2, n_head_kv: 1, head_dim: 64, values: Default::default(), trained_ctx: 32 }
             );
             let mut s = loader.finish(32, DType::F32).unwrap();
             assert_eq!((s.architecture(), s.n_vocab(), s.n_ctx()), ("qwen3", 16, 32));
