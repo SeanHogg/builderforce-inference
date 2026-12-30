@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::error::CoreError;
 use crate::interleaved::Interleaved;
-use crate::zeroed::zeroed_vec;
+use crate::zeroed::{fitting, zeroed_vec};
 use crate::DType;
 
 #[derive(Clone, Debug)]
@@ -113,17 +113,27 @@ impl Tensor {
         }
     }
 
-    /// The memory of a packed tensor its owner is done with, for another weight; what it holds
-    /// is not specified. A lock on its pages is released first. None (an empty buffer) for F32
-    /// values, and for groups that a clone still reads.
+    /// `len` bytes to write a packed weight's GGUF rows into, all of them, for
+    /// [`crate::Backend::upload_table_vec`]: the memory of `spare`, a weight its owner is done
+    /// with, where that is GGUF rows of just this size, holding what it held; else zeros. Any
+    /// other `spare` is freed before the new memory is asked for.
+    pub fn reuse_packed(spare: Option<Tensor>, len: usize) -> anyhow::Result<Vec<u8>> {
+        let spare = spare.map(Tensor::into_packed_memory).unwrap_or_default();
+        match fitting(spare, len) {
+            Some(memory) => Ok(memory),
+            None => zeroed_vec(len),
+        }
+    }
+
+    /// The memory of GGUF rows their owner is done with. A lock on its pages is released first.
+    /// An empty buffer for F32 values and for groups.
     pub(crate) fn into_packed_memory(self) -> Vec<u8> {
         match self.storage {
-            Storage::F32(_) => Vec::new(),
+            Storage::F32(_) | Storage::Interleaved(_) => Vec::new(),
             Storage::Quant { pin, bytes, .. } => {
                 drop(pin);
                 bytes
             }
-            Storage::Interleaved(w) => Arc::into_inner(w).map(Interleaved::into_memory).unwrap_or_default(),
         }
     }
 

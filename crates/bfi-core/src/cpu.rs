@@ -85,23 +85,19 @@ impl Backend for CpuBackend {
     }
 
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        self.upload_quant_in(None, shape, dtype, bytes)
-    }
-
-    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), false, spare)
+        upload_packed(shape, dtype, bytes.into(), false)
     }
 
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), true, None)
+        upload_packed(shape, dtype, bytes.into(), true)
     }
 
     fn upload_quant_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), false, None)
+        upload_packed(shape, dtype, bytes.into(), false)
     }
 
     fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
-        upload_packed(shape, dtype, bytes.into(), true, None)
+        upload_packed(shape, dtype, bytes.into(), true)
     }
 
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {

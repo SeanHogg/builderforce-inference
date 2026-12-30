@@ -89,15 +89,16 @@ macro_rules! forwarded_ops {
             CpuBackend.upload_f32(shape, data)
         }
         fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
-            self.upload_quant_in(None, shape, dtype, bytes)
-        }
-        fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
             self.upload("upload_quant", shape)?;
-            CpuBackend.upload_quant_in(spare, shape, dtype, bytes)
+            CpuBackend.upload_quant(shape, dtype, bytes)
         }
         fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> R<Tensor> {
             self.upload("upload_table", shape)?;
             CpuBackend.upload_table(shape, dtype, bytes)
+        }
+        fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> R<Tensor> {
+            self.upload("upload_table", shape)?;
+            CpuBackend.upload_table_vec(shape, dtype, bytes)
         }
         fn dequant(&self, t: &Tensor) -> R<Tensor> {
             CpuBackend.dequant(t)

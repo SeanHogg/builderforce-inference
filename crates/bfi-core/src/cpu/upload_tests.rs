@@ -15,13 +15,15 @@ fn gguf(dtype: DType, n_out: usize, seed: u32) -> Vec<u8> {
     synthetic_blocks(ty.id, n_out * N_IN / ty.block_elems, seed).unwrap()
 }
 
+/// `bytes` kept in their rows, in the memory of `spare` where that fits.
 fn upload(spare: Option<Tensor>, dtype: DType, n_out: usize, bytes: &[u8]) -> Tensor {
-    CpuBackend.upload_quant_in(spare, &[n_out, N_IN], dtype, bytes).unwrap()
+    let mut rows = Tensor::reuse_packed(spare, bytes.len()).unwrap();
+    rows.copy_from_slice(bytes);
+    CpuBackend.upload_table_vec(&[n_out, N_IN], dtype, rows).unwrap()
 }
 
 #[test]
 fn a_weight_in_the_memory_of_any_spare_one_holds_its_own_bytes() {
-    // 49 rows leave the last group padded; 15 are never put in groups.
     for dtype in TYPES {
         for n_out in [15, 48, 49] {
             let (old, new) = (gguf(dtype, n_out, 1), gguf(dtype, n_out, 2));
@@ -32,6 +34,8 @@ fn a_weight_in_the_memory_of_any_spare_one_holds_its_own_bytes() {
                 Some(upload(None, dtype, n_out + 16, &gguf(dtype, n_out + 16, 3))),
                 Some(upload(None, DType::Q5_K, 2, &gguf(DType::Q5_K, 2, 3))),
                 Some(Tensor::f32(vec![2], vec![1.0, 2.0])),
+                // In groups, where this CPU has some for the type.
+                Some(CpuBackend.upload_quant(&[n_out, N_IN], dtype, &old).unwrap()),
             ];
             for (i, spare) in spares.into_iter().enumerate() {
                 let w = upload(spare, dtype, n_out, &new);
@@ -43,14 +47,28 @@ fn a_weight_in_the_memory_of_any_spare_one_holds_its_own_bytes() {
 }
 
 #[test]
+fn rows_take_the_very_memory_of_a_spare_weight_of_their_size() {
+    for dtype in TYPES {
+        let memory = |w: &Tensor| match &w.storage {
+            Storage::Quant { bytes, .. } => bytes.as_ptr(),
+            _ => panic!("{dtype:?} is not in its rows"),
+        };
+        let spare = upload(None, dtype, 48, &gguf(dtype, 48, 1));
+        let old = memory(&spare);
+        assert_eq!(memory(&upload(Some(spare), dtype, 48, &gguf(dtype, 48, 2))), old, "{dtype:?}");
+    }
+}
+
+#[test]
 fn a_spare_weight_that_a_clone_still_reads_keeps_its_bytes() {
     for dtype in TYPES {
         let (old, new) = (gguf(dtype, 32, 1), gguf(dtype, 32, 2));
-        let spare = upload(None, dtype, 32, &old);
-        let read = spare.clone();
-        let w = upload(Some(spare), dtype, 32, &new);
-        assert_eq!(read.packed_bytes().unwrap(), &old[..], "{dtype:?}");
-        assert_eq!(w.packed_bytes().unwrap(), &new[..], "{dtype:?}");
+        for spare in [upload(None, dtype, 32, &old), CpuBackend.upload_quant(&[32, N_IN], dtype, &old).unwrap()] {
+            let read = spare.clone();
+            let w = upload(Some(spare), dtype, 32, &new);
+            assert_eq!(read.packed_bytes().unwrap(), &old[..], "{dtype:?}");
+            assert_eq!(w.packed_bytes().unwrap(), &new[..], "{dtype:?}");
+        }
     }
 }
 

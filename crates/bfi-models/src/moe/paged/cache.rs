@@ -1,9 +1,10 @@
 //! Which experts are in memory, inside a number of bytes. No thread and no file here: its caller
 //! holds a lock around it and does the reading.
 //!
-//! An expert is counted from the moment its read is ordered, at the most it may take, and at what
-//! it does take once it is placed. The one that goes first is the one used least, where a use
-//! counts half after a while, and of those the one used longest ago.
+//! An expert is counted from the moment its read is ordered, at what the plan says it takes
+//! (`ExpertSizes`), and once it is placed at what its tensors say, which is the same. The one
+//! that goes first is the one used least, where a use counts half after a while, and of those the
+//! one used longest ago.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
@@ -106,7 +107,7 @@ impl Cache {
         self.budget = budget;
     }
 
-    /// Take `experts` of `layer`, each of which takes at most `bytes`: a handle for each, in that
+    /// Take `experts` of `layer`, each of which takes `bytes`: a handle for each, in that
     /// order, and those the caller has to read. `None`, with nothing changed, when experts in use
     /// leave no room: ask again once some are dropped.
     pub(super) fn admit(&mut self, layer: usize, experts: &[u32], bytes: u64) -> Option<(Vec<Held>, Vec<Key>)> {

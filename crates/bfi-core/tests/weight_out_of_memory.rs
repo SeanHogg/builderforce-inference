@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use bfi_core::{Backend, CpuBackend, DType, Storage};
+use bfi_core::{Backend, CpuBackend, DType, Storage, Tensor};
 use bfi_gguf::synthetic_blocks;
 
 /// The system's allocator without room for `LIMIT` bytes at once.
@@ -60,13 +60,19 @@ fn regression_a_weight_there_is_no_memory_for_is_an_error() {
             assert_eq!(clone.packed_bytes().unwrap(), &bytes[..], "{dtype:?}: a clone shares the groups");
         }
 
-        // A weight in the memory of another one asks for no buffer, and one that does not fit
-        // there does.
+        // A weight kept in its rows, in the memory of another one, asks for no buffer, and one
+        // that does not fit there does.
         let other = synthetic_blocks(dtype.ggml_id(), rows * n_in / block, 4).unwrap();
-        let again = without(len, || CpuBackend.upload_quant_in(Some(w), &shape, dtype, &other));
+        let in_memory_of = |spare: Tensor| {
+            let mut memory = Tensor::reuse_packed(Some(spare), len)?;
+            memory.copy_from_slice(&other);
+            CpuBackend.upload_table_vec(&shape, dtype, memory)
+        };
+        let table = CpuBackend.upload_table(&shape, dtype, &bytes).unwrap();
+        let again = without(len, || in_memory_of(table));
         assert_eq!(again.unwrap().packed_bytes().unwrap(), &other[..], "{dtype:?} in a spare one's memory");
-        let half = CpuBackend.upload_quant(&[rows / 2, n_in], dtype, &bytes[..len / 2]).unwrap();
-        let refused = without(len, || CpuBackend.upload_quant_in(Some(half), &shape, dtype, &other));
+        let half = CpuBackend.upload_table(&[rows / 2, n_in], dtype, &bytes[..len / 2]).unwrap();
+        let refused = without(len, || in_memory_of(half));
         assert!(refused.is_err(), "{dtype:?}: a spare one of half the size");
     }
     if in_groups == 0 {

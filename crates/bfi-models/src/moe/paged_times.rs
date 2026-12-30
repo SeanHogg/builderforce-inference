@@ -17,7 +17,7 @@ pub struct ExpertTimes {
     /// Readers read the file, or the system's copy of it in memory where reads go through that
     /// ([`bfi_gguf::TensorReader`]).
     pub read_ns: u64,
-    /// Readers converted, regrouped and stored what they read.
+    /// Readers copied or converted what they read into the experts' own memory.
     pub placed_ns: u64,
     /// Jobs a reader took.
     pub jobs: u64,

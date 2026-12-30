@@ -8,14 +8,15 @@ mod test_recording;
 mod toys;
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use bfi_core::{with_sequential, CpuBackend, NoMemory};
-use bfi_gguf::GgufFile;
+use bfi_gguf::{GgufFile, TYPE_Q5_0};
 use bfi_models::{kv_cache, kv_rows, load_model, load_model_paged, ExpertSizes, Model, SeqState, Session};
 use memory::Alone;
 use test_recording::Recording;
-use toys::{dense, experts, opened, ROW};
+use toys::{dense, experts, experts_of, opened, zeros_of, ROW};
 
 /// The context that long models are trained on.
 const TRAINED: usize = 131_072;
@@ -103,9 +104,14 @@ fn regression_a_pass_without_memory_for_its_rows_is_an_error_and_the_state_goes_
 
 /// The experts of the toy, from a file on disk.
 fn on_disk() -> (tempfile::TempDir, GgufFile, ExpertSizes) {
+    written(experts(8))
+}
+
+/// The model with experts whose file is `bytes`, from the disk.
+fn written(bytes: Vec<u8>) -> (tempfile::TempDir, GgufFile, ExpertSizes) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("experts.gguf");
-    std::fs::write(&path, experts(8)).unwrap();
+    std::fs::write(&path, bytes).unwrap();
     let file = GgufFile::open(&path).unwrap();
     let sizes = ExpertSizes::of(file.header()).unwrap().expect("a model with experts");
     (dir, file, sizes)
@@ -162,12 +168,18 @@ fn regression_an_expert_without_memory_takes_that_of_buffers_no_reader_uses() {
     // regression: a reader without a job kept its buffer, and the last one at a job gave up.
     let alone = Alone::wait();
     let (_dir, file, sizes) = on_disk();
-    // The first two projections are placed once both readers have one, each in a buffer of its own.
-    let (together, meet) = (Arc::new(AtomicUsize::new(0)), Barrier::new(2));
+    // The first two projections are placed once both readers have one, each read into a buffer of
+    // its own.
+    let (together, here, came) = (Arc::new(AtomicUsize::new(0)), Mutex::new(0), Condvar::new());
     let left = Arc::clone(&together);
     let backend = Recording::uploading_after(move || {
         if left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
-            meet.wait();
+            let mut here = here.lock().unwrap();
+            *here += 1;
+            came.notify_all();
+            // Not for ever: a reader that was refused its memory waits for this one's job to end.
+            let (_here, waited) = came.wait_timeout_while(here, Duration::from_secs(30), |here| *here < 2).unwrap();
+            anyhow::ensure!(!waited.timed_out(), "the other reader did not get as far as its upload in 30 s");
         }
         Ok(())
     });
@@ -175,9 +187,9 @@ fn regression_an_expert_without_memory_takes_that_of_buffers_no_reader_uses() {
     assert_eq!(stats.now().times.readers, 2);
     let mut state = model.new_state(8).unwrap();
     together.store(2, SeqCst);
-    // A buffer takes 76 KiB and a placed projection 68: room for the three of an expert with one
-    // buffer (280), and not with two (356).
-    let got = alone.with_only(320 << 10, || one(model.as_ref(), &mut state, 0)).unwrap();
+    // A buffer takes 76 KiB and a projection's own memory 68: room for both readers to have one of
+    // each (288), and for the three of an expert with one buffer (280), and not with two (356).
+    let got = alone.with_only(330 << 10, || one(model.as_ref(), &mut state, 0)).unwrap();
     assert_eq!(together.load(SeqCst), 0, "both readers had a buffer");
     assert_eq!(one(model.as_ref(), &mut state, 0).unwrap(), got);
 }
@@ -187,17 +199,22 @@ fn regression_experts_that_come_and_go_take_no_new_memory() {
     // regression: each projection was read into a new buffer and placed in another, and both went
     // back to the system, which had to make their pages again for the next one.
     let alone = Alone::wait();
-    let (_dir, file, sizes) = on_disk();
-    // Room for one expert, of the four that these two tokens use in turn.
-    let (model, stats) = load_model_paged(&file, Arc::new(CpuBackend), sizes.min_budget).unwrap();
-    let mut state = model.new_state(8).unwrap();
-    let mut both = || [0, 1].map(|token| one(model.as_ref(), &mut state, token).unwrap());
-    let want = both();
-    let before = stats.now();
-    let (got, asked) = alone.large(|| [both(), both(), both()]);
-    let used = stats.now().since(&before);
-    assert_eq!((used.hits, used.bytes_read), (0, 6 * sizes.token_bytes), "each came from the file again: {used:?}");
-    assert_eq!(got, [want.clone(), want.clone(), want]);
-    // A projection takes 68 KiB, and what it is read into more.
-    assert_eq!(asked, 0, "buffers of 64 KiB or more");
+    // Q5_0 is converted to Q8_0 on its way.
+    let converted = experts_of(8, |name, dims| zeros_of(TYPE_Q5_0, name, dims));
+    for (what, bytes) in [("Q8_0", experts(8)), ("Q5_0", converted)] {
+        let (_dir, file, sizes) = written(bytes);
+        // Room for one expert, of the four that these two tokens use in turn.
+        let (model, stats) = load_model_paged(&file, Arc::new(CpuBackend), sizes.min_budget).unwrap();
+        let mut state = model.new_state(8).unwrap();
+        let mut both = || [0, 1].map(|token| one(model.as_ref(), &mut state, token).unwrap());
+        let want = both();
+        let before = stats.now();
+        let (got, asked) = alone.large(|| [both(), both(), both()]);
+        let used = stats.now().since(&before);
+        assert_eq!((used.hits, used.bytes_read), (0, 6 * sizes.token_bytes), "{what}: each came from the file again: {used:?}");
+        assert_eq!(got, [want.clone(), want.clone(), want], "{what}");
+        // A projection takes 68 KiB in memory in both types. What it is read into is more for Q8_0,
+        // and too small to be counted here for Q5_0.
+        assert_eq!(asked, 0, "{what}: buffers of 64 KiB or more");
+    }
 }

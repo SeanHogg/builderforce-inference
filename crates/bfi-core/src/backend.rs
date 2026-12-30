@@ -70,15 +70,11 @@ pub trait Backend: Send + Sync {
         self.upload_f32(shape, data)
     }
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor>;
-    /// [`Self::upload_quant`], which may take the memory of `spare`, a weight the caller is done
-    /// with, for the new one. The default frees `spare`, before the new one asks for memory.
-    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        drop(spare);
-        self.upload_quant(shape, dtype, bytes)
-    }
-    /// [`Self::upload_quant`] of a matrix that is only read by row (an embedding table, a
-    /// fused weight about to be split), never multiplied: a backend that reorders weights for
-    /// its matmuls keeps this one as it is.
+    /// [`Self::upload_quant`] of a matrix that reordering is not expected to pay for: a backend that
+    /// reorders weights for its matmuls keeps this one in its GGUF rows. That is one only read
+    /// by row (an embedding table, a fused weight about to be split), or one multiplied only a
+    /// few times before it goes (an expert read from the file). A matmul gives the same bits
+    /// either way.
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.upload_quant(shape, dtype, bytes)
     }
@@ -86,7 +82,7 @@ pub trait Backend: Send + Sync {
     fn upload_quant_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
         self.upload_quant(shape, dtype, &bytes)
     }
-    /// Like [`Self::upload_table`], transferring a completed stream buffer.
+    /// Like [`Self::upload_table`], transferring a completed buffer.
     fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
         self.upload_table(shape, dtype, &bytes)
     }

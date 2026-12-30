@@ -450,7 +450,7 @@ The CPU kernels are chosen from what the CPU has. These variables override a cho
 
 | Env | What |
 |---|---|
-| `BFI_WEIGHT_LAYOUT` | `gguf` keeps the original rows. The default `auto` stores `Q4_K`, `Q6_K` and `Q8_0` matrices in interleaved groups of 16 rows on arm64 with `i8mm` and x86_64 with AVX-512 VNNI and either 256-bit data paths or visible Intel AMX. Other Intel CPUs with AVX-512 VNNI and AMD CPUs with AVX2 but no AVX-512 store just `Q4_K` and `Q6_K` in groups. `groups` selects every available layout. Only a partial last group takes extra space for padding. |
+| `BFI_WEIGHT_LAYOUT` | `gguf` keeps the original rows. The default `auto` stores `Q4_K`, `Q6_K` and `Q8_0` matrices in interleaved groups of 16 rows on arm64 with `i8mm` and x86_64 with AVX-512 VNNI and either 256-bit data paths or visible Intel AMX. Other Intel CPUs with AVX-512 VNNI and AMD CPUs with AVX2 but no AVX-512 store just `Q4_K` and `Q6_K` in groups. `groups` selects every available layout. Only a partial last group takes extra space for padding. Experts read from disk are always kept in rows. |
 | `BFI_AMX` | Set to `0` to disable AMX tile use during prompt processing. On Linux with AVX-512 VNNI, AMX int8 and permission to use the tiles, the engine uses them for calls of at least 128 tokens. The weight layout decision is independent of this setting. |
 | `BFI_DECODE_STEP` | One decode step for every weight that lists it (`tile`, `tile+prefetch`, `rows`, `rows+prefetch`, `stream+prefetch`; for interleaved weights `groups`, `groups+prefetch`) instead of the one timed fastest (`auto`). |
 

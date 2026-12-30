@@ -193,19 +193,21 @@ pub(crate) fn placed_type(name: &str, ggml_type: u32) -> anyhow::Result<(&'stati
 /// A matrix's `bytes` of type `ty` as the type it is held as ([`GgmlType::held`]): the same
 /// bytes, unless that is another.
 pub(crate) fn held_blocks<'a>(ty: &'static GgmlType, bytes: Cow<'a, [u8]>) -> anyhow::Result<Cow<'a, [u8]>> {
-    let Some(len) = converted_len(ty, &bytes)? else { return Ok(bytes) };
-    let mut out: Vec<u8> = zeroed_vec(len)?;
+    if ty.held().id == ty.id {
+        return Ok(bytes);
+    }
+    let mut out: Vec<u8> = zeroed_vec(held_len(ty, &bytes)?)?;
     convert(ty, &bytes, &mut out);
     Ok(out.into())
 }
 
-/// What `bytes` of type `ty` take as another type; `None` when they are held as they are.
-fn converted_len(ty: &'static GgmlType, bytes: &[u8]) -> anyhow::Result<Option<usize>> {
-    let held = ty.held();
-    Ok(if held.id == ty.id { None } else { Some(ty.whole_blocks(bytes)? * held.block_bytes) })
+/// What `bytes` of type `ty` take as the type it is held as.
+fn held_len(ty: &'static GgmlType, bytes: &[u8]) -> anyhow::Result<usize> {
+    Ok(ty.whole_blocks(bytes)? * ty.held().block_bytes)
 }
 
-/// Rewrite `bytes` of type `ty` as the type it is held as, all of `out` ([`converted_len`]).
+/// Write `bytes` of type `ty` as the type it is held as, a copy when that is `ty` itself, over all
+/// of `out` ([`held_len`]).
 fn convert(ty: &'static GgmlType, bytes: &[u8], out: &mut [u8]) {
     /// Blocks one thread rewrites at a time.
     const TASK: usize = 4096;
@@ -217,9 +219,11 @@ fn convert(ty: &'static GgmlType, bytes: &[u8], out: &mut [u8]) {
     });
 }
 
-/// One matrix of a [`stacked_info`] tensor, as [`place_stacked`] places it, for a caller that
-/// places many: into the memory of `spare`, a weight nobody uses, where that fits. A type that is
-/// held as another is converted in `converted`, which has room for it.
+/// One matrix of a [`stacked_info`] tensor for a caller that places many and drops them again: the
+/// values and type [`place_stacked`] gives, in the memory of `spare`, a weight nobody uses, where
+/// that fits. A packed one is kept in rows ([`Backend::upload_table`]), and its bytes are written
+/// once, straight into its own memory. Reordered for the matmuls, most would go before they had
+/// won back the time that takes: an expectation, not measured (`docs/design/moe.md`, "Paging").
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn place_matrix_in(
     backend: &dyn Backend,
@@ -228,7 +232,6 @@ pub(crate) fn place_matrix_in(
     dims: [u64; 2],
     bytes: &[u8],
     spare: Option<Tensor>,
-    converted: &mut [u8],
 ) -> anyhow::Result<Tensor> {
     let shape = tutil::logical_shape(&dims);
     if tutil::is_f32(ggml_type) {
@@ -239,15 +242,9 @@ pub(crate) fn place_matrix_in(
         return backend.upload_f32_vec(&shape, tutil::f32_from_le_bytes_in(spare, bytes)?);
     }
     let (ty, dtype) = placed_type(name, ggml_type)?;
-    let bytes: &[u8] = match converted_len(ty, bytes)? {
-        Some(len) => {
-            let out = converted.get_mut(..len).with_context(|| format!("{name}: no room to convert {len} bytes"))?;
-            convert(ty, bytes, out);
-            out
-        }
-        None => bytes,
-    };
-    backend.upload_quant_in(spare, &shape, dtype, bytes)
+    let mut rows = Tensor::reuse_packed(spare, held_len(ty, bytes)?)?;
+    convert(ty, bytes, &mut rows);
+    backend.upload_table_vec(&shape, dtype, rows)
 }
 
 /// The one CPU merge: tensor `name`'s values dequantized with `adapter`'s delta added

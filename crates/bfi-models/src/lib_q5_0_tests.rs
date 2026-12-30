@@ -74,10 +74,10 @@ fn the_plan_counts_what_the_weights_take_in_memory_and_the_file_what_it_has() {
     let [five, eight] = [&five.1, &eight.1].map(|f| ExpertSizes::of(f.header()).unwrap().unwrap());
     assert_eq!((five.memory_bytes, eight.memory_bytes), (eight.total_bytes, eight.total_bytes));
     assert_eq!((five.total_bytes * 34, five.token_bytes * 34), (eight.total_bytes * 22, eight.token_bytes * 22));
-    // Experts are as large in the cache. Each projection has 64 blocks: in both types they are read
-    // into as many whole blocks of the file, and Q5_0 is converted in a buffer beside that.
+    // Experts are as large in the cache. Beside them is the buffer a projection of 64 blocks is read
+    // into, and no other: Q5_0 is converted straight into the expert's own memory.
     let rooms = [22, 34].map(|block| bfi_gguf::read_room(64 * block));
-    assert_eq!(five.min_budget - rooms[0], eight.min_budget - rooms[1] + 64 * 34);
+    assert_eq!(five.min_budget - rooms[0], eight.min_budget - rooms[1]);
 }
 
 #[test]

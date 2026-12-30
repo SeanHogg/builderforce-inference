@@ -1,5 +1,5 @@
 //! Models of two tokens and a few layers for the tests that count memory: rows of [`ROW`] values
-//! and Q8_0 weights of zeros.
+//! and weights of zeros, Q8_0 unless a test asks for another type.
 
 use std::collections::BTreeMap;
 
@@ -20,9 +20,15 @@ pub fn ones(name: &str, n: usize) -> TensorWrite {
 
 /// A Q8_0 weight of zeros: only how much memory its products take matters here.
 pub fn zeros(name: &str, dims: &[usize]) -> TensorWrite {
-    let blocks = dims.iter().product::<usize>() / 32;
+    zeros_of(TYPE_Q8_0, name, dims)
+}
+
+/// [`zeros`] of type `ty`.
+pub fn zeros_of(ty: u32, name: &str, dims: &[usize]) -> TensorWrite {
+    let ty = lookup_type(ty).unwrap();
+    let blocks = dims.iter().product::<usize>() / ty.block_elems;
     let dims = dims.iter().map(|&d| d as u64).collect();
-    TensorWrite { name: name.into(), dims, ty: lookup_type(TYPE_Q8_0).unwrap(), data: vec![0; 34 * blocks] }
+    TensorWrite { name: name.into(), dims, ty, data: vec![0; ty.block_bytes * blocks] }
 }
 
 /// The bytes of a file of family `arch`.
@@ -91,6 +97,11 @@ pub fn dense(n_ctx: usize) -> Vec<u8> {
 
 /// Two layers of two experts, of which token 0 uses the first and token 1 the second.
 pub fn experts(n_ctx: usize) -> Vec<u8> {
+    experts_of(n_ctx, zeros)
+}
+
+/// [`experts`] whose stacked projections `stack` makes, each from its name and dims.
+pub fn experts_of(n_ctx: usize, stack: impl Fn(&str, &[usize]) -> TensorWrite) -> Vec<u8> {
     let (d, n_ff) = (ROW / 2, ROW);
     let keys = [
         ("block_count", 2),
@@ -113,9 +124,9 @@ pub fn experts(n_ctx: usize) -> Vec<u8> {
         tensors.extend([
             ones(&at("ffn_norm"), ROW),
             f32_tensor(&at("ffn_gate_inp"), &[ROW, 2], &router),
-            zeros(&at("ffn_gate_exps"), &[ROW, n_ff, 2]),
-            zeros(&at("ffn_up_exps"), &[ROW, n_ff, 2]),
-            zeros(&at("ffn_down_exps"), &[n_ff, ROW, 2]),
+            stack(&at("ffn_gate_exps"), &[ROW, n_ff, 2]),
+            stack(&at("ffn_up_exps"), &[ROW, n_ff, 2]),
+            stack(&at("ffn_down_exps"), &[n_ff, ROW, 2]),
         ]);
     }
     gguf("qwen3moe", &keys, &tensors)

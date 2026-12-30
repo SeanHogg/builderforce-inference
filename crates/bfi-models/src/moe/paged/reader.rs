@@ -13,10 +13,9 @@ use anyhow::{anyhow, Context};
 use bfi_core::{panic_message, with_sequential, Backend, DType, Tensor};
 use bfi_gguf::TensorReader;
 
-use self::buffers::{Buffers, IdleBuffers, Memory};
+use self::buffers::{Buffer, IdleBuffers};
 use self::refusal::Freed;
 use super::cache::{Arriving, Cache, Held, Key};
-use crate::moe::paged_sizes::ReaderBuffers;
 use crate::moe::paged_stats::ExpertStats;
 use crate::moe::store::Expert;
 use crate::weights::place_matrix_in;
@@ -47,7 +46,7 @@ impl Projection {
 pub(super) struct Layer {
     /// Gate, up and down.
     pub(super) projections: [Projection; 3],
-    /// The most one expert takes once placed.
+    /// What one expert takes once placed.
     pub(super) placed: u64,
 }
 
@@ -59,10 +58,10 @@ pub(super) struct Shared {
     pub(super) stats: Arc<ExpertStats>,
     /// Bytes of the budget for experts.
     pub(super) cache_bytes: u64,
-    /// And those set aside for what the readers read and convert into.
+    /// And those set aside for what the readers read into.
     pub(super) buffers: u64,
-    /// Those of one job.
-    pub(super) buffer_sizes: ReaderBuffers,
+    /// That of one job.
+    pub(super) read_buffer: u64,
     pub(super) state: Mutex<State>,
     /// There is a job, or no reader is needed any more.
     pub(super) work: Condvar,
@@ -115,7 +114,7 @@ impl Shared {
     }
 
     /// Order the reads of those of `experts` that are not in memory, all at once, when there is
-    /// room for them. Each expert takes at most `bytes`, and `cache_bytes` has room for all. With the
+    /// room for them. Each expert takes `bytes`, and `cache_bytes` has room for all. With the
     /// handles comes when there was room, which is before any reader starts on them.
     pub(super) fn ask(&self, layer: usize, experts: &[u32], bytes: u64) -> (Vec<Held>, Instant) {
         let together = bytes.saturating_mul(experts.len() as u64);
@@ -208,8 +207,8 @@ impl Shared {
         self.work.notify_all();
     }
 
-    /// The next projection to read, and buffers for it; `None` when the readers are to end.
-    fn next_job(&self) -> Option<(Job, Buffers)> {
+    /// The next projection to read, and a buffer for it; `None` when the readers are to end.
+    fn next_job(&self) -> Option<(Job, Buffer)> {
         let mut state = self.lock();
         while !state.closed {
             if let Some(job) = state.jobs.pop_front() {
@@ -223,18 +222,18 @@ impl Shared {
 
     /// One reader's life, with `file` its own.
     pub(super) fn read_until_closed(&self, mut file: TensorReader) {
-        while let Some((mut job, mut buffers)) = self.next_job() {
+        while let Some((mut job, mut buffer)) = self.next_job() {
             self.stats.clocks().taken(job.ordered.elapsed());
             let Job { key, part, .. } = job;
             // A caller waits for every part, so a panic must be an answer too.
-            let got = catch_unwind(AssertUnwindSafe(|| self.read_making_room(&mut file, &mut buffers, &mut job)));
+            let got = catch_unwind(AssertUnwindSafe(|| self.read_making_room(&mut file, &mut buffer, &mut job)));
             let got = got.unwrap_or_else(|panic| Err(anyhow!("blk.{}, expert {}: {}", key.0, key.1, panic_message(panic.as_ref()))));
             // The spare weight of a read that failed goes before the cache stops counting it.
             drop(job);
             let mut state = self.lock();
             state.reading -= 1;
             state.freed.given_back += 1;
-            state.idle_buffers.put(buffers);
+            state.idle_buffers.put(buffer);
             let last = state.cache.put(key, part, got);
             self.show_held(&state);
             drop(state);
@@ -245,13 +244,12 @@ impl Shared {
     }
 
     /// The projection of an expert that `job` is for, from `file` onto the backend, by way of
-    /// `buffers` and in the memory of its spare weight.
-    fn read(&self, file: &mut TensorReader, buffers: &mut Buffers, job: &mut Job) -> anyhow::Result<Tensor> {
+    /// `buffer` and in the memory of its spare weight.
+    fn read(&self, file: &mut TensorReader, buffer: &mut Buffer, job: &mut Job) -> anyhow::Result<Tensor> {
         let (layer, expert) = job.key;
         let layer = self.layers[layer].as_ref().context("a dense layer has no experts")?;
         let Projection { name, ggml_type, dims, bytes, .. } = &layer.projections[job.part];
-        let memory = buffers.memory(self.buffer_sizes).with_context(|| format!("{name}, expert {expert}"))?;
-        let Memory { read: into, converted } = memory;
+        let into = buffer.memory(self.read_buffer).with_context(|| format!("{name}, expert {expert}"))?;
         let start = u64::from(expert) * bytes;
         let clocks = self.stats.clocks();
         let read = clocks.reading(|| file.read(name, start..start + bytes, into));
@@ -262,7 +260,7 @@ impl Shared {
         self.stats.count_read(*bytes);
         let spare = job.spare.take();
         // The compute threads are not this one's to use.
-        let place = || with_sequential(|| place_matrix_in(self.backend.as_ref(), name, *ggml_type, *dims, read, spare, converted));
+        let place = || with_sequential(|| place_matrix_in(self.backend.as_ref(), name, *ggml_type, *dims, read, spare));
         let placed = clocks.placing(place);
         placed.with_context(|| format!("{name}, expert {expert}"))
     }

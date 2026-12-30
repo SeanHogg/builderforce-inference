@@ -4,55 +4,36 @@
 
 use bfi_core::zeroed_vec;
 
-use crate::moe::paged_sizes::ReaderBuffers;
-
-/// What one job reads and converts into. Each buffer is empty, or as large as the budget counts it
-/// from the start.
+/// What one job reads the file's bytes into: empty, or as large as the budget counts it from the
+/// start.
 #[derive(Default)]
-pub(super) struct Buffers {
-    read: Vec<u8>,
-    converted: Vec<u8>,
-}
+pub(super) struct Buffer(Vec<u8>);
 
-/// The memory of [`Buffers`], of no specified contents.
-pub(super) struct Memory<'a> {
-    /// What the file's bytes are read into.
-    pub(super) read: &'a mut [u8],
-    /// What a type that is held as another is converted into.
-    pub(super) converted: &'a mut [u8],
-}
-
-impl Buffers {
-    /// Their memory, of `sizes`: those that are empty ask the system for it.
-    pub(super) fn memory(&mut self, sizes: ReaderBuffers) -> anyhow::Result<Memory<'_>> {
-        for (buffer, size) in [(&mut self.read, sizes.read), (&mut self.converted, sizes.converted)] {
-            if buffer.is_empty() {
-                *buffer = zeroed_vec(usize::try_from(size)?)?;
-            }
+impl Buffer {
+    /// Its memory, of `size` bytes and no specified contents: an empty one asks the system for it.
+    pub(super) fn memory(&mut self, size: u64) -> anyhow::Result<&mut [u8]> {
+        if self.0.is_empty() {
+            self.0 = zeroed_vec(usize::try_from(size)?)?;
         }
-        Ok(Memory { read: &mut self.read, converted: &mut self.converted })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.read.is_empty() && self.converted.is_empty()
+        Ok(&mut self.0)
     }
 }
 
 /// The buffers that no job has now. With those that jobs have there are never more than readers:
-/// a job makes new ones only when there are none here, or in place of its own.
+/// a job makes a new one only when there is none here, or in place of its own.
 #[derive(Default)]
-pub(super) struct IdleBuffers(Vec<Buffers>);
+pub(super) struct IdleBuffers(Vec<Buffer>);
 
 impl IdleBuffers {
-    /// Buffers for a job: those used last, or empty ones.
-    pub(super) fn take(&mut self) -> Buffers {
+    /// A buffer for a job: the one used last, or an empty one.
+    pub(super) fn take(&mut self) -> Buffer {
         self.0.pop().unwrap_or_default()
     }
 
     /// Take back what a job had.
-    pub(super) fn put(&mut self, buffers: Buffers) {
-        if !buffers.is_empty() {
-            self.0.push(buffers);
+    pub(super) fn put(&mut self, buffer: Buffer) {
+        if !buffer.0.is_empty() {
+            self.0.push(buffer);
         }
     }
 

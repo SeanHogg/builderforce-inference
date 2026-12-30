@@ -17,6 +17,8 @@ use crate::weights::WeightSource;
 
 #[path = "lib_moe_paged_reader_tests.rs"]
 mod readers;
+#[path = "lib_moe_paged_storage_tests.rs"]
+mod storage;
 
 /// Layers with experts of every toy.
 const N_MOE_LAYER: u64 = 2;

@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use bfi_core::{NoMemory, Tensor};
 use bfi_gguf::TensorReader;
 
-use super::{Buffers, Job, Shared, State, LOOK_AGAIN};
+use super::{Buffer, Job, Shared, State, LOOK_AGAIN};
 
 /// The part of the experts in memory that goes when the system refuses memory for another: more
 /// than the one needs, so that a pass has some for its own rows. Not measured.
@@ -17,7 +17,7 @@ const GIVEN_BACK_SHARE: u64 = 16;
 pub(super) struct Freed {
     /// A job ended, or experts or idle buffers were dropped.
     pub(super) given_back: u64,
-    /// A refused reader stepped aside: its buffers are free for those still reading. It is
+    /// A refused reader stepped aside: its buffer is free for those still reading. It is
     /// nothing to wait for, or readers that step aside would wake each other for ever.
     stepped_aside: u64,
 }
@@ -25,15 +25,15 @@ pub(super) struct Freed {
 impl Shared {
     /// [`Self::read`], again each time the system refuses memory for it and some may have come
     /// free since. The refusal is the answer when none can.
-    pub(super) fn read_making_room(&self, file: &mut TensorReader, buffers: &mut Buffers, job: &mut Job) -> anyhow::Result<Tensor> {
+    pub(super) fn read_making_room(&self, file: &mut TensorReader, buffer: &mut Buffer, job: &mut Job) -> anyhow::Result<Tensor> {
         loop {
             let before = self.lock().freed;
-            let refused = match self.read(file, buffers, job) {
+            let refused = match self.read(file, buffer, job) {
                 Err(e) if NoMemory::caused(&e) => e,
                 got => return got,
             };
             // Before it steps aside or gives up: the others read with what it had.
-            *buffers = Buffers::default();
+            *buffer = Buffer::default();
             if !self.find_memory(job.key.0, before) {
                 return Err(refused);
             }

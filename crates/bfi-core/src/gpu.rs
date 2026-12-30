@@ -154,12 +154,12 @@ impl Backend for GpuBackend {
         self.cpu.upload_quant(shape, dtype, bytes)
     }
 
-    fn upload_quant_in(&self, spare: Option<Tensor>, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
-        self.cpu.upload_quant_in(spare, shape, dtype, bytes)
-    }
-
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.cpu.upload_table(shape, dtype, bytes)
+    }
+
+    fn upload_table_vec(&self, shape: &[usize], dtype: DType, bytes: Vec<u8>) -> anyhow::Result<Tensor> {
+        self.cpu.upload_table_vec(shape, dtype, bytes)
     }
 
     fn dequant(&self, t: &Tensor) -> anyhow::Result<Tensor> {

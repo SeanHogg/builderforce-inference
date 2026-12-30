@@ -34,7 +34,7 @@ const HALF_LIFE_PASSES: usize = 32;
 pub(crate) struct Room {
     budget: u64,
     readers: u64,
-    /// For what the readers read and convert into, one projection each.
+    /// For what the readers read into, one projection each.
     buffers: u64,
 }
 
@@ -49,8 +49,8 @@ impl Room {
                 mib(sizes.min_budget)
             );
         };
-        // The least budget has one reader's in it.
-        let each = sizes.buffers.total();
+        // The least budget has one reader's buffer in it.
+        let each = sizes.read_buffer;
         let affordable = 1 + spare / each;
         let readers = (budget / BUFFER_SHARE / each).min(affordable).clamp(1, MAX_READERS);
         Ok(Self { budget, readers, buffers: readers * each })
@@ -91,14 +91,14 @@ impl PagedExperts {
         let half_life = HALF_LIFE_PASSES * layers.iter().flatten().count();
         let cache = Cache::new(cache_bytes, half_life as u64);
         // One token's experts of one layer always have room.
-        let spare = cache_bytes.saturating_sub(sizes.min_budget - sizes.buffers.total());
+        let spare = cache_bytes.saturating_sub(sizes.min_budget - sizes.read_buffer);
         let shared = Arc::new(Shared {
             layers,
             backend,
             stats: Arc::new(ExpertStats::new(room.budget, sizes.token_bytes).with_spare(spare).with_readers(room.readers)),
             cache_bytes,
             buffers: room.buffers,
-            buffer_sizes: sizes.buffers,
+            read_buffer: sizes.read_buffer,
             state: Mutex::new(State::new(cache)),
             work: Condvar::new(),
             arrived: Condvar::new(),
