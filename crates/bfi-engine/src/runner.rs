@@ -19,6 +19,7 @@ use crate::host::Host;
 
 /// Default CPU yield interval, also kept on wasm and for speculative decoding.
 pub const CPU_PREFILL_YIELD_TOKENS: usize = 4;
+pub(crate) const SMALL_QWEN_MAX: u64 = 1_000_000_000;
 
 pub enum Runner {
     #[cfg(feature = "webgpu")]
@@ -182,14 +183,21 @@ impl Runner {
     }
 
     /// Append `tokens` without logits (a leading prompt group), then yield.
-    pub async fn prefill(&mut self, tokens: &[u32], host: &impl Host) -> Result<(), EngineError> {
+    pub async fn prefill(&mut self, tokens: &[u32], prompt_len: usize, host: &impl Host) -> Result<(), EngineError> {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => {
                 let _ = host;
                 m.prefill_group(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
-            Self::Cpu(s, _) => {
+            Self::Cpu(s, group) => {
+                // Only the measured native Qwen3 tier opts in. The chat loop has
+                // polled for cancellation before this first prompt allocation.
+                if *group > CPU_PREFILL_YIELD_TOKENS && s.n_past() == 0
+                    && s.params() <= SMALL_QWEN_MAX && prompt_len > bfi_models::kv_rows(0, s.n_ctx())
+                {
+                    s.reserve_fresh_prompt(prompt_len).map_err(|e| classify(Kind::Engine, &e))?;
+                }
                 s.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(())

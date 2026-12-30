@@ -4,6 +4,7 @@ use bfi_core::DType;
 use bfi_gguf::{ModelHeader, TYPE_Q4_K};
 use bfi_models::{step_memory, StepMemory, QWEN3_ARCH};
 
+use crate::runner::SMALL_QWEN_MAX;
 use super::{LoadOptions, CPU_PREFILL_YIELD_TOKENS as DEFAULT};
 
 pub(super) fn plan(header: &ModelHeader, opts: &LoadOptions, kv: DType, ctx: usize, spare: u64) -> usize {
@@ -34,7 +35,7 @@ fn fitting_group(step: StepMemory, width: u64, ctx: u64, room: u64) -> usize {
 /// group may fit the memory budget without meeting the decode-time bound.
 pub(super) fn choose(params: u64, fitting: usize) -> usize {
     let target = match params {
-        1..=1_000_000_000 => 32,
+        1..=SMALL_QWEN_MAX => 32,
         1_000_000_001..=2_000_000_000 => 16,
         2_000_000_001..=5_000_000_000 => 8,
         _ => DEFAULT,
