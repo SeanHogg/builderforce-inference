@@ -165,7 +165,7 @@ jobs:
       - name: Cache llama.cpp source build
         id: cache-llama
         if: inputs.engines
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: llama-src/build/bin
           key: llama-src-${{ inputs.llama_tag }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v3
@@ -183,7 +183,7 @@ jobs:
       - name: Cache ik_llama.cpp build
         id: cache-ik
         if: inputs.engines
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ik-src/build/bin
           key: ik-src-${{ inputs.ik_sha }}-${{ matrix.arch }}-${{ steps.fp.outputs.fp }}-v3
@@ -217,7 +217,7 @@ jobs:
 
       - name: Cache models
         id: cache-models
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: models
           key: bench-models-${{ env.QWEN3_REV }}-${{ env.QWEN3_1B7_REV }}-${{ env.BONSAI_REV }}-v3
