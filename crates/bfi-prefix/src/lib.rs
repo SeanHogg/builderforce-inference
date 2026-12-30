@@ -152,6 +152,21 @@ impl PrefixCache {
         }
     }
 
+    /// Identity of the last whole snapshot inserted. Never reused, even after clear.
+    pub fn last_snapshot_id(&self) -> Option<u64> {
+        self.snap.last_id()
+    }
+
+    /// Touch a whole snapshot whose rows the caller already holds. The inner value
+    /// supplies logits only for an exact prompt. Pages always require ordinary restore.
+    pub fn resume_live(&mut self, hit: Hit, held: usize, prompt: usize) -> Option<Option<Vec<f32>>> {
+        if hit.paged {
+            return None;
+        }
+        self.tick += 1;
+        self.snap.live(hit, self.tick, held, prompt)
+    }
+
     /// Rebuild the state of `hit` (and its logits when it resumes at a whole entry's end).
     /// `None` is a miss; the caller reports [`Self::take_refusal`] then.
     pub fn restore(&mut self, hit: Hit) -> Option<(bfi_models::SeqState, Option<bfi_models::Logits>)> {

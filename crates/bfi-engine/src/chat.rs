@@ -83,7 +83,7 @@ async fn answer(
         Arc::new(Vec::new())
     };
 
-    let Prefilled { reused, logits } = begin(&mut loaded.model, &mut loaded.prefix, &ids, host, stop).await?;
+    let Prefilled { reused, logits } = begin(&mut loaded.model, &mut loaded.prefix, loaded.live.take(), &ids, host, stop).await?;
     turn.set_cached_tokens(reused);
     // `held`: every token the backend holds, in order — the prompt, then each fed token.
     let Generated { held, logits, speculative } = decode(
@@ -104,6 +104,7 @@ async fn answer(
     // The finished sequence (prompt + reply): a rewindable entry also serves any shorter
     // prefix of it, and it supersedes the prompt entry cached above.
     if loaded.prefix.fits(loaded.model.snapshot_bytes(held.len())) {
+        let previous = loaded.prefix.last_snapshot_id();
         if let Err(e) = loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await {
             if e.kind == Kind::WebgpuUnavailable {
                 return Err(e);
@@ -111,6 +112,8 @@ async fn answer(
             // The answer is whole without it.
             loaded.model.discard_failed_work();
             loaded.prefix.note_refusal(format!("{} tokens could not be cached: {e}", held.len()));
+        } else {
+            loaded.live = loaded.prefix.last_snapshot_id().filter(|id| Some(*id) != previous);
         }
     }
     let completion = with_reuse(&turn.completion_json(), reused);
@@ -135,20 +138,29 @@ struct Prefilled {
 async fn begin(
     model: &mut Runner,
     prefix: &mut PrefixCache,
+    live: Option<u64>,
     ids: &[u32],
     host: &impl Host,
     stop: &dyn Fn() -> bool,
 ) -> Result<Prefilled, EngineError> {
-    let restored = prefix.lookup(ids).and_then(|h| prefix.restore(h).map(|r| (h, r)));
-    let (mut reused, mut cached_logits) = (0, None);
-    match restored {
-        Some((hit, (state, logits))) => {
-            model.restore(state).await?;
-            reused = hit.restore;
-            cached_logits = logits.filter(|_| hit.restore == ids.len()).map(|l| l.values);
+    // Lookup still checks the actual tokens. Only the untouched last completion
+    // can skip rebuilding CPU rows or uploading them back to the GPU.
+    let hit = prefix.lookup(ids);
+    let resident = hit.filter(|h| Some(h.id) == live).and_then(|h| {
+        prefix.resume_live(h, model.n_past(), ids.len()).map(|logits| (h.restore, logits))
+    });
+    let (mut reused, cached_logits) = if let Some((n, logits)) = resident {
+        if n < model.n_past() {
+            model.rewind(n);
         }
-        None => model.reset(),
-    }
+        (n, logits)
+    } else if let Some((h, (state, logits))) = hit.and_then(|h| prefix.restore(h).map(|r| (h, r))) {
+        model.restore(state).await?;
+        (h.restore, logits.filter(|_| h.restore == ids.len()).map(|l| l.values))
+    } else {
+        model.reset();
+        (0, None)
+    };
     if reused == ids.len() && cached_logits.is_none() {
         // Unreachable by the cache's contract; start over rather than forward nothing.
         model.reset();

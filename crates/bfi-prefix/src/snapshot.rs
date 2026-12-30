@@ -112,11 +112,28 @@ impl SnapshotStore {
         (restore > 0).then_some(Hit { id, matched, restore, paged: false })
     }
 
-    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> anyhow::Result<Option<(SeqState, Option<Logits>)>> {
-        let Some(e) = self.entries.get_mut(&hit.id) else { return Ok(None) };
+    pub(crate) fn last_id(&self) -> Option<u64> {
+        self.next_id.checked_sub(1)
+    }
+
+    fn touch(&mut self, hit: Hit, tick: u64) -> Option<&Entry> {
+        let e = self.entries.get_mut(&hit.id)?;
         self.lru.remove(e.last_used, hit.id);
         self.lru.insert(tick, hit.id);
         e.last_used = tick;
+        Some(e)
+    }
+
+    pub(crate) fn live(&mut self, hit: Hit, tick: u64, held: usize, prompt: usize) -> Option<Option<Vec<f32>>> {
+        let e = self.touch(hit, tick)?;
+        if held != e.tokens.len() || hit.restore > held || (hit.restore < held && !e.rewindable) {
+            return None;
+        }
+        Some((hit.restore == prompt && prompt == held).then(|| e.logits.clone()))
+    }
+
+    pub(crate) fn restore(&mut self, hit: Hit, tick: u64) -> anyhow::Result<Option<(SeqState, Option<Logits>)>> {
+        let Some(e) = self.touch(hit, tick) else { return Ok(None) };
         let state = e.rows.restore(hit.restore)?;
         let logits = (hit.restore == e.tokens.len()).then(|| Logits { values: e.logits.clone() });
         Ok(Some((state, logits)))

@@ -101,7 +101,7 @@ pub async fn embed(
             .map_err(|e| classify(Kind::Engine, &e.context("tokenize")))?;
         cut.push(input.cut);
         prompt_tokens += input.ids.len();
-        rows.push(loaded.model.embed(&input.ids, host).await?);
+        rows.push(loaded.model_mut().embed(&input.ids, host).await?);
     }
     let mut response = response_json(loaded.tokenizer.embed_recipe(), &rows, prompt_tokens);
     mark_cut(&mut response, &cut);

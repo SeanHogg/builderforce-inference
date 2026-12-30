@@ -33,6 +33,26 @@ fn regression_the_end_of_turn_text_of_a_template_reaches_the_prompt() {
     assert_eq!(loaded.prefix.lookup(&[1, 2, 0]).map(|hit| hit.matched), Some(3), "h, i, </s>");
 }
 
+#[test]
+fn regression_only_an_untouched_chat_can_resume_live_rows() {
+    let tok = tokenizer("{% for m in messages %}{{ m.content }}{{ eos_token }}{% endfor %}");
+    let mut loaded = Loaded::new(runner(false).0, tok, PrefixCache::new(1 << 20));
+    let request = r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":1}"#;
+    let run = |loaded: &mut Loaded| {
+        block_on(chat(loaded, request, &TestHost, &mut |_| Ok(()), &|| false)).unwrap();
+        assert!(loaded.live.is_some());
+        assert_eq!(loaded.live, loaded.prefix().last_snapshot_id());
+    };
+    run(&mut loaded);
+    run(&mut loaded);
+    loaded.model_mut().reset();
+    assert_eq!(loaded.live, None);
+    run(&mut loaded);
+    loaded.prefix_mut().clear();
+    assert_eq!(loaded.live, None);
+    assert_eq!(loaded.model().n_past(), 3);
+}
+
 #[derive(Default)]
 struct Listening(std::cell::RefCell<Vec<String>>);
 

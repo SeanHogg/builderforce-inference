@@ -33,7 +33,7 @@ fn generate(target_recurrent: bool, draft: Option<Runner>, draft_len: Option<usi
     let mut turn = ChatTurn::new(&plan, &ids, target.n_ctx(), "c".into(), 0).unwrap();
     let stop = || false;
     let mut cache = PrefixCache::new(0);
-    let Prefilled { logits, .. } = block_on(begin(&mut target, &mut cache, &ids, &TestHost, &stop)).unwrap();
+    let Prefilled { logits, .. } = block_on(begin(&mut target, &mut cache, None, &ids, &TestHost, &stop)).unwrap();
     let (tok, mut chunks, mut draft) = (tokenizer(V), Vec::new(), draft);
     let generated = {
         let mut emit = |c: &str| {
