@@ -65,7 +65,7 @@ The [first control pass](https://github.com/SeanHogg/builderforce-inference/acti
 
 The [second pass](https://github.com/SeanHogg/builderforce-inference/actions/runs/52822343856) adds Mamba-1 independently. On x64, the F16 reference matched llama.cpp b13628 on all prompt IDs and all 96 greedy tokens across prose, code and multibyte inputs. The maximum absolute difference across 960 compared log probabilities was 0.000283 or less. This measures agreement between implementations on the same weights.
 
-The [replay scripts and fixture pins](https://github.com/SeanHogg/builderforce-inference/tree/754566d/scripts/hybrid-p1) compare `dc8f043` and `0f6ebaa` within each second-pass job. Later checkpoint and reservation changes have separate comparisons above. Across seven rounds per host, the Qwen3.5 prompt and decode ranges overlapped. Both controls returned their original scores. The Mamba file passed bitwise single-token, batched, split and checkpoint-restore tests on both hosts.
+The [replay scripts and fixture pins](https://github.com/SeanHogg/builderforce-inference/tree/754566d/scripts/hybrid-p1) compare `dc8f043` and `0f6ebaa` within each second-pass timing job. Later checkpoint and reservation changes have separate comparisons above. Across seven rounds per host, the Qwen3.5 prompt and decode ranges overlapped. Both controls returned their original scores. The Mamba file passed bitwise single-token, batched, split and checkpoint-restore tests on both hosts.
 
 | CPU and threads | Qwen3.5 prompt t/s before → after | Qwen3.5 decode t/s before → after | Mamba prompt t/s | Mamba decode t/s | Mamba load ms | Mamba peak RSS MiB |
 | --- | --- | --- | --- | --- | --- | --- |
