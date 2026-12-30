@@ -252,6 +252,18 @@ test('regression: a control bit-identical to the plain run is reported as not ex
   assert.match(md(r), /llama\.cpp fa-off vs reference/);
 });
 
+test('regression: the report says when the plain run had flags of its own, and only then', () => {
+  // regression: a control that repeats such a flag read as if repacking made no difference on that CPU.
+  const llama = base(0.02);
+  const r = judged(llama, sameIds(0.05), 0.05, [{ name: 'no-repack', steps: moved(llama, 0) }]);
+  const withArgs = (llamaArgs) => toMarkdown([r], { prompt: 'hi', n: 2, llamaArgs });
+  const line = '- m: every llama.cpp run had --no-repack, the plain one too; a control with only that repeats the plain run\n';
+  const report = withArgs({ m: ['--no-repack'], other: [] });
+  assert.ok(report.includes(line), report);
+  assert.equal(report.replace(line, ''), md(r));
+  assert.equal(withArgs({ m: [], other: [] }), md(r));
+});
+
 test('regression: equal ids without log-probs are unmeasured, never identical', () => {
   const r = compareRun('m', { prompt: [1], generated: [3] }, { tokenized: [1], generated: [3] });
   assert.deepEqual([r.verdict, failed(r), r.reasons], ['unmeasured', true, ['log-probabilities were not measured']]);

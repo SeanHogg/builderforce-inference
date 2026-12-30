@@ -7,7 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { CANDIDATES } from './parity-verdict.mjs';
-import { PORT, checkCandidates, checkCompletion, checkConverted, checkOwn, checkValues, decodeSteps, plainToken, readPrompt, referenceRun, referenceType, renderBoth, stepRequest } from './parity-llama.mjs';
+import { PORT, checkCandidates, checkCompletion, checkConverted, checkOwn, checkValues, decodeSteps, plainToken, readPrompt, referenceRun, referenceType, renderBoth, serverArgs, stepRequest } from './parity-llama.mjs';
+
+test('a llama-server has the flags of its model before those of the configuration, and no others', () => {
+  const plain = ['-m', 'm.gguf', '--port', String(PORT), '-t', '4', '-c', '512', '-np', '1', '--no-warmup', '--alias', 'a'];
+  const o = { threads: 4, context: 512 };
+  for (const none of [o, { ...o, llamaArgs: [] }]) assert.deepEqual(serverArgs(none, 'm.gguf', 'a', ['-fa', 'off']), [...plain, '-fa', 'off']);
+  assert.deepEqual(serverArgs({ ...o, llamaArgs: ['--no-repack'] }, 'm.gguf', 'a', ['-fa', 'off']), [...plain, '--no-repack', '-fa', 'off']);
+});
 
 test('regression: the sampled token is a plain ASCII word, never partial UTF-8 or an end token', () => {
   // regression: a sampled token that is incomplete UTF-8 made llama-server leave

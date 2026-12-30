@@ -18,6 +18,7 @@ import { publishedFile } from './http-range.mjs';
 // file is too large for a CI runner and only the bytes of the cut are downloaded (http-range.mjs):
 // `sha256` is then what Hugging Face says the whole file has, and `cutSha256` the cut's own.
 // `says` are keys written into the cut: what engines tell by the whole model's number of blocks.
+// `llamaArgs` are flags that llama-server needs to run the model at all, in every configuration.
 export const MODELS = [
   { name: 'qwen3', repo: 'unsloth/Qwen3-0.6B-GGUF', rev: '50968a4468ef4233ed78cd7c3de230dd1d61a56b', file: 'Qwen3-0.6B-Q8_0.gguf', sha256: 'e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c' },
   { name: 'llama', repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', rev: '09816acd5d99df7be770d85ea30822623dab342c', file: 'SmolLM2-135M-Instruct-Q8_0.gguf', sha256: '5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83' },
@@ -49,9 +50,13 @@ export const MODELS = [
   // with experts. GLM 4.7 Flash: queries in two steps, 64 experts, 4 per token, scaled by 1.8, and
   // no MTP blocks. MIT. 1.3 GB of 18.5, and 4.0 GB as F16. Its header names no gating: 47 blocks
   // and its vocabulary mean a sigmoid.
+  // GLM's runs are without llama.cpp's repacked weights: on a CPU with AMX, b13628 puts attn_k_b and
+  // attn_v_b into AMX's buffer when it loads, and then has no kernel to multiply them by permuted
+  // tensors: the queries for attn_k_b and, with flash attention, its result for attn_v_b. It aborts
+  // ("GGML_ASSERT(*cur_backend_id != -1)"). An `-ot` override to the CPU does not help.
   {
     name: 'deepseek2-glm-first3', repo: 'bartowski/zai-org_GLM-4.7-Flash-GGUF', rev: '464d07505b441959737cd04d900f047469614c8d', file: 'zai-org_GLM-4.7-Flash-Q4_K_M.gguf', sha256: '42c0c1a30fe2f30097ffedd554a94c2d6abc5f95b8a35ce99cd523f78ef6711b', cutSha256: '4b5c12bb1c4a5fe46f312b58300cb8e9c5b2fa4defa6e517514981255c6db14a', blocks: 3, ranges: true,
-    says: { 'deepseek2.expert_gating_func': 2 },
+    says: { 'deepseek2.expert_gating_func': 2 }, llamaArgs: ['--no-repack'],
   },
   // DeepSeek V2 Lite: queries by one matrix, softmax, YaRN by 40 with a log multiplier, and the
   // older attn_kv_b, whose values llama.cpp caches uncompressed. DeepSeek's model licence. 1.2 GB of
@@ -62,6 +67,9 @@ export const MODELS = [
     says: { 'deepseek2.attention.q_lora_rank': 0, 'deepseek2.expert_gating_func': 1 },
   },
 ];
+
+/** The `llamaArgs` of the model called `name`; none for one that is not listed, a user's own file. */
+export const llamaArgsOf = (name) => MODELS.find((m) => m.name === name)?.llamaArgs ?? [];
 
 /** The MODELS called `names`, in that order. */
 export function pickModels(names) {

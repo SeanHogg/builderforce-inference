@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { readHeader, writeHeader } from './gguf-head.mjs';
-import { MODELS, fetchModel, pickModels } from './models.mjs';
+import { MODELS, fetchModel, llamaArgsOf, pickModels } from './models.mjs';
 
 test('every model has a unique name and hash, and is pinned by revision and hash', () => {
   for (const key of ['name', 'sha256']) assert.equal(new Set(MODELS.map((m) => m[key])).size, MODELS.length, key);
@@ -68,6 +68,12 @@ test('every cut deepseek2 names its gating, and the lite one that it has no q_lo
     'deepseek2-glm-first3': { 'deepseek2.expert_gating_func': 2 },
     'deepseek2-lite-first3': { 'deepseek2.attention.q_lora_rank': 0, 'deepseek2.expert_gating_func': 1 },
   });
+});
+
+test('only GLM 4.7 Flash has flags of its own for llama-server', () => {
+  const own = MODELS.filter((m) => llamaArgsOf(m.name).length).map((m) => [m.name, llamaArgsOf(m.name)]);
+  assert.deepEqual(own, [['deepseek2-glm-first3', ['--no-repack']]]);
+  assert.deepEqual(llamaArgsOf('my-own-file'), []);
 });
 
 test('every model with ranges has a job of its own in arch-parity.yml', () => {

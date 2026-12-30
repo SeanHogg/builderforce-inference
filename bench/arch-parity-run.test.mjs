@@ -76,6 +76,30 @@ test('modelResults: a killed greedy_ids loses its own row only', async () => {
   assert.match(killed.error, /was killed after 5 s/);
 });
 
+test('regression: every llama.cpp run of GLM 4.7 Flash is without repacked weights, and of no other model', async () => {
+  // regression: llama-server aborted on a CPU with AMX.
+  const argsOf = async (model) => {
+    const seen = [];
+    const tool = (answers) => async (o) => {
+      seen.push(o.llamaArgs);
+      return answers;
+    };
+    const tools = { llamaRuns: tool([]), controlRuns: tool([]), referenceRun: tool({}) };
+    await collect(modelResults(options, model, 'm.gguf', [{ name: 'prose' }], '.', tools));
+    return seen;
+  };
+  assert.deepEqual(await argsOf('deepseek2-glm-first3'), Array(3).fill(['--no-repack']));
+  for (const model of ['deepseek2-lite-first3', 'glm4moe-first3', 'my-own-file']) assert.deepEqual(await argsOf(model), [[], [], []], model);
+});
+
+test('the saved ratios say which flags every run of a model had', () =>
+  inDir(async (out) => {
+    const model = [['deepseek2-glm-first3', 'a.gguf'], ['m', 'm.gguf']];
+    await runParity({ model, prompts: ['prose'], n: 1, out }, async function* () {});
+    const { meta } = JSON.parse(readFileSync(join(out, 'ratios.json'), 'utf8'));
+    assert.deepEqual(meta.llamaArgs, { 'deepseek2-glm-first3': ['--no-repack'], m: [] });
+  }));
+
 test('runParity passes only when every expected row did', () =>
   inDir(async (out) => {
     const run = (rowsOf) => runParity({ model: [['m', 'm.gguf']], prompts: ['prose', 'long'], n: 1, out }, rowsOf);

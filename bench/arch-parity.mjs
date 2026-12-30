@@ -27,6 +27,7 @@ import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { kv, spawnCapture } from './engines-bench.mjs';
+import { llamaArgsOf } from './models.mjs';
 import { detectionTable } from './parity-calibrate.mjs';
 import { controlRuns, llamaRuns, referenceRun, topOf } from './parity-llama.mjs';
 import { PROMPTS, contextFor, promptsFor } from './parity-prompts.mjs';
@@ -164,7 +165,9 @@ export function toMarkdown(results, meta) {
   }
   if (results.some((r) => r.candidateOnly)) lines.push('', '"candidate only": one candidate is all that is over a limit in that row. It fails; the header of bench/parity-verdict.mjs says what to run next.');
   const warnings = results.flatMap(warningsOf).map((w) => `- WARNING ${w}`);
-  return [...lines, '', ...warnings, ...notes].join('\n') + '\n';
+  const flagged = Object.entries(meta.llamaArgs ?? {}).filter(([, args]) => args.length);
+  const flags = flagged.map(([name, args]) => `- ${name}: every llama.cpp run had ${args.join(' ')}, the plain one too; a control with only that repeats the plain run`);
+  return [...lines, '', ...warnings, ...flags, ...notes].join('\n') + '\n';
 }
 
 /** The details behind one row: every run's error, every differing choice, why it failed. */
@@ -205,7 +208,7 @@ const TOOLS = { llamaRuns, controlRuns, referenceRun, bfiRun };
 
 /** One model over `prompts`, a result each as it is done: `{ name, error }` for a prompt without one. */
 export async function* modelResults(options, model, gguf, prompts, scratch, tools = TOOLS) {
-  const o = { ...options, context: contextFor(prompts) };
+  const o = { ...options, context: contextFor(prompts), llamaArgs: llamaArgsOf(model) };
   const llamas = await tools.llamaRuns(o, gguf, prompts);
   const controls = await tools.controlRuns(o, gguf, llamas);
   const reference = await tools.referenceRun(o, gguf, llamas, scratch);
@@ -248,7 +251,9 @@ function print(r) {
 
 /** Write what is known so far. */
 function save(o, results, seconds) {
-  const meta = { cpu: cpus()[0]?.model, prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS };
+  // Beside the controls' flags, those that every run of a model had, the plain one too.
+  const llamaArgs = Object.fromEntries(o.model.map(([name]) => [name, llamaArgsOf(name)]));
+  const meta = { cpu: cpus()[0]?.model, prompts: PROMPTS, seconds, n: o.n, llamaTag: process.env.LLAMA_TAG, errorFactors: ERROR_FACTORS, controls: CONTROLS, llamaArgs };
   const measured = results.filter((r) => r.closeness);
   writeFileSync(join(o.out, 'results.json'), JSON.stringify({ meta, results }, null, 2));
   // What a calibration reads (parity-calibrate.mjs), without the log-probs that make results.json large.
