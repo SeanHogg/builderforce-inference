@@ -1,6 +1,6 @@
 # A dependency change must bring its licence notice: this fails the push that changes Cargo.lock without running
-# scripts/crate-notices.mjs, or adds a crate whose licence is not accepted. release.yml, bfi-node.yml, bfi-web.yml
-# and synapse.yml run the same check before they publish anything.
+# scripts/crate-notices.mjs, or adds a crate whose licence is not accepted. cli-release.yml, release.yml,
+# bfi-web.yml and synapse.yml run the same check before anything is published.
 name: Crate notices
 
 on:

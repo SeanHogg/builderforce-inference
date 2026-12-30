@@ -1,19 +1,24 @@
-// Only the publish job of a package workflow can publish, and it runs on main alone. The CLI and
-// Synapse releases run on main or their own tag; any other ref gets a dry run.
+// Only the publish jobs of release.yml can publish a package, and they run on main alone. The CLI
+// and Synapse releases run on main or their own tag; any other ref gets a dry run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 const MAIN_ONLY = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')";
+/** What a job needs to publish a package. */
+const PACKAGE_RIGHTS = /id-token['"]?: *['"]?write|write-all|NPM_TOKEN/;
+/** A command that publishes a package. */
+const PACKAGE_COMMAND = /\b(npm|pnpm|yarn|cargo|vsce|ovsx)\s.*\bpublish\b|npm-publish\.mjs/;
 /** What a job needs to publish or tag. */
-const PUBLISHES = /(contents|id-token): write|write-all|NPM_TOKEN|scripts\/npm-publish\.mjs|npm publish/;
+const PUBLISHES = new RegExp(`contents: write|${PACKAGE_RIGHTS.source}|${PACKAGE_COMMAND.source}`);
 
-/** `{ head, jobs }` of a workflow: the text above `jobs:`, and each job's text by name, comments dropped. */
+const WORKFLOWS = new URL('../.github/workflows/', import.meta.url);
+/** A workflow's text, comments dropped. */
+const workflowText = (file) => readFileSync(new URL(file, WORKFLOWS), 'utf8').replaceAll('\r\n', '\n').replace(/(^|\s)#.*$/gm, '');
+
+/** `{ head, jobs }` of a workflow: the text above `jobs:`, and each job's text by name. */
 function parse(file) {
-  const text = readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8')
-    .replaceAll('\r\n', '\n')
-    .replace(/(^|\s)#.*$/gm, '');
-  const [head, body] = text.split(/^jobs:\s*$/m);
+  const [head, body] = workflowText(file).split(/^jobs:\s*$/m);
   const parts = body.split(/^ {2}([\w-]+):\s*$/m).slice(1);
   const jobs = {};
   for (let i = 0; i < parts.length; i += 2) jobs[parts[i]] = parts[i + 1];
@@ -22,47 +27,113 @@ function parse(file) {
 
 /** A key of the job itself, not of one of its steps. */
 const jobKey = (job, key) => job.match(new RegExp(`^ {4}${key}: *(.*?) *$`, 'm'))?.[1];
+/** The jobs that job `name` needs. */
+const waits = (jobs, name) => (jobKey(jobs[name], 'needs') ?? '').match(/[\w-]+/g) ?? [];
 
-for (const [file, build] of [['bfi-web.yml', 'build'], ['bfi-node.yml', 'addon']]) {
-  test(`regression: ${file} publishes from main only, and builds on any branch`, () => {
+/** The `on:` block of a workflow. */
+const triggers = (head) => head.match(/^on:\n((?: .*\n|\n)+)/m)[1].trimEnd();
+const READ_ONLY = /^permissions:\s*\n {2}contents: read\s*$/m;
+
+/** Each npm package: its build workflow is `<host>.yml`, with one job. */
+const PACKAGES = [
+  { host: 'bfi-node', build: 'addon', on: '  workflow_call:\n  workflow_dispatch:' },
+  { host: 'bfi-web', build: 'build', on: "  workflow_call:\n  workflow_dispatch:\n  push:\n    branches: ['bench/bfi-web-*']" },
+];
+
+for (const { host, build, on } of PACKAGES) {
+  test(`regression: ${host}.yml only builds, on any branch, and a push to main does not start it`, () => {
     // regression: bfi-web.yml was one job limited to main, so the first wasm build of an engine
     // change was the one that published.
-    const { head, jobs } = parse(file);
-    assert.deepEqual(Object.keys(jobs).sort(), [build, 'detect', 'publish'].sort());
-    assert.equal(jobKey(jobs.publish, 'if'), MAIN_ONLY);
-    assert.equal(jobKey(jobs.publish, 'needs'), build);
-    assert.match(jobs.publish, PUBLISHES);
-    assert.equal(jobKey(jobs[build], 'needs'), 'detect');
-    assert.equal(jobKey(jobs[build], 'if'), "github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'");
+    const { head, jobs } = parse(`${host}.yml`);
+    assert.equal(triggers(head), on);
+    assert.deepEqual(Object.keys(jobs), [build]);
+    assert.equal(jobKey(jobs[build], 'if'), undefined);
     assert.doesNotMatch(jobs[build], PUBLISHES);
-    assert.match(head, /^permissions:\s*\n {2}contents: read\s*$/m);
+    assert.doesNotMatch(jobs[build], /permissions:|secrets\b/);
+    assert.equal(releases(jobs[build]), false);
+    assert.match(head, READ_ONLY);
     assert.doesNotMatch(head, /write/);
-    assert.match(head, /^ {2}workflow_dispatch:/m);
+    // github.workflow is the caller's in a call: without it, a dispatched build could cancel the waiting build of a release.
+    assert.ok(head.includes('group: ' + host + '-${{ github.workflow }}-${{ github.ref }}\n'));
+    assert.match(head, /cancel-in-progress: false/);
   });
 
-  test(`regression: ${file} checks every main push with read-only permissions and no install`, () => {
-    const { head, jobs } = parse(file);
-    const host = file.replace('.yml', '');
-    const args = 'crates/' + host + ' ' + host + '-v';
-    assert.ok(head.includes(host === 'bfi-web' ? "branches: [main, 'bench/bfi-web-*']" : 'branches: [main]'));
-    assert.doesNotMatch(head, /paths(-ignore)?:|branches-ignore:/);
-    assert.match(head, /cancel-in-progress: false/);
-    assert.doesNotMatch(jobs.detect, PUBLISHES);
-    assert.doesNotMatch(jobs.detect, /permissions:|secrets\.|install|cargo|rust-toolchain/);
-    assert.equal(releases(jobs.detect), false);
-    assert.deepEqual(unknownActions(jobs.detect), []);
-    assert.ok(jobs.detect.includes('build: ${{ steps.detect.outputs.build }}'));
-    assert.ok(jobs.detect.includes('run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs'));
-    assert.ok(jobs.detect.includes("- if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n        id: detect\n        run: node scripts/npm-detect.mjs " + args));
-    assert.ok(jobs.publish.includes('run: node scripts/npm-publish.mjs ' + args));
-    assert.match(jobs.publish, /id-token: write/);
-    assert.match(jobs.publish, /contents: write/);
+  test(`regression: release.yml publishes ${host} from main only, after its own build`, () => {
+    const { jobs } = parse('release.yml');
+    const publish = jobs[`publish-${host}`];
+    // The whole call: no secrets and no permissions are passed.
+    assert.equal(jobs[host].trim(), `needs: detect-${host}\n    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect-${host}.outputs.build == 'true'\n    uses: ./.github/workflows/${host}.yml`);
+    assert.equal(jobKey(publish, 'if'), MAIN_ONLY);
+    assert.equal(jobKey(publish, 'needs'), host);
+    assert.ok(publish.includes(`run: node scripts/npm-publish.mjs crates/${host} ${host}-v\n`));
+    assert.match(publish, /id-token: write/);
+    assert.match(publish, /contents: write/);
+    assert.deepEqual(unknownActions(publish), []);
+  });
+
+  test(`regression: publish-${host} waits for no job of the other package`, () => {
+    // regression: one detect job checked both packages, so a registry error for one stopped both.
+    const { jobs } = parse('release.yml');
+    const ancestors = (name) => waits(jobs, name).flatMap((needed) => [needed, ...ancestors(needed)]);
+    assert.deepEqual(ancestors(`publish-${host}`), [host, `detect-${host}`]);
+  });
+
+  test(`regression: detect-${host} checks its package on every main push, read-only and with no install`, () => {
+    const detect = parse('release.yml').jobs[`detect-${host}`];
+    assert.doesNotMatch(detect, PUBLISHES);
+    assert.doesNotMatch(detect, /permissions:|secrets\.|install|cargo|rust-toolchain/);
+    assert.equal(releases(detect), false);
+    assert.deepEqual(unknownActions(detect), []);
+    assert.ok(detect.includes('build: ${{ steps.detect.outputs.build }}'));
+    assert.ok(detect.includes('run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs'));
+    assert.deepEqual(detect.match(/scripts\/npm-detect\.mjs .*/g), [`scripts/npm-detect.mjs crates/${host} ${host}-v`]);
+    assert.ok(detect.includes("- if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n        id: detect\n        run: node scripts/npm-detect.mjs "));
+  });
+
+  test(`regression: publish-${host} downloads every artifact of its own build and none of the other package`, () => {
+    // regression: one run holds both builds, and `notices-*` matched the notices of both.
+    const uploads = (pkg) => {
+      const job = parse(`${pkg.host}.yml`).jobs[pkg.build];
+      const platforms = [...job.matchAll(/^ {12}platform: (\S+)$/gm)].map((m) => m[1]);
+      const names = [...job.matchAll(/upload-artifact@\S+\n {8}with:\n {10}name: (.+)$/gm)].map((m) => m[1]);
+      return names.flatMap((name) => (name.includes('${{') ? platforms.map((p) => name.replace('${{ matrix.platform }}', p)) : [name]));
+    };
+    const publish = parse('release.yml').jobs[`publish-${host}`];
+    const downloads = [...publish.matchAll(/download-artifact@\S+\n {8}with:\n {10}(?:name|pattern): (\S+)$/gm)]
+      .map((m) => new RegExp(`^${m[1].replaceAll('*', '.*')}$`));
+    assert.equal(downloads.length, publish.match(/download-artifact@/g).length);
+    const own = uploads(PACKAGES.find((pkg) => pkg.host === host));
+    assert.ok(own.some((name) => name.startsWith('notices-')) && own.some((name) => name.startsWith(host)));
+    assert.deepEqual(PACKAGES.flatMap(uploads).filter((name) => downloads.some((pattern) => pattern.test(name))), own);
   });
 }
 
+test('regression: release.yml runs on every main push, read-only but for its publish jobs', () => {
+  const { head, jobs } = parse('release.yml');
+  assert.deepEqual(Object.keys(jobs).sort(), PACKAGES.flatMap(({ host }) => [`detect-${host}`, host, `publish-${host}`]).sort());
+  assert.equal(triggers(head), '  workflow_dispatch:\n  push:\n    branches: [main]');
+  assert.match(head, READ_ONLY);
+  assert.doesNotMatch(head, /write/);
+  assert.match(head, /group: release-\$\{\{ github\.ref \}\}\n/);
+  assert.match(head, /cancel-in-progress: false/);
+});
+
+test('regression: release.yml is the only workflow that publishes a package or has the rights to', () => {
+  // regression: each package had its own publishing workflow, and npm Trusted Publishing accepts one file name.
+  const publishesPackage = (text) => commandLines(text).some((line) => PACKAGE_RIGHTS.test(line) || PACKAGE_COMMAND.test(line));
+  assert.deepEqual(readdirSync(WORKFLOWS).filter((file) => publishesPackage(workflowText(file))), ['release.yml']);
+  for (const line of [
+    '- run: npm publish --access public', '- run: npm --prefix x \\\n            publish', '- run: pnpm -C x publish', '- run: yarn npm publish',
+    '- run: node scripts/npm-publish.mjs x x-v', 'NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}', 'id-token: write', 'permissions: { "id-token": "write" }', 'permissions: write-all',
+  ]) assert.ok(publishesPackage(`      ${line}\n`), line);
+  for (const line of [
+    '- name: Check it before npm publish', 'contents: write', '- run: gh release edit v1 --draft=false', '- run: node --test scripts/npm-publish.test.mjs', '- run: npm ci',
+  ]) assert.equal(publishesPackage(`      ${line}\n`), false, line);
+});
+
 /** The two workflows that make a GitHub release: the input of a dry run, their tags, and the job that refuses. */
 const RELEASES = [
-  { file: 'release.yml', dry: 'dry_run', tag: 'bfi-v', gate: 'test', jobs: ['tag', 'publish'] },
+  { file: 'cli-release.yml', dry: 'dry_run', tag: 'bfi-v', gate: 'test', jobs: ['tag', 'publish'] },
   {
     file: 'synapse.yml', dry: 'verify_only', tag: 'synapse-v', gate: 'version', jobs: ['version', 'build', 'publish'],
     // It reports a failed build leg, so it runs then too, but never when the gate refused.
@@ -84,12 +155,14 @@ const GH_READS = /^gh (release (view|download|list)\b|api\b(?!.*\s(-X|--method|-
 /** `curl` posts this query to search the Marketplace; it changes nothing. */
 const CURL_READS = /marketplace\.visualstudio\.com\/_apis\/public\/gallery\/extensionquery/;
 const CURL_WRITES = /\bcurl\b.*\s(-X|--request|-d|--data\S*|--json|-F|--form|-T|--upload-file)\b/;
-const PUBLISH_COMMAND = /\bgit\b.*\s(push|send-pack)\b|\b(npm|pnpm|yarn|cargo|vsce|ovsx)\s.*\bpublish\b|npm-publish\.mjs/;
+const GIT_PUSH = /\bgit\b.*\s(push|send-pack)\b/;
+
+/** The lines of a workflow, continued ones joined, without the names of steps. */
+const commandLines = (text) => text.replace(/\\\n\s*/g, ' ').split('\n').filter((line) => !/^\s*(?:- )?name:/.test(line));
 
 /** Whether a step (or a job's text) has a command that can publish, tag or change a release. */
 function releases(text) {
-  const lines = text.replace(/\\\n\s*/g, ' ').split('\n').filter((line) => !/^\s*(?:- )?name:/.test(line));
-  return lines.some((line) => PUBLISH_COMMAND.test(line)
+  return commandLines(text).some((line) => GIT_PUSH.test(line) || PACKAGE_COMMAND.test(line)
     || (CURL_WRITES.test(line) && !CURL_READS.test(line))
     || (line.match(/\bgh [a-z].*?(?=\bgh [a-z]|$)/g) ?? []).some((command) => !GH_READS.test(command)));
 }
@@ -134,8 +207,7 @@ for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASE
     assert.equal(refused(`refs/tags/${tag}1`, {}), false); // a tag push has no inputs
 
     // Every job that can release waits for the gate, and no condition of its own runs it regardless.
-    const waits = (name) => (jobKey(jobs[name], 'needs') ?? '').match(/[\w-]+/g) ?? [];
-    const held = (name) => name === gate || (jobKey(jobs[name], 'if') === conditions[name] && waits(name).some(held));
+    const held = (name) => name === gate || (jobKey(jobs[name], 'if') === conditions[name] && waits(jobs, name).some(held));
     assert.deepEqual(Object.keys(jobs).filter((name) => releases(jobs[name])), releasing);
     for (const name of Object.keys(jobs)) assert.deepEqual(unknownActions(jobs[name]), [], name);
     for (const name of releasing) assert.ok(held(name), name);
@@ -158,7 +230,7 @@ test('regression: the CLI draft explains refused and folded prompts and matches 
   const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
   const version = read('Cargo.toml').match(/^version = "([^"]+)"/m)[1];
   for (const host of ['bfi-node', 'bfi-web']) assert.equal(JSON.parse(read('crates/' + host + '/package.json')).version, version);
-  const { jobs } = parse('release.yml');
+  const { jobs } = parse('cli-release.yml');
   assert.match(jobs.tag, /--notes-file docs\/cli-release\.md/);
   assert.match(jobs.tag, /--json isDraft,name,targetCommitish,body/);
   assert.ok(jobs.tag.includes('.targetCommitish == $sha and (.body | clean) == ($notes | clean)'));

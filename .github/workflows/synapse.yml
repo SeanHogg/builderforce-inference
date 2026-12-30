@@ -1,7 +1,7 @@
 # Builds the BuilderForce Desktop installers from app/ (see app/README.md) and attaches them to
 # the v<version> release. The release is created as a DRAFT and is only published (and marked
 # latest) when every expected installer is attached, so releases/latest never points at a
-# partial release (release.yml publishes the headless bfi / bf-context binaries with
+# partial release (cli-release.yml publishes the headless bfi / bf-context binaries with
 # --latest=false).
 #
 # Run it by hand (workflow_dispatch) or push a tag: synapse-v2026.11.27.
@@ -146,7 +146,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev fakeroot dpkg rpm
       # The bfi CLI ships inside every installer at <appRoot>/bfi/bfi[.exe] (build.mjs --bfi); the
-      # Builderforce extension looks for it there. CPU build, as in release.yml.
+      # Builderforce extension looks for it there. CPU build, as in cli-release.yml.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

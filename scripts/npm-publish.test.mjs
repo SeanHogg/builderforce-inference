@@ -213,6 +213,19 @@ test('regression: both gates fail closed on registry errors or an unexpected suc
   }
 });
 
+test('regression: a new publish accepts the OIDC environment of Trusted Publishing without a token, and refuses neither', () => {
+  // regression: only NODE_AUTH_TOKEN counted, so removing the NPM_TOKEN secret would have stopped every publish.
+  const publish = (env) => {
+    const calls = [];
+    publishIfMissing(pkg, '.', env, () => missing, (...args) => calls.push(args));
+    return calls.length;
+  };
+  const url = 'https://token.actions.example';
+  assert.equal(publish({ ACTIONS_ID_TOKEN_REQUEST_URL: url }), 1);
+  assert.equal(publish({ NODE_AUTH_TOKEN: '', ACTIONS_ID_TOKEN_REQUEST_URL: url }), 1); // the secret is not set
+  for (const env of [{}, { NODE_AUTH_TOKEN: ' ', ACTIONS_ID_TOKEN_REQUEST_URL: '' }]) assert.throws(() => publish(env), /NPM_TOKEN/);
+});
+
 test('regression: a second npm check skips an intervening publish without needing a token for tag recovery', () => {
   const answers = [missing, ok(pkg.version)];
   const exec = () => answers.shift();

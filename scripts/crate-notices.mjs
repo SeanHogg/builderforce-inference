@@ -25,9 +25,9 @@ const WASM = 'wasm32-unknown-unknown';
 
 /** Every Rust binary we ship, with the targets and features its workflow builds. */
 export const ARTEFACTS = [
-  { name: 'bfi', crate: 'bfi', targets: [WINDOWS, ...MAC, LINUX] }, // release.yml; synapse.yml bundles the same build
-  { name: 'bf-context', crate: 'bf-context', targets: [WINDOWS, ...MAC, LINUX] }, // release.yml
-  { name: 'bf-teach-helper', crate: 'bf-teach', targets: [WINDOWS, ...MAC] }, // release.yml, no Linux asset
+  { name: 'bfi', crate: 'bfi', targets: [WINDOWS, ...MAC, LINUX] }, // cli-release.yml; synapse.yml bundles the same build
+  { name: 'bf-context', crate: 'bf-context', targets: [WINDOWS, ...MAC, LINUX] }, // cli-release.yml
+  { name: 'bf-teach-helper', crate: 'bf-teach', targets: [WINDOWS, ...MAC] }, // cli-release.yml, no Linux asset
   { name: 'bfi-node', crate: 'bfi-node', targets: [WINDOWS, ...MAC, LINUX] }, // bfi-node.yml
   { name: 'bfi-web', crate: 'bfi-web', targets: [WASM] }, // bfi-web.yml, pkg/
   { name: 'bfi-web threads', crate: 'bfi-web', targets: [WASM], args: ['--no-default-features', '--features', 'threads'] }, // pkg-threads/

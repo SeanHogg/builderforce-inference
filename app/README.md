@@ -83,7 +83,7 @@ VSIX URL or let CI package the pinned Roblox extension source. This run uploads 
 3. The workflow builds all four targets, signs them with the composite actions in `.github/actions/`, and attaches the installers to
    the release `v<version>`, which it creates as a DRAFT (at the workflow's commit). The `publish` job checks that every expected
    installer is attached (`expectedInstallers` in `lib.mjs`) and only then runs `gh release edit v<version> --draft=false --latest`; if any
-   leg failed it fails and the release stays a draft. The headless `release.yml` (`bfi`, `bf-context`) is tagged `bfi-v<version>` (never `v*`, which the site's resolver reads as a
+   leg failed it fails and the release stays a draft. The headless `cli-release.yml` (`bfi`, `bf-context`) is tagged `bfi-v<version>` (never `v*`, which the site's resolver reads as a
    BuilderForce Desktop release) and publishes with `--latest=false`.
    darwin-x64 builds on `macos-15-intel`; if that label goes away, cross-build x64 on `macos-latest` with `npm_config_arch=x64`.
 

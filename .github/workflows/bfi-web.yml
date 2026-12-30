@@ -1,39 +1,26 @@
-# bfi-web — the WebGPU / wasm build of the engine, published to npm as @seanhogg/bfi-web
-# from main (COM-G040). The build job runs on any branch it is dispatched on: the default
-# artifact (pkg/), the threaded CPU artifact (pkg-threads/) and every file package.json ships.
-# The publish job runs on main only, on the files the build job made: it publishes and tags
-# bfi-web-v<version>. Only a new publish needs NPM_TOKEN.
-# scripts/publish-workflows.test.mjs holds the publish job to main.
+# bfi-web — the WebGPU / wasm build of the engine: the default artifact (pkg/), the threaded
+# CPU artifact (pkg-threads/) and every file package.json ships.
+#
+# It only builds. release.yml calls it and publishes what it built; a dispatch or a bench push
+# publishes nothing.
 name: bfi-web
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
-    branches: [main, 'bench/bfi-web-*']
+    branches: ['bench/bfi-web-*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: bfi-web-${{ github.ref }}
-  # Never cancel a run: it would kill the publish job between `npm publish` and the tag.
+  # In a call, github.workflow is the caller's: a build of its own never shares a group with a release.
+  group: bfi-web-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  detect:
-    runs-on: ubuntu-latest
-    outputs:
-      build: ${{ steps.detect.outputs.build }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        id: detect
-        run: node scripts/npm-detect.mjs crates/bfi-web bfi-web-v
-
   build:
-    needs: detect
-    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -89,33 +76,3 @@ jobs:
           name: notices-web
           path: THIRD_PARTY_NOTICES
           if-no-files-found: error
-
-  publish:
-    needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write   # the bfi-web-v<version> tag
-      id-token: write   # npm --provenance
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
-        with:
-          name: bfi-web
-          path: crates/bfi-web
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: notices-*
-          path: notices
-      - name: Take the notices the binaries were built with
-        run: node scripts/rust-std-notices.mjs collect notices
-      # npm-publish.mjs drops wasm-pack's `*` .gitignore files, checks every `files` entry
-      # exists and is in `npm pack --dry-run`, then publishes + tags.
-      - name: Publish (skip if already on npm) and tag
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node scripts/npm-publish.mjs crates/bfi-web bfi-web-v

@@ -99,25 +99,29 @@ test('sameNotices: the build jobs must agree, and each must have the section', (
   assert.throws(() => sameNotices([]), /no THIRD_PARTY_NOTICES/);
 });
 
-/** What each workflow runs: the build that compiles a shipped binary, and the toolchains of that build. */
+/**
+ * What each workflow runs: the build that compiles a shipped binary, and the toolchains of that build.
+ * `publish` is the job of release.yml that ships what a build-only workflow made.
+ */
 const BUILDS = {
-  'release.yml': { build: 'cargo build --release --locked -p bfi -p bf-context', collect: true },
+  'cli-release.yml': { build: 'cargo build --release --locked -p bfi -p bf-context', collect: true },
   'synapse.yml': { build: 'cargo build --release --locked -p bfi', collect: false },
-  'bfi-node.yml': { build: 'node crates/bfi-node/build.mjs', collect: true },
-  'bfi-web.yml': { build: 'npm run build\n', add: 'add default "$tc"', collect: true },
+  'bfi-node.yml': { build: 'node crates/bfi-node/build.mjs', collect: true, publish: 'publish-bfi-node' },
+  'bfi-web.yml': { build: 'npm run build\n', add: 'add default "$tc"', collect: true, publish: 'publish-bfi-web' },
 };
+const releaseJob = (name) => read('.github/workflows/release.yml').split(`\n  ${name}:\n`)[1].split(/\n {2}[\w-]+:\n/)[0];
 
-for (const [file, { build, add = 'add', collect }] of Object.entries(BUILDS)) {
+for (const [file, { build, add = 'add', collect, publish }] of Object.entries(BUILDS)) {
   test(`regression: ${file} adds the standard library notices before it compiles, and ships that file`, () => {
     // regression: the standard library is in every binary, and no notice named it.
-    const workflow = read(`.github/workflows/${file}`);
+    const workflow = read(`.github/workflows/${file}`) + (publish ? releaseJob(publish) : '');
     const at = workflow.indexOf(`node scripts/rust-std-notices.mjs ${add}\n`);
     assert.ok(at > 0 && at < workflow.indexOf(build), 'added before the build');
     if (!collect) return;
     assert.match(workflow.slice(at), /name: notices-\S.*\n\s+path: THIRD_PARTY_NOTICES\n/);
     const collected = workflow.indexOf('node scripts/rust-std-notices.mjs collect notices\n');
     assert.ok(collected > at, 'collected after the build');
-    const shipped = file === 'release.yml' ? 'cp LICENSE THIRD_PARTY_NOTICES' : 'node scripts/npm-publish.mjs crates/';
+    const shipped = publish ? 'node scripts/npm-publish.mjs crates/' : 'cp LICENSE THIRD_PARTY_NOTICES';
     assert.ok(collected < workflow.indexOf(shipped), 'collected before it ships');
     assert.ok(workflow.lastIndexOf('uses: ./.github/actions/crate-notices') < (file === 'bfi-node.yml' ? collected : at), 'checked while the file is as committed');
   });

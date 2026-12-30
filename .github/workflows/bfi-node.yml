@@ -6,38 +6,23 @@
 #
 #   node scripts/vendor-bfi-node.mjs --run <run-id>
 #
-# Each main push checks npm and the release tag. Dispatch to force a build.
+# It only builds. release.yml calls it and publishes what it built; a dispatch publishes nothing.
 name: bfi-node
 
 on:
+  workflow_call:
   workflow_dispatch:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: bfi-node-${{ github.ref }}
-  # Never cancel a run: it would kill the publish job between `npm publish` and the tag.
-  # (Cancelling is workflow-wide; a job-level group cannot protect one job.)
+  # In a call, github.workflow is the caller's: a dispatched build never shares a group with a release.
+  group: bfi-node-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  detect:
-    runs-on: ubuntu-latest
-    outputs:
-      build: ${{ steps.detect.outputs.build }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: node --test scripts/npm-publish.test.mjs scripts/publish-workflows.test.mjs
-      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        id: detect
-        run: node scripts/npm-detect.mjs crates/bfi-node bfi-node-v
-
   addon:
-    needs: detect
-    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || needs.detect.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +51,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - name: Check that only the publish job on main can publish
+      - name: Check that only release.yml on main can publish
         run: node --test scripts/publish-workflows.test.mjs
       # Before the build: the binary carries the notices of the toolchain that compiles it.
       - name: Add the Rust standard library notices
@@ -90,39 +75,3 @@ jobs:
           name: notices-${{ matrix.platform }}
           path: THIRD_PARTY_NOTICES
           if-no-files-found: error
-
-  # Publish @seanhogg/bfi-node to npm from main (COM-G040): every platform's .node, one package.
-  # Only a new publish needs NPM_TOKEN. Missing tags can be recovered without it.
-  publish:
-    needs: addon
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write   # the bfi-node-v<version> tag
-      id-token: write   # npm --provenance
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: bfi-node-*
-          path: crates/bfi-node
-          merge-multiple: true
-      - name: Test the publish script
-        run: node --test scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
-      - name: Check the crate notices
-        uses: ./.github/actions/crate-notices
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: notices-*
-          path: notices
-      - name: Take the notices the binaries were built with
-        run: node scripts/rust-std-notices.mjs collect notices
-      # npm-publish.mjs asserts every platform in crates/bfi-node/platforms.json is present.
-      - name: Publish (skip if already on npm) and tag
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: node scripts/npm-publish.mjs crates/bfi-node bfi-node-v

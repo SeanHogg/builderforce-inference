@@ -1,6 +1,6 @@
 # The Builderforce.ai commit whose shared golden manifest fixture
 # (packages/model-artifact/test-fixtures/manifest-golden.json) a TAGGED release build
-# (release.yml, `bfi-v*`) is tested against, so a release is held to a fixed spec and never
+# (cli-release.yml, `bfi-v*`) is tested against, so a release is held to a fixed spec and never
 # to whatever Builderforce.ai's main holds that day. Non-tag runs (manifest-parity.yml, a
 # workflow_dispatch release) read main.
 #

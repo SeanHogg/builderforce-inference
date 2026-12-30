@@ -1,6 +1,6 @@
 # The GPU-resident engine on a software GPU: Mesa's lavapipe, a Vulkan adapter that runs on
 # the runner's CPU and has timestamp queries. It proves results and behaviour, never speed.
-# release.yml only compiles these tests.
+# cli-release.yml only compiles these tests.
 name: GPU kernels (lavapipe)
 
 on:

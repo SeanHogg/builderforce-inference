@@ -156,8 +156,8 @@ test('thirdParty: drops our workspace crates only; an unknown local path stays',
 test('regression: the artefacts cover the targets the workflows build, and CI installs the pinned cargo-about', () => {
   const matrix = (file) => [...read(`.github/workflows/${file}`).matchAll(/^\s+target:\s*(\S+)\s*$/gm)].map((m) => m[1]).sort();
   const targets = (name) => [...ARTEFACTS.find((a) => a.name === name).targets].sort();
-  assert.deepEqual(targets('bfi'), matrix('release.yml'));
-  assert.deepEqual(targets('bf-context'), matrix('release.yml'));
+  assert.deepEqual(targets('bfi'), matrix('cli-release.yml'));
+  assert.deepEqual(targets('bf-context'), matrix('cli-release.yml'));
   assert.deepEqual(targets('bfi-node'), matrix('bfi-node.yml'));
   assert.ok(read('.github/actions/crate-notices/action.yml').includes(`VERSION: '${CARGO_ABOUT_VERSION}'`));
 });

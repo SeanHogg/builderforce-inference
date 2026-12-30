@@ -10,7 +10,7 @@
 #   referenced by thumbprint.
 #
 # With neither, it does nothing and the build ships unsigned (SmartScreen warns).
-# Used by release.yml here (Synapse) and by builderforce-spawn's release.yml, which
+# Used by synapse.yml here and by builderforce-spawn's release.yml, which
 # references it as SeanHogg/builderforce-inference/.github/actions/windows-signing@main.
 name: Windows signing
 description: Configure Tauri's Windows code signing from whichever signing secrets exist.

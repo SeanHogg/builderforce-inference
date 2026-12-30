@@ -5,7 +5,8 @@
 //   node scripts/npm-publish.mjs <package-dir> <tag-prefix>
 //   e.g. node scripts/npm-publish.mjs crates/bfi-node bfi-node-v   → tag bfi-node-v2026.12.23
 //
-// Only a new publish needs NODE_AUTH_TOKEN. Tagging needs a checkout with push rights.
+// Only a new publish needs credentials: npm Trusted Publishing (a job with id-token: write) or
+// NODE_AUTH_TOKEN, which npm falls back to. Tagging needs a checkout with push rights.
 // NPM_PROVENANCE=false drops `--provenance` (e.g. a private fork).
 // A package dir may hold `platforms.json` ({"platforms":[…]}); a `files` glob such as
 // `bfi_node.*.node` is then expanded to one required file per platform.
@@ -116,7 +117,9 @@ function expectedFiles(dir, pkg) {
 /** Recheck after the build. An intervening publish leaves only tag recovery. */
 export function publishIfMissing({ name, version }, dir, env, exec = runCaptured, publish = run) {
   if (versionPublished({ name, version }, exec)) return false;
-  if (!env.NODE_AUTH_TOKEN?.trim()) throw new Error('NPM_TOKEN secret is empty. A new npm publish requires it.');
+  if (!env.NODE_AUTH_TOKEN?.trim() && !env.ACTIONS_ID_TOKEN_REQUEST_URL?.trim()) {
+    throw new Error('A new npm publish requires Trusted Publishing (a job with id-token: write) or the NPM_TOKEN secret, and neither is there.');
+  }
   publish('npm', publishArgs(env), { cwd: dir, stdio: 'inherit' });
   return true;
 }

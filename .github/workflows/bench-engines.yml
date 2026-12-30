@@ -12,7 +12,7 @@
 # official prebuilt llama.cpp binary is reported next to the source build.
 #
 # bfi is built as it ships: `cargo build --release -p bfi`, no RUSTFLAGS (the SIMD paths are
-# selected at run time, there is no target-cpu=native in release.yml either).
+# selected at run time, there is no target-cpu=native in cli-release.yml either).
 name: Bench engines (bfi vs llama.cpp vs ik_llama.cpp)
 
 on:

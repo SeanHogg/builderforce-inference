@@ -336,10 +336,14 @@ History was extracted from `SeanHogg/Builderforce.ai` (`desktop/`).
 Bump the versions in Cargo.toml, both npm manifests and the CLI release notes together.
 Every push to main checks each package on npm and its matching Git tag. A missing version
 or tag triggers that package’s build and tests. CI checks npm again before publishing with
-provenance. Only a new publication needs NPM_TOKEN. Tag recovery uses npm’s gitHead.
+provenance. Tag recovery uses npm’s gitHead.
 
-Dispatch bfi-node or bfi-web to force a build. Only main can publish. Pushes to
-`bench/bfi-web-*` also build the web artifacts for testing.
+`release.yml` publishes both packages, and only from main. In npm, set `release.yml` as the
+workflow of each package’s Trusted Publisher. Without one, a new publication needs NPM_TOKEN.
+
+Dispatch `release.yml` on main to build both and publish what is missing. Dispatch
+`bfi-node.yml` or `bfi-web.yml` to build one package without publishing it. Pushes to
+`bench/bfi-web-*` also build the web artifacts for testing. `cli-release.yml` releases the CLI.
 
 ## License
 

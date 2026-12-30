@@ -27,7 +27,7 @@ Synapse ran local models by driving a separately installed Ollama (`crates/bf-lo
 
 Steps 1–4 of the extraction finished on 2026-10-11:
 - Synapse lives here and Spawn lives in `builderforce-spawn`. Both pass `cargo check --workspace`.
-- Each repo has a `release.yml` triggered by `v*` tags. The signing actions live here.
+- Each repo releases its own app: `synapse.yml` here, `release.yml` in `builderforce-spawn`. The signing actions live here.
 - The Spawn release was carried over as `v2026.10.2`.
 - Builderforce.ai's links point here, and its `desktop/` folder is gone.
 - Synapse's in-app update check reads this repo's `v*` releases.

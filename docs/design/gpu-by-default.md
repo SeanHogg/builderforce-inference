@@ -356,7 +356,7 @@ A lost device ends every wait with `webgpu_unavailable:`, and a wait that is nev
 
 ## 7. Packaging
 
-- One feature, `webgpu`, on every OS. `release.yml` and `synapse.yml` build `bfi` with no GPU feature today.
+- One feature, `webgpu`, on every OS. `cli-release.yml` and `synapse.yml` build `bfi` with no GPU feature today.
 - Startup without a model must not open an adapter.
 
 | OS | CPU only | With `webgpu` | Increase |

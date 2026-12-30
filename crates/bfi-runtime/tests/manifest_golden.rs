@@ -22,7 +22,7 @@ use bfi_runtime::digest::{digest_reader, DigestAlg};
 use bfi_runtime::manifest::{ArtifactFile, ArtifactManifest};
 use serde_json::Value;
 
-/// The env var naming the fixture's absolute path (set by release.yml's test job).
+/// The env var naming the fixture's absolute path (set by cli-release.yml's test job).
 const GOLDEN_ENV: &str = "BF_MANIFEST_GOLDEN";
 
 /// `<parent>/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json`,

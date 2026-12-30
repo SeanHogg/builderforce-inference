@@ -1,7 +1,7 @@
 # Runs the CPU kernel tests on real aarch64 hardware on every push to main that touches the
 # crates, so the NEON kernels (the vmull table, and the sdot table where the runner has
 # `dotprod`) execute on each change instead of only at release time. Release publishing
-# stays in release.yml and is not triggered from here. The x86_64 job runs the same tests on
+# stays in cli-release.yml and is not triggered from here. The x86_64 job runs the same tests on
 # whichever hosted x64 CPU it lands on; the features line says which tables that covered.
 name: CPU kernels (aarch64)
 

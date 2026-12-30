@@ -1,7 +1,7 @@
 //! Proves the macOS keyboard-layout lookup against real layouts: a live US → French switch
 //! picked up through the change notification alone, then French AZERTY (and
 //! Dvorak when installed) as the input source, check which key types `a`, `q` and `o`, then
-//! restore the original source. Runs on the CI's macOS runners (release.yml); `harness =
+//! restore the original source. Runs on the CI's macOS runners (cli-release.yml); `harness =
 //! false` so `main` — and every Text Input Sources call — is on the process's main thread.
 //!
 //! Both lookups are reported: the captured `uchr` table replay uses, and the Quartz readback
