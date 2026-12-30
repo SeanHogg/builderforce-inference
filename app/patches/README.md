@@ -32,6 +32,7 @@ startup failures that inspecting the packaged files cannot detect.
 `006-keep-user-data-folder.patch` keeps user data in the `Synapse` folder. Upstream names the
 folder after `nameShort`, so renaming the product would hide existing settings and sign-ins.
 
-`007-keep-sign-in-key-name.patch` keeps `Synapse` as the packaged app's internal name. Electron names
+`007-keep-sign-in-key-name.patch` keeps `Synapse` as the internal name on macOS and Linux. Electron names
 the macOS Keychain and Linux keyring key that decrypts saved sign-ins after it, so with a new name
-the kept folder would hold sign-ins the app cannot read. Nothing on screen uses this name.
+the kept folder would hold sign-ins the app cannot read. On Windows, gulp-electron names the executable
+after the package, so the package uses the same product name as Inno Setup.
