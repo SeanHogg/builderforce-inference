@@ -13,6 +13,63 @@ fn file(untied: bool) -> GgufFile {
     GgufFile::from_bytes("mamba.gguf", write_gguf(&meta, &tensors).unwrap()).unwrap()
 }
 
+fn exact(expected: &[f32], actual: &[f32], field: &str, row: usize) {
+    assert_eq!(expected.len(), actual.len());
+    for (i, (&a, &b)) in expected.iter().zip(actual).enumerate() {
+        assert!(a.is_finite(), "{field} {row}[{i}]");
+        assert_eq!(a.to_bits(), b.to_bits(), "{field} {row}[{i}]: {a} vs {b}");
+    }
+}
+
+fn exact_state(m: &dyn Model, expected: &SeqState, actual: &SeqState) {
+    assert_eq!(expected.n, actual.n);
+    let a = &expected.host().unwrap().recurrent;
+    let b = &actual.host().unwrap().recurrent;
+    assert_eq!((a.len(), b.len()), (m.n_layer(), m.n_layer()));
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let x = x.as_ref().unwrap().as_f32().unwrap();
+        let y = y.as_ref().unwrap().as_f32().unwrap();
+        assert!(!x.is_empty());
+        exact(x, y, "state layer", i);
+    }
+}
+
+fn exact_splits(m: &dyn Model) -> Vec<f32> {
+    let ids = [1, 3, 4, 2, 7, 6, 0, 2, 1];
+    let pos = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let mut single = m.new_state(64).unwrap();
+    assert!(!single.is_rewindable());
+    let mut rows = Vec::new();
+    for (&id, &p) in ids.iter().zip(&pos) {
+        let row = m.forward(&[id], &[p], &mut single).unwrap();
+        assert_eq!(row.n_vocab(), m.n_vocab());
+        rows.push(row.values);
+    }
+    assert_eq!(single.n, ids.len());
+    for (split, restore) in [(ids.len(), false), (4, false), (4, true)] {
+        let mut state = m.new_state(64).unwrap();
+        let mut out = m.forward_each(&ids[..split], &pos[..split], &mut state).unwrap();
+        if restore {
+            let checkpoint = state.checkpoint().unwrap();
+            m.forward(&[0], &[pos[split]], &mut state).unwrap();
+            assert_eq!(state.roll_back(checkpoint, split).unwrap(), split);
+        }
+        if split < ids.len() {
+            out.extend(m.forward_each(&ids[split..], &pos[split..], &mut state).unwrap());
+        }
+        assert_eq!(out.len(), rows.len());
+        for (i, (expected, actual)) in rows.iter().zip(out).enumerate() {
+            exact(expected, &actual.values, "logits", i);
+        }
+        exact_state(m, &single, &state);
+    }
+    let mut last = m.new_state(64).unwrap();
+    let logits = m.forward(&ids, &pos, &mut last).unwrap().values;
+    exact(rows.last().unwrap(), &logits, "last logits", ids.len() - 1);
+    exact_state(m, &single, &last);
+    logits
+}
+
 #[test]
 fn regression_mamba_tied_and_separate_heads_resume_exact_recurrent_snapshots() {
     let mut results = vec![];
@@ -22,21 +79,7 @@ fn regression_mamba_tied_and_separate_heads_resume_exact_recurrent_snapshots() {
         assert_eq!((shape.kv.n_layer, shape.recurrent_bytes), (0, 128));
         let m = load_model(&gguf, Arc::new(CpuBackend)).unwrap();
         assert_eq!((m.architecture(), m.n_embd(), m.n_vocab(), m.n_ctx()), ("mamba", 4, 8, 64));
-        let mut full = m.new_state(64).unwrap();
-        let logits = m.forward(&[1, 3, 4, 2], &[0, 1, 2, 3], &mut full).unwrap().values;
-        assert!(logits.len() == 8 && logits.iter().all(|x| x.is_finite()));
-        let mut state = m.new_state(64).unwrap();
-        assert!(!state.is_rewindable());
-        m.forward(&[1, 3], &[0, 1], &mut state).unwrap();
-        let checkpoint = state.checkpoint().unwrap();
-        m.forward(&[0], &[2], &mut state).unwrap();
-        assert_eq!(state.roll_back(checkpoint, 2).unwrap(), 2);
-        m.forward(&[4], &[2], &mut state).unwrap();
-        let resumed = m.forward(&[2], &[3], &mut state).unwrap().values;
-        for (a, b) in logits.iter().zip(resumed) {
-            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
-        }
-        results.push(logits);
+        results.push(exact_splits(m.as_ref()));
     }
     assert_ne!(results[0], results[1], "an explicit head must be used");
 }
@@ -77,6 +120,6 @@ fn regression_mamba_checks_every_tensor_at_load_including_direct_f32_inputs() {
         t.data.truncate(t.data.len() / 2);
         let file = GgufFile::from_bytes("bad.gguf", write_gguf(&meta, &tensors).unwrap()).unwrap();
         let err = load_model(&file, Arc::new(CpuBackend)).err().unwrap();
-        assert!(err.to_string().contains(name), "{err}");
+        assert!(format!("{err:#}").contains(&format!("{name} requires F32")), "{err:#}");
     }
 }
