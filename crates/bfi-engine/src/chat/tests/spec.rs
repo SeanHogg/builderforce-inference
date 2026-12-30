@@ -72,7 +72,7 @@ fn speculate(skew: Option<usize>, k: usize, request: &str) -> Out {
 
 fn kv_rows(runner: &Runner) -> (usize, Vec<f32>) {
     match runner {
-        Runner::Cpu(s) => {
+        Runner::Cpu(s, _) => {
             let st = s.state();
             (st.n, st.host().unwrap().k[0].as_f32().unwrap()[..st.n].to_vec())
         }
