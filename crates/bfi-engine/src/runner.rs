@@ -17,15 +17,13 @@ use crate::errors::error;
 use crate::errors::{classify, EngineError, Kind};
 use crate::host::Host;
 
-/// Prompt tokens per CPU forward between yields. CPU throughput does not grow with the
-/// group (the kernels are compute-bound per token), so a small group only bounds how
-/// long the thread is held — and how late an abort lands.
+/// Default CPU yield interval, also kept on wasm and for speculative decoding.
 pub const CPU_PREFILL_YIELD_TOKENS: usize = 4;
 
 pub enum Runner {
     #[cfg(feature = "webgpu")]
     Gpu(Box<Qwen3Resident>),
-    Cpu(Session),
+    Cpu(Session, usize),
 }
 
 impl Runner {
@@ -33,35 +31,35 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(_) => "webgpu",
-            Self::Cpu(_) => "cpu",
+            Self::Cpu(..) => "cpu",
         }
     }
     pub fn architecture(&self) -> &'static str {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.architecture(),
-            Self::Cpu(s) => s.architecture(),
+            Self::Cpu(s, _) => s.architecture(),
         }
     }
     pub fn n_ctx(&self) -> usize {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.n_ctx(),
-            Self::Cpu(s) => s.n_ctx(),
+            Self::Cpu(s, _) => s.n_ctx(),
         }
     }
     pub fn n_vocab(&self) -> usize {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.n_vocab(),
-            Self::Cpu(s) => s.n_vocab(),
+            Self::Cpu(s, _) => s.n_vocab(),
         }
     }
     pub fn params(&self) -> u64 {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.params(),
-            Self::Cpu(s) => s.params(),
+            Self::Cpu(s, _) => s.params(),
         }
     }
     /// GPU KV cache in f16 (a GPU with `shader-f16`); false on the CPU, whose cache type
@@ -70,14 +68,14 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.kv_f16(),
-            Self::Cpu(_) => false,
+            Self::Cpu(..) => false,
         }
     }
     pub fn n_past(&self) -> usize {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.n_past(),
-            Self::Cpu(s) => s.n_past(),
+            Self::Cpu(s, _) => s.n_past(),
         }
     }
     /// Empty the sequence (a recurrent model restarts from a fresh state).
@@ -92,7 +90,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.rewind(n),
-            Self::Cpu(s) => s.rewind(n),
+            Self::Cpu(s, _) => s.rewind(n),
         }
     }
 
@@ -101,7 +99,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.state_caps(),
-            Self::Cpu(s) => s.state().caps(),
+            Self::Cpu(s, _) => s.state().caps(),
         }
     }
 
@@ -117,7 +115,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.restore_rows(&state, state.n).await.map_err(|e| classify(Kind::Engine, &e)),
-            Self::Cpu(s) => {
+            Self::Cpu(s, _) => {
                 s.set_state(state);
                 Ok(())
             }
@@ -136,7 +134,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.kv_snapshot_bytes(n),
-            Self::Cpu(_) => {
+            Self::Cpu(..) => {
                 let _ = n;
                 0
             }
@@ -159,7 +157,7 @@ impl Runner {
                 let state = m.export_kv().await.map_err(|e| classify(Kind::Engine, &e))?;
                 cache.insert_owned(tokens.to_vec(), state, logits);
             }
-            Self::Cpu(s) => cache.insert_copy(tokens, s.state(), &logits),
+            Self::Cpu(s, _) => cache.insert_copy(tokens, s.state(), &logits),
         }
         Ok(())
     }
@@ -178,7 +176,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.prefill_yield_tokens(),
-            Self::Cpu(_) => CPU_PREFILL_YIELD_TOKENS,
+            Self::Cpu(_, group) => *group,
         }
         .max(1)
     }
@@ -191,7 +189,7 @@ impl Runner {
                 let _ = host;
                 m.prefill_group(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
-            Self::Cpu(s) => {
+            Self::Cpu(s, _) => {
                 s.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(())
@@ -213,7 +211,7 @@ impl Runner {
                 }
                 Ok(rows)
             }
-            Self::Cpu(s) => {
+            Self::Cpu(s, _) => {
                 let rows = s.forward_each(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(rows)
@@ -232,7 +230,7 @@ impl Runner {
                 let _ = (tokens, host);
                 Err(error(Kind::Engine, "embeddings need the CPU backend: create the engine with backend 'cpu'"))
             }
-            Self::Cpu(s) => {
+            Self::Cpu(s, _) => {
                 let vector = s.embed(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(vector)
@@ -248,7 +246,7 @@ impl Runner {
                 let _ = host;
                 m.logits(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
-            Self::Cpu(s) => {
+            Self::Cpu(s, _) => {
                 let logits = s.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(logits)

@@ -97,7 +97,7 @@ fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {
 fn toy_runner(recurrent: bool, vocab: usize, skew: Option<usize>) -> (Runner, Arc<AtomicUsize>) {
     let forwarded = Arc::new(AtomicUsize::new(0));
     let model = Toy { recurrent, forwarded: forwarded.clone(), vocab, skew };
-    (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap()), forwarded)
+    (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap(), crate::runner::CPU_PREFILL_YIELD_TOKENS), forwarded)
 }
 
 /// A prompt of `n` tokens from `salt` (distinct salts share no prefix).
@@ -349,3 +349,26 @@ fn regression_result_json_carries_reused_prefix_tokens() {
 
 mod spec;
 mod template;
+
+#[test]
+fn regression_cpu_prefill_polls_for_abort_between_larger_groups_and_keeps_the_tail() {
+    let ids = prompt(67, 1);
+    let (mut baseline, _) = runner(false);
+    let expected = block_on(prefill(&mut baseline, &ids, &TestHost, &|| false)).unwrap();
+    for group in [8, 16, 32] {
+        let (mut model, forwarded) = runner(false);
+        match &mut model {
+            Runner::Cpu(_, limit) => *limit = group,
+            #[cfg(feature = "webgpu")]
+            Runner::Gpu(_) => unreachable!(),
+        }
+        let stop = || forwarded.load(Ordering::SeqCst) > 0;
+        let err = block_on(prefill(&mut model, &ids, &TestHost, &stop)).unwrap_err();
+        assert_eq!(err.kind, Kind::Aborted);
+        assert_eq!(forwarded.load(Ordering::SeqCst), group);
+        model.reset();
+        let actual = block_on(prefill(&mut model, &ids, &TestHost, &|| false)).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(model.n_past(), ids.len());
+    }
+}

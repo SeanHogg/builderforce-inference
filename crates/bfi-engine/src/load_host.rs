@@ -28,6 +28,8 @@ use crate::loader::{tokenizer_for, Loaded};
 use crate::runner::{Runner, CPU_PREFILL_YIELD_TOKENS};
 use crate::stream::{read_model, ByteSource, TensorSink};
 
+mod groups;
+
 pub(crate) struct CpuSink {
     opts: LoadOptions,
     kv_budget: u64,
@@ -54,6 +56,7 @@ struct Pending {
     settled: Option<Settled>,
     /// The memory it was checked for.
     takes: u64,
+    group: usize,
 }
 
 impl CpuSink {
@@ -74,13 +77,14 @@ impl CpuSink {
     /// The model, once every tensor has arrived.
     pub(crate) fn finish(self) -> Result<Loaded, EngineError> {
         let mut opts = self.opts;
-        let Pending { loader, tokenizer, planned, settled, takes } =
+        let Pending { loader, tokenizer, planned, settled, takes, group } =
             self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
         let session = loader
             .finish(planned, self.kv_dtype)
             .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
         opts.prefix_cache_bytes = settled.as_ref().map(|settled| settled.prefix_cache).or(opts.prefix_cache_bytes);
-        let mut loaded = Loaded::new(Runner::Cpu(session), tokenizer, opts.prefix_cache());
+        let group = group.min(groups::size_limit(session.params()));
+        let mut loaded = Loaded::new(Runner::Cpu(session, group), tokenizer, opts.prefix_cache());
         loaded.fallback = self.instead;
         loaded.takes = takes;
         if let Some(settled) = settled {
@@ -157,7 +161,13 @@ impl CpuSink {
             }
         };
         let tokenizer = tokenizer_for(header)?;
-        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need });
+        // Larger groups are optional. Leave admission, KV capacity and the prefix cache intact.
+        let group = if self.adapter.is_some() || sizes.is_some() {
+            CPU_PREFILL_YIELD_TOKENS
+        } else {
+            groups::plan(header, &self.opts, self.kv_dtype, planned, cap.saturating_sub(need))
+        };
+        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group });
         Ok(())
     }
 }

@@ -98,7 +98,7 @@ fn refusal(result: Result<Loaded, EngineError>) -> EngineError {
 
 fn logits(loaded: &mut Loaded) -> Vec<f32> {
     match &mut loaded.model {
-        Runner::Cpu(session) => session.forward(&[0, 1, 2]).unwrap(),
+        Runner::Cpu(session, _) => session.forward(&[0, 1, 2]).unwrap(),
         #[cfg(feature = "webgpu")]
         Runner::Gpu(_) => panic!("a load onto the CPU"),
     }
@@ -312,4 +312,35 @@ fn regression_a_stream_that_fails_after_its_file_has_taken_over_fails_no_load() 
     };
     load(&file.and(json!({}))).unwrap();
     assert!(refusal(load(&json!({}))).to_string().contains("gone"), "one that is needed does");
+}
+
+#[test]
+fn regression_qwen3_prompt_groups_fit_beside_the_prefix_without_cutting_context() {
+    let bytes = toy::gguf_of("qwen3", bfi_gguf::TYPE_Q4_K);
+    let opts = json!({ "prefixCacheBudgetBytes": 0, "kvDtype": "f32" });
+    let mut roomy = loaded(&bytes, 2 * GIB, &opts).unwrap();
+    let mut tight = loaded(&bytes, roomy.takes, &opts).unwrap();
+    let reserved = loaded(&bytes, roomy.takes + GIB, &json!({ "prefixCacheBudgetBytes": GIB, "kvDtype": "f32" })).unwrap();
+    assert_eq!(roomy.model.prefill_group(), 32);
+    assert_eq!(tight.model.prefill_group(), 4);
+    assert_eq!(reserved.model.prefill_group(), 4);
+    assert_eq!(roomy.info(), tight.info());
+    let ids: Vec<u32> = (1..=67).collect();
+    let run = |runner: &mut Runner, group| {
+        let (lead, last) = bfi_models::prompt_groups(&ids, group);
+        let s = match runner {
+            Runner::Cpu(s, _) => s,
+            #[cfg(feature = "webgpu")]
+            Runner::Gpu(_) => unreachable!(),
+        };
+        s.rewind(0);
+        for part in lead.chunks(group) {
+            s.prefill(part).unwrap();
+        }
+        s.forward(last).unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let expected = run(&mut tight.model, 4);
+    for group in [1, 8, 16, 32, ids.len()] {
+        assert_eq!(run(&mut roomy.model, group), expected, "group {group}");
+    }
 }
