@@ -14,7 +14,9 @@
 //! server call on its own device thread, so a scope pushed here would never see
 //! them, and wgpu's default handler panics on an uncaptured error. There the
 //! device's uncaptured-error handler records every error instead (`device.rs`),
-//! and `checked` syncs the device and reads what was recorded.
+//! and `checked` syncs the device and reads what was recorded. The handler is the whole
+//! device's, so a step has the device to itself until it has read its errors (`turn.rs`).
+//! [`Gpu::read_step`] is the same for a step that ends in a readback.
 //!
 //! A lost device may never answer again, so the loss also wakes everyone waiting for it
 //! (`wait.rs`).
@@ -22,8 +24,15 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 
+#[cfg(not(target_family = "wasm"))]
+use cubecl::server::ServerError;
+
 use super::raised::Raised;
-use super::{Gpu, ResidentError};
+#[cfg(not(target_family = "wasm"))]
+use super::turn::Turn;
+#[cfg(not(target_family = "wasm"))]
+use super::Lane;
+use super::{DeviceTensor, Gpu, ResidentError};
 
 /// Why the device was lost, and who to wake when it is.
 #[derive(Default)]
@@ -41,6 +50,9 @@ pub(crate) struct DeviceHealth {
     loss: Arc<Mutex<Loss>>,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     error: Arc<Mutex<Option<Raised>>>,
+    /// Whose error that is.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) turns: super::turn::Turns,
     #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
     pub(super) starved: super::raised::starved::Starved,
 }
@@ -153,31 +165,49 @@ impl Gpu {
     /// them), `Err(DeviceLost)` when the device is gone.
     #[cfg(not(target_family = "wasm"))]
     pub async fn checked<T>(&self, what: &str, f: impl FnOnce() -> T) -> Result<T, ResidentError> {
-        self.ensure_alive()?;
+        let turn = self.turn().await?;
         // An error from before this call, a held launch's included, is not this call's.
         let earlier = self.gate.settle_checked(self).err();
         let _ = self.health.take_error();
         let out = f();
         let settled = self.gate.settle_checked(self);
         self.gate.keep_error(earlier);
-        let client = &self.client;
-        let (flushed, synced) = self
-            .wait(async move {
-                let flushed = client.flush();
-                (flushed, client.sync().await)
-            })
-            .await?;
+        let synced = self.flush_and_sync(Lane::here()).await?;
         self.ensure_alive()?;
         // Before the errors: a step that ran out of memory is a peak too.
         self.sample_memory();
-        let raised = self.health.take_error();
-        #[cfg(feature = "test-hooks")]
-        let raised = raised.or_else(|| self.health.starved.next(what));
+        let raised = self.recorded(what);
+        turn.end();
         raised_or_settled(raised, settled, what)?;
-        flushed
-            .and(synced)
-            .map_err(|e| self.lost_or(ResidentError::Allocation(format!("{what}: sync failed: {e:?}"))))?;
+        synced.map_err(|e| self.lost_or(ResidentError::Allocation(format!("{what}: sync failed: {e:?}"))))?;
         Ok(out)
+    }
+
+    /// Wait until the device has run all that `lane` enqueued. CubeCL allocates on a thread of
+    /// its own after the call returned, so only then are the errors of that work recorded. The
+    /// inner error is one CubeCL kept for the lane, and it forgets it with this.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn flush_and_sync(&self, lane: Lane) -> Result<Result<(), ServerError>, ResidentError> {
+        let client = &self.client;
+        self.wait(async move {
+            let (flushed, synced) = lane.run(|| (client.flush(), client.sync()));
+            flushed.and(synced.await)
+        })
+        .await
+    }
+
+    /// End a [`Gpu::read_step`] with the error it raised. `waited`: its readback came, and the
+    /// queue runs in order, so its errors are in.
+    #[cfg(not(target_family = "wasm"))]
+    async fn end_read_step(&self, turn: Turn, what: &str, waited: bool) -> Result<Option<Raised>, ResidentError> {
+        if !waited {
+            // What the step left held is its work too.
+            let _ = self.gate.settle_checked(self);
+            let _ = self.flush_and_sync(Lane::here()).await?;
+        }
+        let raised = self.recorded(what);
+        turn.end();
+        Ok(raised)
     }
 
     #[cfg(target_family = "wasm")]
@@ -198,6 +228,42 @@ impl Gpu {
         raised_or_settled(raised.map(Raised::from), settled, what)?;
         flushed.map_err(|e| ResidentError::Allocation(format!("{what}: flush failed: {e:?}")))?;
         Ok(out)
+    }
+
+    /// Enqueue a step with `f` and read back the tensor it gives: the one host sync of a decode
+    /// step. Natively a working buffer the device had no memory for is an error of this step,
+    /// `what`, never garbage and never another engine's error; in a browser nobody sees it.
+    /// `f` starts no step of its own.
+    pub async fn read_step<E: From<ResidentError>>(
+        &self,
+        #[cfg_attr(target_family = "wasm", allow(unused_variables))] what: &str,
+        f: impl FnOnce() -> Result<DeviceTensor, E>,
+    ) -> Result<Vec<f32>, E> {
+        #[cfg(not(target_family = "wasm"))]
+        let turn = self.turn().await?;
+        #[cfg(not(target_family = "wasm"))]
+        let _ = self.health.take_error();
+        let out = f();
+        let read = match &out {
+            Ok(out) => self.read_f32(out).await,
+            Err(_) => Ok(Vec::new()),
+        };
+        // A readback does not look for it.
+        #[cfg(not(target_family = "wasm"))]
+        let raised = self.end_read_step(turn, what, out.is_ok() && read.is_ok()).await;
+        // Why `f` failed comes first, then the loss or the error behind a failed readback.
+        out?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(e) = raised? {
+            return Err(e.during(what).into());
+        }
+        Ok(read?)
+    }
+
+    /// [`Gpu::read_step`] of work that leaves nothing to read, such as the leading part of a
+    /// prompt: it waits as [`Gpu::drain`] does.
+    pub async fn drain_step<E: From<ResidentError>>(&self, what: &str, f: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.read_step(what, || f().map(|()| self.empty_f32(1))).await.map(drop)
     }
 
     /// Whether [`Gpu::probe_kv`] succeeds.
@@ -249,17 +315,19 @@ impl Gpu {
 
     /// Await a one-word readback. The queue runs in order, so this resolves
     /// after everything enqueued before it, and awaiting it yields to the host
-    /// event loop (an `AbortSignal` can fire). Used between prefill chunks.
+    /// event loop (an `AbortSignal` can fire).
     pub async fn drain(&self) -> Result<(), ResidentError> {
-        self.ensure_alive()?;
-        let probe = self.empty_f32(1);
-        self.read_f32(&probe).await?;
-        // Natively a device error during the work drained is recorded, not raised.
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(e) = self.health.take_error() {
-            return Err(e.during("device error"));
-        }
-        Ok(())
+        self.drain_step("drain", || Ok(())).await
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn recorded(&self, what: &str) -> Option<Raised> {
+        let raised = self.health.take_error();
+        #[cfg(feature = "test-hooks")]
+        let raised = raised.or_else(|| self.health.starved.next(what));
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = what;
+        raised
     }
 
     /// This `Gpu` with a health record of its own, so a test can mark it lost

@@ -1,6 +1,7 @@
 //! The generate loop: model loading, KV cache, recurrent state, and token sampling.
 
 mod batch;
+mod device;
 mod draft;
 mod forward_only;
 mod generate;
@@ -16,16 +17,18 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Result};
-use bfi_core::Backend;
 use bfi_gguf::GgufFile;
 
 use crate::openai::Finish;
 use crate::prompt_error::PromptError;
 use crate::sample::{masked_next, target, token_pieces, SampleParams};
 use crate::tokenize::{EmbedInput, Tokenizer};
+use bfi_models::Snapshot;
 use bfi_prefix::PrefixCache;
 
 pub use self::batch::{mix_decode, run_queued};
+pub use self::device::{DeviceReport, DeviceUsage, FeatureState};
+use self::device::{place, Placed, Placement};
 use self::draft::{DraftModel, DraftTarget};
 pub use self::forward_only::ForwardOnlyRun;
 pub use self::generate::{TextEvent, TokenEvent};
@@ -49,7 +52,7 @@ pub struct Engine {
     tokenizer: Tokenizer,
     /// [`token_pieces`], built by the first request whose constraint reads text.
     pieces: OnceLock<Vec<String>>,
-    backend: Arc<dyn Backend>,
+    placement: Placement,
     prefix_cache: PrefixCache,
     /// Shared decode steps used by the last [`Engine::generate_batch`].
     last_batch_decode_steps: u64,
@@ -86,29 +89,26 @@ impl Engine {
         } else {
             GgufFile::open(path)?
         };
-        let backend: Arc<dyn Backend> = Arc::from(bfi_core::backend_from_env()?);
+        let device = bfi_core::device_from_env()?;
 
-        let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?;
-        let model = bfi_models::load_model_with(&gguf, Arc::clone(&backend), adapter.as_ref())?;
-        // Merged adapter targets are held as f32 instead of packed.
-        let weight_bytes =
-            gguf.header().weight_bytes()? + adapter.as_ref().map_or(0, |a| a.extra_bytes(gguf.header()));
-        drop(adapter);
+        let adapter = options.lora_adapter.as_ref().map(LoraDir::load).transpose()?.map(Arc::new);
+        let Placed { model, extra_bytes, placement, backend } = place(&gguf, device, adapter, &options)?;
+        let weight_bytes = gguf.header().weight_bytes()? + extra_bytes;
         let tokenizer = Tokenizer::from_header(gguf.header())?;
         drop(gguf);
-        let draft = match &options.spec_draft {
-            Some(d) => {
+        let draft = match (&options.spec_draft, backend) {
+            (Some(d), Some(backend)) => {
                 let target = DraftTarget { tokenizer: &tokenizer, n_vocab: model.n_vocab(), n_ctx: model.n_ctx() };
-                Some(DraftModel::load(&d.path, d.draft_len, target, Arc::clone(&backend))?)
+                Some(DraftModel::load(&d.path, d.draft_len, target, backend)?)
             }
-            None => None,
+            _ => None,
         };
 
         Ok(Self {
             model,
             tokenizer,
             pieces: OnceLock::new(),
-            backend,
+            placement,
             prefix_cache: PrefixCache::new(options.prefix_cache_bytes),
             last_batch_decode_steps: 0,
             options,
@@ -123,14 +123,9 @@ impl Engine {
     }
 
     /// Bytes of weights the loaded model holds: the GGUF's tensors as placed, plus what
-    /// merged LoRA targets add by being f32 (the KV cache and prefix cache are extra).
+    /// merged LoRA targets add by not being packed (the KV cache and prefix cache are extra).
     pub fn weight_bytes(&self) -> u64 {
         self.weight_bytes
-    }
-
-    /// The name of the backend the model was loaded on and runs on (`"cpu"`, `"vulkan"`, …).
-    pub fn device(&self) -> &str {
-        self.backend.name()
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -138,12 +133,17 @@ impl Engine {
     }
 
     /// Turn prompt-lookup speculative decoding on (`Some`) or off on a loaded engine.
-    /// Fails, changing nothing, when a draft model is loaded: the two are exclusive.
+    /// Fails, changing nothing, when a draft model is loaded (the two are exclusive) or the
+    /// model runs where a verify gains nothing.
     pub fn set_spec_lookup(&mut self, spec: Option<SpecLookup>) -> Result<()> {
         if spec.is_some() && self.draft.is_some() {
             bail!("choose one speculative mode: a draft model is loaded, so prompt lookup cannot be turned on");
         }
+        if spec.is_some() {
+            self.check_batched_verify()?;
+        }
         self.options.spec_lookup = spec;
+        self.report_speculation();
         Ok(())
     }
 
@@ -158,6 +158,7 @@ impl Engine {
         if let Some(d) = self.options.spec_draft.as_mut() {
             d.draft_len = k;
         }
+        self.report_speculation();
         Ok(())
     }
 
@@ -259,13 +260,16 @@ impl Engine {
 
     /// Cache the finished sequence (prompt + generated, as far as the state has
     /// forwarded it) by moving its state into the prefix cache; returns the generated ids.
+    /// One on a device is read back only when the cache would keep it.
     fn finish(&mut self, slot: GenSlot) -> Vec<u32> {
         let GenSlot { mut all_ids, prompt_len, state, logits, .. } = slot;
         let generated = all_ids[prompt_len..].to_vec();
         let n = state.n;
         if n > 0 && n <= all_ids.len() {
             all_ids.truncate(n);
-            self.prefix_cache.insert_owned(all_ids, state, logits);
+            if state.caps().snapshot == Snapshot::Host || self.prefix_cache.fits(state.snapshot_bytes(n)) {
+                self.prefix_cache.insert_owned(all_ids, state, logits);
+            }
         }
         self.report_refusal("");
         generated

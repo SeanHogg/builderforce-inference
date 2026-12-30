@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::spec::Proposer;
-use super::Engine;
+use super::{Engine, GenSlot};
 use crate::sample::{Rng, SampleParams};
 
 impl Engine {
@@ -12,27 +12,49 @@ impl Engine {
     ///
     /// Four streams of length N therefore cost N mixer steps, not 4N serial
     /// generate loops. Token mixing at the scheduler; `Model::forward` is still
-    /// per-sequence (no batched GEMM in bfi-models).
+    /// per-sequence (no batched GEMM in bfi-models). A model that holds fewer sequences than
+    /// there are prompts takes them in groups of as many as it holds.
     pub fn generate_batch(&mut self, prompts: &[&str], params: SampleParams) -> Result<Vec<String>> {
         if prompts.is_empty() {
             self.last_batch_decode_steps = 0;
             return Ok(Vec::new());
         }
-        let batch = self.mix_batch(prompts, params);
+        let batch = self.measured(|engine| engine.mix_batch(prompts, params));
         // A batch that fails finishes no sequence, which is where a refusal is reported.
         self.report_refusal("");
         batch
     }
 
     fn mix_batch(&mut self, prompts: &[&str], params: SampleParams) -> Result<Vec<String>> {
-        let mut slots = Vec::with_capacity(prompts.len());
         // A generator for each sequence, or two of the same prompt would be the same text.
         let mut seeds = Rng(params.seed);
-        for p in prompts {
-            let mut slot = self.prefill(p, &params, true)?;
-            slot.rng = Rng(seeds.next_u64());
-            slots.push(slot);
+        let at_once = self.model.max_states();
+        let (mut steps, mut generated_total, mut unforwarded) = (0, 0, 0);
+        let mut out = Vec::with_capacity(prompts.len());
+        for group in prompts.chunks(at_once) {
+            let mut slots = Vec::with_capacity(group.len());
+            for p in group {
+                // Shared only with a sequence that runs beside it.
+                let mut slot = self.prefill(p, &params, at_once > 1)?;
+                slot.rng = Rng(seeds.next_u64());
+                slots.push(slot);
+            }
+            steps += self.mix_slots(&mut slots, &params)?;
+            for s in slots {
+                unforwarded += Self::unforwarded(&s);
+                let generated = self.finish(s);
+                generated_total += generated.len();
+                out.push(self.tokenizer.decode(&generated)?);
+            }
         }
+        self.last_batch_decode_steps = steps;
+        self.last_generated = generated_total;
+        self.last_unforwarded = unforwarded;
+        Ok(out)
+    }
+
+    /// Decode `slots` to their ends in shared steps; returns how many.
+    fn mix_slots(&mut self, slots: &mut [GenSlot], params: &SampleParams) -> Result<u64> {
         let how = self.batch_proposer();
         // Inline mixer: cannot close over `&mut self` and `&mut slots` in mix_decode.
         let mut steps = 0u64;
@@ -45,24 +67,13 @@ impl Engine {
                 if slot.done {
                     continue;
                 }
-                self.step_as(slot, &params, how)?;
+                self.step_as(slot, params, how)?;
             }
             if steps >= 1_000_000 {
                 break;
             }
         }
-        self.last_batch_decode_steps = steps;
-        let mut out = Vec::with_capacity(slots.len());
-        let (mut generated_total, mut unforwarded) = (0, 0);
-        for s in slots {
-            unforwarded += Self::unforwarded(&s);
-            let generated = self.finish(s);
-            generated_total += generated.len();
-            out.push(self.tokenizer.decode(&generated)?);
-        }
-        self.last_generated = generated_total;
-        self.last_unforwarded = unforwarded;
-        Ok(out)
+        Ok(steps)
     }
 
     /// How a batch decodes: prompt lookup when it is on (it keeps no state between

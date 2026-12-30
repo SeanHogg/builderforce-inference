@@ -77,6 +77,58 @@ fn regression_a_load_that_unload_ends_gives_its_memory_back() {
     assert!(reserved(&device) <= empty, "{} bytes kept, {empty} before", reserved(&device));
 }
 
+/// Free memory CubeCL keeps for the next step, as it keeps a buffer it got no memory for.
+const KEPT: u64 = 64 << 20;
+
+fn keep_unused(gpu: &Gpu) -> u64 {
+    drop(gpu.empty_f32(KEPT as usize / 4));
+    reserved(gpu)
+}
+
+#[test]
+fn regression_a_turn_that_runs_out_of_memory_leaves_no_unusable_buffer_for_the_next() {
+    let _device = alone();
+    // regression: the buffer whose allocation failed stayed in CubeCL's pool and was handed
+    // out again, so every later turn failed too.
+    let Some((device, facts)) = gpu() else { return };
+    let mut on_gpu = engine(BackendChoice::Webgpu, (device.clone(), facts));
+    load(&mut on_gpu, &PROFILE, &[&toy::gguf()], json!({})).0.unwrap();
+    chat(&mut on_gpu).unwrap();
+    // While the prompt is computed, and at a later token.
+    for succeed in [0, 2] {
+        let kept = keep_unused(&device);
+        device.run_out_of_memory(Some(("forward", succeed)));
+        let failed = chat(&mut on_gpu);
+        device.run_out_of_memory(None);
+        let failed = failed.expect_err("no memory").to_string();
+        assert!(failed.starts_with("gpu_out_of_memory: "), "{failed}");
+        assert!(reserved(&device) + KEPT <= kept, "{} bytes kept of {kept}", reserved(&device));
+        chat(&mut on_gpu).expect("the next turn");
+    }
+}
+
+#[test]
+fn regression_an_answer_the_gpu_has_no_memory_to_cache_is_still_the_answer() {
+    let _device = alone();
+    // regression: the finished answer was lost, and the turn was `gpu_out_of_memory`.
+    let Some((device, facts)) = gpu() else { return };
+    let mut on_gpu = engine(BackendChoice::Webgpu, (device.clone(), facts));
+    load(&mut on_gpu, &PROFILE, &[&toy::gguf()], json!({})).0.unwrap();
+    let kept = keep_unused(&device);
+    device.run_out_of_memory(Some(("KV snapshot", 0)));
+    let uncached = chat(&mut on_gpu);
+    device.run_out_of_memory(None);
+    let uncached = uncached.expect("the answer");
+    let why = uncached["prefixCacheError"].as_str().expect("reported");
+    assert!(why.contains("could not be cached") && why.contains("gpu_out_of_memory: "), "{why}");
+    assert!(reserved(&device) + KEPT <= kept, "{} bytes kept of {kept}", reserved(&device));
+
+    let next = chat(&mut on_gpu).unwrap();
+    assert_eq!(next["choices"], uncached["choices"]);
+    assert!(next["prefixCacheError"].is_null() && next["reusedPrefixTokens"] == 0, "{next}");
+    assert!(chat(&mut on_gpu).unwrap()["reusedPrefixTokens"].as_u64().unwrap() > 0, "the next one was cached");
+}
+
 #[test]
 fn regression_a_draft_the_gpu_has_no_room_for_holds_nothing_beside_its_target() {
     let _device = alone();

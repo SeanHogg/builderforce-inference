@@ -19,6 +19,9 @@ cuda = ["bfi-core/cuda"]
 rocm = ["bfi-core/rocm"]
 metal = ["bfi-core/metal"]
 vulkan = ["bfi-core/vulkan"]
+# The GPU-resident engine for qwen3, on Vulkan or Metal: only when `BFI_BACKEND` names one, or
+# is `fastest` and the GPU is.
+webgpu = ["bfi-server/webgpu", "bfi-runtime/webgpu"]
 
 [dependencies]
 bfi-server = { path = "../bfi-server" }

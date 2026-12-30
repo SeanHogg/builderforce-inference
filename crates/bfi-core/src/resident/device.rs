@@ -201,6 +201,15 @@ fn native_device() -> Option<Arc<NativeDevice>> {
     NATIVE.result(open_default).ok()
 }
 
+/// Keeps `guard` while the driver is still in a call that was given up on at its time limit
+/// (opening the device, or the adapter request), and says so. It drops when the call returns,
+/// and not at all when the process ends first. `false`, and `guard` drops now, when there is
+/// no such call. Never waits.
+#[cfg(not(target_family = "wasm"))]
+pub fn keep_while_stuck(guard: Box<dyn Send>) -> bool {
+    NATIVE.keep_while_stuck(guard).or_else(|guard| ADAPTER.keep_while_stuck(guard)).is_ok()
+}
+
 /// The process's device panics the next time it opens. Only once, so a second attempt
 /// would succeed: there must be none.
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
@@ -210,6 +219,12 @@ pub fn panic_on_open() {
 
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
 static PANIC_ON_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process has asked the driver for an adapter or a device.
+#[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+pub fn driver_asked() -> bool {
+    !matches!(NATIVE.seen(), Stage::Idle) || !matches!(ADAPTER.seen(), Stage::Idle)
+}
 
 #[cfg(not(target_family = "wasm"))]
 fn open_default() -> Result<Arc<NativeDevice>, String> {
@@ -265,6 +280,34 @@ pub fn probe_native() -> Result<NativeLimits, String> {
 #[cfg(not(target_family = "wasm"))]
 pub fn native_adapter() -> Result<AdapterIdentity, String> {
     probed().map(|(_, adapter)| adapter)
+}
+
+/// [`probe_native`] and [`native_adapter`] of a GPU worth measuring against the CPU: a
+/// software adapter is the CPU again, and refused.
+#[cfg(not(target_family = "wasm"))]
+pub fn measurable_adapter() -> Result<(NativeLimits, AdapterIdentity), String> {
+    let (limits, adapter) = probed()?;
+    if adapter.is_software() && !software_is_measured() {
+        return Err(format!("the only GPU here is a software one ({}), which runs on the CPU", adapter.name));
+    }
+    Ok((limits, adapter))
+}
+
+#[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+static MEASURE_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on [`measurable_adapter`] takes a software adapter too: CI has no other.
+#[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
+pub fn measure_software_adapters() {
+    MEASURE_SOFTWARE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn software_is_measured() -> bool {
+    #[cfg(feature = "test-hooks")]
+    return MEASURE_SOFTWARE.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(feature = "test-hooks"))]
+    false
 }
 
 #[cfg(not(target_family = "wasm"))]

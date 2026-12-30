@@ -13,7 +13,7 @@ use bfi_models::{Logits, Rewind, SeqState, Session, Snapshot, StateCaps};
 use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
-use crate::errors::{error, gpu_error};
+use crate::errors::error;
 use crate::errors::{classify, EngineError, Kind};
 use crate::host::Host;
 
@@ -113,10 +113,10 @@ impl Runner {
 
     /// Resume from a prefix-cache state: the sequence becomes exactly `state` (`state.n`
     /// tokens).
-    pub fn restore(&mut self, state: SeqState) -> Result<(), EngineError> {
+    pub async fn restore(&mut self, state: SeqState) -> Result<(), EngineError> {
         match self {
             #[cfg(feature = "webgpu")]
-            Self::Gpu(m) => m.import_kv(&state).map_err(|e| classify(Kind::Engine, &e)),
+            Self::Gpu(m) => m.restore_rows(&state, state.n).await.map_err(|e| classify(Kind::Engine, &e)),
             Self::Cpu(s) => {
                 s.set_state(state);
                 Ok(())
@@ -163,6 +163,16 @@ impl Runner {
         }
         Ok(())
     }
+
+    /// After a step that failed, once what it made is dropped: nothing of it is left for the
+    /// next one ([`Qwen3Resident::discard_failed_work`]). The CPU keeps nothing.
+    pub fn discard_failed_work(&self) {
+        #[cfg(feature = "webgpu")]
+        if let Self::Gpu(m) = self {
+            m.discard_failed_work();
+        }
+    }
+
     /// Prompt tokens fed between host yields during prefill.
     pub fn prefill_group(&self) -> usize {
         match self {
@@ -179,9 +189,7 @@ impl Runner {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => {
                 let _ = host;
-                m.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
-                // A one-word readback: the queue drains (and a browser's event loop runs).
-                m.gpu().drain().await.map_err(|e| gpu_error(Kind::Engine, &e))
+                m.prefill_group(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
             Self::Cpu(s) => {
                 s.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
@@ -238,8 +246,7 @@ impl Runner {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => {
                 let _ = host;
-                let logits = m.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;
-                m.gpu().read_f32(&logits).await.map_err(|e| gpu_error(Kind::Engine, &e))
+                m.logits(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
             Self::Cpu(s) => {
                 let logits = s.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;

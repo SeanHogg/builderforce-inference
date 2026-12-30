@@ -11,6 +11,7 @@
 //! the load keeps for a sequence, from the header alone, for a plan made before it.
 //! Feature `webgpu`: `Qwen3Resident`, the GPU-resident qwen3 for the browser
 //! (1-bit Bonsai `Q1_0`), loaded tensor-by-tensor from a stream.
+//! Natively, `load_resident_model`: that model as a [`Model`], for an engine that blocks.
 //! Always: `StreamLoader` → [`Session`], a model streamed onto a host-tensor
 //! `Backend` (`BfiEngine`'s CPU backend). [`streamed_architectures`]: the families each
 //! of `BfiEngine`'s backends accepts.
@@ -24,6 +25,7 @@ mod dense_model;
 mod embed;
 mod embed_recipes;
 mod family;
+pub mod gpu_codes;
 mod hadamard;
 mod header_shape;
 mod host_ops;
@@ -34,6 +36,8 @@ pub mod lora;
 mod qwen3;
 #[cfg(feature = "webgpu")]
 mod qwen3_resident;
+#[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
+mod resident_model;
 mod stream_loader;
 mod qwen35;
 mod rope_scaling;
@@ -56,9 +60,13 @@ pub use embed_recipes::{EmbedRecipe, EMBED_RECIPES};
 pub use embed::{embed_ids, embed_input_ids, l2_normalise, EMBED_NORMALISED, EMBED_POOLING, EMBED_RECIPE_REVISION};
 pub use qwen3::{Qwen3Arch, ARCH_NAME as QWEN3_ARCH, QWEN3};
 #[cfg(feature = "webgpu")]
-pub use qwen3_resident::{Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
+pub use qwen3_resident::{KvDoesNotFit, KvRoom, Qwen3Resident, Qwen3ResidentLoader, PREFILL_CHUNK, PREFILL_YIELD_CHUNKS};
+#[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
+pub use resident_model::{
+    load_resident_model, measurable_gpu, GpuFailure, MeasurableGpu, Meter, RequestMeter, ResidentModel, SlotBusy,
+};
 pub use stream_loader::StreamLoader;
-pub use session::{Session, CONTEXT_EXCEEDED};
+pub use session::{prompt_groups, Session, CONTEXT_EXCEEDED};
 pub use kv_plan::{served_context, KvShape, SequenceShape};
 pub use qwen35::{Qwen35Arch, ARCH_NAME as QWEN35_ARCH, QWEN35};
 pub use streamed::{streamed_architectures, streamed_weight_types, StreamBackend};

@@ -3,12 +3,14 @@
 
 mod anthropic;
 mod constraint;
+mod device;
 mod engine;
 mod models;
 mod ollama;
 mod openai;
 mod requests;
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,8 +30,12 @@ pub use self::openai::{v1_chat_completions, v1_completions, v1_embeddings};
 /// What a handler answers: its response, or the error (in JSON, with its status).
 type Answer = Result<Response, ApiError>;
 
-pub async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok", "engine": "bfi" }))
+/// Never waits on a generation: the loaded model is published beside the engine. It needs no
+/// API key, so what describes the machine (the GPU's name, why it is used) is `/api/ps`'s only.
+pub async fn health(State(state): State<AppState>) -> Json<Value> {
+    let published = state.inner.published.read();
+    let device = published.as_ref().map(|m| &m.device.device);
+    Json(json!({ "status": "ok", "engine": "bfi", "device": device }))
 }
 
 pub async fn api_version() -> Json<Value> {

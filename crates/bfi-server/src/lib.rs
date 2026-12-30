@@ -29,7 +29,7 @@ pub use discovery::{
 pub use net::bind_next_free;
 
 use auth::require_api_key;
-use bfi_runtime::{EngineOptions, OnceReport};
+use bfi_runtime::{DeviceReport, EngineOptions, OnceReport};
 use engine_port::ServeEngine;
 use handlers::{
     api_chat, api_delete, api_generate, api_ps, api_pull, api_show, api_tags, api_version, health,
@@ -53,8 +53,10 @@ pub(crate) struct Loaded {
 pub(crate) struct Published {
     pub name: String,
     pub n_ctx: usize,
-    /// The backend its engine runs on.
-    pub device: String,
+    /// The device its engine runs on, and why.
+    pub device: DeviceReport,
+    /// The most GPU memory its last run held; `None` when not measured.
+    pub vram_bytes: Option<u64>,
 }
 
 pub(crate) struct Inner {
@@ -62,6 +64,9 @@ pub(crate) struct Inner {
     pub engine: Mutex<Option<Loaded>>,
     /// The loaded model, readable while a generation holds `engine`.
     pub published: RwLock<Option<Published>>,
+    /// The name of a model that made room for one that then did not load: what a request that
+    /// names none still means.
+    pub made_room: Mutex<Option<String>>,
     pub api_key: Option<String>,
     pub model_path: Option<PathBuf>,
     /// Passed to every `Engine::load_with`.
@@ -74,14 +79,25 @@ impl Inner {
         *self.published.write() = Some(Published {
             name: loaded.name.clone(),
             n_ctx: loaded.engine.n_ctx(),
-            device: loaded.engine.device().to_string(),
+            device: loaded.engine.device_report().clone(),
+            vram_bytes: None,
         });
+        *self.made_room.lock() = None;
         *slot = Some(loaded);
     }
 
+    /// Publish what the last run on `loaded` measured (the caller holds the engine).
+    pub(crate) fn publish_usage(&self, loaded: &Loaded) {
+        if let Some(published) = self.published.write().as_mut() {
+            published.vram_bytes = loaded.engine.last_device_usage().gpu_peak_bytes;
+        }
+    }
+
     /// Drop the engine in the slot (whose lock the caller holds), and what is published of it.
-    pub(crate) fn evict(&self, slot: &mut Option<Loaded>) {
+    /// `made_room`: its name, when it is only in the way of another model.
+    pub(crate) fn evict(&self, slot: &mut Option<Loaded>, made_room: Option<String>) {
         *self.published.write() = None;
+        *self.made_room.lock() = made_room;
         *slot = None;
     }
 }
@@ -98,6 +114,7 @@ impl AppState {
             inner: Arc::new(Inner {
                 engine: Mutex::new(None),
                 published: RwLock::new(None),
+                made_room: Mutex::new(None),
                 api_key: cfg.api_key,
                 model_path: cfg.model_path,
                 engine_options: cfg.engine,

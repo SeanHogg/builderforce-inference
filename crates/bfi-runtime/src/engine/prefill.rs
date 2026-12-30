@@ -2,6 +2,7 @@
 //! where an entry covers part of it.
 
 use anyhow::Result;
+use bfi_models::Snapshot;
 
 use super::lookup::LookupIndex;
 use super::tool_stop::ToolStop;
@@ -69,8 +70,10 @@ impl Engine {
         // Kept for `finish_after`, which caches the prompt when the decode fails. The copy
         // costs about 40 us for a 151,936-token vocabulary (measured: 40.8-44.0 us per clone
         // of 593 KiB, release, this machine), under 0.1 % of the fastest TTFT measured here
-        // (54 ms over HTTP), so it is not deferred to the failing step.
-        let prompt_logits = (cached < ids.len() && !cached_now).then(|| logits.clone());
+        // (54 ms over HTTP), so it is not deferred to the failing step. A state on a device is
+        // not kept: after a failure there it is given back, not read.
+        let on_host = state.caps().snapshot == Snapshot::Host;
+        let prompt_logits = (on_host && cached < ids.len() && !cached_now).then(|| logits.clone());
 
         Ok(GenSlot {
             all_ids,

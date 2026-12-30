@@ -11,8 +11,10 @@
 # same OpenMP and the same cmake flags, so any gap between them is not a toolchain gap. The
 # official prebuilt llama.cpp binary is reported next to the source build.
 #
-# bfi is built as it ships: `cargo build --release -p bfi`, no RUSTFLAGS (the SIMD paths are
-# selected at run time, there is no target-cpu=native in cli-release.yml either).
+# bfi is built with `cargo build --release -p bfi`, no RUSTFLAGS (the SIMD paths are selected at
+# run time, there is no target-cpu=native in cli-release.yml either). The shipped build adds
+# `--features webgpu`. This one leaves the GPU engine out, so results stay comparable with
+# earlier runs and commits; it measures the CPU, which is also the shipped build's default.
 name: Bench engines (bfi vs llama.cpp vs ik_llama.cpp)
 
 on:

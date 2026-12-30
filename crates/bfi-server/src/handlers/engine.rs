@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use bfi_runtime::serve_metrics::timed_load;
+use bfi_runtime::serve_metrics::{device_lines, timed_load};
 
 mod embed;
 mod freshness;
@@ -117,7 +117,10 @@ pub(crate) fn with_loaded<T>(
         return Err(ApiError::ClientGone);
     }
     ensure_loaded(&mut slot, &state.inner, model)?;
-    f(slot.as_mut().ok_or(ApiError::NoModel)?)
+    let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
+    let answer = f(loaded);
+    state.inner.publish_usage(loaded);
+    answer
 }
 
 /// [`with_loaded`] on a blocking thread, for a request that is dropped when its client
@@ -198,7 +201,11 @@ pub(super) async fn generate(
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
     ensure_loaded_by(slot, inner, model, resolve_model, |path, options| {
-        timed_load(path, options).map(|(engine, load_ms)| (Box::new(engine) as Box<dyn ServeEngine>, load_ms))
+        let (engine, load_ms) = timed_load(path, options)?;
+        for line in device_lines(engine.device_report()) {
+            eprintln!("bfi serve: {line}");
+        }
+        Ok((Box::new(engine) as Box<dyn ServeEngine>, load_ms))
     })
 }
 

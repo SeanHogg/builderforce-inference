@@ -8,6 +8,7 @@ use axum::Json;
 use bfi_runtime::InstalledModel;
 use serde_json::{json, Value};
 
+use super::device::device_into;
 use super::engine::installed;
 use super::requests::ModelNameRequest;
 use super::{Answer, ApiError};
@@ -79,15 +80,17 @@ pub async fn api_ps(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "models": models }))
 }
 
-/// One `/api/ps` row: `context_length` is the loaded engine's window, `device` the backend
-/// it runs on.
+/// One `/api/ps` row: `context_length` is the loaded engine's window, `vramBytes` the most
+/// GPU memory its last run held (null when not measured), and the keys of [`device_into`].
 fn ps_model_entry(m: &Published) -> Value {
-    json!({
+    let mut entry = json!({
         "name": m.name,
         "model": m.name,
         "context_length": m.n_ctx,
-        "device": m.device,
-    })
+        "vramBytes": m.vram_bytes,
+    });
+    device_into(&m.device, &mut entry);
+    entry
 }
 
 /// The model a management request names; it must name one.

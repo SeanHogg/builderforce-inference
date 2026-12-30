@@ -104,8 +104,8 @@ test('sameNotices: the build jobs must agree, and each must have the section', (
  * `publish` is the job of release.yml that ships what a build-only workflow made.
  */
 const BUILDS = {
-  'cli-release.yml': { build: 'cargo build --release --locked -p bfi -p bf-context', collect: true },
-  'synapse.yml': { build: 'cargo build --release --locked -p bfi', collect: false },
+  'cli-release.yml': { build: 'cargo build --release --locked -p bfi --features webgpu', collect: true },
+  'synapse.yml': { build: 'cargo build --release --locked -p bfi --features webgpu', collect: false },
   'bfi-node.yml': { build: 'node crates/bfi-node/build.mjs', collect: true, publish: 'publish-bfi-node' },
   'bfi-web.yml': { build: 'npm run build\n', add: 'add default "$tc"', collect: true, publish: 'publish-bfi-web' },
 };

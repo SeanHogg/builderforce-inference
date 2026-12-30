@@ -8,6 +8,8 @@
 
 use thiserror::Error;
 
+use super::MergedType;
+
 /// The prefix of every adapter refusal a host sees (`brain-embedded` maps it to 422).
 pub const ADAPTER_REFUSED: &str = "adapter_refused";
 /// The adapter's base GGUF is not installed (a store refusal: `adapter_base_missing: …`).
@@ -47,6 +49,9 @@ pub enum LoraError {
     /// The adapter's `[out, in]` is not the base tensor's.
     #[error("lora: shape mismatch for {tensor}: base is [{base_out}, {base_in}], adapter is [{adapter_out}, {adapter_in}]")]
     ShapeMismatch { tensor: String, base_out: usize, base_in: usize, adapter_out: usize, adapter_in: usize },
+    /// A merged target is one GPU buffer, and larger than the device allows.
+    #[error("the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {limit}-byte limit ({weights} bytes of weights after the merge)")]
+    MergedTooLarge { tensor: String, bytes: u64, ty: MergedType, limit: u64, weights: u64 },
     /// Reading the adapter directory failed.
     #[error("lora: {0}")]
     Io(String),

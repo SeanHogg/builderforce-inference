@@ -5,24 +5,41 @@
 //! its prefill rate, tg and the comparisons its decode rate, so `bfi bench`, `bfi run
 //! --metrics-json` and `bfi serve` share one tokens-per-second definition.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bfi_runtime::serve_metrics::{
     decode_forwards, timed_generate, timed_load, tokens_per_sec, GenerationTiming, ServeMetrics,
 };
-use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, EngineOptions, SampleParams, SpecStats};
+use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, SampleParams, SpecStats};
 use serde_json::json;
 
 use crate::cli::EngineFlags;
 use crate::store::{format_bytes, resolve_local_model};
 
+/// `--metrics-json` prints one plain run and no comparison, so a speculative mode asked for
+/// beside it is refused, never silently dropped.
+fn check_metrics_json(flags: &EngineFlags) -> Result<()> {
+    let mode = match flags {
+        EngineFlags { spec_lookup: true, .. } => "--spec-lookup",
+        EngineFlags { draft_model: Some(_), .. } => "--draft-model",
+        _ => return Ok(()),
+    };
+    bail!("--metrics-json reports plain decode only: leave out {mode}, or leave out --metrics-json to compare the two")
+}
+
 pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json: bool) -> Result<()> {
+    if metrics_json {
+        check_metrics_json(flags)?;
+    }
     let local = resolve_local_model(model)?;
     let path = local.path.clone();
     let opts = local.options(flags);
     let lookup = opts.spec_lookup;
+    // Loaded with the lookup, so a device that cannot run it is refused (or, by `fastest`, not
+    // chosen) before anything is measured.
+    let (mut engine, load_ms) = timed_load(&path, opts).map_err(|e| crate::commands::load_error(&path, e))?;
+    crate::commands::report_device("bfi", &engine);
     // pp/tg are measured with plain decode; the speculative modes are compared below.
-    let (mut engine, load_ms) =
-        timed_load(&path, EngineOptions { spec_lookup: None, ..opts }).map_err(|e| crate::commands::load_error(&path, e))?;
+    engine.set_spec_lookup(None)?;
     let draft_len = flags.draft_len;
     engine.set_draft_len(0)?;
     let prompt: String = "The ".repeat(pp.max(1));
@@ -41,7 +58,6 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
             use sha2::{Digest, Sha256};
             extra.extend([
                 ("threads", json!(bfi_core::current_threads())),
-                ("device", json!(engine.device())),
                 ("outputHash", json!(hex::encode(Sha256::digest(tg_run.text.as_bytes())))),
             ]);
         }
@@ -58,7 +74,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
     let row = Row {
         model: path.display().to_string(),
         size: format_bytes(path.metadata().map(|m| m.len()).unwrap_or(0)),
-        backend: engine.device().to_string(),
+        backend: engine.device_report().device.clone(),
     };
     println!("| model | size | backend | test | t/s |");
     row.print(&format!("pp{pp}"), r.pp_ts);
@@ -82,7 +98,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
         let prompts = [copy_heavy_prompt()];
         let label = format!("spec-lookup k={}", spec.draft_len);
         compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
-            e.set_spec_lookup(on.then_some(spec)).expect("no draft model beside prompt lookup")
+            e.set_spec_lookup(on.then_some(spec))
         })?;
     }
     if engine.has_draft_model() && draft_len == 0 {
@@ -91,7 +107,7 @@ pub fn run(model: &str, pp: usize, tg: usize, flags: &EngineFlags, metrics_json:
         let prompts = ordinary_prompts(engine.tokenizer().model_chat_template());
         let label = format!("draft-model k={draft_len}");
         compare(&mut engine, &prompts, tg, &row, &label, |e, on| {
-            e.set_draft_len(if on { draft_len } else { 0 }).expect("draft model is loaded")
+            e.set_draft_len(if on { draft_len } else { 0 })
         })?;
     }
     Ok(())
@@ -197,19 +213,19 @@ fn compare(
     tg: usize,
     row: &Row,
     label: &str,
-    toggle: impl Fn(&mut Engine, bool),
+    toggle: impl Fn(&mut Engine, bool) -> Result<()>,
 ) -> Result<()> {
     let (mut plain_n, mut plain_s, mut fast_n, mut fast_s) = (0usize, 0.0f64, 0usize, 0.0f64);
     let mut identical = true;
     engine.reset_spec_stats();
     for prompt in prompts {
-        toggle(engine, true);
+        toggle(engine, true)?;
         let _ = engine.generate(prompt, greedy(2))?;
-        toggle(engine, false);
+        toggle(engine, false)?;
         let plain = timed_generate(engine, prompt, greedy(tg))?;
         plain_n += plain.timing.window_forwards();
         plain_s += plain.timing.decode_secs;
-        toggle(engine, true);
+        toggle(engine, true)?;
         let before = engine.spec_stats();
         let fast = timed_generate(engine, prompt, greedy(tg))?;
         fast_n += fast.timing.window_forwards();
@@ -219,7 +235,7 @@ fn compare(
         let head: String = prompt.chars().take(40).collect();
         eprintln!("{label}: prompt {head:?}… accepted {}/{}", after.accepted - before.accepted, after.drafted - before.drafted);
     }
-    toggle(engine, false);
+    toggle(engine, false)?;
     let plain_ts = tokens_per_sec(plain_n, plain_s);
     let fast_ts = tokens_per_sec(fast_n, fast_s);
     row.print(&format!("tg{tg} decode x{} (plain)", prompts.len()), plain_ts);
@@ -257,9 +273,40 @@ fn phase_line(st: &SpecStats, plain_step_s: f64) -> String {
     )
 }
 
+/// The toy file that `bfi-engine` tests its engines on.
+#[cfg(test)]
+#[path = "../../bfi-engine/tests/toy/mod.rs"]
+mod toy;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_speculation_the_engine_refuses_is_an_error_not_a_panic() {
+        // regression: `bfi bench --spec-lookup` panicked where the lookup cannot be turned on.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("toy.gguf");
+        std::fs::write(&file, toy::gguf()).unwrap();
+        let mut engine = Engine::load(&file).unwrap();
+        let row = Row { model: "toy".into(), size: "1 MiB".into(), backend: "cpu".into() };
+        let refused = compare(&mut engine, &["hi".into()], 2, &row, "spec-lookup", |_, _| anyhow::bail!("no batched verify"));
+        assert_eq!(refused.unwrap_err().to_string(), "no batched verify");
+    }
+
+    #[test]
+    fn regression_metrics_json_refuses_a_comparison_it_would_not_print() {
+        // regression: the lookup was dropped without a word.
+        check_metrics_json(&EngineFlags::default()).unwrap();
+        for (flags, mode) in [
+            (EngineFlags { spec_lookup: true, ..EngineFlags::default() }, "--spec-lookup"),
+            (EngineFlags { draft_model: Some("d.gguf".into()), ..EngineFlags::default() }, "--draft-model"),
+        ] {
+            // The model is never looked up: the flags are refused first.
+            let refused = run("no such model", 1, 1, &flags, true).unwrap_err().to_string();
+            assert!(refused.contains("--metrics-json") && refused.contains(mode), "{refused}");
+        }
+    }
 
     #[test]
     fn ordinary_prompts_are_distinct_chat_turns_in_the_template() {

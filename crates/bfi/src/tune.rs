@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sysinfo::{CpuRefreshKind, System};
+use sysinfo::System;
 
 use crate::cli::EngineFlags;
 use crate::store::{resolve_local_model, LocalModel};
@@ -121,10 +121,7 @@ fn identity(model: &Path, exe: &Path) -> Result<(String, usize)> {
     let logical = std::thread::available_parallelism()?.get();
     let physical = System::physical_core_count();
     let default = bfi_core::choose_threads(None, None, physical, logical);
-    let mut system = System::new();
-    system.refresh_cpu_list(CpuRefreshKind::nothing());
-    let cpu = system.cpus().first().context("unknown CPU")?.brand();
-    ensure!(!cpu.trim().is_empty(), "unknown CPU");
+    let cpu = bfi_core::cpu_name().context("unknown CPU")?;
     let mut hash = Sha256::new();
     hash.update(format!("v1 {cpu:?} {physical:?} {logical} {:?}", bfi_core::simd_level()));
     hash.update(file_stamp(exe)?);
@@ -136,15 +133,29 @@ fn identity(model: &Path, exe: &Path) -> Result<(String, usize)> {
     Ok((hex::encode(hash.finalize()), default))
 }
 
-fn eligible(model: &LocalModel, flags: &EngineFlags) -> bool {
-    let backend = env::var("BFI_BACKEND").unwrap_or_default();
+/// Whether an automatic choice runs on the CPU in this build. The `webgpu` feature alone (the
+/// release build) is not in the list: its automatic choice stays on the CPU.
+const AUTO_IS_CPU: bool = !cfg!(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "vulkan"));
+
+/// Whether `BFI_BACKEND` = `backend` is the CPU whatever the model. `fastest` is not: its
+/// measurement is kept for the default thread count.
+fn always_cpu(backend: &str) -> bool {
     let auto = backend.trim().is_empty() || backend.trim().eq_ignore_ascii_case("auto");
-    let cpu_build = !cfg!(any(feature = "cuda", feature = "rocm", feature = "metal", feature = "vulkan"));
-    (backend.trim().eq_ignore_ascii_case("cpu") || (auto && cpu_build))
+    backend.trim().eq_ignore_ascii_case("cpu") || (auto && AUTO_IS_CPU)
+}
+
+fn eligible(model: &LocalModel, flags: &EngineFlags) -> bool {
+    always_cpu(&env::var("BFI_BACKEND").unwrap_or_default())
         && env::var_os("BFI_THREADS").is_none() && env::var_os("RAYON_NUM_THREADS").is_none()
         && model.adapter.is_none() && model.trace_id.is_none()
         && model.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
         && flags.adapter.is_none() && flags.draft_model.is_none() && !flags.spec_lookup && flags.prefix_cache_mb.is_none()
+}
+
+/// What [`eligible`] asks of `bfi tune`, for its refusal.
+fn requirements() -> String {
+    let backend = if AUTO_IS_CPU { "BFI_BACKEND unset, auto or cpu" } else { "BFI_BACKEND=cpu" };
+    format!("tune requires a plain local GGUF on the CPU ({backend}) without BFI_THREADS or RAYON_NUM_THREADS overrides")
 }
 
 fn directory() -> PathBuf {
@@ -189,30 +200,9 @@ fn trial(exe: &Path, model: &Path, threads: usize) -> Result<Sample> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-/// Only a successful exclusive open gives this process a temporary file to clean up.
-fn publish(temporary: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(temporary)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(temporary, target));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
-}
-
 pub(super) fn run(model: &str) -> Result<()> {
     let local = resolve_local_model(model)?;
-    ensure!(eligible(&local, &EngineFlags::default()),
-        "tune requires a plain local GGUF on CPU without BFI_THREADS or RAYON_NUM_THREADS overrides");
+    ensure!(eligible(&local, &EngineFlags::default()), requirements());
     let path = bf_home::canonicalize(&local.path)?;
     let exe = env::current_exe()?;
     let (key, default) = identity(&path, &exe)?;
@@ -232,7 +222,7 @@ pub(super) fn run(model: &str) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let target = dir.join(format!("{key}.json"));
     let temporary = dir.join(format!("{key}.{}.tmp", std::process::id()));
-    publish(&temporary, &target, &serde_json::to_vec(&profile)?)?;
+    bf_home::replace_file(&temporary, &target, &serde_json::to_vec(&profile)?)?;
     match winner {
         Some(n) => println!("bfi run will use {n} CPU threads for this model"),
         None => println!("No qualifying gain. Keeping the default {default} CPU threads."),

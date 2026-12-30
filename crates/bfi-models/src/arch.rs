@@ -130,6 +130,10 @@ pub trait Model: Send + Sync {
         let _ = (tokens, pos, state);
         anyhow::bail!("architecture '{}' has no embedding pass", self.architecture())
     }
+    /// Whether [`Self::embed_last`] has a pass to run.
+    fn embeds(&self) -> bool {
+        false
+    }
     fn state_layout(&self) -> StateLayout;
     /// An empty sequence with room for `n_ctx` tokens. Fallible, because a device can run
     /// out of memory; host memory is what the default allocates.
@@ -145,6 +149,16 @@ pub trait Model: Send + Sync {
     /// What a [`Self::new_state`] can do, known before one is allocated.
     fn state_caps(&self) -> StateCaps {
         self.state_layout().caps()
+    }
+    /// How many [`Self::new_state`] may be out at once: a device that holds one sequence's
+    /// memory, made at load, says 1.
+    fn max_states(&self) -> usize {
+        usize::MAX
+    }
+    /// Whether verifying a draft with [`Self::forward_each`] can pay: false where each row is
+    /// a device pass and a readback of its own.
+    fn batched_verify(&self) -> bool {
+        true
     }
     /// MTP / next-n tensors loaded but not run. Default 0.
     fn mtp_loaded(&self) -> usize {

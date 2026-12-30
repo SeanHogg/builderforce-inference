@@ -366,6 +366,9 @@ impl Model for Qwen3Model {
         crate::embed::l2_normalise(&mut v);
         Ok(v)
     }
+    fn embeds(&self) -> bool {
+        true
+    }
 
     fn state_layout(&self) -> StateLayout {
         self.cfg.state_layout()

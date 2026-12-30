@@ -12,5 +12,5 @@ pub enum CoreError {
     #[error("row id {id} out of range (n={n})")]
     RowId { id: i32, n: usize },
     #[error("BFI_BACKEND={name}: {why}; available: {available}")]
-    BackendUnavailable { name: String, why: &'static str, available: String },
+    BackendUnavailable { name: String, why: String, available: String },
 }

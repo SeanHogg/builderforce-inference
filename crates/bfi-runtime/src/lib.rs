@@ -26,6 +26,9 @@ pub mod digest;
 // `own_model.serve` metrics: native timers around a load and a generation.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod serve_metrics;
+// `BFI_BACKEND=fastest`: CPU or GPU, by a measurement kept in the user's directory.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod device_choice;
 #[cfg(test)]
 mod test_work;
 mod tokenize;
@@ -37,8 +40,8 @@ pub use chat::{
 };
 pub use draft_sync::{check_draft_vocab, resync_keep};
 pub use engine::{
-    mix_decode, run_queued, Engine, EngineOptions, ForwardOnlyRun, GreedyTrace, LoraDir, SpecDraft, SpecLookup, SpecStats, TextEvent,
-    TokenEvent, Verdict, DEFAULT_PREFIX_CACHE_BYTES,
+    mix_decode, run_queued, DeviceReport, DeviceUsage, Engine, EngineOptions, FeatureState, ForwardOnlyRun, GreedyTrace, LoraDir, SpecDraft,
+    SpecLookup, SpecStats, TextEvent, TokenEvent, Verdict, DEFAULT_PREFIX_CACHE_BYTES,
 };
 pub use bfi_prefix::{Hit as PrefixHit, PrefixCache};
 /// A refused LoRA adapter, typed, and the name of the configuration file one is read from,

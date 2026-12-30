@@ -14,6 +14,7 @@ use crate::engine::{EngineOptions, LoraDir};
 use crate::manifest::{is_tenant_dir_name, tally, tenant_artifact_id, Provenance, MANIFEST_FILE, TENANT_DIR};
 
 mod resolve;
+mod root;
 mod tenant;
 mod walk;
 
@@ -317,5 +318,7 @@ fn aliases_in(store: &Path) -> Result<AliasMap> {
 
 #[cfg(test)]
 mod growth_tests;
+#[cfg(test)]
+mod linked_tenant_tests;
 #[cfg(test)]
 mod tests;

@@ -32,7 +32,7 @@ use super::{Gpu, ResidentError};
 /// token of a 28-layer model, so 10 minutes is far beyond the slowest software adapter.
 /// A prefill waits once per chunk, not once per prompt. A shader compiling holds up the
 /// call that launches it, inside one poll, and one poll counts for two rechecks at most.
-const LIMIT: Duration = Duration::from_secs(600);
+pub(super) const LIMIT: Duration = Duration::from_secs(600);
 
 /// How often whoever drives a wait must poll it again although nothing woke it, for
 /// [`LIMIT`] to be seen: [`block_on`] does natively, `bfi-web` with a timer.
@@ -63,7 +63,12 @@ pub(super) struct Watched<F> {
 
 impl<F> Watched<F> {
     pub(super) fn new(wait: F, health: DeviceHealth) -> Self {
-        Self { wait, health, ticket: None, limit: LIMIT, waited: Waited::new(RECHECK, Instant::now()) }
+        Self::within(LIMIT, wait, health)
+    }
+
+    /// A wait with a limit of its own.
+    pub(super) fn within(limit: Duration, wait: F, health: DeviceHealth) -> Self {
+        Self { wait, health, ticket: None, limit, waited: Waited::new(RECHECK, Instant::now()) }
     }
 }
 
@@ -104,10 +109,15 @@ impl Gpu {
     /// Await the device's answer.
     pub(super) async fn wait<F: Future>(&self, answer: F) -> Result<F::Output, ResidentError> {
         let answer = pin!(answer);
-        Watched::new(answer, self.health.clone()).await.map_err(|stopped| match stopped {
+        Watched::new(answer, self.health.clone()).await.map_err(|stopped| self.stopped(stopped))
+    }
+
+    /// The error of a wait that ended without its answer.
+    pub(super) fn stopped(&self, stopped: Stopped) -> ResidentError {
+        match stopped {
             Stopped::Lost(why) => ResidentError::DeviceLost(why),
             Stopped::Panicked(panic) => self.lost_or_resume(panic),
-        })
+        }
     }
 
     /// A CubeCL call that blocks for the device thread's answer.

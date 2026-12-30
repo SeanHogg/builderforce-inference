@@ -243,18 +243,32 @@ pub fn select_backend_from(requested: Option<&str>) -> Result<Box<dyn Backend>, 
 }
 
 /// The backend `requested` names, opened; `None` when the choice is automatic.
-fn named_backend(requested: Option<&str>) -> Result<Option<Box<dyn Backend>>, CoreError> {
-    let named = requested.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"));
-    let Some(name) = named else {
+pub(crate) fn named_backend(requested: Option<&str>) -> Result<Option<Box<dyn Backend>>, CoreError> {
+    let Some(name) = requested_name(requested) else {
         return Ok(None);
     };
-    let refuse = |why| CoreError::BackendUnavailable {
+    let kind = known_kind(name)?;
+    open_backend(kind).map(Some).ok_or_else(|| unavailable(name, "not in this build, or no such device opened"))
+}
+
+/// The name in `requested`; `None` when the choice is automatic.
+pub(crate) fn requested_name(requested: Option<&str>) -> Option<&str> {
+    requested.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"))
+}
+
+/// The kind `name` means, or the refusal of a name bfi does not know.
+pub(crate) fn known_kind(name: &str) -> Result<DeviceKind, CoreError> {
+    named_kind(name).ok_or_else(|| unavailable(name, "not a backend bfi knows"))
+}
+
+/// Why `name` cannot be honoured, and what can: only here is a device nobody named probed.
+pub(crate) fn unavailable(name: &str, why: impl Into<String>) -> CoreError {
+    let opens = |k: &DeviceKind| device_available(*k) || crate::gpu::probe_resident(*k).is_some_and(|adapter| adapter.is_ok());
+    CoreError::BackendUnavailable {
         name: name.to_string(),
-        why,
-        available: DEVICE_PROBE_ORDER.into_iter().filter(|k| device_available(*k)).map(DeviceKind::as_str).collect::<Vec<_>>().join(", "),
-    };
-    let kind = named_kind(name).ok_or_else(|| refuse("not a backend bfi knows"))?;
-    open_backend(kind).map(Some).ok_or_else(|| refuse("not in this build, or no such device opened"))
+        why: why.into(),
+        available: DEVICE_PROBE_ORDER.into_iter().filter(opens).map(DeviceKind::as_str).collect::<Vec<_>>().join(", "),
+    }
 }
 
 /// [`DeviceKind::parse`], where the names for "the GPU" mean Metal on macOS.
@@ -266,18 +280,8 @@ fn named_kind(name: &str) -> Option<DeviceKind> {
     DeviceKind::parse(name)
 }
 
-/// [`select_backend_from`] the `BFI_BACKEND` environment variable.
-pub fn backend_from_env() -> Result<Box<dyn Backend>, CoreError> {
-    select_backend_from(env_request().as_deref())
-}
-
-/// Whether [`backend_from_env`] can do what `BFI_BACKEND` asks, for a server to check when
-/// it starts. The automatic choice always can, so no device is opened for it.
-pub fn check_backend_env() -> Result<(), CoreError> {
-    named_backend(env_request().as_deref()).map(drop)
-}
-
-fn env_request() -> Option<String> {
+/// What the `BFI_BACKEND` environment variable asks for.
+pub(crate) fn env_request() -> Option<String> {
     requested(std::env::var_os("BFI_BACKEND"))
 }
 

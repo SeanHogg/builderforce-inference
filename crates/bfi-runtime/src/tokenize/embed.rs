@@ -64,6 +64,12 @@ impl EmbedRefusal {
         Self::of_reading(h, recipe).or_else(|| Self::of_weights(h, recipe)).or_else(|| Self::of_width(h, recipe))
     }
 
+    /// Whether the file says that it is for embedding: it declares a pooling, or its model has
+    /// a recipe of its own.
+    pub(crate) fn concerns(h: &ModelHeader) -> bool {
+        h.arch_value("pooling_type").is_some() || EmbedRecipe::of(h) != &EmbedRecipe::GENERAL
+    }
+
     /// Where the vector would be read: the pooling and the end token.
     fn of_reading(h: &ModelHeader, recipe: &EmbedRecipe) -> Option<Self> {
         let declared = match Self::declares_last_token(h) {

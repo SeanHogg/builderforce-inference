@@ -14,6 +14,16 @@ use crate::state::SeqState;
 /// `bfi-web` maps it to the `context_exceeded:` JS error (both backends).
 pub const CONTEXT_EXCEEDED: &str = "context_exceeded";
 
+/// `prompt` cut for feeding `group` tokens at a time: the leading whole groups, whose logits
+/// nobody needs, and the last group (the remainder, or a full one), which carries them.
+pub fn prompt_groups(prompt: &[u32], group: usize) -> (&[u32], &[u32]) {
+    let tail = match prompt.len() % group {
+        0 => group,
+        rest => rest,
+    };
+    prompt.split_at(prompt.len() - tail.min(prompt.len()))
+}
+
 pub struct Session {
     model: Box<dyn Model>,
     state: SeqState,
@@ -121,5 +131,25 @@ impl Session {
         }
         let start = self.state.n as i32;
         Ok((start..start + tokens.len() as i32).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_groups;
+
+    #[test]
+    fn a_prompt_ends_in_the_group_that_carries_its_logits() {
+        let ids: Vec<u32> = (0..9).collect();
+        let cut = |n: usize, group| {
+            let (lead, last) = prompt_groups(&ids[..n], group);
+            assert_eq!([lead, last].concat(), ids[..n]);
+            (lead.len(), last.len())
+        };
+        assert_eq!(cut(9, 4), (8, 1));
+        assert_eq!(cut(8, 4), (4, 4), "a full group, not an empty one");
+        assert_eq!(cut(3, 4), (0, 3));
+        assert_eq!(cut(4, 4), (0, 4));
+        assert_eq!(cut(0, 4), (0, 0));
     }
 }

@@ -12,7 +12,8 @@ default = []
 # WebGPU on wasm32, wgpu on Vulkan / Metal / DX12 natively.
 webgpu = ["bfi-core/webgpu", "bfi-models/webgpu"]
 # Tests only, never in a shipped build: lose the device for real, or fill its memory.
-test-hooks = ["webgpu", "bfi-core/test-hooks"]
+# bfi-runtime's own GPU engine is tested here too, against this crate's.
+test-hooks = ["webgpu", "bfi-core/test-hooks", "bfi-runtime/webgpu"]
 
 # Its own process: it destroys the process's one device.
 [[test]]
@@ -27,6 +28,24 @@ required-features = ["test-hooks"]
 # Its own process too: it makes allocations on the process's one device fail.
 [[test]]
 name = "gpu_out_of_memory"
+required-features = ["test-hooks"]
+
+# Processes of their own too: `BFI_BACKEND` and the device are the process's, one loses the
+# device and one must never have asked for it.
+[[test]]
+name = "runtime_gpu"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "runtime_lost"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "runtime_auto"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "runtime_fastest"
 required-features = ["test-hooks"]
 
 # Its own process too: its allocator refuses large allocations.

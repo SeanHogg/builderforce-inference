@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::root::StoreRoot;
 use super::{InstalledModel, StoreRefusal};
-use crate::manifest::{is_tenant_dir_name, tally, under_store_tenant, TENANT_DIR};
+use crate::manifest::{is_tenant_dir_name, tally, TENANT_DIR};
 
 /// Why a symlinked folder in the store is reported, never walked.
 pub(super) const SYMLINKED_FOLDER: &str = "symlinked folder is not walked; link the .gguf files instead";
@@ -32,35 +33,30 @@ pub(super) struct Walked {
 ///   ([`bf_home::same_file`]) is skipped silently (its artifacts are read through their
 ///   manifests); any other (a separate `Tenant/` where the filesystem tells it from
 ///   `tenant`, as on Linux) is refused, never listed, so the walk and a request name
-///   ([`under_store_tenant`]) agree on every filesystem.
-/// - A symlinked folder is never descended (no loop, no way round the `tenant/` skip): it is
-///   reported ([`SYMLINKED_FOLDER`]), so `bfi ls` names it.
+///   ([`StoreRoot::is_tenants`]) agree on every filesystem.
+/// - `<store>/tenant` may be a link (the artifacts moved to another drive). It is the store's
+///   own all the same, and the folder it leads to is skipped too when it lies in the store.
+/// - Any other symlinked folder is never descended (no loop, no way round the `tenant/` skip):
+///   it is reported ([`SYMLINKED_FOLDER`]), so `bfi ls` names it.
 /// - A symlinked `.gguf` (an import that fell back to a symlink, e.g. `bfi import ollama`)
 ///   is followed: listed when it resolves to a file, refused when it is dangling, resolves
-///   to a folder, or resolves under the store's tenant folder ([`under_store_tenant`]).
+///   to a folder, or resolves under the store's tenant folder ([`StoreRoot::is_tenants`]).
 /// - An entry removed while the walk runs (`NotFound`) is skipped; any other failure to
 ///   read one is reported, and the walk goes on ([`readable`]).
 pub(super) fn plain_models(store: &Path) -> Result<Walked> {
-    tally::fs_call();
-    let root = bf_home::canonicalize(store).with_context(|| format!("read {}", store.display()))?;
-    let tenant_dir = store.join(TENANT_DIR);
-    tally::fs_call();
-    let tenant = match bf_home::canonicalize(&tenant_dir) {
-        Ok(real) => Some(real),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("read {}", tenant_dir.display())),
-    };
-    let mut walk = Walk { root, tenant, found: Walked::default() };
+    let root = StoreRoot::of(store)?;
+    let mut walk = Walk { own_link: store.join(TENANT_DIR), tenant_in: root.tenant_in(store), root, found: Walked::default() };
     let entries = std::fs::read_dir(store).with_context(|| format!("read {}", store.display()))?;
     walk.entries(store, entries, true)?;
     Ok(walk.found)
 }
 
 struct Walk {
-    /// The canonical store root.
-    root: PathBuf,
-    /// The canonical `<store>/tenant`, when there is one.
-    tenant: Option<PathBuf>,
+    root: StoreRoot,
+    /// `<store>/tenant`, any link there not followed.
+    own_link: PathBuf,
+    /// [`StoreRoot::tenant_in`] the store walked.
+    tenant_in: Option<PathBuf>,
     found: Walked,
 }
 
@@ -72,10 +68,12 @@ impl Walk {
             let path = entry.path();
             let Some(kind) = readable(entry.file_type(), &path, &mut self.found.refused) else { continue };
             if kind.is_symlink() {
-                self.symlink(path);
+                self.symlink(path, at_root)?;
             } else if kind.is_dir() {
                 if at_root && is_tenant_named(&path) {
-                    self.tenant_area(path)?;
+                    self.tenant_area(path, bf_home::same_file)?;
+                } else if self.tenant_in.as_ref() == Some(&path) {
+                    // What a linked `tenant` leads to: read through its manifests only.
                 } else if let Some(sub) = readable(std::fs::read_dir(&path), &path, &mut self.found.refused) {
                     self.entries(&path, sub, false)?;
                 }
@@ -90,35 +88,36 @@ impl Walk {
     }
 
     /// A symlink in the store: a `.gguf` link is listed or refused ([`Self::link`]); a
-    /// symlinked folder is refused ([`SYMLINKED_FOLDER`]); a link to any other file, or a
-    /// dangling one that is not a `.gguf`, is not a model and is skipped.
-    fn symlink(&mut self, path: PathBuf) {
+    /// symlinked folder is refused ([`SYMLINKED_FOLDER`]), except one at the root with a tenant
+    /// name ([`Self::tenant_area`]); a link to any other file, or a dangling one that is not a
+    /// `.gguf`, is not a model and is skipped.
+    fn symlink(&mut self, path: PathBuf, at_root: bool) -> Result<()> {
         if is_gguf(&path) {
             match self.link(&path) {
                 Ok(size) => self.push(path, size),
                 Err(reason) => self.refuse(path, reason),
             }
-            return;
+            return Ok(());
         }
         match std::fs::metadata(&path) {
+            Ok(md) if md.is_dir() && at_root && is_tenant_named(&path) => self.tenant_area(path, bf_home::same_link)?,
             Ok(md) if md.is_dir() => self.refuse(path, SYMLINKED_FOLDER.into()),
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => self.refuse(path, format!("symlink: {e}")),
         }
+        Ok(())
     }
 
-    /// A root folder whose name is reserved for tenant artifacts ([`is_tenant_dir_name`]) is
-    /// never walked. The store's own `tenant/` (the one tenant artifacts are read from) is
-    /// skipped silently; any other (`Tenant/`, `tenant./` where the filesystem tells them
-    /// apart) is refused ([`RESERVED_FOLDER`]), so `bfi ls` names it.
-    fn tenant_area(&mut self, path: PathBuf) -> Result<()> {
-        let the_tenant_dir = match &self.tenant {
-            Some(tenant) => {
-                tally::fs_call();
-                bf_home::same_file(&path, tenant).with_context(|| format!("read {}", path.display()))?
-            }
-            None => false,
+    /// A root folder, or a link to one, whose name is reserved for tenant artifacts
+    /// ([`is_tenant_dir_name`]) is never walked. The store's own `tenant/` (the one tenant
+    /// artifacts are read from) is skipped silently; any other (`Tenant/`, `tenant./` where the
+    /// filesystem tells them apart) is refused ([`RESERVED_FOLDER`]), so `bfi ls` names it.
+    /// `is_own` compares `path` to `<store>/tenant`.
+    fn tenant_area(&mut self, path: PathBuf, is_own: fn(&Path, &Path) -> std::io::Result<bool>) -> Result<()> {
+        let the_tenant_dir = self.root.tenant().is_some() && {
+            tally::fs_call();
+            is_own(&path, &self.own_link).with_context(|| format!("read {}", path.display()))?
         };
         if !the_tenant_dir {
             self.refuse(path, RESERVED_FOLDER.into());
@@ -133,7 +132,7 @@ impl Walk {
             return Err("symlink resolves to a folder, not a GGUF file".into());
         }
         let real = bf_home::canonicalize(path).map_err(|e| format!("symlink: {e}"))?;
-        if under_store_tenant(&real, &self.root) {
+        if self.root.is_tenants(&real) {
             return Err(format!("symlink resolves into the store's {TENANT_DIR}/ folder (tenant artifacts are served only through their manifest)"));
         }
         Ok(md.len())

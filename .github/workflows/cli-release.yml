@@ -99,6 +99,10 @@ jobs:
         run: |
           cargo check -p bfi-core --features vulkan --tests
           cargo test -p bfi-core --features webgpu --no-run
+          cargo check -p bfi -p bfi-server -p bfi-runtime --features bfi/webgpu --tests
+      # The release build has a GPU feature, and its automatic choice is still the CPU.
+      - name: Test that the release build tunes the CPU
+        run: cargo test -p bfi --features webgpu --lib tune::
       - name: Install Teach test dependencies
         run: |
           sudo apt-get update
@@ -222,8 +226,14 @@ jobs:
       # Before the build: the binary carries the notices of the toolchain that compiles it.
       - name: Add the Rust standard library notices
         run: node scripts/rust-std-notices.mjs add
+      # Two builds: in one, cargo would give bf-context, which shares the engine crates, the GPU
+      # code of `webgpu` too. scripts/crate-notices.mjs lists the same features.
       - name: Build bfi and bf-context
-        run: cargo build --release --locked -p bfi -p bf-context --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p bfi --features webgpu --target ${{ matrix.target }}
+          cargo build --release --locked -p bf-context --target ${{ matrix.target }}
       # The teach helper drives the desktop (UI Automation / Accessibility): no Linux asset.
       - name: Build bf-teach-helper
         if: runner.os != 'Linux'

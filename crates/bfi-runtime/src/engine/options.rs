@@ -82,10 +82,19 @@ pub struct EngineOptions {
     pub prefix_cache_bytes: usize,
     /// `None` (default) = the base model as it is. The draft model never takes it.
     pub lora_adapter: Option<LoraDir>,
+    /// With `BFI_BACKEND=fastest`: forget what was measured for the model, or that its GPU
+    /// failed, and measure again. Once per model in a process; other devices ignore it.
+    pub reprobe: bool,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { spec_lookup: None, spec_draft: None, prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES, lora_adapter: None }
+        Self {
+            spec_lookup: None,
+            spec_draft: None,
+            prefix_cache_bytes: DEFAULT_PREFIX_CACHE_BYTES,
+            lora_adapter: None,
+            reprobe: false,
+        }
     }
 }

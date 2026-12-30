@@ -265,6 +265,22 @@ mod tests {
         assert!(dir.path().join("tenant").exists(), "never above the artifact");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn regression_rm_through_a_linked_tenant_root_removes_only_that_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, real) = (root.path().join("store"), root.path().join("tenants"));
+        fs::create_dir_all(&store).unwrap();
+        for id in ["x", "y"] {
+            fs::create_dir_all(real.join(id)).unwrap();
+            fs::write(real.join(id).join("manifest.json"), b"{not json").unwrap();
+        }
+        std::os::unix::fs::symlink(&real, store.join("tenant")).unwrap();
+        remove_from_store(&store, "tenant/x").unwrap();
+        assert!(!real.join("x").exists() && real.join("y").exists());
+        assert!(store.join("tenant").symlink_metadata().unwrap().is_symlink(), "the link stays");
+    }
+
     #[test]
     fn regression_rm_selects_a_tenant_model_only_by_its_tenant_name() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 # GPU by default in `bfi serve`
 
-Status: design, reviewed once. Step 1 is built (`3b233b5`). The rest is not, unless it says so.
+Status: steps 1, 2, 3 and 6 are built. The GPU is opt-in: `BFI_BACKEND` names it, or is `fastest`, which measures. Steps 4, 5, 7, 8 and 9 are open. The GPU engine of `bfi run` and `bfi serve` has not run on a physical GPU yet.
 
 Every figure is labelled:
 
@@ -25,13 +25,13 @@ There are two engines:
 | Area | bfi-runtime (CPU) | Resident GPU |
 |---|---|---|
 | Architectures | qwen3, qwen35 hybrid, llama/Mistral, gemma3, phi3 | qwen3 |
-| Weight formats | F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q1_0, PQ2_0, PTQ1_0 | Q1_0, Q8_0, F16, F32. **Q4_K_M cannot run** |
+| Weight formats | F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, Q1_0, PQ2_0, PTQ1_0 | Q1_0, Q8_0, F16, F32; natively also Q4_K and Q6_K (so Q4_K_M) |
 | KV types | f32, f16, q8_0 | f32, f16 |
 | Sequences | one `SeqState` per slot | one, held inside the model |
 | `forward_each` | one batched pass | none; one forward per token |
 | Embeddings | yes | refused |
 | LoRA | yes | yes, merged on the CPU and uploaded as F16 |
-| Prefix cache | whole snapshots and pages | `export_kv` / `import_kv`, read back to the host |
+| Prefix cache | whole snapshots and pages | `export_kv` / `restore_rows`, read back to the host |
 | Rewind | yes, for KV-only state | yes: it only lowers `n_past` |
 
 ## One engine
@@ -133,8 +133,8 @@ A recurrent snapshot covers the whole state at one point, not a range of rows. S
 
 **Off is visible.** The engine computes a feature report once, at load, from `StateCaps` and the options:
 
-- **Log:** one line per feature turned off, naming the feature and the reason. Example: `speculation off: this model's GPU state has no batched verify`.
-- **Health and `/api/ps`:** `features: [{ name, on, reason }]`.
+- **Log:** one line per feature that was asked for and is off, naming the feature and the reason. Example: `embeddings off: a model on the GPU gives logits, not hidden states`.
+- **`/api/ps`:** `features: [{ name, on, reason }]`, every feature.
 - **Metrics:** `specActive` and `prefixCacheActive`, so a slow run can be explained afterwards.
 - A feature the user asked for explicitly (`--spec-draft`) that cannot run is an error at load, not an "off".
 
@@ -221,14 +221,15 @@ Order: ship with the full row (correct in every case), measure, then add greedy,
 
 ## 3. The probe
 
-`BFI_BACKEND` or `--device` skips it. Otherwise it runs at the first load of a model, when the cache has no answer.
+**Built**, for `BFI_BACKEND=fastest` only: it runs at the first load of a model, when the cache has no answer. Until step 8 an unset `BFI_BACKEND` is the CPU and asks no driver for anything. A device named by `BFI_BACKEND` skips the probe.
 
 ### What it runs
 
 1. **Screens that need no GPU work.** Any of these gives CPU, with that reason:
    - no adapter, or a software adapter;
    - an architecture, weight format or KV type the resident path lacks;
-   - weights plus the smallest useful KV do not fit the memory estimate.
+   - a file for embedding, or speculative decoding asked for;
+   - weights plus the smallest useful KV do not fit the memory estimate. That is three quarters of the RAM for a GPU that shares it. A discrete GPU's free memory is not known before the load, so only its buffer limits are checked.
 2. **Load on both devices.** Weights go to the CPU engine as today, and to the GPU. See [Memory while probing](#memory-while-probing).
 3. **CPU warm-up, not timed.** One 64-token prefill chunk and one decode step, to bring the weights into memory.
 4. **CPU prefill, timed.** Up to 4 chunks of 64 tokens.
@@ -236,6 +237,8 @@ Order: ship with the full row (correct in every case), measure, then add greedy,
 6. **GPU warm-up, not timed.** One 64-token chunk and one step. This compiles the pipelines.
 7. **GPU prefill and decode, timed.** The same work as the CPU's. The clock stops after a readback, not after the enqueue, and each decode step includes the full logits readback, because that is what serving pays.
 8. **Release the loser's weights and KV.**
+
+The GPU is timed under the busy scope that every served GPU request holds open, with its extra submissions, readbacks and polling core, so the choice reflects what serving costs.
 
 Tokens are a fixed pattern of valid ids. Prefill and decode are recorded separately.
 
@@ -256,7 +259,7 @@ The cache stores the four rates (prefill and decode, on each device). It does no
 
 `time(device) = prompt / prefill_rate(device) + output / decode_rate(device)`
 
-- `prompt` and `output` are inputs. They start at 1,024 and 256 (**estimated**) and are replaced by the averages of this server's own requests once it has some.
+- `prompt` and `output` are inputs. They are 1,024 and 256 (**estimated**). Replacing them with the averages of this server's own requests is not built.
 - The GPU is chosen when `time(gpu) × 1.15 <= time(cpu)` (**estimated** margin).
 - So a different workload, or a different margin in a later version, changes the choice at the next load without a new probe. A running server does not switch, because the loser's weights are gone.
 - One device serves both phases, because splitting them would copy the KV across.
@@ -278,18 +281,27 @@ There is no total bound until the three unmeasured rows have numbers. They must 
 
 ### Cache
 
-- **Where:** `~/.builderforce/device-choice.json`, resolved with `bf_home::env_or_home` as the model store is. A file that cannot be read or parsed is reported and treated as empty.
+- **Where:** `~/.builderforce/device-choice.json`, or the file `BFI_DEVICE_CACHE` names. A file that cannot be read or parsed is reported and treated as empty.
 - **Key:** adapter name, vendor id, device id, device type, backend, driver and driver version; the model's shape (architecture, layers, widths, weight formats) and KV type; bfi version; CPU name and thread count.
-- **Value:** the four rates, the CPU load seen before the probe, and the date; or "failed" with the reason. Not the choice (see above).
+- **Value:** the four rates with the CPU load seen and the date, a failure with its reason and date, or both side by side. Not the choice (see above).
 
 A new probe runs when:
 
 - any part of the key changes, which includes a driver or bfi update;
-- the user passes `--reprobe`.
+- the user passes `--reprobe`. `bfi serve --reprobe` forgets each key once, not at every load. It also forgets the marker of the adapter request (section 6);
+- the earlier result was not cached, or a failure without rates has expired.
 
-Out of memory or a lost device marks the entry failed. That key then uses the CPU until the key changes or `--reprobe` is passed.
+What a failure on the GPU records, decided by its error code and never by its text:
 
-If other programs use more than 25% of the CPU before the probe (**estimated** threshold), the result is used for this run and not cached.
+| Failure | Recorded |
+|---|---|
+| Out of memory, or a lost device | The key uses the CPU for 24 hours. The rates stay beside the failure, so after that the choice returns to them without a new probe. A failure dated in the future counts as expired |
+| Two attempts in a row that ended the process | The key uses the CPU until it changes or `--reprobe` is passed |
+| Anything else: the GPU did not open in time, a read failed, an error without a code | Nothing. This load uses the CPU and says why |
+
+If other programs use more than 25% of the CPU before or after the CPU's measurement (**estimated** threshold), the result is used for this run and not cached.
+
+**One probe at a time.** Two probes at once would each measure the other's load, so a probe holds an OS file lock beside the cache from before its first load to its end. Another bfi waits for it for up to 60 s, then looks in the cache again. If the lock is still held, that load uses the CPU with the reason "not measured: another bfi is still measuring", and records nothing. The lock covers the processes that share one cache file, which is one user's.
 
 ### What the user sees
 
@@ -298,12 +310,12 @@ If other programs use more than 25% of the CPU before the probe (**estimated** t
 ```
 NAME          DEVICE                    WHY
 qwen3-4b      AMD Radeon Graphics       probe: 1.4x faster than CPU
-llama-3-8b    cpu                       Q4_K is not supported on the GPU
+llama-3-8b    cpu                       the GPU engine does not run llama
 ```
 
 (Example text, not measurements.)
 
-`/api/ps`, health and the load log carry the same fields: `device`, `deviceReason`, and the measured rates where a probe ran.
+`/api/ps` and the load log carry the same: the device and the reason, which includes the measured rates where a probe ran. `/health` needs no API key, so it says the `device` and nothing else about the machine.
 
 **Built:** the DEVICE column of `bfi ps` comes from `/api/ps`, the device the loaded engine runs on, and not from `BFI_BACKEND` in the `bfi ps` process.
 
@@ -317,28 +329,37 @@ The native backend is Vulkan on Windows and Linux, and Metal on macOS. DX12 is n
 
 ## 5. No silent fallback
 
-`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built**: a load fails with it (`backend_from_env()`), and `bfi serve` checks a named backend when it starts and stops there (`check_backend_env()`). Automatic choice logs the device and the reason.
+`BFI_BACKEND` naming an unknown or unavailable backend is an error that lists what is available. **Built**: a load fails with it (`device_from_env()`), and `bfi serve` checks a named backend when it starts and stops there (`check_backend_env()`). Automatic choice logs the device and the reason.
 
 ## 6. Failure
 
 | Failure | Behaviour |
 |---|---|
-| Out of memory at load | Retry with a smaller KV (bfi-engine does this today). Then automatic choice loads on the CPU and says why; an explicit GPU request fails with the reason |
-| Out of memory during a request | That request fails with the reason and the slot is reset. Later requests continue on the GPU |
-| Device lost while serving | Every running request fails with a clear message. The key is marked failed, the CPU model is loaded, and later requests use it |
+| Out of memory at load | Retry with a smaller KV (bfi-engine does this today). Then automatic choice loads on the CPU, says why, and keeps that model off the GPU for 24 hours; an explicit GPU request fails with the reason |
+| Out of memory during a request | That request fails with `gpu_out_of_memory` and the slot is reset. Once its buffers are dropped, the pool's free pages go back to the driver, because CubeCL keeps a page whose allocation failed and would hand it out again. Both engines do this through `Qwen3Resident::discard_failed_work`. Later requests continue on the GPU. The reported peak includes that request: the pool is sampled before it is released |
+| A finished answer cannot be cached | The answer is still given. bfi-engine says why in `prefixCacheError`; `bfi serve` logs it. Only a lost device fails the turn |
+| Another model is asked for | The new name is resolved first; an unknown name drops nothing. A model on the GPU is then dropped before the next one loads, because both may not fit. A model on the CPU is dropped after. If the load fails after a GPU model was dropped, no model is loaded. The next request loads the one it names; one that names none gets the dropped model, loaded again. A model dropped because its file changed or its GPU is gone is not remembered |
+| Device lost while serving | Every running request fails with a clear message. With automatic choice the key is marked failed for 24 hours, and the next request loads the CPU model. A GPU asked for by name keeps failing with the reason |
 | A driver call that never returns | **Open gap**, see "Open gaps in device loss" |
-| Fault inside the driver | It kills the process and no in-process code can catch it. The marker below makes the next start skip the GPU for that model and say so |
+| Fault inside the driver | It kills the process and no in-process code can catch it. With the marker below, the second in a row makes the next start skip the GPU for that model and say so |
 
-**Why a lost device does not replay the request on the CPU.** The CPU weights were released after the probe, so a replay means reading the whole model again in the middle of a request, then the whole prompt at CPU speed. That time is **unmeasured**; it is at least one full model load. Failing at once is honest, and the client can retry. The first request after the failure waits for the CPU load, and health reports `loading` with the reason until it is done.
+**Why a lost device does not replay the request on the CPU.** The CPU weights were released after the probe, so a replay means reading the whole model again in the middle of a request, then the whole prompt at CPU speed. That time is **unmeasured**; it is at least one full model load. Failing at once is honest, and the client can retry. The first request after the failure waits for the CPU load, and `/api/ps` then gives the loss as the reason for the CPU.
 
-**The marker.** Written just before the probe or a load first touches the GPU, and removed when that work ends, whether it succeeded or returned an error. Only a crash leaves it behind.
+**The marker.** Written just before the probe or a load first touches the GPU, and removed when that work ends, whether it succeeded or returned an error. Only a process that ends in the middle leaves it behind: a crash, but also Ctrl-C, a kill or a power cut.
 
 - It is one file per cache key, so one model that crashes the driver does not turn the GPU off for the others.
-- It holds the process id. A marker whose process still runs means another bfi is probing, not a crash.
-- A leftover marker turns that key into a failed entry, with the reason "the last attempt ended the process". `--reprobe` or a changed key (a new driver, a new bfi) tries again.
+- The process holds an OS file lock on it for as long as it lives, and the system releases the lock however the process ends. A locked marker means another bfi is probing or loading; one that can be locked was left behind. A load whose rates are known waits up to 60 s for it, because reading 8 GB at 200 MB/s takes 40 s (**estimated**), and then uses the CPU for that load. The process id in it is for people and is never looked up, so a reused id cannot hide a crash.
+- **Two in a row.** One leftover marker may be an interruption, so it is only counted and the GPU is tried again. The second in a row turns that key into a failed entry, with the reason "the last two attempts ended the process". `--reprobe` or a changed key (a new driver, a new bfi) tries again.
+- The count is in the marker, written before the GPU work starts, so a real crash loop stops after two, unless every start passes `--reprobe`, which forgets the count. bfi cannot tell a user's `--reprobe` from a supervisor's restart, so the flag is for one start and does not belong in a service's command. Work that ends normally removes the marker and with it the count. A leftover marker that cannot be read counts as one.
+- **The adapter request** comes before any key is known, and a driver can crash on it too. It has a marker of its own with the same rule. After two in a row no model asks for an adapter for 24 hours, or until `--reprobe`. Another bfi's request is waited for up to 15 s; the request itself ends after 10 s.
+- **Failure first.** An out-of-memory error or a lost device is recorded while the marker is still held, so a bfi that waits for the marker finds the failure and does not load on the full GPU.
+- **A driver call that passes its time limit** (the adapter request, 10 s; opening the device, 18 s) is given up on, and the model runs on the CPU with that reason. The call's thread is still in the driver and can still crash the process, so it keeps the marker until the call returns. Nothing waits for it, neither the load nor the end of the process. A process that ends first leaves the marker, which counts as an interrupted attempt. This process does not ask the driver again: every later load, of any model, gets the CPU at once with the same reason. Another bfi sees a live marker.
+- **Cleanup.** If the marker cannot be written, it is removed and that load does not try the GPU. A write to the cache also deletes markers older than 30 days that nobody holds and whose key has no entry. It looks at no more than 1,000 files, and only at names of the marker's exact pattern.
 - It does not cover a crash later, while serving: the GPU is then tried again at the next start.
 
 **Decided:** no child process for the GPU in the first version. The marker is enough while the GPU is opt-in. Look at this again before step 8 if a real driver crash has been seen.
+
+**Several engines on one device.** wgpu reports an error to the device, not to its cause. Natively each step has the device to itself, first come first served, from its first launch until its errors are read, so an error reaches the engine that caused it. Steps of several engines take turns. What this costs is **unmeasured**.
 
 - The process shares one device, and once lost it stays lost. Going back to the GPU needs a restart until the device handle can be replaced.
 - **Memory in `fit`:** it takes one budget and a device label today. It needs a pool: a discrete GPU has its own VRAM budget, while an integrated GPU's weights, KV and staging count against system RAM together with the host's copies. wgpu reports no portable free-VRAM figure, so this remains an estimate, backed by the checked load.
@@ -350,13 +371,16 @@ A lost device ends every wait with `webgpu_unavailable:`, and a wait that is nev
 - **A driver call that never returns.** The engine thread stays inside it and the request's promise stays pending, because the 10 minutes are only checked between polls. The same holds for the calls that wait for CubeCL's device thread without a limit: `flush`, `sync`, `memory_usage` and the start of `read_async`. Opening is covered: natively it runs on a thread of its own with a limit, and in a browser it ends after about 25 s (`auto` then takes the CPU).
   - A fix needs a watchdog beside the engine thread that answers the request and refuses later ones. The blocked thread, the model and its memory stay until the process exits.
   - **Decided:** not built. Such a call looks the same as a long shader compile, whose length on users' drivers is **unmeasured**, and a false alarm that turns off a working GPU is worse than a rare hang.
-- **The host's 30 s count sleep.** The engine's own limits on opening leave out the time a laptop sleeps, but the host app has a plain 30 s timer around `BfiEngine.create`. A sleep longer than that while the GPU opens can still turn the GPU off there.
 - **Lost browser devices add up.** The engines of a page share one device while it lives, and a lost one is destroyed when the next opens, so its GPU memory is free again. CubeCL never removes its server for it, though: one stays per lost device until the page reloads. Its size in the page's memory is **unmeasured**.
 - **A loss reported late.** After a panic the engine waits about 3 s for wgpu to report the loss (other errors wait 200 ms). If the report comes later, the panic counts as a bug (`trap`), and the host starts a fresh worker. A real bug is reported 3 s late.
 
+### Open gap in running out of memory
+
+In a browser, a decode step that runs out of memory is still not seen. Only uploads, assembly, KV allocation and KV restore are checked there.
+
 ## 7. Packaging
 
-- One feature, `webgpu`, on every OS. `cli-release.yml` and `synapse.yml` build `bfi` with no GPU feature today.
+- One feature, `webgpu`, on every OS. **Built**: `cli-release.yml` and `synapse.yml` build `bfi` with it.
 - Startup without a model must not open an adapter.
 
 | OS | CPU only | With `webgpu` | Increase |
@@ -382,10 +406,10 @@ Before on-by-default: per-op tolerances for each new kernel; logit error against
 
 1. `BFI_BACKEND` errors, adapter identity, a permanent lavapipe job. **Done**.
 2. Opaque sequence state with capabilities, CPU only. **Done**. No behaviour change; the existing tests prove it. It puts the state behind a `Box<dyn SeqStore>`, so it needs before and after numbers for decode time per token and for prefix restore time.
-3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`.
+3. qwen3 on the GPU through `Engine`, opt-in with `BFI_BACKEND`. **Done**. It also runs Q4_K and Q6_K, whose GPU kernels landed first.
 4. Readback timing on real GPUs; then the device sampler if it pays.
-5. Q4_K_M and llama.
-6. Probe, cache, fallback and `bfi ps`.
+5. Q4_K_M and llama. Open: llama, and Q5_K.
+6. Probe, cache, fallback and `bfi ps`. **Done**, opt-in with `BFI_BACKEND=fastest`. Its times on a real GPU are **unmeasured**.
 7. bfi-node moves from bfi-engine to `Engine`.
 8. On by default. Before it: the parity runs of section 8 on physical GPUs, a total bound for the probe, and another look at the child process.
 9. The remaining architectures and formats.

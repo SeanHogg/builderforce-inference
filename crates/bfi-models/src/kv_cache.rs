@@ -17,14 +17,32 @@ use bfi_core::{Backend, CpuBackend, DType, Tensor};
 
 /// The process default: `BFI_KV_TYPE`, F32 when unset (or unknown, with a warning).
 pub fn kv_dtype() -> DType {
-    static KV: OnceLock<DType> = OnceLock::new();
-    *KV.get_or_init(|| match std::env::var("BFI_KV_TYPE") {
-        Ok(v) => parse_kv_type(&v).unwrap_or_else(|| {
+    requested_kv_dtype().unwrap_or(DType::F32)
+}
+
+/// What `BFI_KV_TYPE` asks for, read once; `None` when unset. An unknown value warns and is F32.
+pub fn requested_kv_dtype() -> Option<DType> {
+    static KV: OnceLock<Option<DType>> = OnceLock::new();
+    *KV.get_or_init(|| {
+        let v = std::env::var("BFI_KV_TYPE").ok()?;
+        Some(parse_kv_type(&v).unwrap_or_else(|| {
             eprintln!("bfi: BFI_KV_TYPE={v:?} is not f32, f16 or q8_0; using f32");
             DType::F32
-        }),
-        Err(_) => DType::F32,
+        }))
     })
+}
+
+/// Whether a GPU cache is stored as f16 (else f32): as `requested`, or f16 wherever the
+/// adapter has `shader-f16` (half the bytes, so twice the context). A type the GPU cannot
+/// store is an error, never another type.
+pub fn gpu_kv_f16(requested: Option<DType>, shader_f16: bool) -> anyhow::Result<bool> {
+    match requested {
+        None => Ok(shader_f16),
+        Some(DType::F32) => Ok(false),
+        Some(DType::F16) if shader_f16 => Ok(true),
+        Some(DType::F16) => anyhow::bail!("BFI_KV_TYPE=f16: this GPU has no 16-bit floats in shaders; use f32"),
+        Some(other) => anyhow::bail!("BFI_KV_TYPE asks for a {other:?} cache; the GPU stores f16 or f32"),
+    }
 }
 
 /// `f32` | `f16` | `q8_0` (also `q8`), any case; `None` for anything else.
@@ -76,6 +94,19 @@ mod tests {
         assert_eq!(parse_kv_type("F16"), Some(DType::F16));
         assert_eq!(parse_kv_type(" q8_0 "), Some(DType::Q8_0));
         assert_eq!(parse_kv_type("q4"), None);
+    }
+
+    #[test]
+    fn the_gpu_cache_type_is_the_request_or_what_the_adapter_has() {
+        for shader_f16 in [true, false] {
+            assert_eq!(gpu_kv_f16(None, shader_f16).unwrap(), shader_f16);
+            assert!(!gpu_kv_f16(Some(DType::F32), shader_f16).unwrap());
+            let e = gpu_kv_f16(Some(DType::Q8_0), shader_f16).unwrap_err().to_string();
+            assert!(e.contains("BFI_KV_TYPE") && e.contains("Q8_0"), "{e}");
+        }
+        assert!(gpu_kv_f16(Some(DType::F16), true).unwrap());
+        let e = gpu_kv_f16(Some(DType::F16), false).unwrap_err().to_string();
+        assert!(e.starts_with("BFI_KV_TYPE=f16: "), "{e}");
     }
 
     #[test]

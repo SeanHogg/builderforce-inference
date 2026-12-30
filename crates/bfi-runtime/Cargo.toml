@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# qwen3 on the GPU (`BFI_BACKEND` names it): weights, activations and KV on the device.
+webgpu = ["bfi-core/webgpu", "bfi-models/webgpu"]
+
 [dependencies]
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }

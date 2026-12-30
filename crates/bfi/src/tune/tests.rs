@@ -91,23 +91,50 @@ fn regression_publish_preserves_an_existing_temporary_file_and_the_previous_prof
     let target = dir.path().join("profile.json");
     fs::write(&temporary, b"owned by another writer").unwrap();
     fs::write(&target, b"old").unwrap();
-    assert_eq!(publish(&temporary, &target, b"new").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(bf_home::replace_file(&temporary, &target, b"new").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&temporary).unwrap(), b"owned by another writer");
     assert_eq!(fs::read(&target).unwrap(), b"old");
     let own = dir.path().join("own.tmp");
-    assert!(publish(&own, dir.path(), b"new").is_err());
+    assert!(bf_home::replace_file(&own, dir.path(), b"new").is_err());
     assert!(!own.exists(), "a failed rename left a temporary file");
-    publish(&own, &target, b"new").unwrap();
+    bf_home::replace_file(&own, &target, b"new").unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"new");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(target.metadata().unwrap().permissions().mode() & 0o077, 0);
         std::os::unix::fs::symlink(&temporary, &own).unwrap();
-        assert!(publish(&own, &target, b"overwrite").is_err());
+        assert!(bf_home::replace_file(&own, &target, b"overwrite").is_err());
         assert!(own.is_symlink());
         assert_eq!(fs::read(&temporary).unwrap(), b"owned by another writer");
     }
+}
+
+#[test]
+fn regression_a_build_that_tunes_without_bfi_backend_runs_auto_on_the_cpu() {
+    // CI runs this with the release build's `webgpu` feature too.
+    if AUTO_IS_CPU {
+        assert_eq!(bfi_core::select_backend_from(None).unwrap().name(), "cpu");
+    }
+}
+
+#[test]
+fn regression_calibration_is_for_the_cpu_and_not_for_a_measured_choice() {
+    assert!(always_cpu("cpu") && always_cpu(" CPU "));
+    assert_eq!((always_cpu(""), always_cpu("auto")), (AUTO_IS_CPU, AUTO_IS_CPU));
+    for other in ["fastest", "Fastest", "gpu", "vulkan"] {
+        assert!(!always_cpu(other), "{other}");
+    }
+}
+
+#[test]
+fn regression_the_refusal_names_every_variable_that_causes_it() {
+    // regression: with BFI_BACKEND=gpu it named only the thread variables.
+    let refusal = requirements();
+    for name in ["BFI_BACKEND", "BFI_THREADS", "RAYON_NUM_THREADS"] {
+        assert!(refusal.contains(name), "{refusal}");
+    }
+    assert_eq!(refusal.contains("unset"), AUTO_IS_CPU, "{refusal}");
 }
 
 #[test]

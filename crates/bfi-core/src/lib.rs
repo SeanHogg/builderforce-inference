@@ -11,12 +11,15 @@ mod cpu;
 mod dtype;
 mod error;
 mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+mod host;
 mod interleaved;
 #[cfg(feature = "cube")]
 pub mod kernels;
 mod par;
 mod rope;
 mod scratch;
+mod selection;
 #[cfg(not(target_arch = "wasm32"))]
 mod team;
 mod simd;
@@ -27,8 +30,8 @@ mod tensor;
 mod zeroed;
 
 pub use backend::{
-    backend_from_env, check_backend_env, device_available, open_backend, select_backend_from, Backend, DeviceKind,
-    GatedDeltaParams, KeyWindow, RopeParams, DEVICE_PROBE_ORDER,
+    device_available, open_backend, select_backend_from, Backend, DeviceKind, GatedDeltaParams, KeyWindow, RopeParams,
+    DEVICE_PROBE_ORDER,
 };
 pub use cpu::{decode_step_report, row_gemv, CpuBackend};
 pub use dtype::DType;
@@ -36,6 +39,9 @@ pub use error::CoreError;
 pub use gpu::GpuBackend;
 pub use interleaved::Interleaved;
 pub use rope::RopePairs;
+pub use selection::{check_backend_env, device_from_env, fastest_from_env, select_device_from, DeviceChoice};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{cpu_load, cpu_name, memory_budget_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 pub use par::init_global_pool_with_hint;
 pub use par::{choose_threads, current_threads, empty_region, for_each_chunk_at_load, init_global_pool, with_sequential, zip_map_step, MAX_OVERSUBSCRIBE};

@@ -65,7 +65,7 @@ fn api_tag_entry_details_is_provenance_for_tenant_only() {
 
 /// The row of the scripted engine loaded as `name` with the window `n_ctx`.
 fn ps_row(name: &str, n_ctx: usize) -> Value {
-    ps_model_entry(&Published { name: name.into(), n_ctx, device: crate::engine_port::scripted::DEVICE.into() })
+    ps_model_entry(&Published { name: name.into(), n_ctx, device: crate::engine_port::scripted::plain_report(), vram_bytes: None })
 }
 
 #[test]

@@ -162,6 +162,16 @@ test('regression: the artefacts cover the targets the workflows build, and CI in
   assert.ok(read('.github/actions/crate-notices/action.yml').includes(`VERSION: '${CARGO_ABOUT_VERSION}'`));
 });
 
+test('regression: the notices are for the features the workflows build bfi and bf-context with', () => {
+  // Built in one command, bf-context would also get the GPU crates of bfi's `webgpu`, and no notice for them.
+  const builds = (file, crate) => [...read(`.github/workflows/${file}`).matchAll(/cargo build --release --locked (.+)$/gm)]
+    .map(([, flags]) => flags.replace(/ --target .*/, '')).filter((flags) => flags.split(' ').includes(crate));
+  const flagsOf = (name) => ['-p', name, ...(ARTEFACTS.find((a) => a.name === name).args ?? [])].join(' ');
+  assert.deepEqual(builds('cli-release.yml', 'bfi'), [flagsOf('bfi')]);
+  assert.deepEqual(builds('synapse.yml', 'bfi'), [flagsOf('bfi')]);
+  assert.deepEqual(builds('cli-release.yml', 'bf-context'), [flagsOf('bf-context')]);
+});
+
 test('regression: crate-notices.yml pins its actions and runs on bench branches for every file it checks', () => {
   // regression: checkout and setup-node followed a moving tag, and a bench branch was never checked.
   const workflow = read('.github/workflows/crate-notices.yml');

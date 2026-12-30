@@ -190,6 +190,16 @@ impl Engine {
         last_logits: Option<&mut Vec<f32>>,
         on_token: &mut Report<'_>,
     ) -> Result<Vec<u32>> {
+        self.measured(|engine| engine.run_once(prompt, params, last_logits, on_token))
+    }
+
+    fn run_once(
+        &mut self,
+        prompt: &str,
+        params: &SampleParams,
+        last_logits: Option<&mut Vec<f32>>,
+        on_token: &mut Report<'_>,
+    ) -> Result<Vec<u32>> {
         let mut slot = self.prefill(prompt, params, false)?;
         self.last_prompt = slot.prompt_len;
         if on_token(Progress::Prompt(slot.prompt_len)).is_break() {

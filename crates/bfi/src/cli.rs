@@ -34,6 +34,12 @@ pub struct EngineFlags {
     pub prefix_cache_mb: Option<usize>,
     #[arg(long, help = adapter_help())]
     pub adapter: Option<PathBuf>,
+    /// With `BFI_BACKEND=fastest`: measure the CPU and the GPU for the model again, also
+    /// when its GPU failed before. `bfi serve` does so once per model. For one start: in a
+    /// service's command it forgets at every restart that the GPU ended bfi, so a driver
+    /// that crashes does so again and again.
+    #[arg(long)]
+    pub reprobe: bool,
 }
 
 fn adapter_help() -> String {
@@ -61,7 +67,7 @@ pub enum Commands {
         engine: EngineFlags,
         /// Time the one-shot run and print one JSON object of `own_model.serve` metrics
         /// (engine, host, loadMs, firstTokenMs, decodeTokensPerSec, residentBytes,
-        /// cacheHit) on stdout; the completion goes to stderr.
+        /// cacheHit, device, gpuBusyMs, gpuPeakBytes) on stdout; the completion goes to stderr.
         #[arg(long)]
         metrics_json: bool,
     },
@@ -79,7 +85,7 @@ pub enum Commands {
         #[command(flatten)]
         engine: EngineFlags,
     },
-    /// Loaded models, device, VRAM/RAM, tok/s of the last request.
+    /// Loaded models, device, VRAM/RAM, tok/s of the last request, why that device.
     Ps {
         /// Server port to query. Default 11434.
         #[arg(long, default_value_t = 11434)]
@@ -351,6 +357,19 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(parse(&["bfi", "run", "m"]).cmd, Commands::Run { metrics_json: false, .. }));
+    }
+
+    #[test]
+    fn reprobe_is_opt_in_on_run_and_serve() {
+        for (args, wanted) in [
+            (&["bfi", "run", "m", "--reprobe"][..], true),
+            (&["bfi", "serve", "--reprobe"][..], true),
+            (&["bfi", "run", "m"][..], false),
+            (&["bfi", "serve"][..], false),
+        ] {
+            let (Commands::Run { engine, .. } | Commands::Serve { engine, .. }) = parse(args).cmd else { panic!("{args:?}") };
+            assert_eq!(engine.reprobe, wanted, "{args:?}");
+        }
     }
 
     #[test]

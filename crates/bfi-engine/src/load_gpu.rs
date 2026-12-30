@@ -6,12 +6,10 @@
 
 use std::sync::Arc;
 
-use bfi_core::resident::{Gpu, ResidentError};
+use bfi_core::resident::Gpu;
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::kv_plan::{
-    kv_buffer_bytes, kv_buffer_limit, retry_contexts, served_context, DEFAULT_KV_BUDGET_BYTES,
-};
-use bfi_models::{streamed_architectures, LoraAdapter, Qwen3ResidentLoader, StreamBackend};
+use bfi_models::kv_plan::{kv_buffer_limit, DEFAULT_KV_BUDGET_BYTES};
+use bfi_models::{streamed_architectures, KvDoesNotFit, KvRoom, LoraAdapter, Qwen3ResidentLoader, StreamBackend};
 use bfi_runtime::Tokenizer;
 
 use crate::adapter::check_gpu_merge;
@@ -74,67 +72,34 @@ impl<'a> GpuSink<'a> {
         Some(Fallback { code, detail: e.detail().to_string() })
     }
 
-    /// Create the loader + tokenizer once (checking that every matrix fits the device first),
-    /// then upload the tensors this chunk completed.
-    fn place(&mut self, header: &ModelHeader, done: Vec<StreamedTensor>) -> Result<(), EngineError> {
+    /// The loader, created with the tokenizer once: every matrix is checked to fit the device
+    /// first.
+    fn loader(&mut self, header: &ModelHeader) -> Result<&mut Qwen3ResidentLoader, EngineError> {
         if self.pending.is_none() {
             check_buffers(&self.lora, header, max_buffer_bytes(self.adapter)).map_err(|e| e.noting(self.advice))?;
             let loader = Qwen3ResidentLoader::new_adapted(self.gpu.clone(), header, self.lora.clone())
                 .map_err(|e| classify(Kind::LoadFailed, &e))?;
             self.pending = Some((loader, tokenizer_for(header)?));
         }
-        let (loader, _) = self.pending.as_mut().expect("set above");
-        for t in done {
-            loader.accept(t).map_err(|e| classify(Kind::LoadFailed, &e))?;
-        }
-        Ok(())
+        Ok(&mut self.pending.as_mut().expect("set above").0)
     }
 
     /// The model, once every tensor is uploaded, with the KV cache that fits.
     pub(crate) async fn finish(self, opts: LoadOptions) -> Result<Loaded, EngineError> {
-        let Self { gpu, adapter, pending, .. } = self;
+        let Self { adapter, pending, .. } = self;
         let (loader, tokenizer) = pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
-        let kv_budget = opts.kv_budget_bytes.unwrap_or(DEFAULT_KV_BUDGET_BYTES);
-
-        // f16 KV when the adapter offers shader-f16 (half the bytes → twice the
-        // context); f32 otherwise. Start at the planned context (what `contextFor`
-        // predicts) and halve on allocation failure down to the floor, never above
-        // the trained context. A failure is either the probe or the real
-        // allocation (inside error scopes); the smallest context's names the load's error.
-        let shape = loader.kv_shape();
-        let kv_f16 = opts.resolve_kv_f16(adapter.f16);
-        let planned = served_context(&shape, kv_f16, kv_budget, max_buffer_bytes(adapter));
-        let mut model = gpu
-            .checked("assemble", || loader.assemble(kv_f16, adapter.max_binding_bytes as u64))
-            .await
-            .map_err(|e| gpu_error(Kind::LoadFailed, &e))?
-            .map_err(|e| classify(Kind::LoadFailed, &e))?;
-        let (mut failures, mut kind) = (Vec::<String>::new(), Kind::LoadFailed);
-        for ctx in retry_contexts(planned, &shape) {
-            let fits = match gpu.probe_kv(kv_buffer_bytes(&shape, kv_f16, ctx), 2 * shape.n_layer).await {
-                Ok(()) => gpu.checked("KV cache", || model.allocate_kv(ctx)).await,
-                refused => refused,
-            };
-            match fits {
-                Ok(()) => break,
-                Err(e @ ResidentError::DeviceLost(_)) => return Err(gpu_error(Kind::LoadFailed, &e)),
-                Err(e) => {
-                    model.release_kv();
-                    gpu.release_unused();
-                    kind = gpu_error(Kind::LoadFailed, &e).kind;
-                    failures.push(format!("{ctx} ({e})"));
-                }
-            }
-        }
-        if model.n_ctx() == 0 {
-            return Err(error(
-                kind,
-                format!(
-                    "the KV cache does not fit: planned {planned} tokens; tried {} and none allocated (kvBudgetBytes {kv_budget})",
-                    failures.join(", "),
-                ),
-            ));
-        }
+        // The context starts at what `contextFor` predicts.
+        let room = KvRoom {
+            f16: opts.resolve_kv_f16(adapter.f16),
+            budget_bytes: opts.kv_budget_bytes.unwrap_or(DEFAULT_KV_BUDGET_BYTES),
+            max_buffer_bytes: max_buffer_bytes(adapter),
+            max_binding_bytes: adapter.max_binding_bytes as u64,
+        };
+        let model = loader.finish_fitting(room).await.map_err(|e| match e.downcast_ref::<KvDoesNotFit>() {
+            // The smallest context's failure names the load's error.
+            Some(none) => error(gpu_error(Kind::LoadFailed, &none.last).kind, none),
+            None => classify(Kind::LoadFailed, &e),
+        })?;
         Ok(Loaded::new(Runner::Gpu(Box::new(model)), tokenizer, opts.prefix_cache()))
     }
 }
@@ -152,10 +117,7 @@ impl TensorSink for GpuSink<'_> {
         if done.is_empty() && self.pending.is_some() {
             return Ok(());
         }
-        let gpu = self.gpu;
-        gpu.checked("weight upload", || self.place(header, done))
-            .await
-            .map_err(|e| gpu_error(Kind::LoadFailed, &e))?
+        self.loader(header)?.accept_checked(done).await.map_err(|e| classify(Kind::LoadFailed, &e))
     }
 }
 

@@ -4,7 +4,7 @@
 //! ([`bfi_runtime::serve_metrics::GenerationClock`], the clock `bfi run --metrics-json`
 //! uses), and ride on [`super::Usage`] so every closing frame and whole body gets them.
 
-use bfi_runtime::serve_metrics::{timings_json, GenerationTiming};
+use bfi_runtime::serve_metrics::{timings_json, GenerationTiming, RunDevice};
 use serde_json::{json, Value};
 
 /// The `own_model.serve` timings of one served generation.
@@ -13,6 +13,7 @@ pub(crate) struct Timings {
     /// The model load this request waited for; 0 when it was already resident.
     pub load_ms: f64,
     pub run: GenerationTiming,
+    pub device: RunDevice,
 }
 
 const NANOS_PER_MS: f64 = 1e6;
@@ -21,7 +22,7 @@ const NANOS_PER_SEC: f64 = 1e9;
 impl Timings {
     /// The `timings` object of the OpenAI and Anthropic bodies.
     pub(crate) fn json(&self) -> Value {
-        timings_json(self.load_ms, &self.run)
+        timings_json(self.load_ms, &self.run, self.device)
     }
 
     /// Ollama's own duration fields, in nanoseconds: `load_duration`,
@@ -46,7 +47,7 @@ mod tests {
     /// (all 3 forwards inside the window: 30 t/s, the rate Ollama's eval fields give too).
     fn timed_usage() -> Usage {
         let run = GenerationTiming { prompt_tokens: 11, generated: 3, first_token_ms: Some(40.0), decode_secs: 0.1, total_secs: 0.14, cache_hit: true, unforwarded: 0 };
-        Usage { timings: Some(Timings { load_ms: 2.5, run }), ..Usage::counts(11, 3) }
+        Usage { timings: Some(Timings { load_ms: 2.5, run, device: RunDevice::default() }), ..Usage::counts(11, 3) }
     }
 
     fn assert_timings(v: &Value, at: &str) {
@@ -54,7 +55,8 @@ mod tests {
             v["timings"],
             json!({
                 "loadMs": 2.5, "firstTokenMs": 40.0, "decodeTokensPerSec": 30.0,
-                "promptTokens": 11, "completionTokens": 3, "cacheHit": true
+                "promptTokens": 11, "completionTokens": 3, "cacheHit": true,
+                "device": null, "gpuBusyMs": null, "gpuPeakBytes": null
             }),
             "{at}: {v}"
         );

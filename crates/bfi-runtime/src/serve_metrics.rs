@@ -16,6 +16,10 @@ use serde_json::{json, Map, Value};
 
 use crate::{Engine, EngineOptions, SampleParams};
 
+mod device;
+
+pub use device::{device_lines, RunDevice};
+
 /// The `serve` stage's required metric keys, in the contract's order.
 pub const SERVE_METRIC_KEYS: &[&str] =
     &["engine", "host", "loadMs", "firstTokenMs", "decodeTokensPerSec", "residentBytes", "cacheHit"];
@@ -164,11 +168,12 @@ fn cache_hit(prompt_tokens: usize, forwarded: u64) -> bool {
     prompt_tokens > 0 && (forwarded as usize) < prompt_tokens
 }
 
-/// A [`GenerationTiming`] and the text it timed.
+/// A [`GenerationTiming`], the text it timed and the device it ran on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimedGeneration {
     pub text: String,
     pub timing: GenerationTiming,
+    pub device: RunDevice,
 }
 
 /// One generation on [`GenerationClock`], every token marked.
@@ -184,7 +189,8 @@ pub fn timed_generate(engine: &mut Engine, prompt: &str, params: SampleParams) -
         engine.last_unforwarded_tokens(),
         engine.forwarded_tokens(),
     );
-    Ok(TimedGeneration { text, timing })
+    let device = RunDevice::new(engine.device_report(), engine.last_device_usage());
+    Ok(TimedGeneration { text, timing, device })
 }
 
 /// The `own_model.serve` attributes of one load + generation.
@@ -198,66 +204,66 @@ pub struct ServeMetrics {
     pub cache_hit: bool,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub device: RunDevice,
 }
 
 impl ServeMetrics {
     pub fn of(load_ms: f64, engine: &Engine, run: &TimedGeneration) -> Self {
-        let run = &run.timing;
+        let resident_bytes = engine.weight_bytes() + engine.prefix_cache_bytes() as u64;
+        Self::timed(load_ms, &run.timing, run.device, resident_bytes)
+    }
+
+    fn timed(load_ms: f64, run: &GenerationTiming, device: RunDevice, resident_bytes: u64) -> Self {
         Self {
             load_ms,
             first_token_ms: run.first_token_ms,
             decode_tokens_per_sec: run.decode_tokens_per_sec(),
-            resident_bytes: engine.weight_bytes() + engine.prefix_cache_bytes() as u64,
+            resident_bytes,
             cache_hit: run.cache_hit,
             prompt_tokens: run.prompt_tokens,
             completion_tokens: run.generated,
+            device,
         }
     }
 
-    /// One JSON object: the required keys, then `promptTokens` / `completionTokens`, then
-    /// `extra` (e.g. `model`, bench rates). `firstTokenMs` is left out when nothing was
-    /// generated, so a span sink lists it as missing rather than record a made-up time.
+    /// One JSON object: the required keys, `promptTokens` / `completionTokens`, the device
+    /// keys, then `extra` (e.g. `model`, bench rates). `firstTokenMs` is left out when nothing
+    /// was generated, so a span sink lists it as missing rather than record a made-up time.
     pub fn to_json(&self, extra: &[(&str, Value)]) -> Value {
         let mut out = Map::new();
         out.insert("engine".into(), json!(SERVE_ENGINE));
         out.insert("host".into(), json!(SERVE_HOST));
-        insert_timing(&mut out, self.load_ms, self.first_token_ms, self.decode_tokens_per_sec, self.cache_hit, self.prompt_tokens, self.completion_tokens);
+        self.insert_timing(&mut out);
         out.insert("residentBytes".into(), json!(self.resident_bytes));
         for (key, value) in extra {
             out.insert((*key).to_string(), value.clone());
         }
         Value::Object(out)
     }
+
+    /// The timing and device keys both the `own_model.serve` object and a served `timings`
+    /// carry. `firstTokenMs` is left out when nothing was generated.
+    fn insert_timing(&self, out: &mut Map<String, Value>) {
+        out.insert("loadMs".into(), json!(round3(self.load_ms)));
+        if let Some(t) = self.first_token_ms {
+            out.insert("firstTokenMs".into(), json!(round3(t)));
+        }
+        out.insert("decodeTokensPerSec".into(), json!(round3(self.decode_tokens_per_sec)));
+        out.insert("cacheHit".into(), json!(self.cache_hit));
+        out.insert("promptTokens".into(), json!(self.prompt_tokens));
+        out.insert("completionTokens".into(), json!(self.completion_tokens));
+        self.device.insert_into(out);
+    }
 }
 
 /// The `timings` object `bfi serve` puts on a response: `loadMs` (0 when the model was
 /// already resident), `firstTokenMs`, `decodeTokensPerSec`, `promptTokens`,
-/// `completionTokens`, `cacheHit` — the same keys and rounding as [`ServeMetrics::to_json`].
-pub fn timings_json(load_ms: f64, run: &GenerationTiming) -> Value {
+/// `completionTokens`, `cacheHit`, `device`, `gpuBusyMs`, `gpuPeakBytes` — the same keys and
+/// rounding as [`ServeMetrics::to_json`].
+pub fn timings_json(load_ms: f64, run: &GenerationTiming, device: RunDevice) -> Value {
     let mut out = Map::new();
-    insert_timing(&mut out, load_ms, run.first_token_ms, run.decode_tokens_per_sec(), run.cache_hit, run.prompt_tokens, run.generated);
+    ServeMetrics::timed(load_ms, run, device, 0).insert_timing(&mut out);
     Value::Object(out)
-}
-
-/// The timing keys both the `own_model.serve` object and a served `timings` carry.
-/// `firstTokenMs` is left out when nothing was generated.
-fn insert_timing(
-    out: &mut Map<String, Value>,
-    load_ms: f64,
-    first_token_ms: Option<f64>,
-    decode_tokens_per_sec: f64,
-    cache_hit: bool,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-) {
-    out.insert("loadMs".into(), json!(round3(load_ms)));
-    if let Some(t) = first_token_ms {
-        out.insert("firstTokenMs".into(), json!(round3(t)));
-    }
-    out.insert("decodeTokensPerSec".into(), json!(round3(decode_tokens_per_sec)));
-    out.insert("cacheHit".into(), json!(cache_hit));
-    out.insert("promptTokens".into(), json!(prompt_tokens));
-    out.insert("completionTokens".into(), json!(completion_tokens));
 }
 
 fn ms(secs: f64) -> f64 {
@@ -269,150 +275,4 @@ fn round3(v: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn metrics(first: Option<f64>) -> ServeMetrics {
-        ServeMetrics {
-            load_ms: 12.34567,
-            first_token_ms: first,
-            decode_tokens_per_sec: 41.5,
-            resident_bytes: 4096,
-            cache_hit: true,
-            prompt_tokens: 7,
-            completion_tokens: 3,
-        }
-    }
-
-    #[test]
-    fn the_json_carries_every_required_serve_key() {
-        let v = metrics(Some(80.0)).to_json(&[("model", json!("m"))]);
-        for key in SERVE_METRIC_KEYS {
-            assert!(v.get(*key).is_some(), "missing {key}: {v}");
-        }
-        assert_eq!(
-            v,
-            json!({
-                "engine": "bfi", "host": "bfi", "loadMs": 12.346, "firstTokenMs": 80.0,
-                "decodeTokensPerSec": 41.5, "residentBytes": 4096, "cacheHit": true,
-                "promptTokens": 7, "completionTokens": 3, "model": "m"
-            })
-        );
-    }
-
-    #[test]
-    fn regression_first_token_ms_is_left_out_when_nothing_was_generated() {
-        let v = metrics(None).to_json(&[]);
-        assert!(v.get("firstTokenMs").is_none(), "{v}");
-        assert_eq!(v["engine"], "bfi");
-    }
-
-    #[test]
-    fn regression_the_decode_rate_counts_every_forward_in_the_window() {
-        let run = GenerationTiming {
-            prompt_tokens: 4,
-            generated: 11,
-            first_token_ms: Some(5.0),
-            decode_secs: 0.5,
-            total_secs: 0.505,
-            cache_hit: false,
-            unforwarded: 0,
-        };
-        // All 11 forwards sit between the first token chosen and the last one's forward.
-        assert_eq!(run.decode_tokens_per_sec(), 22.0);
-        assert_eq!(GenerationTiming { generated: 0, decode_secs: 0.0, ..run }.decode_tokens_per_sec(), 0.0);
-        assert_eq!(GenerationTiming { generated: 1, decode_secs: 0.0, ..run }.decode_tokens_per_sec(), 0.0, "an empty window");
-        assert_eq!(run.prefill_secs(), 0.005);
-        assert_eq!(run.prefill_tokens_per_sec(), 4.0 / 0.005);
-        assert_eq!(GenerationTiming { first_token_ms: None, ..run }.prefill_secs(), 0.505);
-    }
-
-    #[test]
-    fn decode_forwards_and_tokens_per_sec_are_the_one_rate_definition() {
-        assert_eq!(decode_forwards(128), 128);
-        assert_eq!(decode_forwards(2), 2);
-        assert_eq!(decode_forwards(1), 0, "reported before its forward: an empty window");
-        assert_eq!(decode_forwards(0), 0);
-        assert_eq!(tokens_per_sec(32, 0.5), 64.0);
-        assert_eq!(tokens_per_sec(0, 0.0), 0.0);
-    }
-
-    #[test]
-    fn regression_one_mark_with_three_generated_is_zero_not_a_billion_tokens_per_sec() {
-        // The streamed route once marked on text: a held-back UTF-8 tail left one mark, so
-        // the window was 0 s while 3 tokens were generated.
-        let mut clock = GenerationClock::start(0);
-        clock.mark_token();
-        let t = clock.stop(4, 3, 0, 4);
-        assert_eq!(t.decode_secs, 0.0);
-        assert_eq!(t.decode_tokens_per_sec(), 0.0);
-        assert_eq!(tokens_per_sec(3, 0.0), 0.0);
-        assert_eq!(tokens_per_sec(3, -1.0), 0.0);
-        assert_eq!(tokens_per_sec(3, f64::NAN), 0.0);
-        assert_eq!(GenerationTiming { prompt_tokens: 0, first_token_ms: Some(0.0), ..t }.prefill_tokens_per_sec(), 0.0);
-    }
-
-    #[test]
-    fn served_timings_carry_the_serve_timing_keys() {
-        let run = GenerationTiming { prompt_tokens: 7, generated: 3, first_token_ms: Some(80.0), decode_secs: 0.05, total_secs: 0.13, cache_hit: true, unforwarded: 0 };
-        assert_eq!(
-            timings_json(0.0, &run),
-            json!({
-                "loadMs": 0.0, "firstTokenMs": 80.0, "decodeTokensPerSec": 60.0,
-                "cacheHit": true, "promptTokens": 7, "completionTokens": 3
-            })
-        );
-        let none = timings_json(12.0, &GenerationTiming { first_token_ms: None, ..run });
-        assert!(none.get("firstTokenMs").is_none(), "{none}");
-    }
-
-    #[test]
-    fn the_clock_measures_first_token_and_decode_from_its_marks() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
-        let marks = Marks { start: t0, first: Some(at(20)), last: Some(at(100)), end: at(120) };
-        let t = GenerationTiming::of(marks, 8, 3, 8);
-        assert!((t.first_token_ms.unwrap() - 20.0).abs() < 1e-6, "{t:?}");
-        // The window closes at the last token, not at the end of the call.
-        assert!((t.decode_secs - 0.08).abs() < 1e-9 && (t.total_secs - 0.12).abs() < 1e-9, "{t:?}");
-        assert!(!t.cache_hit, "every prompt token was forwarded");
-        let none = GenerationTiming::of(Marks { first: None, last: None, ..marks }, 8, 0, 8);
-        assert_eq!((none.first_token_ms, none.decode_secs), (None, 0.0));
-    }
-
-    #[test]
-    fn regression_a_cache_hit_is_fewer_tokens_forwarded_than_the_prompt_has() {
-        assert!(cache_hit(10, 2));
-        assert!(!cache_hit(10, 10));
-        assert!(!cache_hit(0, 0), "an empty prompt is not a hit");
-        let mut clock = GenerationClock::start(100);
-        clock.mark_token();
-        let first = clock.first;
-        assert_eq!(clock.last, first, "one mark opens and closes the window");
-        clock.mark_token();
-        assert_eq!(clock.first, first, "only the first mark opens the window");
-        assert!(clock.last >= first, "the latest mark closes it");
-        assert!(clock.stop(10, 1, 0, 103).cache_hit, "3 of 10 forwarded");
-    }
-
-    #[test]
-    fn regression_a_tool_stop_run_counts_the_forwards_it_ran_not_the_tokens_it_made() {
-        // 4 tokens, the last a completed tool call appended without a forward: 3 forwards
-        // sit in the window, so 3 / 0.5 s, not 4 / 0.5 s.
-        let run = GenerationTiming {
-            prompt_tokens: 4,
-            generated: 4,
-            first_token_ms: Some(5.0),
-            decode_secs: 0.5,
-            total_secs: 0.505,
-            cache_hit: false,
-            unforwarded: 1,
-        };
-        assert_eq!(run.window_forwards(), 3);
-        assert_eq!(run.decode_tokens_per_sec(), 6.0);
-        assert_eq!(GenerationTiming { unforwarded: 0, ..run }.decode_tokens_per_sec(), 8.0);
-        let mut clock = GenerationClock::start(0);
-        clock.mark_token();
-        assert_eq!(clock.stop(4, 4, 1, 4).unforwarded, 1, "the clock carries what the engine reports");
-    }
-}
+mod tests;

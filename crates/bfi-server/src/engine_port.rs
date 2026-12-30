@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 
 use anyhow::Result;
-use bfi_runtime::{EmbedInput, Engine, SampleParams, TextEvent, TokenEvent};
+use bfi_runtime::{DeviceReport, DeviceUsage, EmbedInput, Engine, SampleParams, TextEvent, TokenEvent};
 
 use crate::streaming::Usage;
 
@@ -12,8 +12,14 @@ pub(crate) trait ServeEngine: Send {
     fn resident_bytes(&self) -> u64 { 0 }
     fn chat_template(&self) -> bfi_runtime::ChatTemplate<'_>;
     fn n_ctx(&self) -> usize;
-    /// [`Engine::device`]: the backend this engine runs on.
-    fn device(&self) -> &str;
+    /// [`Engine::device_report`]: the device this engine runs on, and why.
+    fn device_report(&self) -> &DeviceReport;
+    /// [`Engine::last_device_usage`]: what the last generation measured on the device.
+    fn last_device_usage(&self) -> DeviceUsage;
+    /// [`Engine::outlived_its_gpu`]: the next request loads the model again.
+    fn outlived_its_gpu(&self) -> bool;
+    /// [`Engine::is_on_gpu`]: it goes before another model is loaded.
+    fn is_on_gpu(&self) -> bool;
     /// [`Engine::generate_events`].
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String>;
     /// [`Engine::generate_text_events_marked`]: `on_token` at every token, `on` with the text.
@@ -60,8 +66,20 @@ impl ServeEngine for Engine {
         Engine::n_ctx(self)
     }
 
-    fn device(&self) -> &str {
-        Engine::device(self)
+    fn device_report(&self) -> &DeviceReport {
+        Engine::device_report(self)
+    }
+
+    fn last_device_usage(&self) -> DeviceUsage {
+        Engine::last_device_usage(self)
+    }
+
+    fn outlived_its_gpu(&self) -> bool {
+        Engine::outlived_its_gpu(self)
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        Engine::is_on_gpu(self)
     }
 
     fn generate_events(&mut self, prompt: &str, params: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {
@@ -101,7 +119,7 @@ pub(crate) mod scripted {
     //! what it was asked to do.
 
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, OnceLock};
 
     use bfi_runtime::PromptError;
 
@@ -110,6 +128,11 @@ pub(crate) mod scripted {
     /// The device a [`Scripted`] engine reports: no backend's name, so a test sees where
     /// a reported device came from.
     pub(crate) const DEVICE: &str = "scripted-device";
+
+    /// The report of a [`Scripted`] engine that was given none: [`DEVICE`] and nothing else.
+    pub(crate) fn plain_report() -> DeviceReport {
+        DeviceReport { device: DEVICE.into(), adapter: None, reason: None, features: Vec::new() }
+    }
 
     #[derive(Default)]
     pub(crate) struct Scripted {
@@ -134,6 +157,16 @@ pub(crate) mod scripted {
         pub template: &'static str,
         /// The refusal every prompt and embedded text gets, if any.
         pub refuse: Option<fn() -> PromptError>,
+        /// The device it reports; [`plain_report`] when `None`.
+        pub report: Option<DeviceReport>,
+        /// What every generation measures on that device.
+        pub device_usage: DeviceUsage,
+        /// The GPU a measurement chose for it is gone.
+        pub gpu_lost: bool,
+        /// Whether its model is on a GPU.
+        pub on_gpu: bool,
+        /// Held as long as it lives, as its memory is.
+        pub memory: Option<Arc<()>>,
     }
 
     /// Holds a generation, or an embedding request, at one point until the test lets it
@@ -207,8 +240,21 @@ pub(crate) mod scripted {
             self.n_ctx
         }
 
-        fn device(&self) -> &str {
-            DEVICE
+        fn device_report(&self) -> &DeviceReport {
+            static PLAIN: OnceLock<DeviceReport> = OnceLock::new();
+            self.report.as_ref().unwrap_or_else(|| PLAIN.get_or_init(plain_report))
+        }
+
+        fn last_device_usage(&self) -> DeviceUsage {
+            self.device_usage
+        }
+
+        fn outlived_its_gpu(&self) -> bool {
+            self.gpu_lost
+        }
+
+        fn is_on_gpu(&self) -> bool {
+            self.on_gpu
         }
 
         fn generate_events(&mut self, _: &str, _: SampleParams, on: &mut dyn FnMut(TokenEvent) -> ControlFlow<()>) -> Result<String> {

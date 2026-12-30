@@ -124,11 +124,12 @@ sha256sum --ignore-missing -c SHA256SUMS       # macOS: shasum -a 256 --ignore-m
 chmod +x bfi-x86_64-unknown-linux-gnu && mv bfi-x86_64-unknown-linux-gnu ~/.local/bin/bfi
 ```
 
-The release binaries are CPU builds and are not code-signed yet, so macOS Gatekeeper and Windows
-SmartScreen ask before the first run. Or build from source (Rust stable):
+The release binaries run on the CPU unless you [ask for the GPU](#cpu-or-gpu). They are not
+code-signed yet, so macOS Gatekeeper and Windows SmartScreen ask before the first run. Or build
+from source (Rust stable); `--features webgpu` adds the GPU support the release binaries have:
 
 ```sh
-cargo install --git https://github.com/SeanHogg/builderforce-inference bfi
+cargo install --git https://github.com/SeanHogg/builderforce-inference bfi --features webgpu
 ```
 
 ### Quick start
@@ -150,7 +151,7 @@ Ollama). The port it actually bound is printed and written to `~/.builderforce/b
 bfi pull <repo[:quant]|alias>            # resumable Hugging Face download, sha256-verified
 bfi run <model> [prompt] [--metrics-json] # terminal chat; one-shot with a prompt
 bfi serve [--port N] [--auth] [--models-dir DIR]
-bfi ps [--port N]                        # loaded models, device, memory, last tok/s
+bfi ps [--port N]                        # loaded models, device and why, memory, last tok/s
 bfi fit <model> [--ctx N] [--json] [--draft-model M]
 bfi ls                                   # installed models, tenant models with provenance
 bfi rm <model>
@@ -166,7 +167,8 @@ bfi import-ollama [--ollama-dir DIR]     # link Ollama's GGUF blobs into the sto
 `--metrics-json` (`bfi run` with a prompt, `bfi bench`) prints one JSON object of the
 `own_model.serve` stage metrics on stdout: `engine` and `host` (both `"bfi"`), `loadMs`,
 `firstTokenMs`, `decodeTokensPerSec`, `residentBytes` (weights plus the prefix cache),
-`cacheHit` (a prefix-cache hit), `promptTokens` and `completionTokens`. `bfi run` sends the
+`cacheHit` (a prefix-cache hit), `promptTokens`, `completionTokens`, and the
+[device figures](#cpu-or-gpu) `device`, `gpuBusyMs` and `gpuPeakBytes`. `bfi run` sends the
 completion to stderr; `bfi bench` reports its cold tg run (prefix cache emptied first) and adds
 `ppTokensPerSec` and `tgTokensPerSec` (equal to `decodeTokensPerSec`: one clock, one rate —
 the forwards in the window from the first token chosen to the last token's forward),
@@ -232,8 +234,9 @@ Every generating response reports its serve timings, from the same clock as
 
 - `/v1/chat/completions`, `/v1/completions` and `/v1/messages` add a `timings` object beside
   `usage`: `loadMs` (the load this request waited for; 0 when the model was already resident),
-  `firstTokenMs`, `decodeTokensPerSec`, `promptTokens`, `completionTokens` and `cacheHit` (part
-  of the prompt came from the prefix cache). A stream carries it on its final frame: the last
+  `firstTokenMs`, `decodeTokensPerSec`, `promptTokens`, `completionTokens`, `cacheHit` (part
+  of the prompt came from the prefix cache), `device`, `gpuBusyMs` and `gpuPeakBytes`
+  ([null when not measured](#cpu-or-gpu)). A stream carries it on its final frame: the last
   OpenAI chunk (the one with `finish_reason`), or the Anthropic `message_delta`.
 - `/api/chat` and `/api/generate` fill Ollama's own fields, in nanoseconds: `load_duration`,
   `prompt_eval_duration` (to the first token), `eval_duration` (first token to the end) and
@@ -290,9 +293,69 @@ Later plain `bfi run` calls automatically reuse qualifying measurements from
 `cpu-tuning` under the BuilderForce home directory. Changing the executable or
 model file metadata, CPU identity, available core count or kernel settings
 invalidates the result. Explicit `BFI_THREADS` and `RAYON_NUM_THREADS` settings
-take precedence. Run calibration again after changing power settings. A build
-with GPU features requires `BFI_BACKEND=cpu` for tuning and reuse. The server,
+take precedence. Run calibration again after changing power settings. The release
+binaries tune as they are, unless `BFI_BACKEND` names a GPU or is `fastest`. A build from source
+with the `cuda`, `rocm`, `metal` or `vulkan` feature requires `BFI_BACKEND=cpu`
+for tuning and reuse. The server,
 desktop addon and benchmark commands keep their own thread selection.
+
+### CPU or GPU
+
+`BFI_BACKEND` names the device `bfi run`, `bfi serve` and the benchmark commands use:
+
+| `BFI_BACKEND` | Device |
+|---|---|
+| unset, `auto` | The CPU in the release binaries. A GPU is never chosen for you there. |
+| `cpu` | The CPU |
+| `fastest` | The CPU or the GPU, whichever a short measurement finds faster for the model |
+| `gpu`, `wgpu` | This machine's GPU: through Metal on macOS, Vulkan elsewhere |
+| `vulkan` | The GPU through Vulkan (Windows, Linux) |
+| `metal`, `mps` | The GPU through Metal (macOS) |
+| `cuda`, `nvidia` / `rocm`, `hip`, `amd` | Only in a build from source with the `cuda` / `rocm` feature |
+
+A name that is unknown, or whose device is not there, is an error that lists what is available:
+`bfi serve` stops at start, and never runs on the CPU instead.
+
+In the release binaries the GPU runs `qwen3` models whose weight matrices are `Q1_0`, `Q8_0`, `F16`,
+`F32`, `Q4_K` or `Q6_K`. It is opt-in because it is not always the faster device: on the
+[one machine measured](docs/bench/ryzen-2026-12-28.md), a Ryzen 7 with integrated Radeon graphics,
+bfi was slower on the GPU than on the CPU.
+
+With `BFI_BACKEND=fastest`, bfi times a short prompt and a few generated tokens on the CPU and then
+on the GPU the first time it loads a model. It uses the GPU when a typical request (1,024 prompt
+tokens and 256 generated ones) would run at least 1.15 times as fast there. The first load takes
+longer; later loads read the speeds from
+`~/.builderforce/device-choice.json` (`BFI_DEVICE_CACHE` names another file). They are measured again
+after an update of bfi or the GPU driver, and not kept when other programs used more than a quarter of
+the CPU. The model runs on the CPU, and `bfi` says why, when:
+
+- there is no GPU, or only a software one, or the build has no GPU engine;
+- the GPU cannot run the model: another architecture or weight format, an embedding model, speculative
+  decoding, or too little memory;
+- the GPU ran out of memory while the model loaded, or was lost. It is then not tried again for that model
+  for 24 hours;
+- the last two attempts to use the GPU for that model ended bfi. It is then not tried again until the driver
+  or bfi is updated, or you pass `--reprobe`.
+
+When a GPU that `fastest` chose is lost while `bfi serve` answers, the running request fails and the next
+one loads the model on the CPU. A GPU you asked for by name is not replaced: every later request
+returns an error that says it is lost, until you restart `bfi serve`.
+
+`--reprobe` forgets what is known about a model and measures it again; `bfi serve` does so once per
+model. Use it for one start. Do not leave it in a service's command: every restart would then forget that
+the GPU ended bfi before, and a driver that crashes would do so again and again.
+
+`bfi` says at each load which device it uses and why, and names each feature you asked for that is off
+there. The server reports the same:
+
+- `/api/ps` (each model): `device`, `adapter` (the GPU's name), `deviceReason`, `features` (a list of
+  `{name, on, reason}`) and `vramBytes`, the most GPU memory the model's last run held. `bfi ps` shows
+  them as DEVICE, VRAM and WHY.
+- `/health`, which needs no key: `device` only.
+- `timings` on a response, and `--metrics-json`: `device`, `gpuBusyMs` (how long the GPU worked on this
+  run) and `gpuPeakBytes` (the most GPU memory it held).
+
+A figure that was not measured is `null`, never 0.
 
 ### `bfi` engine options
 
@@ -300,11 +363,12 @@ desktop addon and benchmark commands keep their own thread selection.
 
 | Flag | Env (`bfi serve`) | What |
 |---|---|---|
-| `--spec-lookup` | `BFI_SPEC_LOOKUP=1\|true\|on` (`0\|false\|off` turns it off) | Prompt-lookup speculative decoding: draft tokens from n-gram matches in the context and verify them in one forward pass. Off by default. `bfi bench --spec-lookup` also times it against plain decode and reports the acceptance rate. |
+| `--spec-lookup` | `BFI_SPEC_LOOKUP=1\|true\|on` (`0\|false\|off` turns it off) | Prompt-lookup speculative decoding: draft tokens from n-gram matches in the context and verify them in one forward pass. Off by default. `bfi bench --spec-lookup` also times it against plain decode and reports the acceptance rate; `--metrics-json` reports plain decode only and refuses it and `--draft-model`. |
 | `--draft-len N` | | Tokens drafted per verify pass with `--spec-lookup` (default 4). |
 | `--prefix-cache-mb N` | `BFI_PREFIX_CACHE_MB=N` | Prefix-cache budget in MiB: the cached K/V of earlier prompts, reused when a request shares their prefix (default 1024). |
 | `--draft-model <gguf>` | | Draft-model speculative decoding with a smaller GGUF that shares the target's vocabulary; exclusive with `--spec-lookup`. |
 | `--adapter <dir>` | | A PEFT LoRA adapter merged into the model at load ([tenant models and LoRA adapters](#tenant-models-and-lora-adapters)). A tenant `lora-adapter` model brings its own adapter; an explicit `--adapter` wins over it. `bfi serve` refuses the flag: it has no default model, and a model a request names loads with its own adapter only. |
+| `--reprobe` | | Measure the CPU and the GPU for the model again ([CPU or GPU](#cpu-or-gpu)). For one start, not for a service's command. Refused unless `BFI_BACKEND=fastest`. |
 
 The CPU kernels are chosen from what the CPU has. These variables override a choice, for a measurement or a bug report; each is read once per process, and an unknown value is reported on stderr and ignored:
 

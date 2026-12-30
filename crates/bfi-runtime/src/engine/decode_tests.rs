@@ -118,7 +118,7 @@ pub(super) fn engine(recurrent: bool, spec: Option<SpecLookup>) -> Engine {
         model: Box::new(Toy { recurrent, noise: 0 }),
         tokenizer: toy_tokenizer(),
         pieces: OnceLock::new(),
-        backend,
+        placement: Placement::host(backend.name()),
         prefix_cache: PrefixCache::new(DEFAULT_PREFIX_CACHE_BYTES),
         last_batch_decode_steps: 0,
         options: EngineOptions { spec_lookup: spec, ..EngineOptions::default() },

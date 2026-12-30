@@ -101,7 +101,12 @@ impl SeqState {
 
     /// The CPU's tensors; an error for a state that lives elsewhere (another model's).
     pub fn host(&self) -> anyhow::Result<&HostState> {
-        (&*self.store as &dyn Any).downcast_ref().context(NOT_HOST)
+        self.store_as().context(NOT_HOST)
+    }
+
+    /// The memory, where it is an `S`.
+    pub(crate) fn store_as<S: SeqStore>(&self) -> Option<&S> {
+        (&*self.store as &dyn Any).downcast_ref()
     }
 
     pub fn host_mut(&mut self) -> anyhow::Result<&mut HostState> {

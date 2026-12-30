@@ -186,6 +186,21 @@ impl LoraAdapter {
         self.merged().map(|(tensor, pair)| (tensor, pair.merged_bytes(bytes_per_weight))).max_by_key(|(_, bytes)| *bytes)
     }
 
+    /// Every merged target, uploaded as `ty`, fits one buffer of a device whose largest is
+    /// `max_buffer_bytes`.
+    pub fn check_merged_fits(&self, header: &ModelHeader, ty: MergedType, max_buffer_bytes: u64) -> Result<(), LoraError> {
+        match self.largest_merged(ty.bytes_per_weight()) {
+            Some((tensor, bytes)) if bytes > max_buffer_bytes => Err(LoraError::MergedTooLarge {
+                tensor: tensor.to_string(),
+                bytes,
+                ty,
+                limit: max_buffer_bytes,
+                weights: header.weight_bytes().unwrap_or(0) + self.extra_bytes_as(header, ty.bytes_per_weight()),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// The targets that are merged (a pair whose `B @ A` is exactly zero is not).
     fn merged(&self) -> impl Iterator<Item = (&str, &LoraPair)> {
         self.pairs.iter().filter(|(_, (_, pair))| !pair.is_zero()).map(|(tensor, (_, pair))| (tensor.as_str(), pair))

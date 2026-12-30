@@ -191,6 +191,26 @@ fn regression_a_symlinked_subfolder_out_of_the_store_never_resolves() {
     assert!(matches!(api, ApiError::NoModel), "{}", api.message());
 }
 
+#[cfg(unix)]
+#[test]
+fn regression_a_linked_tenant_root_serves_its_models_by_name_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, real) = (root.path().join("store"), root.path().join("tenants"));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(real.join("x")).unwrap();
+    std::fs::write(real.join("x").join("model.gguf"), b"GGUF").unwrap();
+    let manifest = serde_json::json!({
+        "id": "x", "tenantId": 42, "format": "gguf", "architecture": "qwen3", "license": "apache-2.0", "provenance": {},
+        "files": [{ "path": "model.gguf", "sha256": "a".repeat(64), "bytes": 4 }]
+    });
+    std::fs::write(real.join("x").join("manifest.json"), manifest.to_string()).unwrap();
+    std::os::unix::fs::symlink(&real, store.join("tenant")).unwrap();
+    let scan = scan_store(&store).unwrap();
+    assert!(resolve_in_at(&scan, &store, "tenant/x", &EngineOptions::default()).is_ok());
+    let by_path = resolve_in_at(&scan, &store, "tenant/x/model.gguf", &EngineOptions::default());
+    assert!(matches!(by_path, Err(ApiError::NotFound(_))), "never by its path");
+}
+
 #[test]
 fn regression_a_request_model_name_never_escapes_the_store_as_a_path() {
     let scan = StoreScan::default();

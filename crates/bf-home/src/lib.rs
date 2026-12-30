@@ -1,8 +1,12 @@
 //! `~/.builderforce` — the one per-user state directory every Builderforce service keeps
-//! its files under (the desktop context service, the bfi server, the model store), and
-//! the one user-only write its discovery files use.
+//! its files under (the desktop context service, the bfi server, the model store), the one
+//! user-only write its discovery files use, and how processes share a file there.
+
+mod shared_file;
 
 use std::path::{Path, PathBuf};
+
+pub use shared_file::{lock_within, remove_if_there, replace_file};
 
 /// `~/.builderforce` (`./.builderforce` when the OS reports no home directory).
 pub fn builderforce_dir() -> PathBuf {
@@ -42,18 +46,25 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// as stored, so `Tenant` and `tenant` agree exactly when they are one folder). The ONE
 /// same-file rule (the model store walk's tenant-folder check).
 pub fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
-    same_file_by_identity(a, b)
+    same_by_identity(a, b, true)
+}
+
+/// [`same_file`] of the links themselves: on Unix two links to one folder are two entries.
+/// Elsewhere it is exactly [`same_file`] (names differing only by case are one entry there).
+pub fn same_link(a: &Path, b: &Path) -> std::io::Result<bool> {
+    same_by_identity(a, b, false)
 }
 
 #[cfg(unix)]
-fn same_file_by_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn same_by_identity(a: &Path, b: &Path, follow: bool) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    let stat = |path: &Path| if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) };
+    let (a, b) = (stat(a)?, stat(b)?);
     Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 #[cfg(not(unix))]
-fn same_file_by_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn same_by_identity(a: &Path, b: &Path, _follow: bool) -> std::io::Result<bool> {
     Ok(canonicalize(a)? == canonicalize(b)?)
 }
 
@@ -148,6 +159,19 @@ mod tests {
         assert!(same_file_or_hard_link(&link, &a).unwrap(), "a hard link is its target");
         assert_eq!(same_file(&link, &a).unwrap(), cfg!(unix), "the plain rule sees a hard link only on Unix");
         assert!(same_file(&dir.path().join("missing"), &a).is_err(), "a missing path is an error, never false");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_two_links_to_one_folder_are_one_file_but_two_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        for link in [&a, &b] {
+            std::os::unix::fs::symlink(dir.path(), link).unwrap();
+        }
+        assert!(same_file(&a, &b).unwrap());
+        assert!(!same_link(&a, &b).unwrap());
+        assert!(same_link(&a, &dir.path().join(".").join("a")).unwrap(), "one link, two spellings");
     }
 
     #[test]

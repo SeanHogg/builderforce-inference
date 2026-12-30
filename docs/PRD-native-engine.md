@@ -182,7 +182,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 | `bfi bench-kernel [--gguf \| --dtype --n-out --n-in] [--iters --tokens --prefill]` | GEMV / small-GEMM timings per weight type through the backend, projected to tok/s. |
 | `bfi import-ollama [--ollama-dir]` | Links models already in Ollama's blob store (manifests → GGUF blobs) into our store, so switching re-downloads nothing. |
 
-`run`, `serve`, `bench` and `bench-agent` share the engine flags `--spec-lookup`, `--draft-model`, `--draft-len`, `--prefix-cache-mb` and `--adapter <dir>`. `bfi run <model> <prompt> --metrics-json` prints the `own_model.serve` object on stdout and the completion on stderr.
+`run`, `serve`, `bench` and `bench-agent` share the engine flags `--spec-lookup`, `--draft-model`, `--draft-len`, `--prefix-cache-mb`, `--adapter <dir>` and `--reprobe` (only with `BFI_BACKEND=fastest`). `bfi run <model> <prompt> --metrics-json` prints the `own_model.serve` object on stdout and the completion on stderr.
 
 ### 5.7 `bfi fit` (replaces `hub.rs` sizing)
 `need = Σ tensor bytes (exact, from the header) + KV(ctx) + recurrent_state + activations(batch) + runtime overhead (measured per backend, kept as data)`, where:
@@ -201,7 +201,7 @@ The Tauri sidecar, `bf-local` and its port-11435 supervisor and proxy are gone. 
 4. **Sizing:** `bfi fit` is the only sizing logic (§5.7). A recommendation is "the highest-quality variant whose `fit.fits` is true".
 5. **Starter model:** the curated default for machines that fit it is `bonsai2:27b` (PTQ1_0). Below that budget, the default is the largest `qwen3` that `bfi fit` approves.
 6. **Tenant models:** BuilderForce writes trained artifacts into the same store (`tenant/<artifactId>/` + `manifest.json`), so a model a tenant trained in BuilderForce is served by the `bfi serve` the extension started, with no extra install step.
-7. **GPU features per release target:** Windows `vulkan,cuda`; macOS `metal`; Linux `vulkan,cuda,rocm`.
+7. **GPU features per release target:** `webgpu` on every target, which runs on Vulkan on Windows and Linux and on Metal on macOS. The automatic choice stays on the CPU; `BFI_BACKEND` asks for the GPU. `cuda`, `rocm`, `metal` and `vulkan` are for builds from source only.
 
 ## 7. The Builderforce extension (Builderforce.ai `clients/vscode`, `packages/brain-ui`)
 
@@ -216,7 +216,7 @@ The Tauri sidecar, `bf-local` and its port-11435 supervisor and proxy are gone. 
    - The fixed-list rule applies: these are data rows, not a model call.
    - All new strings go through brain-ui's existing i18n catalogs in all five locales. Styling uses theme tokens only (both themes, narrow widths).
 4. **Serve timings** (own-model spec §4a, the `own_model.serve` stage): every generating response carries them, from the one generation clock (`bfi_runtime::serve_metrics::GenerationClock`, the clock `bfi run --metrics-json` uses), so the extension records the stage without timing it itself.
-   - OpenAI `/v1/chat/completions` and `/v1/completions`, Anthropic `/v1/messages`: a `timings` object beside `usage` — `{ loadMs, firstTokenMs, decodeTokensPerSec, promptTokens, completionTokens, cacheHit }`. `loadMs` is the load this request waited for (0 when the model was resident); `firstTokenMs` is absent when nothing was generated. Streamed: on the final OpenAI chunk (the one with `finish_reason`) and on the Anthropic `message_delta`.
+   - OpenAI `/v1/chat/completions` and `/v1/completions`, Anthropic `/v1/messages`: a `timings` object beside `usage` — `{ loadMs, firstTokenMs, decodeTokensPerSec, promptTokens, completionTokens, cacheHit, device, gpuBusyMs, gpuPeakBytes }`. `gpuBusyMs` and `gpuPeakBytes` are null when not measured, as on the CPU. `loadMs` is the load this request waited for (0 when the model was resident); `firstTokenMs` is absent when nothing was generated. Streamed: on the final OpenAI chunk (the one with `finish_reason`) and on the Anthropic `message_delta`.
    - Ollama `/api/chat` and `/api/generate`: the native nanosecond fields `load_duration`, `prompt_eval_duration` (to the first token), `eval_duration` (first token to the end) and `total_duration`, beside `prompt_eval_count` / `eval_count`, on the whole response and the streamed `done` line.
    - `engine`, `host` and `residentBytes` are the extension's to add (the engine is `bfi`; `bfi run --metrics-json` reports `residentBytes`).
 5. When no `bfi serve` is reachable, the group doesn't render (the component decides its own visibility). The existing Ollama provider keeps working against any Ollama-compatible server, including a standalone `bfi serve`.

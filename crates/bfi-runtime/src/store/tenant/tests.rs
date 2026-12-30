@@ -265,7 +265,8 @@ fn regression_a_missing_base_is_named_by_the_one_tenant_name_helper() {
     assert_eq!(scan.refused[0].reason, expected);
 }
 
-#[cfg(unix)]
+/// Linux only: macOS and Windows make no such name.
+#[cfg(target_os = "linux")]
 #[test]
 fn regression_a_non_utf8_folder_is_refused_not_read_as_an_empty_id() {
     use std::os::unix::ffi::OsStrExt;

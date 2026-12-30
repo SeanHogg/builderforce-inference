@@ -37,7 +37,7 @@ You also need the two extension packages as `.vsix` files (the Builderforce exte
 Set `SYNAPSE_BUILD_DIR` to use a different scratch directory. Windows CI uses a short path for Inno Setup.
 
 ```
-cargo build --release -p bfi
+cargo build --release -p bfi --features webgpu
 node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.12.23 \
   --builderforce-vsix path/to/builderforce-ai.vsix --spawn-vsix path/to/spawn.vsix \
   --bfi target/release/bfi.exe

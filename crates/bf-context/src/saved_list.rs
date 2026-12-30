@@ -3,15 +3,15 @@
 //! beside it.
 
 use anyhow::{bail, Context, Result};
-use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Write};
+use bf_home::{lock_within, remove_if_there, replace_file};
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a change waits for another process that changes the list. That takes
 /// milliseconds, so one that takes longer hangs.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-const LOCK_POLL: Duration = Duration::from_millis(5);
 /// How long a list that cannot be read may be one that is being written: an old release
 /// writes into the file itself.
 const HALF_WRITTEN: Duration = Duration::from_millis(100);
@@ -130,15 +130,18 @@ impl SavedList {
         }
         // A file of its own, since the list is replaced.
         let lock = File::options().create(true).truncate(false).write(true).open(self.file.with_extension("lock"))?;
-        let until = Instant::now() + LOCK_WAIT;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(lock),
-                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(LOCK_POLL),
-                Err(TryLockError::WouldBlock) => bail!("another process does not let go of {}", self.name()),
-                Err(TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", self.name())),
-            }
+        match lock_within(lock, LOCK_WAIT) {
+            Err(e) if e.kind() == ErrorKind::TimedOut => bail!("another process does not let go of {}", self.name()),
+            lock => lock.with_context(|| format!("lock {}", self.name())),
         }
+    }
+
+    /// Write `text` to `target`, the list or a file beside it, in one step. Only under the
+    /// lock: a `part` that is there then is one that a process left when it ended.
+    fn replace(&self, target: &Path, text: &[u8]) -> Result<()> {
+        let part = self.file.with_extension("part");
+        remove_if_there(&part)?;
+        Ok(replace_file(&part, target, text)?)
     }
 
     /// Copy the damaged list to a name that its content gives: one copy, however often its
@@ -146,7 +149,7 @@ impl SavedList {
     fn keep_copy(&self) -> Result<PathBuf> {
         let text = fs::read(&self.file)?;
         let copy = self.file.with_extension(format!("damaged-{}", &blake3::hash(&text).to_hex()[..8]));
-        write(&copy, &text).with_context(|| format!("keep a copy of {}", self.name()))?;
+        self.replace(&copy, &text).with_context(|| format!("keep a copy of {}", self.name()))?;
         Ok(copy)
     }
 
@@ -176,23 +179,13 @@ impl SavedList {
             return Ok(false);
         }
         // Until the last step the file is as it was, whatever fails.
-        let part = self.file.with_extension("part");
-        write(&part, &serde_json::to_vec_pretty(&roots)?)?;
-        fs::rename(&part, &self.file).with_context(|| format!("replace {}", self.name()))?;
+        self.replace(&self.file, &serde_json::to_vec_pretty(&roots)?).with_context(|| format!("replace {}", self.name()))?;
         if let Some(copy) = copy {
             let (list, copy, replaced) = (self.name(), copy.display(), self.texts.replaced);
             eprintln!("bf-context: {list} was damaged, and there is a new one: {replaced}. The old one is kept as {copy}");
         }
         Ok(true)
     }
-}
-
-/// Write the file so that it is on the disk before it gets another name: else a power cut can
-/// leave that name with nothing in it.
-fn write(path: &Path, text: &[u8]) -> Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(text)?;
-    Ok(file.sync_all()?)
 }
 
 #[cfg(test)]

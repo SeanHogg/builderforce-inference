@@ -3,9 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use super::root::StoreRoot;
 use super::{model_path, models_dir, options_with_adapter, store_path, InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::{EngineOptions, LoraDir};
-use crate::manifest::{tally, tenant_artifact_id, under_store_tenant};
+use crate::manifest::{tally, tenant_artifact_id};
 
 /// A model a name resolved to: its GGUF, the adapter it brings (a tenant `lora-adapter`
 /// artifact's), and the journey trace of the tenant artifact it is (its manifest's
@@ -83,7 +84,7 @@ impl StoreScan {
                 }
                 Ok(None) => Err(path),
                 Err(e) => {
-                    eprintln!("bfi: {} is not resolved: {e}", path.display());
+                    eprintln!("bfi: {} is not resolved: {e:#}", path.display());
                     Err(path)
                 }
             }
@@ -121,19 +122,20 @@ impl StoreScan {
 /// The canonical path of the existing file `path` when it sits in the store `store`, else
 /// `None`: the folder it is in resolves (canonically, through any symlinked folder) inside
 /// `store` and outside `<store>/tenant`, and the file itself does not resolve into
-/// `<store>/tenant` ([`under_store_tenant`], any letter case: a request name never reaches a
-/// tenant artifact's files, whatever the filesystem's case rule). The file MAY be a symlink
+/// `<store>/tenant` ([`StoreRoot::is_tenants`], any letter case, and wherever a linked
+/// `tenant` leads: a request name never reaches a tenant artifact's files, whatever the
+/// filesystem's case rule). The file MAY be a symlink
 /// out of the store: an import that fell back to a symlink (`bfi import ollama`) is a store
 /// model, and its canonical path is the target. A folder route out (a symlinked subfolder,
 /// `..`, an absolute name, an alias pointing elsewhere) is not.
-fn in_store(path: &Path, store: &Path) -> std::io::Result<Option<PathBuf>> {
-    let root = bf_home::canonicalize(store)?;
+fn in_store(path: &Path, store: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let root = StoreRoot::of(store)?;
     let folder = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => bf_home::canonicalize(parent)?,
         _ => return Ok(None),
     };
     let real = bf_home::canonicalize(path)?;
-    let inside = folder.starts_with(&root) && !under_store_tenant(&folder, &root) && !under_store_tenant(&real, &root);
+    let inside = root.holds(&folder) && !root.is_tenants(&folder) && !root.is_tenants(&real);
     Ok(inside.then_some(real))
 }
 

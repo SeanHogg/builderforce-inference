@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use bfi_runtime::{render_prompt, ChatMessage, ChatTemplate, Engine, EngineOptions, SampleParams};
 
 use crate::cli::EngineFlags;
@@ -57,6 +57,20 @@ pub struct Turn {
     pub generated: usize,
 }
 
+/// The modes are compared only on one device: `BFI_BACKEND=fastest` chooses at each load.
+fn check_one_device<'a>(engines: impl IntoIterator<Item = (Mode, &'a str)>) -> Result<()> {
+    let mut engines = engines.into_iter();
+    let Some((first, device)) = engines.next() else { return Ok(()) };
+    if let Some((mode, other)) = engines.find(|(_, other)| *other != device) {
+        bail!(
+            "{} runs on {device} and {} on {other}, so their times cannot be compared: name one device with BFI_BACKEND",
+            first.name(),
+            mode.name()
+        );
+    }
+    Ok(())
+}
+
 pub fn run(b: AgentBench) -> Result<()> {
     let modes: Vec<Mode> = b.only.map_or_else(|| vec![Mode::Reuse, Mode::Cold], |m| vec![m]);
     let local = resolve_local_model(&b.model)?;
@@ -72,8 +86,10 @@ pub fn run(b: AgentBench) -> Result<()> {
             Mode::Cold => EngineOptions { prefix_cache_bytes: 0, ..opts.clone() },
         };
         let e = Engine::load_with(&path, o).map_err(|e| crate::commands::load_error(&path, e))?;
+        crate::commands::report_device(&format!("bfi {}", mode.name()), &e);
         engines.push((mode, e));
     }
+    check_one_device(engines.iter().map(|(mode, e)| (*mode, e.device())))?;
     let first = &engines[0].1;
     let tok = first.tokenizer();
     let prefix = shared_prefix(|s| Ok(tok.encode(s, true)?.len()), b.prefix_tokens)?;
@@ -215,6 +231,15 @@ mod tests {
 
     fn turn(ttft_s: f64) -> Turn {
         Turn { prompt_tokens: 10, prefilled: 10, ttft_s, total_s: ttft_s * 2.0, generated: 4 }
+    }
+
+    #[test]
+    fn regression_modes_on_two_devices_are_not_compared() {
+        // regression: only the first engine's device was reported.
+        check_one_device([(Mode::Cold, "vulkan")]).unwrap();
+        check_one_device([(Mode::Reuse, "cpu"), (Mode::Cold, "cpu")]).unwrap();
+        let refused = check_one_device([(Mode::Reuse, "vulkan"), (Mode::Cold, "cpu")]).unwrap_err().to_string();
+        assert!(refused.starts_with("reuse runs on vulkan and cold on cpu") && refused.contains("BFI_BACKEND"), "{refused}");
     }
 
     #[test]

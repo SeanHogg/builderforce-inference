@@ -23,7 +23,7 @@ enum Slot {
 
 /// Collects streamed tensors into device buffers, then assembles the model.
 pub struct Qwen3ResidentLoader {
-    gpu: Gpu,
+    pub(super) gpu: Gpu,
     cfg: Qwen3Config,
     tensors: HashMap<String, Slot>,
     device_bytes: u64,

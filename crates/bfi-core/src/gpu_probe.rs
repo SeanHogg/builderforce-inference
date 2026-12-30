@@ -99,6 +99,21 @@ fn probe_hip() -> bool {
     .unwrap_or(false)
 }
 
+/// Whether the GPU-resident path (`crate::resident`) can serve `kind`, asked of the adapter
+/// without opening a device. `None` when `kind` is not its GPU, or this build has no such path.
+pub(crate) fn probe_resident(kind: DeviceKind) -> Option<Result<(), String>> {
+    #[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
+    if kind == RESIDENT_KIND {
+        return Some(crate::resident::probe_native().map(drop));
+    }
+    let _ = kind;
+    None
+}
+
+/// The one graphics API CubeCL opens natively (`resident::native_backend`).
+#[cfg(all(feature = "webgpu", not(target_family = "wasm")))]
+const RESIDENT_KIND: DeviceKind = if cfg!(target_os = "macos") { DeviceKind::Metal } else { DeviceKind::Vulkan };
+
 /// With `webgpu` on, the resident path's process-wide device (`resident::open_native`,
 /// CubeCL's `init_setup`) must register `DefaultDevice` before any lazy client here, or
 /// its registration would collide with this one; it is opened first, and its failure is

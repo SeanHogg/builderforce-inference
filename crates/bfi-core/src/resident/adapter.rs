@@ -15,6 +15,18 @@ pub enum AdapterKind {
     Other,
 }
 
+impl AdapterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discrete => "discrete",
+            Self::Integrated => "integrated",
+            Self::Virtual => "virtual",
+            Self::Software => "software",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// An adapter as its driver reports it. Two equal identities run the same driver on the
 /// same model of GPU (not necessarily the same card).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -110,9 +110,7 @@ pub fn fit_with_draft(
 }
 
 pub fn cpu_budget_bytes() -> u64 {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    (sys.total_memory() as f64 * 0.75) as u64
+    bfi_core::memory_budget_bytes()
 }
 
 /// What an estimate is for: host memory ([`cpu_budget_bytes`]), whatever device a load or

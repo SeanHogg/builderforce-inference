@@ -102,7 +102,14 @@ async fn answer(
     // The finished sequence (prompt + reply): a rewindable entry also serves any shorter
     // prefix of it, and it supersedes the prompt entry cached above.
     if loaded.prefix.fits(loaded.model.snapshot_bytes(held.len())) {
-        loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await?;
+        if let Err(e) = loaded.model.snapshot(&mut loaded.prefix, &held, &logits).await {
+            if e.kind == Kind::WebgpuUnavailable {
+                return Err(e);
+            }
+            // The answer is whole without it.
+            loaded.model.discard_failed_work();
+            loaded.prefix.note_refusal(format!("{} tokens could not be cached: {e}", held.len()));
+        }
     }
     let completion = with_reuse(&turn.completion_json(), reused);
     Ok(match &speculative {
@@ -134,7 +141,7 @@ async fn begin(
     let (mut reused, mut cached_logits) = (0, None);
     match restored {
         Some((hit, (state, logits))) => {
-            model.restore(state)?;
+            model.restore(state).await?;
             reused = hit.restore;
             cached_logits = logits.filter(|_| hit.restore == ids.len()).map(|l| l.values);
         }
@@ -168,13 +175,7 @@ async fn prefill(
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>, EngineError> {
     let group = model.prefill_group();
-    // The final group carries the logits: the remainder, or a full group.
-    let tail = match prompt.len() % group {
-        0 => group,
-        r => r,
-    }
-    .min(prompt.len());
-    let (lead, last) = prompt.split_at(prompt.len() - tail);
+    let (lead, last) = bfi_models::prompt_groups(prompt, group);
     for part in lead.chunks(group) {
         if stop() {
             return Err(error(Kind::Aborted, ""));

@@ -146,7 +146,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev fakeroot dpkg rpm
       # The bfi CLI ships inside every installer at <appRoot>/bfi/bfi[.exe] (build.mjs --bfi); the
-      # Builderforce extension looks for it there. CPU build, as in cli-release.yml.
+      # Builderforce extension looks for it there. Built with `webgpu`, as in cli-release.yml.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -162,7 +162,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release --locked -p bfi
+          cargo build --release --locked -p bfi --features webgpu
           ext=''; [[ "${{ matrix.platform }}" == win32 ]] && ext=.exe
           # GITHUB_WORKSPACE is a native path on every OS (D:\a\... on Windows), so node reads it as-is.
           echo "BFI_BIN=${GITHUB_WORKSPACE}/target/release/bfi${ext}" >> "$GITHUB_ENV"

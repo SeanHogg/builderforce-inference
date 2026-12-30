@@ -59,7 +59,7 @@ pub(super) mod starved {
     }
 
     impl Gpu {
-        /// Every [`Gpu::checked`] step called `step` runs out of memory after its first
+        /// Every [`Gpu::checked`] or [`Gpu::read_step`] step called `step` runs out of memory after its first
         /// `succeed` runs, until `None` ends it. For the whole process's device. Returns the
         /// setting it replaces, with the runs that were still to succeed.
         pub fn run_out_of_memory(&self, starve: Option<(&'static str, usize)>) -> Option<(&'static str, usize)> {

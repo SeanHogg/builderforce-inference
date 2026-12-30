@@ -61,11 +61,9 @@ impl LoraSummary {
 }
 
 /// The WebGPU engine merges an adapter's targets on the CPU and uploads each merged target
-/// as one `ty` buffer (`bfi_models::lora::StreamMerge::resident`). What it cannot do is
-/// hold a merged target bigger than the device's largest buffer: that is refused, with the
-/// weights' size after the merge (`header.weight_bytes()` plus the merge's growth — the
-/// same sum the native `Engine::weight_bytes` reports) in the reason. Called once the
-/// base's header is known, before any weight is uploaded.
+/// as one `ty` buffer (`bfi_models::lora::StreamMerge::resident`). One bigger than the
+/// device's largest buffer is refused ([`LoraAdapter::check_merged_fits`]), once the base's
+/// header is known and before any weight is uploaded.
 #[cfg_attr(not(feature = "webgpu"), allow(dead_code))]
 pub(crate) fn check_gpu_merge(
     adapter: &LoraAdapter,
@@ -73,19 +71,7 @@ pub(crate) fn check_gpu_merge(
     ty: MergedType,
     max_buffer_bytes: u64,
 ) -> Result<(), EngineError> {
-    let Some((tensor, bytes)) = adapter.largest_merged(ty.bytes_per_weight()) else {
-        return Ok(());
-    };
-    if bytes <= max_buffer_bytes {
-        return Ok(());
-    }
-    let weights = header.weight_bytes().unwrap_or(0) + adapter.extra_bytes_as(header, ty.bytes_per_weight());
-    Err(error(
-        Kind::AdapterRefused,
-        format!(
-            "the merged {tensor} needs a {bytes}-byte {ty:?} GPU buffer, over this device's {max_buffer_bytes}-byte limit ({weights} bytes of weights after the merge)"
-        ),
-    ))
+    adapter.check_merged_fits(header, ty, max_buffer_bytes).map_err(|e| error(Kind::AdapterRefused, e))
 }
 
 /// The EXCLUSIVE bound on an `adapter_model.safetensors` a load takes: under 2 GiB, so the

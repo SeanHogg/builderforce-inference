@@ -137,6 +137,10 @@ impl EngineState {
             self.serving = None;
             self.device.release_unused();
         } else {
+            // What the turn made is dropped by now.
+            if matches!(&result, Err(e) if matches!(e.kind, Kind::GpuOutOfMemory | Kind::Engine)) {
+                loaded.model.discard_failed_work();
+            }
             self.model = Some(loaded);
         }
         result

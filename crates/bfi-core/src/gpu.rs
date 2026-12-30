@@ -30,7 +30,7 @@ mod probe;
     feature = "metal"
 ))]
 use probe::open_client;
-pub(crate) use probe::probe;
+pub(crate) use probe::{probe, probe_resident};
 
 #[cfg(any(
     feature = "cuda",

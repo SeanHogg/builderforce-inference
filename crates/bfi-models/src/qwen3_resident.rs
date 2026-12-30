@@ -11,7 +11,9 @@
 //! [`bfi_gguf::TensorStream`] completes it, uploads it packed, and drops the host
 //! bytes. Only 1-D norm vectors are widened to f32 (a few KB per layer).
 
+mod fit;
 mod loader;
+mod steps;
 
 use anyhow::{anyhow, ensure, Result};
 use bfi_core::resident::{DeviceTensor, Gpu, KvBuffer, RopeTable, Weight};
@@ -21,6 +23,7 @@ use crate::qwen3::{Qwen3Config, ARCH_NAME};
 use crate::session::CONTEXT_EXCEEDED;
 use crate::state::{Rewind, SeqState, Snapshot, StateCaps};
 
+pub use fit::{KvDoesNotFit, KvRoom};
 pub use loader::Qwen3ResidentLoader;
 
 /// Most tokens per enqueued forward chunk during prefill. Long contexts use
@@ -172,19 +175,24 @@ impl Qwen3Resident {
     }
 
     /// Read the live sequence's KV rows back to the host as a [`SeqState`] (for a
-    /// prefix cache). Each layer tensor is `[n_past, words_per_row]` of RAW storage-word
-    /// bit patterns (f16 pairs are packed), so only [`Self::import_kv`] on a cache of the
-    /// same layout can read them. One host sync, `n_past` rows long (not the full context).
+    /// prefix cache): [`Self::export_rows`] of all of them.
     pub async fn export_kv(&self) -> Result<SeqState> {
-        let n = self.n_past;
+        self.export_rows(self.n_past).await
+    }
+
+    /// The first `n` rows. Each layer tensor is `[n, words_per_row]` of RAW storage-word
+    /// bit patterns (f16 pairs are packed), so only [`Self::restore_rows`] on a cache of the
+    /// same layout can read them. One host sync per tensor, `n` rows long (not the full context).
+    pub async fn export_rows(&self, n: usize) -> Result<SeqState> {
         ensure!(n > 0, "export_kv: the cache is empty");
+        ensure!(n <= self.n_past, "export_kv: {n} rows of a {}-token sequence", self.n_past);
         let words = self.kv_words(n)?;
         let shape = vec![n, words / n];
         let mut k = Vec::with_capacity(self.k.len());
         let mut v = Vec::with_capacity(self.v.len());
         for (kb, vb) in self.k.iter().zip(&self.v) {
-            let kw = self.gpu.read_kv_words(kb, words).await.map_err(|e| anyhow!("{e}"))?;
-            let vw = self.gpu.read_kv_words(vb, words).await.map_err(|e| anyhow!("{e}"))?;
+            let kw = self.gpu.read_kv_words(kb, words).await?;
+            let vw = self.gpu.read_kv_words(vb, words).await?;
             k.push(Tensor::f32(shape.clone(), kw));
             v.push(Tensor::f32(shape.clone(), vw));
         }
@@ -192,9 +200,10 @@ impl Qwen3Resident {
         Ok(SeqState::from_host(n, k, v, recurrent))
     }
 
-    /// Replace the sequence with the first `state.n` rows of an [`Self::export_kv`] state.
-    pub fn import_kv(&mut self, state: &SeqState) -> Result<()> {
-        let (n, state) = (state.n, state.host()?);
+    /// Enqueue the upload of the first `n` rows of `state` over the sequence's: the inside of
+    /// [`Self::restore_rows`].
+    fn import_rows(&mut self, state: &SeqState, n: usize) -> Result<()> {
+        let state = state.host()?;
         ensure!(n <= self.n_ctx, "import_kv: {n} rows > {} context", self.n_ctx);
         ensure!(
             state.k.len() == self.k.len() && state.v.len() == self.v.len(),

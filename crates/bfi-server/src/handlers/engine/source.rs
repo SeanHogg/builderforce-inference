@@ -112,7 +112,10 @@ pub(super) fn ensure_loaded_by(
     }
     let outdated = answering.is_some();
     // The configured model, and one a request does not name, is loaded again under its name.
-    let renewed = answering.filter(|_| configured.is_some() || model.is_empty()).map(|loaded| loaded.name.clone());
+    // With none loaded, that is the one that made room for a model that did not load.
+    let renewed = (configured.is_some() || model.is_empty())
+        .then(|| answering.map(|loaded| loaded.name.clone()).or_else(|| inner.made_room.lock().clone()))
+        .flatten();
     let model = renewed.as_deref().unwrap_or(model);
 
     let mut again = false;
@@ -143,8 +146,14 @@ pub(super) fn ensure_loaded_by(
             (Some((engine, load_ms, _)), _) => Ok((engine, load_ms)),
             (None, Some(_)) => {
                 // Nothing asks for an outdated engine again, and both may not fit in memory.
-                if outdated || slot.as_ref().is_some_and(Loaded::is_outdated) {
-                    inner.evict(slot);
+                // One on the GPU always goes first: what it holds there is not swapped out, so
+                // the new model would get a shorter context, or no room at all.
+                if let Some(held) = slot.as_ref() {
+                    let unwanted = outdated || held.is_outdated();
+                    if unwanted || held.engine.is_on_gpu() {
+                        let made_room = (!unwanted).then(|| held.name.clone());
+                        inner.evict(slot, made_room);
+                    }
                 }
                 load(&path, options)
             }
@@ -185,15 +194,17 @@ pub(super) fn ensure_loaded_by(
 }
 
 impl Loaded {
-    /// Whether a file it was loaded from changed since, whatever name asks.
+    /// Whether no request is for it any more, whatever name asks: a file it was loaded from
+    /// changed since, or its GPU is gone.
     fn is_outdated(&self) -> bool {
-        self.source.as_ref().is_some_and(|source| !source.files_unchanged())
+        self.engine.outlived_its_gpu() || self.source.as_ref().is_some_and(|source| !source.files_unchanged())
     }
 
     /// Whether `name`, which this engine answers to, still leads to the files it was loaded
     /// from, unchanged. One with no source (put in place, not loaded from a file) always does.
+    /// One whose GPU is gone is loaded again, on the CPU.
     fn is_fresh_for(&self, name: &str) -> bool {
-        self.source.as_ref().is_none_or(|source| match &source.other_name {
+        !self.engine.outlived_its_gpu() && self.source.as_ref().is_none_or(|source| match &source.other_name {
             Some((other, resolved_by)) if other == name => source.is_fresh_by(resolved_by),
             _ => source.is_fresh(),
         })
@@ -209,6 +220,9 @@ impl Loaded {
     /// answers to `name` too, by what that was resolved by now, and is still reported under
     /// its own.
     fn keep_for(&mut self, name: &str, wanted: Option<&Source>) -> bool {
+        if self.engine.outlived_its_gpu() {
+            return false;
+        }
         match (self.source.as_mut(), wanted) {
             (Some(source), Some(wanted)) if source.identity == wanted.identity => {
                 let resolved_by = wanted.resolved_by.clone();
@@ -225,109 +239,4 @@ impl Loaded {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use bfi_runtime::{scan_store, EngineOptions};
-
-    use super::super::{ensure_loaded_by, resolve_in_at};
-    use super::*;
-    use crate::engine_port::scripted::Scripted;
-    use crate::{AppState, ServerConfig};
-
-    /// A server over a store of its own that counts its loads and its resolutions.
-    struct Served {
-        store: tempfile::TempDir,
-        state: AppState,
-        adapter: Option<LoraDir>,
-        loads: Cell<usize>,
-        resolved: Cell<usize>,
-    }
-
-    impl Served {
-        /// The store holds `org--m/Q4.gguf`, aliased `q`.
-        fn new() -> Self {
-            let store = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(store.path().join("org--m")).unwrap();
-            std::fs::write(store.path().join("org--m").join("Q4.gguf"), b"GGUF").unwrap();
-            std::fs::write(store.path().join("aliases.toml"), "[aliases]\nq = \"org--m/Q4.gguf\"\n").unwrap();
-            Self { store, state: AppState::new(ServerConfig::default()), adapter: None, loads: Cell::new(0), resolved: Cell::new(0) }
-        }
-
-        /// Ask for `name`: the loads and the resolutions so far, and the name reported.
-        fn ask(&self, name: &str) -> (usize, usize, String) {
-            let resolve = |name: &str, options: &EngineOptions| {
-                self.resolved.set(self.resolved.get() + 1);
-                let options = EngineOptions { lora_adapter: self.adapter.clone(), ..options.clone() };
-                resolve_in_at(&scan_store(self.store.path()).unwrap(), self.store.path(), name, &options)
-            };
-            let load = |_: &Path, _| {
-                self.loads.set(self.loads.get() + 1);
-                Ok((Box::new(Scripted::saying(&["a"], 1)) as Box<dyn crate::engine_port::ServeEngine>, 1.0))
-            };
-            let mut slot = self.state.inner.engine.lock();
-            assert!(ensure_loaded_by(&mut slot, &self.state.inner, name, resolve, load).is_ok(), "{name}");
-            (self.loads.get(), self.resolved.get(), slot.as_ref().unwrap().name.clone())
-        }
-    }
-
-    #[test]
-    fn regression_the_same_file_by_another_name_is_loaded_once() {
-        // regression (OWN-G021): the alias, then the listed stem, loaded the file twice.
-        let served = Served::new();
-        assert_eq!(served.ask("q"), (1, 1, "q".into()));
-        assert_eq!(served.ask("Q4"), (1, 2, "q".into()), "kept, and still reported as it was");
-        assert_eq!(served.ask("Q4"), (1, 2, "q".into()), "not even resolved again");
-        assert_eq!(served.ask("q"), (1, 2, "q".into()));
-        // Only the last other name is remembered; one before it is resolved again.
-        assert_eq!(served.ask("org--m/Q4.gguf"), (1, 3, "q".into()));
-        assert_eq!(served.ask("Q4"), (1, 4, "q".into()));
-    }
-
-    #[test]
-    fn a_replaced_file_or_another_file_is_loaded_again() {
-        let served = Served::new();
-        served.ask("q");
-        std::fs::write(served.store.path().join("org--m").join("Q4.gguf"), b"GGUF, replaced").unwrap();
-        assert_eq!(served.ask("Q4"), (2, 2, "Q4".into()));
-        std::fs::write(served.store.path().join("org--m").join("Q8.gguf"), b"GGUF, replaced").unwrap();
-        assert_eq!(served.ask("Q8"), (3, 3, "Q8".into()));
-    }
-
-    #[test]
-    fn another_adapter_over_the_same_file_is_loaded_again() {
-        let mut served = Served::new();
-        served.ask("q");
-        served.adapter = Some(LoraDir::new("lora"));
-        assert_eq!(served.ask("Q4"), (2, 2, "Q4".into()));
-        assert_eq!(served.ask("q"), (2, 3, "Q4".into()), "the same one is not");
-    }
-
-    #[test]
-    fn regression_two_weights_files_of_one_adapter_folder_are_two_adapters() {
-        let mut served = Served::new();
-        served.adapter = Some(LoraDir::new("lora"));
-        served.ask("q");
-        served.adapter = Some(LoraDir { weights_file: "adapter.safetensors".into(), ..LoraDir::new("lora") });
-        assert_eq!(served.ask("Q4"), (2, 2, "Q4".into()), "the other file is loaded");
-    }
-
-    #[test]
-    fn a_tenant_model_never_shares_an_engine() {
-        // A tenant GGUF and a store link to that very file: one identity, were it asked.
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let source = |name: &str| Source::of(name, file.path(), None);
-        let loaded = |name: &str| Loaded {
-            trace_id: None,
-            name: name.into(),
-            engine: Box::new(Scripted::default()),
-            unreported_load_ms: 0.0,
-            source: source(name),
-            template_warning: Default::default(),
-        };
-        assert!(loaded("q").keep_for("Q4", source("Q4").as_ref()), "two store names do");
-        assert!(!loaded("tenant/a1").keep_for("Q4", source("Q4").as_ref()));
-        assert!(!loaded("q").keep_for("tenant/a1", source("tenant/a1").as_ref()));
-        assert!(!loaded("tenant/a1").keep_for("tenant/a2", source("tenant/a2").as_ref()));
-    }
-}
+mod tests;

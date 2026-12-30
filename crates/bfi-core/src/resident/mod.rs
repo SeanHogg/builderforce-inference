@@ -18,6 +18,8 @@ mod adapter;
 mod busy;
 mod device;
 mod health;
+#[cfg(not(target_family = "wasm"))]
+mod lane;
 mod limited;
 mod memory;
 #[cfg(not(target_family = "wasm"))]
@@ -26,6 +28,8 @@ mod ops;
 mod raised;
 #[cfg(test)]
 mod tests;
+#[cfg(not(target_family = "wasm"))]
+mod turn;
 mod wait;
 mod waited;
 
@@ -43,9 +47,14 @@ pub use busy::BusyScope;
 #[cfg(target_family = "wasm")]
 pub use device::{open_webgpu, FoundGpu};
 #[cfg(not(target_family = "wasm"))]
-pub use device::{native_adapter, native_adapter_missing, native_backend, native_limits, open_native, probe_native, NativeLimits};
+pub use device::{
+    keep_while_stuck, measurable_adapter, native_adapter, native_adapter_missing, native_backend, native_limits, open_native,
+    probe_native, NativeLimits,
+};
 #[cfg(all(feature = "test-hooks", not(target_family = "wasm")))]
-pub use device::panic_on_open;
+pub use device::{driver_asked, measure_software_adapters, panic_on_open};
+#[cfg(not(target_family = "wasm"))]
+pub use lane::Lane;
 pub use limited::WithinOpenLimit;
 pub use memory::GpuMemory;
 pub use ops::RopeTable;
@@ -281,11 +290,15 @@ impl Gpu {
     /// The first `n_words` storage words of a KV buffer, as raw bit patterns (an f16 cache
     /// packs two halves per word, so these are NOT numeric values). Copies the used
     /// prefix into a scratch buffer first, so the readback is `n_words` long — not the
-    /// whole `ctx`-sized cache. Round-trips through [`Gpu::write_kv_words`].
+    /// whole `ctx`-sized cache. Round-trips through [`Gpu::write_kv_words`]. A step of its own
+    /// ([`Gpu::read_step`]), called `KV snapshot`.
     pub async fn read_kv_words(&self, kv: &KvBuffer, n_words: usize) -> Result<Vec<f32>, ResidentError> {
-        let scratch = self.empty_f32(n_words);
-        self.copy(&kv.words, 0, &scratch, 0, n_words);
-        self.read_f32(&scratch).await
+        self.read_step("KV snapshot", || {
+            let scratch = self.empty_f32(n_words);
+            self.copy(&kv.words, 0, &scratch, 0, n_words);
+            Ok(scratch)
+        })
+        .await
     }
 
     /// Overwrite the first `words.len()` storage words of a KV buffer with raw bit

@@ -4,7 +4,8 @@
 //! It runs on a thread of its own, so a panic or a hang in the driver is that thread's.
 //! Callers wait for it at most until its limit. Once one of them was told that the limit
 //! passed it has failed for good, and a result that still arrives is dropped.
-//! [`Opening::seen`] never waits.
+//! [`Opening::seen`] never waits. The thread may still be in the driver then, and can still
+//! crash the process: [`Opening::keep_while_stuck`] keeps something until it is out.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -39,22 +40,42 @@ pub(super) enum Stage<T> {
     Done(Result<T, String>),
 }
 
+type Guards = Vec<Box<dyn Send>>;
+
 pub(super) struct Opening<T> {
     /// Names the run in its errors.
     what: &'static str,
     limit: Duration,
     stage: Mutex<Stage<T>>,
+    /// `Some` from when the run was given up on until it returns: what is kept until then.
+    stuck: Mutex<Option<Guards>>,
     done: Condvar,
     clock: fn() -> Instant,
 }
 
 impl<T: Clone + Send + 'static> Opening<T> {
     pub(super) const fn new(what: &'static str, limit: Duration) -> Self {
-        Self { what, limit, stage: Mutex::new(Stage::Idle), done: Condvar::new(), clock: Instant::now }
+        Self { what, limit, stage: Mutex::new(Stage::Idle), stuck: Mutex::new(None), done: Condvar::new(), clock: Instant::now }
     }
 
     fn lock(&self) -> MutexGuard<'_, Stage<T>> {
         self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_stuck(&self) -> MutexGuard<'_, Option<Guards>> {
+        self.stuck.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `guard` until a run that was given up on returns; its thread then drops it, or
+    /// never does when the process ends first. Gives it back when there is no such run.
+    pub(super) fn keep_while_stuck(&self, guard: Box<dyn Send>) -> Result<(), Box<dyn Send>> {
+        match &mut *self.lock_stuck() {
+            Some(guards) => {
+                guards.push(guard);
+                Ok(())
+            }
+            None => Err(guard),
+        }
     }
 
     /// The stage to tell a caller, a run past its limit turned into the failure it is.
@@ -65,6 +86,8 @@ impl<T: Clone + Send + 'static> Opening<T> {
             _ => false,
         };
         if over {
+            // Before the run can see that it was given up on: it needs the stage for that.
+            *self.lock_stuck() = Some(Vec::new());
             *stage = Stage::Done(Err(format!(
                 "{} did not finish within its limit of {} s; {RESTART}",
                 self.what,
@@ -101,6 +124,8 @@ impl<T: Clone + Send + 'static> Opening<T> {
     }
 
     fn finish(&self, run: impl FnOnce() -> Result<T, String>) {
+        // Dropped last: a result nobody wants goes back to the driver first.
+        let _returned = Returned(&self.stuck);
         let result = catch_unwind(AssertUnwindSafe(run))
             .unwrap_or_else(|panic| Err(format!("{} panicked: {}", self.what, panic_message(&*panic))));
         // Not `look`: as long as nobody was told that it failed, what did open is kept.
@@ -110,6 +135,17 @@ impl<T: Clone + Send + 'static> Opening<T> {
         }
         drop(stage);
         self.done.notify_all();
+    }
+}
+
+/// Drops what was kept until the run returned.
+struct Returned<'a>(&'a Mutex<Option<Guards>>);
+
+impl Drop for Returned<'_> {
+    fn drop(&mut self) {
+        let guards = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        // Without the lock: what a guard does then is its own business.
+        drop(guards);
     }
 }
 
@@ -174,6 +210,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(o.seen(), Stage::Done(failed.clone()));
         assert_eq!(o.result(|| Ok(1)), failed);
+    }
+
+    #[test]
+    fn regression_a_guard_is_kept_until_a_run_given_up_on_returns() {
+        // regression: at the limit nothing showed that the driver was still at work.
+        struct Guard(Sender<()>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (dropped, gone) = channel();
+        let guard = || Box::new(Guard(dropped.clone()));
+        let o = opening(Duration::from_millis(50));
+        assert!(o.keep_while_stuck(guard()).is_err(), "nothing runs");
+        gone.recv().unwrap();
+
+        let (release, open) = hanging();
+        o.result(open).unwrap_err();
+        assert!(o.keep_while_stuck(guard()).is_ok());
+        assert!(gone.try_recv().is_err(), "the driver is still at work");
+        release.send(()).unwrap();
+        gone.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(o.keep_while_stuck(guard()).is_err(), "it returned");
     }
 
     #[test]
