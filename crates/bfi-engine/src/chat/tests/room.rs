@@ -28,6 +28,21 @@ fn regression_small_qwen_reserves_once_after_abort_and_context_checks() {
         let err = block_on(prefill(&mut m, &prompt(513, 2), &TestHost, &|| false)).unwrap_err();
         assert_eq!(err.kind, Kind::ContextExceeded);
         assert_eq!((m.n_past(), rows(&m)), (0, 256));
+        let polls = std::cell::Cell::new(0);
+        let cancel_at_boundary = || {
+            polls.set(polls.get() + 1);
+            polls.get() == 256 / group + 1
+        };
+        let err = block_on(prefill(&mut m, &ids, &TestHost, &cancel_at_boundary)).unwrap_err();
+        assert_eq!(err.kind, Kind::Aborted);
+        assert_eq!((m.n_past(), rows(&m)), (256, 256));
+        // Resuming from 256 must use the ordinary growth path.
+        block_on(prefill(&mut m, &ids[256..], &TestHost, &|| false)).unwrap();
+        assert_eq!((m.n_past(), rows(&m)), (300, 512));
+        let mut tail = make(600_000_000, group);
+        block_on(prefill(&mut tail, &ids[..257], &TestHost, &|| false)).unwrap();
+        assert_eq!(rows(&tail), 273);
+        let mut m = make(600_000_000, group);
         let logits = block_on(prefill(&mut m, &ids, &TestHost, &|| false)).unwrap();
         assert_eq!(logits, expected);
         assert_eq!(rows(&m), 316);
