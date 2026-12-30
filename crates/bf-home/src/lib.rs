@@ -150,7 +150,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a"), dir.path().join("b"));
         std::fs::write(&a, b"one").unwrap();
-        std::fs::write(&b, b"two").unwrap();
+        std::fs::write(&b, b"other").unwrap();
         assert!(same_file(&a, &dir.path().join(".").join("a")).unwrap(), "one file, two spellings");
         assert!(!same_file(&a, &b).unwrap());
         assert!(!same_file_or_hard_link(&a, &b).unwrap(), "different sizes are never one file");

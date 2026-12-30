@@ -138,7 +138,7 @@ jobs:
       - run: cargo test -p bf-index
       # File locks, links and renames differ here: the model store and the GPU markers. Without
       # bfi-runtime's own tests/: manifest_golden needs a fixture (manifest-parity.yml).
-      - run: bash scripts/cargo-test-at-least.sh 440 -p bf-home -p bfi-runtime --lib
+      - run: bash scripts/cargo-test-at-least.sh 440 -p bf-home -p bfi-runtime --lib --no-fail-fast
         shell: bash
 
   # The kernels as the browser runs them: the SIMD128 paths and RoPE under Node.
