@@ -123,3 +123,12 @@ fn regression_mamba_checks_every_tensor_at_load_including_direct_f32_inputs() {
         assert!(format!("{err:#}").contains(&format!("{name} requires F32")), "{err:#}");
     }
 }
+
+#[test]
+#[ignore = "requires pinned Mamba-130M F16 GGUF"]
+fn regression_real_mamba() {
+    let file = GgufFile::open(std::env::var("MAMBA_GGUF").unwrap()).unwrap();
+    let m = load_model(&file, Arc::new(CpuBackend)).unwrap();
+    assert_eq!((m.architecture(), m.n_embd(), m.n_layer()), ("mamba", 768, 24));
+    exact_splits(m.as_ref());
+}
