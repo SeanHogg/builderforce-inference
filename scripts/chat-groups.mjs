@@ -9,7 +9,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const [mode, root, size, length] = process.argv.slice(2);
-const targets = { '0.6B': 32, '1.7B': 16, '4B': 8 };
+const targets = { '0.6B': 32, '1.7B': 16 };
 function edit(file, from, to) {
   const path = resolve(root, 'crates/bfi-engine/src', file);
   const src = readFileSync(path, 'utf8');
@@ -35,13 +35,6 @@ function instrument() {
     eprintln!("CHAT_PASS {} {} {} {} {}", group, calls + 1, prompt.len(), ms, hash);
     Ok(logits)
 `);
-  if (size === 'candidate') {
-    // Override only the size tier. The memory and eligibility checks still run.
-    edit('load_host/groups.rs', '    match params {', `    if let Ok(group) = std::env::var("BENCH_GROUP") {
-        return group.parse().unwrap();
-    }
-    match params {`);
-  }
 }
 
 async function sample() {
@@ -52,7 +45,7 @@ async function sample() {
   const started = performance.now();
   try {
     const stream = Readable.toWeb(createReadStream(model, { highWaterMark: 4 << 20 }));
-    const info = await engine.load(stream, statSync(model).size, () => {}, { prefixCacheBudgetBytes: 0, kvBudgetBytes: 256 << 20 });
+    const info = await engine.load(stream, statSync(model).size, () => {}, { prefixCacheBudgetBytes: 0, kvBudgetBytes: 512 << 20 });
     const load = performance.now() - started;
     assert.equal(engine.backend, 'cpu');
     const request = repeats => JSON.stringify({
@@ -60,7 +53,7 @@ async function sample() {
       messages: [{ role: 'user', content: 'Answer Use the following facts to answer the question. ' +
         'A red box holds six green apples. '.repeat(repeats) + 'Count from one to fifty in English.' }],
     });
-    const body = request(length === 'short' ? 12 : 55);
+    const body = request(253);
     let first, last, chunks = 0;
     const text = [];
     const start = performance.now();
@@ -75,6 +68,7 @@ async function sample() {
     }, new AbortController().signal));
     const rss = process.resourceUsage().maxRSS / 1024;
     const tokens = completion.usage.prompt_tokens;
+    assert(tokens >= 2048 && tokens + 16 <= info.contextTokens);
     assert.equal(completion.usage.completion_tokens, 16);
     assert.equal(completion.reusedPrefixTokens, 0);
     assert.equal(chunks, 16);
@@ -99,16 +93,13 @@ function collect() {
   const target = targets[size];
   assert(target);
   const rows = [];
-  for (let round = 1; round <= 7; round++) for (const length of ['short', 'long']) {
-    const groups = [4, 8, 16, 32];
+  for (let round = 1; round <= 7; round++) for (const length of ['2k']) {
+    const groups = [4, target];
     if (round % 2 === 0) groups.reverse();
     for (const group of groups) {
-      const env = { ...process.env };
-      delete env.BENCH_GROUP;
-      if (group !== 4 && group !== target) env.BENCH_GROUP = String(group);
       const tree = group === 4 ? '../base' : '../candidate';
       const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'sample', tree, size, length],
-        { env, encoding: 'utf8', timeout: 180_000 });
+        { encoding: 'utf8', timeout: 420_000 });
       assert.equal(result.status, 0, String(result.error ?? result.stderr));
       const row = JSON.parse(result.stdout.trim());
       const data = result.stderr.match(/^CHAT_PASS (\d+) (\d+) (\d+) ([\d.]+) ([a-f0-9]{64})$/m);
@@ -133,14 +124,15 @@ function report(rows) {
     assert(xs.every(n => Number.isFinite(n) && n > 0), key);
     return { min: xs[0], median: xs[3], max: xs[6] };
   };
-  for (const length of ['short', 'long']) {
+  for (const length of ['2k']) {
     const group = rows.filter(r => r.length === length);
-    assert.equal(group.length, 28);
+    assert.equal(group.length, 14);
     const control = group.filter(r => r.group === 4);
-    for (const width of [4, 8, 16, 32]) {
+    for (const width of [4, targets[size]]) {
       const samples = group.filter(r => r.group === width);
       const parity = samples.every(r => ['tokens', 'ctx', 'output', 'logits'].every(k => r[k] === control[0][k]));
       const metrics = samples => Object.fromEntries(['ttft', 'pp', 'decode', 'rss', 'load', 'abort_ms'].map(k => [k, stats(samples, k)]));
+      assert(parity, 'prompt logits or output differ');
       const a = metrics(control), b = metrics(samples);
       const safe = parity && b.ttft.median <= 1.03 * a.ttft.median && b.decode.median >= 0.97 * a.decode.median
         && b.rss.median <= a.rss.median + 32 && b.abort_ms.median <= Math.max(250, a.abort_ms.median)
