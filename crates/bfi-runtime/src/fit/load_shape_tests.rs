@@ -24,3 +24,22 @@ fn regression_the_estimate_and_the_load_keep_the_same_in_every_family() {
         }
     }
 }
+
+#[path = "../../../bfi-models/src/mamba/fixture.rs"]
+mod mamba_fixture;
+
+#[test]
+fn regression_native_mamba_budget_is_fixed_recurrent_state_with_no_kv_rows() {
+    let (meta, tensors) = mamba_fixture::parts(false);
+    let bytes = bfi_gguf::writer::write_gguf(&meta, &tensors).unwrap();
+    let header = bfi_gguf::ModelHeader::from_bytes(&bytes).unwrap();
+    for ctx in [1, 64] {
+        for dtype in [DType::F32, DType::Q8_0] {
+            let fit = FitShape::from_header_as(&header, ctx, dtype).unwrap();
+            assert_eq!(fit.kv_cache_bytes(), 0);
+            assert_eq!(fit.recurrent_bytes(), 4 * 8 * (3 - 1 + 2));
+            assert_eq!((fit.full_attn_layers, fit.delta_net_layers), (0, 1));
+            assert!(fit.activations_bytes() > 0);
+        }
+    }
+}
