@@ -31,7 +31,7 @@ Larger groups delay cancellation. The 4B model on EPYC reached a maximum delay o
 
 ## Repeated work
 
-The [live-cache comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/52817587094) alternated seven pairs on an EPYC 7763 with two threads. For Qwen3 0.6B Q8, first text on a 2,013-token replay fell from 185 ms to 97 ms. Its 2,038-token follow-up fell from 767 ms to 720 ms. Initial chat timings and peak RSS ranges overlapped. All six sampler-logit hashes matched. Qwen3.5 took the ordinary restore path in those cases.
+The [live-cache comparison](https://github.com/SeanHogg/builderforce-inference/actions/runs/52817587094) alternated seven pairs on an EPYC 7763 with two threads. For Qwen3 0.6B Q8, first text on a 2,013-token replay fell from 185 ms to 97 ms. Its 2,038-token follow-up fell from 767 ms to 720 ms. Initial chat timings and peak RSS ranges overlapped. All six sampler-logit hashes matched. Qwen3.5 restored the replay from cache and recomputed the entire follow-up.
 
 On a hybrid model, a chat template can change the previous assistant preamble when a generated answer becomes history. Even a small edit there can prevent reuse of a long prompt. On the CPU, when at least one block remains before the last 32 new tokens, prefill can save one additional whole checkpoint on a group boundary. It requires room for four copies of that checkpoint in the unused portion of the prefix budget. Later snapshots still use the normal eviction policy.
 
