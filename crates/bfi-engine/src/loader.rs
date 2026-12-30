@@ -76,11 +76,13 @@ impl ModelInfo {
 
 /// A loaded model plus everything `chat` needs between turns.
 pub struct Loaded {
-    pub model: Runner,
+    pub(crate) model: Runner,
+    /// Whole snapshot still in the runner. Consumed before any mutation.
+    pub(crate) live: Option<u64>,
     pub tokenizer: Tokenizer,
     /// Earlier prompts' KV states (prompt-prefix reuse across turns and conversations) —
     /// the same cache the native engine uses.
-    pub prefix: PrefixCache,
+    pub(crate) prefix: PrefixCache,
     /// The speculative draft model (same vocabulary as `model`), when `load` brought a
     /// compatible one.
     pub draft: Option<Draft>,
@@ -109,6 +111,7 @@ impl Loaded {
     ) -> Self {
         Self {
             model,
+            live: None,
             tokenizer,
             prefix,
             draft: None,
@@ -121,6 +124,25 @@ impl Loaded {
             template_warning: OnceReport::default(),
             pieces: None,
         }
+    }
+
+    /// Inspect the backend without changing its live rows.
+    pub fn model(&self) -> &Runner {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut Runner {
+        self.live = None;
+        &mut self.model
+    }
+
+    pub fn prefix(&self) -> &PrefixCache {
+        &self.prefix
+    }
+
+    pub fn prefix_mut(&mut self) -> &mut PrefixCache {
+        self.live = None;
+        &mut self.prefix
     }
 
     /// The counters of experts that are read from disk.

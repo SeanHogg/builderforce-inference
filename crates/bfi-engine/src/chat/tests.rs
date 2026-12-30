@@ -116,7 +116,7 @@ fn request(
 ) -> (usize, usize, Vec<f32>) {
     let before = fwd.load(Ordering::SeqCst);
     let stop = || false;
-    let Prefilled { reused, logits: end_logits } = block_on(begin(model, cache, ids, &TestHost, &stop)).unwrap();
+    let Prefilled { reused, logits: end_logits } = block_on(begin(model, cache, None, ids, &TestHost, &stop)).unwrap();
     let forwarded = fwd.load(Ordering::SeqCst) - before;
     let mut held = ids.to_vec();
     let mut logits = end_logits.clone();
@@ -127,6 +127,25 @@ fn request(
     assert_eq!(held.len(), model.n_past());
     block_on(model.snapshot(cache, &held, &logits)).unwrap();
     (reused, forwarded, end_logits)
+}
+
+#[test]
+fn regression_live_rows_match_cold_logits_across_edits_and_recurrent_boundaries() {
+    for recurrent in [false, true] {
+        let original = prompt(76, 1);
+        for (len, expected) in [(76, 76), (80, 76), (70, if recurrent { 0 } else { 69 })] {
+            let (mut model, fwd) = runner(recurrent);
+            let mut cache = PrefixCache::new(1 << 20);
+            request(&mut model, &mut cache, &fwd, &original, &[]);
+            let live = cache.last_snapshot_id();
+            assert!(live.is_some());
+            let ids = prompt(len, 1);
+            let got = block_on(begin(&mut model, &mut cache, live, &ids, &TestHost, &|| false)).unwrap();
+            assert_eq!(got.reused, expected);
+            assert_eq!(got.logits, fresh_logits(recurrent, &ids));
+            assert_eq!(model.n_past(), len);
+        }
+    }
 }
 
 fn fresh_logits(recurrent: bool, ids: &[u32]) -> Vec<f32> {
