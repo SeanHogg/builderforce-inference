@@ -23,14 +23,44 @@ use super::BLOCK_Q8_0_BYTES;
 /// `Q5_0` block: f16 scale, 32 high bits, 32 nibbles.
 pub const BLOCK_Q5_0_BYTES: usize = 2 + 4 + 16;
 
-/// `Q5_0`: 5-bit codes `0..32` → `-16..16`. Weight `j + 16` is the high nibble of byte `j`.
+/// What a weight's nibble lacks to be its code less 16, for the eight weights whose fifth bits are
+/// the bits of the index: `0xF0` where the bit is clear, nothing where it is set. Weight `j` is
+/// byte `j` of the little-endian value.
+static WITHOUT_FIFTH: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut bits = 0;
+    while bits < 256 {
+        let mut j = 0;
+        while j < 8 {
+            if (bits >> j) & 1 == 0 {
+                table[bits] |= 0xF0u64 << (8 * j);
+            }
+            j += 1;
+        }
+        bits += 1;
+    }
+    table
+};
+
+/// The 32 codes of a block as `-16..16`, each the byte of an i8, eight weights at a time: the one
+/// unpacking of the type. Weight `j + 16` is the high nibble of byte `j`.
+#[inline]
+fn signed_codes(block: &[u8; BLOCK_Q5_0_BYTES]) -> [[u8; 8]; 4] {
+    const LOW: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    let [_, _, f0, f1, f2, f3, qs @ ..] = block;
+    let fifth = [f0, f1, f2, f3];
+    let halves = qs.as_chunks::<8>().0;
+    let (a, b) = (u64::from_le_bytes(halves[0]), u64::from_le_bytes(halves[1]));
+    let nibbles = [a & LOW, b & LOW, (a >> 4) & LOW, (b >> 4) & LOW];
+    std::array::from_fn(|k| (nibbles[k] | WITHOUT_FIFTH[usize::from(*fifth[k])]).to_le_bytes())
+}
+
+/// `Q5_0`: 5-bit codes `0..32` → `-16..16`.
 pub fn q5_0_codes(block: &[u8], codes: &mut [i8]) -> f32 {
     debug_assert_eq!(block.len(), BLOCK_Q5_0_BYTES);
-    let high = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
-    for (j, c) in codes[..32].iter_mut().enumerate() {
-        let nibble = (block[6 + j % 16] >> (4 * (j / 16))) & 0x0F;
-        let fifth = ((high >> j) & 1) as u8;
-        *c = (nibble | (fifth << 4)) as i8 - 16;
+    let block = block.first_chunk().expect("a whole Q5_0 block");
+    for (c, code) in codes[..32].iter_mut().zip(signed_codes(block).as_flattened()) {
+        *c = *code as i8;
     }
     read_f16_le(&block[0..2])
 }
@@ -43,14 +73,14 @@ pub fn vec_dot_q5_0(block: &[u8], y: &[f32]) -> f32 {
     vec_dot_dequant::<32>(block, y, dequant_q5_0)
 }
 
-/// The Q8_0 block with the same scale, bit for bit, and the same codes.
-pub(super) fn q5_0_to_q8_0(block: &[u8], out: &mut [u8]) {
-    debug_assert_eq!(out.len(), BLOCK_Q8_0_BYTES);
-    let mut codes = [0i8; 32];
-    q5_0_codes(block, &mut codes);
-    out[..2].copy_from_slice(&block[..2]);
-    for (o, c) in out[2..].iter_mut().zip(codes) {
-        *o = c as u8;
+/// Whole blocks as Q8_0 ones, each with the same scale, bit for bit, and the same codes.
+pub(super) fn q5_0_to_q8_0(blocks: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(blocks.len() / BLOCK_Q5_0_BYTES, out.len() / BLOCK_Q8_0_BYTES);
+    let blocks = blocks.as_chunks::<BLOCK_Q5_0_BYTES>().0;
+    let out = out.as_chunks_mut::<BLOCK_Q8_0_BYTES>().0;
+    for (block, held) in blocks.iter().zip(out) {
+        held[..2].copy_from_slice(&block[..2]);
+        held[2..].copy_from_slice(signed_codes(block).as_flattened());
     }
 }
 
@@ -91,6 +121,45 @@ mod tests {
                 assert_eq!((values[j], i32::from(codes[j])), (want as f32, want), "code {} at {j}", code(j));
             }
         }
+    }
+
+    /// The codes of `block` weight by weight, as the format defines them.
+    fn by_weight(block: &[u8]) -> [i8; 32] {
+        let high = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        std::array::from_fn(|j| {
+            let nibble = (block[6 + j % 16] >> (4 * (j / 16))) & 0x0F;
+            let fifth = ((high >> j) & 1) as u8;
+            (nibble | (fifth << 4)) as i8 - 16
+        })
+    }
+
+    #[test]
+    fn regression_eight_weights_at_a_time_are_the_weights_one_by_one() {
+        // regression: the unpacking went weight by weight, which was slow and right. Every byte at
+        // each place of the fifth bits and of the nibbles, among others that are clear, set and
+        // mixed.
+        let mut blocks = Vec::new();
+        for around in [0x00, 0xFF, 0x5A] {
+            for place in 2..BLOCK_Q5_0_BYTES {
+                for byte in 0..=u8::MAX {
+                    let mut b = [around; BLOCK_Q5_0_BYTES];
+                    // A scale of its own, to see that each block gets its own.
+                    b[..2].copy_from_slice(&[byte, place as u8]);
+                    b[place] = byte;
+                    let mut codes = [0i8; 32];
+                    q5_0_codes(&b, &mut codes);
+                    assert_eq!(codes, by_weight(&b), "byte {byte:#04x} at {place} among {around:#04x}");
+                    blocks.extend(b);
+                }
+            }
+        }
+        let want: Vec<u8> = blocks
+            .chunks_exact(BLOCK_Q5_0_BYTES)
+            .flat_map(|b| b[..2].iter().copied().chain(by_weight(b).map(|c| c as u8)).collect::<Vec<_>>())
+            .collect();
+        let mut held = vec![0u8; want.len()];
+        q5_0_to_q8_0(&blocks, &mut held);
+        assert!(held == want, "many blocks at once");
     }
 
     #[test]

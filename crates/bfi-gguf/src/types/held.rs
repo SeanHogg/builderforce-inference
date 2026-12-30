@@ -10,7 +10,7 @@ use super::{lookup_type, GgmlType};
 pub struct HeldAs {
     /// A type of the table with as many weights a block.
     pub id: u32,
-    /// Rewrite one block.
+    /// Rewrite whole blocks into as many of that type: one call for all, not one a block.
     pub convert: fn(&[u8], &mut [u8]),
 }
 
@@ -27,12 +27,9 @@ impl GgmlType {
         if out.len() != self.whole_blocks(data)? * held.block_bytes {
             return Err(GgufError::Truncated);
         }
-        let Some(held_as) = self.held_as else {
-            out.copy_from_slice(data);
-            return Ok(());
-        };
-        for (src, dst) in data.chunks_exact(self.block_bytes).zip(out.chunks_exact_mut(held.block_bytes)) {
-            (held_as.convert)(src, dst);
+        match self.held_as {
+            Some(held_as) => (held_as.convert)(data, out),
+            None => out.copy_from_slice(data),
         }
         Ok(())
     }

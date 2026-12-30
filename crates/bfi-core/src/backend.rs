@@ -70,11 +70,10 @@ pub trait Backend: Send + Sync {
         self.upload_f32(shape, data)
     }
     fn upload_quant(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor>;
-    /// [`Self::upload_quant`] of a matrix that reordering is not expected to pay for: a backend that
-    /// reorders weights for its matmuls keeps this one in its GGUF rows. That is one only read
-    /// by row (an embedding table, a fused weight about to be split), or one multiplied only a
-    /// few times before it goes (an expert read from the file). A matmul gives the same bits
-    /// either way.
+    /// [`Self::upload_quant`] of a matrix that stays in its GGUF rows, also on a backend that
+    /// reorders weights for its matmuls: one that is only read by row (an embedding table, a
+    /// fused weight about to be split), or an expert read from the file, which may soon go. A
+    /// matmul gives the same bits either way.
     fn upload_table(&self, shape: &[usize], dtype: DType, bytes: &[u8]) -> anyhow::Result<Tensor> {
         self.upload_quant(shape, dtype, bytes)
     }

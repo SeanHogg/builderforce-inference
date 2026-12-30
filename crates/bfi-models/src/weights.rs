@@ -222,8 +222,7 @@ fn convert(ty: &'static GgmlType, bytes: &[u8], out: &mut [u8]) {
 /// One matrix of a [`stacked_info`] tensor for a caller that places many and drops them again: the
 /// values and type [`place_stacked`] gives, in the memory of `spare`, a weight nobody uses, where
 /// that fits. A packed one is kept in rows ([`Backend::upload_table`]), and its bytes are written
-/// once, straight into its own memory. Reordered for the matmuls, most would go before they had
-/// won back the time that takes: an expectation, not measured (`docs/design/moe.md`, "Paging").
+/// once, straight into its own memory (`docs/design/moe.md`, "Paging").
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn place_matrix_in(
     backend: &dyn Backend,
