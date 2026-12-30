@@ -224,11 +224,14 @@ async fn prefill(
 ) -> Result<Vec<f32>, EngineError> {
     let group = model.prefill_group();
     let (lead, last) = bfi_models::prompt_groups(prompt, group);
-    for part in lead.chunks(group) {
+    for (index, part) in lead.chunks(group).enumerate() {
         if stop() {
             return Err(error(Kind::Aborted, ""));
         }
-        model.prefill(part, prompt.len(), host).await?;
+        if index == 0 {
+            model.reserve_fresh_prompt(prompt.len())?;
+        }
+        model.prefill(part, host).await?;
     }
     if stop() {
         return Err(error(Kind::Aborted, ""));

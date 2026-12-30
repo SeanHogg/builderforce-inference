@@ -366,6 +366,7 @@ fn regression_result_json_carries_reused_prefix_tokens() {
     assert_eq!(miss["reusedPrefixTokens"], 0);
 }
 
+mod room;
 mod spec;
 mod template;
 
@@ -389,48 +390,5 @@ fn regression_cpu_prefill_polls_for_abort_between_larger_groups_and_keeps_the_ta
         let actual = block_on(prefill(&mut model, &ids, &TestHost, &|| false)).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(model.n_past(), ids.len());
-    }
-}
-
-#[test]
-fn regression_small_qwen_reserves_once_after_abort_and_context_checks() {
-    let make = |params, group| {
-        let model = Toy {
-            ctx: 512, recurrent: false, forwarded: Arc::new(AtomicUsize::new(0)), vocab: V, skew: None,
-        };
-        Runner::Cpu(Session::try_new(Box::new(model), params).unwrap(), group)
-    };
-    let rows = |m: &Runner| match m {
-        Runner::Cpu(s, _) => s.state().host().unwrap().k[0].shape[0],
-        #[cfg(feature = "webgpu")]
-        Runner::Gpu(_) => unreachable!(),
-    };
-    let ids = prompt(300, 2);
-    let mut baseline = make(600_000_000, 4);
-    let expected = block_on(prefill(&mut baseline, &ids, &TestHost, &|| false)).unwrap();
-    assert_eq!(rows(&baseline), 512);
-    let mut bigger = make(1_700_000_000, 16);
-    block_on(prefill(&mut bigger, &ids, &TestHost, &|| false)).unwrap();
-    assert_eq!(rows(&bigger), 512);
-    for group in [16, 32] {
-        let mut m = make(600_000_000, group);
-        let err = block_on(prefill(&mut m, &ids, &TestHost, &|| true)).unwrap_err();
-        assert_eq!(err.kind, Kind::Aborted);
-        assert_eq!(rows(&m), 256);
-        let err = block_on(prefill(&mut m, &prompt(513, 2), &TestHost, &|| false)).unwrap_err();
-        assert_eq!(err.kind, Kind::ContextExceeded);
-        assert_eq!((m.n_past(), rows(&m)), (0, 256));
-        let logits = block_on(prefill(&mut m, &ids, &TestHost, &|| false)).unwrap();
-        assert_eq!(logits, expected);
-        assert_eq!(rows(&m), 316);
-        for _ in 0..16 {
-            block_on(m.logits(&[1], &TestHost)).unwrap();
-        }
-        assert_eq!((m.n_past(), rows(&m)), (316, 316));
-        block_on(m.logits(&[1], &TestHost)).unwrap();
-        assert_eq!((m.n_past(), rows(&m)), (317, 512));
-        let mut full = make(600_000_000, group);
-        block_on(prefill(&mut full, &prompt(509, 2), &TestHost, &|| false)).unwrap();
-        assert_eq!(rows(&full), 512);
     }
 }
