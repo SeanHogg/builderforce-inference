@@ -1,6 +1,12 @@
-# bfi CLI 2026.12.29
+# bfi CLI 2026.12.30
 
-This release includes the standalone CPU CLI, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For Synapse, the desktop app, use the latest v-series release.
+This release includes the standalone CPU CLI, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
+
+## Changes since December 29
+
+On supported x86 CPUs, BFI now uses AVX2 for multi-row attention, softmax, SwiGLU and activation quantization. Eligible Intel AVX-VNNI processors can use grouped K-quant weights. Multi-row attention checks the full stride range before reading a value. See the [Core Ultra 7 165H measurements](https://github.com/SeanHogg/builderforce-inference/blob/bfi-v2026.12.30/docs/bench/core-ultra-165h-windows-2026-12-29.md) for the tested models and limits.
+
+The release includes NOTICE.md. The native GPU backend remains opt-in for packed Qwen3. No embedding revision changes in this release.
 
 ## Tune CPU threads for a local model
 
