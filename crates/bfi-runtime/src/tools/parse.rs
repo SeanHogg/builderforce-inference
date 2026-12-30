@@ -1,30 +1,30 @@
 //! Tool calls in decoded text: a JSON object or array, bare or fenced, with or without
-//! prose around it, and `<tool_call>` blocks.
+//! prose around it, and the blocks of [`super::markup`].
 
 use serde_json::Value;
 
-use super::ParsedToolCall;
+use super::markup::Blocks;
+use super::{OfferedTools, ParsedToolCall};
 use crate::json_scan::FirstObject;
 
-/// Opens a tool call in the XML form; what follows it is never streamed as text.
-pub(crate) const TOOL_CALL_OPEN: &str = "<tool_call>";
-pub(super) const TOOL_CALL_CLOSE: &str = "</tool_call>";
 pub(crate) const FENCE: &str = "```";
 pub(super) const JSON_FENCE: &str = "```json";
 
-/// Parse a complete tool call from decoded text. `None` if not (yet) a call.
-pub fn parse_tool_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
+/// Parse a complete tool call from the text of a reply to a request with `tools`. `None` if
+/// not (yet) a call.
+pub fn parse_tool_calls(text: &str, tools: &OfferedTools) -> Option<Vec<ParsedToolCall>> {
     let t = strip_fence(text.trim());
     if t.is_empty() {
         return None;
     }
-    if let Some(calls) = from_xml_tool_calls(t) {
-        return Some(calls);
+    let mut blocks = Blocks::read(t, tools);
+    if !blocks.calls.is_empty() {
+        return Some(std::mem::take(&mut blocks.calls));
     }
     if let Ok(v) = serde_json::from_str::<Value>(t) {
         return calls_from_value(&v);
     }
-    if let Some(obj) = first_json_object(t) {
+    if let Some(obj) = first_json_object(t, &blocks) {
         if let Ok(v) = serde_json::from_str::<Value>(obj) {
             return calls_from_value(&v);
         }
@@ -42,33 +42,15 @@ pub(super) fn open_fence(s: &str) -> &str {
     s.strip_prefix(JSON_FENCE).or_else(|| s.strip_prefix(FENCE)).unwrap_or(s).trim()
 }
 
-fn first_json_object(s: &str) -> Option<&str> {
-    let object = &s[s.find('{')?..];
+/// The first `{…}` of `s`, unless it is in the arguments of one of its `blocks`.
+fn first_json_object<'a>(s: &'a str, blocks: &Blocks) -> Option<&'a str> {
+    let at = s.find('{')?;
+    if blocks.in_arguments(at) {
+        return None;
+    }
+    let object = &s[at..];
     let end = FirstObject::default().close_in(object.as_bytes())?;
     Some(&object[..end])
-}
-
-fn from_xml_tool_calls(t: &str) -> Option<Vec<ParsedToolCall>> {
-    let mut out = Vec::new();
-    let mut rest = t;
-    while let Some(start) = rest.find(TOOL_CALL_OPEN) {
-        let after = &rest[start + TOOL_CALL_OPEN.len()..];
-        let Some(end) = after.find(TOOL_CALL_CLOSE) else {
-            break;
-        };
-        let inner = after[..end].trim();
-        if let Ok(v) = serde_json::from_str::<Value>(inner) {
-            if let Some(c) = call_from_obj(&v, out.len()) {
-                out.push(c);
-            }
-        }
-        rest = &after[end + TOOL_CALL_CLOSE.len()..];
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
 }
 
 fn calls_from_value(v: &Value) -> Option<Vec<ParsedToolCall>> {
@@ -93,7 +75,7 @@ fn calls_from_value(v: &Value) -> Option<Vec<ParsedToolCall>> {
     call_from_obj(v, 0).map(|c| vec![c])
 }
 
-fn call_from_obj(v: &Value, idx: usize) -> Option<ParsedToolCall> {
+pub(super) fn call_from_obj(v: &Value, idx: usize) -> Option<ParsedToolCall> {
     let name = v
         .get("name")
         .and_then(Value::as_str)
@@ -118,9 +100,12 @@ fn call_from_obj(v: &Value, idx: usize) -> Option<ParsedToolCall> {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     };
-    Some(ParsedToolCall {
-        id: format!("call_bfi_{idx}"),
-        name: name.to_string(),
-        arguments,
-    })
+    Some(ParsedToolCall::numbered(idx, name, arguments))
+}
+
+impl ParsedToolCall {
+    /// The call of this number in a reply, which its id tells.
+    pub(super) fn numbered(number: usize, name: &str, arguments: String) -> Self {
+        Self { id: format!("call_bfi_{number}"), name: name.to_string(), arguments }
+    }
 }

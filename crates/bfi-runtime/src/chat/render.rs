@@ -3,7 +3,7 @@
 use anyhow::Result;
 use minijinja::{context, Environment, Value};
 
-use super::{fold, limits, ChatTemplate, TemplateLimits};
+use super::{arguments, fold, limits, ChatTemplate, TemplateLimits};
 use crate::prompt_error::PromptError;
 
 pub(super) struct Rendered {
@@ -34,6 +34,7 @@ pub(super) fn render(
     let tools = tools
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .map(Value::from_serialize);
+    let messages = arguments::for_template(&mut env, "chat", limits, messages);
     let mut left = limits;
     let mut attempt = |messages: Value, folded: bool| -> Result<Rendered> {
         env.set_fuel(Some(left.instructions));

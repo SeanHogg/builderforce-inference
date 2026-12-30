@@ -3,7 +3,7 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bfi_runtime::{content_text, to_chat_messages, ChatMessage};
+use bfi_runtime::{content_text, to_chat_messages, ChatMessage, OfferedTools};
 use serde_json::{json, Value};
 
 use super::{chat_answer, tool_calls, Answer, Chat, ChatWriters};
@@ -39,8 +39,8 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
     chat_answer(&state, chat, ChatWriters { wire: Wire::Anthropic, streamed: sse_anthropic, whole: anthropic_message }).await
 }
 
-fn anthropic_message(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
-    match tool_calls(text, tools_on) {
+fn anthropic_message(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> Value {
+    match tool_calls(text, tools) {
         Some(calls) => {
             let content: Vec<Value> = calls.iter().map(|c| c.anthropic_json()).collect();
             anthropic_envelope(model, json!(content), Some("tool_use"), usage)
@@ -51,13 +51,13 @@ fn anthropic_message(model: &str, text: &str, tools_on: bool, usage: Usage) -> V
 
 /// Anthropic Messages streaming events (not OpenAI SSE) for an answer known only once
 /// finished (tools enabled).
-fn sse_anthropic(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
-    (stream_headers(Wire::Anthropic.content_type()), anthropic_sse_body(model, text, tools_on, usage)).into_response()
+fn sse_anthropic(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> Response {
+    (stream_headers(Wire::Anthropic.content_type()), anthropic_sse_body(model, text, tools, usage)).into_response()
 }
 
 /// Tool-use blocks when the text is a tool call, else the frames of a live text stream.
-fn anthropic_sse_body(model: &str, text: &str, tools_on: bool, usage: Usage) -> String {
-    match tool_calls(text, tools_on) {
+fn anthropic_sse_body(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> String {
+    match tool_calls(text, tools) {
         Some(calls) => anthropic_sse_tool_use(model, &calls, usage),
         None => Wire::Anthropic.whole(model, text, usage),
     }
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn anthropic_sse_has_event_types() {
-        let body = anthropic_sse_body("m", "hello", false, Usage::default());
+        let body = anthropic_sse_body("m", "hello", None, Usage::default());
         assert!(body.contains("event: message_start"));
         assert!(body.contains("event: content_block_start"));
         assert!(body.contains("event: content_block_delta"));
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn anthropic_message_emits_tool_use() {
-        let v = anthropic_message("m", r#"{"name":"lookup","arguments":{}}"#, true, Usage::default());
+        let v = anthropic_message("m", r#"{"name":"lookup","arguments":{}}"#, Some(&OfferedTools::default()), Usage::default());
         assert_eq!(v["stop_reason"], "tool_use");
         assert_eq!(v["content"][0]["type"], "tool_use");
         assert_eq!(v["content"][0]["name"], "lookup");
@@ -124,14 +124,14 @@ mod tests {
     #[tokio::test]
     async fn regression_a_tools_on_messages_stream_without_a_tool_call_is_shaped_like_a_plain_stream() {
         let usage = Usage::counts(6, 2);
-        let res = sse_anthropic("m", "hello", true, usage);
+        let res = sse_anthropic("m", "hello", Some(&OfferedTools::default()), usage);
         same_frames_as_a_live_stream(Wire::Anthropic, res, "hello", usage).await;
     }
 
     #[test]
     fn a_tool_use_stream_carries_the_token_counts() {
         let usage = Usage::counts(6, 3);
-        let body = anthropic_sse_body("m", r#"{"name":"lookup","arguments":{}}"#, true, usage);
+        let body = anthropic_sse_body("m", r#"{"name":"lookup","arguments":{}}"#, Some(&OfferedTools::default()), usage);
         assert!(body.contains(r#""input_tokens":6"#), "{body}");
         assert!(body.contains(r#""output_tokens":3"#), "{body}");
         assert!(body.contains("tool_use"));

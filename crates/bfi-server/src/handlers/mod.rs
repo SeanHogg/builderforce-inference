@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bfi_runtime::{apply_tools, parse_tool_calls, prepend_tools_block, ChatMessage, ParsedToolCall, SampleParams};
+use bfi_runtime::{apply_tools, parse_tool_calls, prepend_tools_block, ChatMessage, OfferedTools, ParsedToolCall, SampleParams};
 use serde_json::{json, Value};
 
 use self::engine::{generate, Generated};
@@ -69,12 +69,12 @@ struct Chat<'a> {
     tool_choice: Option<&'a Value>,
 }
 
-/// How a chat API writes a finished answer (`model`, `text`, tools on, `usage`): as its
-/// stream all at once (tool calls are only known at the end), or as its JSON body.
+/// How a chat API writes a finished answer (`model`, `text`, the tools it may call, `usage`):
+/// as its stream all at once (tool calls are only known at the end), or as its JSON body.
 struct ChatWriters {
     wire: Wire,
-    streamed: fn(&str, &str, bool, Usage) -> Response,
-    whole: fn(&str, &str, bool, Usage) -> Value,
+    streamed: fn(&str, &str, Option<&OfferedTools>, Usage) -> Response,
+    whole: fn(&str, &str, Option<&OfferedTools>, Usage) -> Value,
 }
 
 /// Answer a chat request: with its tools offered to the model (constraining the sampler
@@ -84,23 +84,20 @@ async fn chat_answer(state: &AppState, chat: Chat<'_>, w: ChatWriters) -> Answer
     let Chat { model, mut messages, mut params, stream, tools, tool_choice } = chat;
     let (tools, tools_on) = apply_tools(&mut params, tools, tool_choice).map_err(ApiError::BadRequest)?;
     prepend_tools_block(&mut messages, &tools, &params.tool_choice);
+    let offered = tools_on.then(|| OfferedTools::new(&tools));
     answer(state, model, Prompt::Chat(messages), params, stream && !tools_on, w.wire, |g| {
         if stream {
-            (w.streamed)(&g.name, &g.text, tools_on, g.usage)
+            (w.streamed)(&g.name, &g.text, offered.as_ref(), g.usage)
         } else {
-            Json((w.whole)(&g.name, &g.text, tools_on, g.usage)).into_response()
+            Json((w.whole)(&g.name, &g.text, offered.as_ref(), g.usage)).into_response()
         }
     })
     .await
 }
 
-/// The tool calls `text` makes, when tools are on and it is one.
-fn tool_calls(text: &str, tools_on: bool) -> Option<Vec<ParsedToolCall>> {
-    if tools_on {
-        parse_tool_calls(text)
-    } else {
-        None
-    }
+/// The calls `text` makes of `tools` (`None`: tools are off), when it is one.
+fn tool_calls(text: &str, tools: Option<&OfferedTools>) -> Option<Vec<ParsedToolCall>> {
+    parse_tool_calls(text, tools?)
 }
 
 /// Every non-streamed error body: `{"error": msg}` with its status.

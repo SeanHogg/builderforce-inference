@@ -10,10 +10,10 @@ use super::cache::{DeviceCache, Waits};
 use super::key::{AdapterParts, DeviceKey, KeyParts, ModelParts};
 use super::measure::{Clock, Contender};
 
-/// It gives up on another process at once.
+/// It gives up on another process at once, but for a change of the file.
 pub fn cache_in(dir: &tempfile::TempDir) -> DeviceCache {
     let mut cache = DeviceCache::at(dir.path().join("device-choice.json"));
-    cache.waits = Waits { probe: Duration::ZERO, load: Duration::ZERO, adapter: Duration::ZERO };
+    cache.waits = Waits { probe: Duration::ZERO, load: Duration::ZERO, adapter: Duration::ZERO, ..Waits::default() };
     cache
 }
 

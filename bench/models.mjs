@@ -9,11 +9,14 @@ import { createReadStream, existsSync, mkdirSync, rmSync, statSync } from 'node:
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
-import { cutGguf } from './gguf-head.mjs';
+import { cutGguf, cutRead } from './gguf-head.mjs';
+import { publishedFile } from './http-range.mjs';
 
 // The Bonsai files are in block types that bfi and llama.cpp b13628 both read: that release has
 // no PQ2_0, bfi no Q2_0. With `blocks` a model is cut to that many of its first blocks
-// (gguf-head.mjs): its result is about those, never about the whole model.
+// (gguf-head.mjs): its result is about those, never about the whole model. With `ranges` too, the
+// file is too large for a CI runner and only the bytes of the cut are downloaded (http-range.mjs):
+// `sha256` is then what Hugging Face says the whole file has, and `cutSha256` the cut's own.
 export const MODELS = [
   { name: 'qwen3', repo: 'unsloth/Qwen3-0.6B-GGUF', rev: '50968a4468ef4233ed78cd7c3de230dd1d61a56b', file: 'Qwen3-0.6B-Q8_0.gguf', sha256: 'e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c' },
   { name: 'llama', repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', rev: '09816acd5d99df7be770d85ea30822623dab342c', file: 'SmolLM2-135M-Instruct-Q8_0.gguf', sha256: '5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83' },
@@ -34,6 +37,13 @@ export const MODELS = [
   // Hadamard metadata of version 1 (one block of 4096, grouped) and an output of its own. The float
   // reference of all 32 blocks is 18 GB; every 4th block has full attention, so 8 hold two.
   { name: 'qwen35-bonsai2-9b-first8', repo: 'prism-ml/Ternary-Bonsai-2-9B-gguf', rev: '82265ccc78ddaac4700286a35e9badcc32376dd9', file: 'Ternary-Bonsai-2-9B-PTQ1_0.gguf', sha256: '3561df7ac7d26a71ffa991ac2db740b10841c3a350aa2676ccd3ff5d428b4e8b', blocks: 8 },
+  // Mixture of experts, whole: 28 layers of 4 experts, 2 per token, softmax and normalised.
+  // Apache-2.0. As floats 6.2 GB. The smaller qwen3moe files with a licence have Q5_0 tensors, which bfi does not read.
+  { name: 'qwen3moe', repo: 'mradermacher/Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder-GGUF', rev: '7bde5ba921ce6969f494d75b6c98b8c211ca4d45', file: 'Qwen3-MOE-4x0.6B-2.4B-Writing-Thunder.Q4_K_M.gguf', sha256: '91148406848e4d4c5a8845d44a94a6c349cc32efbf80440d7935124235ca10c0' },
+  // GLM 4.5 Air with half its experts pruned: 64, 8 per token, by sigmoid and bias, and a shared
+  // one. MIT. Block 0 is dense, so 3 hold two with experts: 2.8 GB of 37.4, and 7.9 GB as F16.
+  // The same blocks of the unpruned model would be 12.3 GB as F16, too near what a runner has.
+  { name: 'glm4moe-first3', repo: 'mradermacher/ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative-GGUF', rev: '6a0fd9c6f50c3d89d3e74cac9143c2e89800e290', file: 'ArliAI_GLM-4.5-Air-Derestricted_REAP50_Creative.Q4_K_M.gguf', sha256: '29dd51b433e98b2d6cdbe0c184790138ff215def6ee9d548150b27d9d3880fd6', blocks: 3, ranges: true },
 ];
 
 /** The MODELS called `names`, in that order. */
@@ -59,25 +69,44 @@ const curl = (url, path) => execFileSync('curl', ['-fL', '--retry', '5', '-C', '
 /**
  * The path of `model`'s file in `dir`, downloaded when it is not there; throws on another hash.
  * One with `blocks` is cut anew from a verified download each time, beside `dir`: CI caches `dir`,
- * and a cut file has no pinned hash to check it by.
+ * and a cut file has no pinned hash to check it by. One with `ranges` is cut out of the published
+ * file that `open` reads.
  */
-export async function fetchModel({ blocks, ...model }, dir, download = curl) {
+export async function fetchModel({ blocks, ...model }, dir, download = curl, open = publishedFile) {
   if (!blocks) return fetchPinned(model, dir, download);
   const work = `${dir}-cut`;
   mkdirSync(work, { recursive: true });
-  const whole = await fetchPinned(model, work, download);
   const path = join(work, `first${blocks}-${model.file}`);
+  if (model.ranges) {
+    const { size, read } = open(urlOf(model), model.sha256);
+    cutRead(read, size, path, blocks);
+    await checkCut(path, model.cutSha256);
+    return path;
+  }
+  const whole = await fetchPinned(model, work, download);
   cutGguf(whole, statSync(whole).size, path, blocks);
   rmSync(whole);
   return path;
 }
 
-async function fetchPinned({ repo, rev, file, sha256: pinned }, dir, download) {
-  const path = join(dir, file);
-  if (!existsSync(path)) download(`https://huggingface.co/${repo}/resolve/${rev}/${file}`, path);
+const urlOf = ({ repo, rev, file }) => `https://huggingface.co/${repo}/resolve/${rev}/${file}`;
+
+async function fetchPinned(model, dir, download) {
+  const path = join(dir, model.file);
+  if (!existsSync(path)) download(urlOf(model), path);
+  await checkHash(path, model.sha256);
+  return path;
+}
+
+async function checkHash(path, pinned) {
   const got = await sha256(path);
   if (got !== pinned) throw new Error(`${path} has SHA256 ${got}, not ${pinned}`);
-  return path;
+}
+
+/** Check a cut by its hash, or without one say what to pin: an annotation on the CI run. */
+async function checkCut(path, pinned) {
+  if (pinned) return checkHash(path, pinned);
+  console.error(`::warning title=models::${path} is not pinned: add cutSha256 '${await sha256(path)}' to its row in bench/models.mjs`);
 }
 
 if (process.argv[1]?.endsWith('models.mjs')) {

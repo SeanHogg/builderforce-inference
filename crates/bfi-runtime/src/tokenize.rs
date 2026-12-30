@@ -350,6 +350,8 @@ mod tests;
 #[cfg(test)]
 mod pretok_linear_tests;
 #[cfg(test)]
+mod pretok_moe_tests;
+#[cfg(test)]
 mod pretok_tests;
 #[cfg(test)]
 pub(crate) mod spm_tests;

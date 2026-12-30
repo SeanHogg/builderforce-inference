@@ -8,13 +8,22 @@ use serde_json::{json, Value};
 use crate::chat::ChatMessage;
 use crate::sample::SampleParams;
 
+mod cursor;
+mod markup;
+#[cfg(test)]
+mod markup_tests;
+mod offered;
 mod parse;
 mod watch;
 #[cfg(test)]
 mod watch_tests;
 
+#[cfg(test)]
+pub(crate) use markup::TOOL_CALL_OPEN;
+pub(crate) use markup::{first_opening, openings};
+pub use offered::OfferedTools;
 pub use parse::parse_tool_calls;
-pub(crate) use parse::{FENCE, TOOL_CALL_OPEN};
+pub(crate) use parse::FENCE;
 pub(crate) use watch::ToolCallWatch;
 
 /// One function the model may call.
@@ -311,7 +320,8 @@ mod tests {
 
     #[test]
     fn parse_json_and_xml_tool_calls() {
-        let calls = parse_tool_calls(r#"{"name":"f","arguments":{"q":1}}"#).unwrap();
+        let tools = OfferedTools::default();
+        let calls = parse_tool_calls(r#"{"name":"f","arguments":{"q":1}}"#, &tools).unwrap();
         assert_eq!(calls[0].name, "f");
         assert!(calls[0].arguments.contains('1'));
         assert_eq!(calls[0].openai_json()["type"], "function");
@@ -319,12 +329,13 @@ mod tests {
 
         let xml = parse_tool_calls(
             r#"<tool_call>{"name":"lookup","arguments":{}}</tool_call>"#,
+            &tools,
         )
         .unwrap();
         assert_eq!(xml[0].name, "lookup");
 
-        assert!(parse_tool_calls("hello").is_none());
-        assert!(parse_tool_calls(r#"{"foo":1}"#).is_none());
+        assert!(parse_tool_calls("hello", &tools).is_none());
+        assert!(parse_tool_calls(r#"{"foo":1}"#, &tools).is_none());
     }
 
     #[test]

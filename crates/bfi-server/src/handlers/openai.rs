@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bfi_runtime::openai::{completion_value, tool_calls_value};
-use bfi_runtime::{content_text, mark_cut, to_chat_messages};
+use bfi_runtime::{content_text, mark_cut, to_chat_messages, OfferedTools};
 use serde_json::{json, Value};
 
 use super::{answer, chat_answer, tool_calls, Answer, ApiError, Chat, ChatWriters};
@@ -77,9 +77,9 @@ fn openai_embeddings(model: &str, vectors: &[Vec<f32>], tokens: usize) -> Value 
     })
 }
 
-fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
+fn openai_chat(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> Value {
     let (id, created) = chat_id_created();
-    usage.with_extras(match tool_calls(text, tools_on) {
+    usage.with_extras(match tool_calls(text, tools) {
         Some(calls) => completion_value(id, created, model, None, Some(&calls), "tool_calls", usage.openai()),
         None => completion_value(id, created, model, Some(text), None, usage.finish.as_str(), usage.openai()),
     })
@@ -87,8 +87,8 @@ fn openai_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Value {
 
 /// A streamed chat answer known only once finished (tools enabled): one tool-calls
 /// chunk, or else the same frames as a live text stream.
-fn sse_chat(model: &str, text: &str, tools_on: bool, usage: Usage) -> Response {
-    let body = match tool_calls(text, tools_on) {
+fn sse_chat(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> Response {
+    let body = match tool_calls(text, tools) {
         Some(calls) => {
             let delta = json!({ "role": "assistant", "content": null, "tool_calls": tool_calls_value(&calls) });
             format!("{}{}", sse(&usage.with_extras(chat_chunk(model, delta, Some("tool_calls")))), sse_done())
@@ -135,16 +135,39 @@ mod tests {
 
     #[test]
     fn openai_chat_emits_tool_calls() {
-        let v = openai_chat("m", r#"{"name":"lookup","arguments":{"q":1}}"#, true, Usage::default());
+        let v = openai_chat("m", r#"{"name":"lookup","arguments":{"q":1}}"#, Some(&OfferedTools::default()), Usage::default());
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
         assert!(v["choices"][0]["message"]["content"].is_null());
         assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
     }
 
+    /// The request's own schema decides how an argument is read, from the route to the body.
+    #[tokio::test]
+    async fn regression_a_string_argument_that_looks_like_json_stays_text() {
+        use crate::test_support::{post, serving};
+        let state = serving(&[concat!(
+            "<tool_call>write<arg_key>content</arg_key><arg_value>{\"b\":1,\"a\":2}</arg_value>",
+            "<arg_key>mode</arg_key><arg_value>5</arg_value></tool_call>"
+        )]);
+        let request = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "function", "function": { "name": "write", "parameters": {
+                "type": "object",
+                "properties": { "content": { "type": "string" }, "mode": { "type": "integer" } }
+            } } }]
+        });
+        let (_, body) = post(&state, "/v1/chat/completions", &request.to_string()).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let call = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "write", "{body}");
+        let arguments: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, json!({ "content": "{\"b\":1,\"a\":2}", "mode": 5 }));
+    }
+
     #[tokio::test]
     async fn regression_a_tools_on_chat_stream_without_a_tool_call_is_shaped_like_a_plain_stream() {
         let usage = Usage::counts(6, 2);
-        let res = sse_chat("m", "hello", true, usage);
+        let res = sse_chat("m", "hello", Some(&OfferedTools::default()), usage);
         same_frames_as_a_live_stream(Wire::OpenAiChat, res, "hello", usage).await;
     }
 

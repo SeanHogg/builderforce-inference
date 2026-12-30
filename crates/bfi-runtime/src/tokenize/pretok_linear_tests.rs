@@ -11,14 +11,14 @@ const EVERY: [PreTok; 5] = [PreTok::Default, PreTok::Gpt2, PreTok::Smollm, PreTo
 
 /// Every kind of whitespace, letters that are or fold to a contraction's, digits, the
 /// punctuation the regexes name, and characters of no class they name.
-const CHARS: [char; 38] = [
+pub(super) const CHARS: [char; 38] = [
     ' ', '\t', '\n', '\r', '\u{B}', '\u{C}', '\u{85}', '\u{A0}', '\u{2028}', '\u{3000}', 'a', 's', 'S', 'ſ', 'L', 'l', 'r', 'e', 'é',
     '東', '1', '2', '٣', '½', '\'', '!', '$', '+', '<', '=', '^', '~', '|', '`', '\0', '\u{301}', '\u{200B}', '👩',
 ];
 
 /// `pre`'s regexes as llama.cpp spells them: a whitespace run stops before its last
 /// character when text follows.
-fn llama_cpp_regexes(pre: PreTok) -> Vec<Regex> {
+pub(super) fn llama_cpp_regexes(pre: PreTok) -> Vec<Regex> {
     let lookahead = |expr: &str| match expr.strip_suffix(r"|\s+") {
         Some(rest) if pre.keeps_line_ends() => format!(r"{rest}|\s+(?!\S)|\s+"),
         Some(rest) => format!(r"{rest}|\s+(?!\S)"),
@@ -28,7 +28,7 @@ fn llama_cpp_regexes(pre: PreTok) -> Vec<Regex> {
 }
 
 /// `text` split by `regexes` in sequence, keeping the text between matches.
-fn backtracking_split(regexes: &[Regex], text: &str) -> Vec<String> {
+pub(super) fn backtracking_split(regexes: &[Regex], text: &str) -> Vec<String> {
     let mut pieces = vec![text.to_string()];
     for re in regexes {
         let mut next = Vec::new();

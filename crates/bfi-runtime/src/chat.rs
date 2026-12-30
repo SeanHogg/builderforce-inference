@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::prompt_error::PromptError;
 
+mod arguments;
 mod fold;
 mod limits;
 mod render;
@@ -231,6 +232,8 @@ mod fold_tests;
 mod real_templates;
 #[cfg(test)]
 mod limits_tests;
+#[cfg(test)]
+mod moe_template_tests;
 #[cfg(test)]
 mod template_tests;
 

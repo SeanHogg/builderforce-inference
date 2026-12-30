@@ -21,18 +21,25 @@ type Found = Option<(usize, Vec<ParsedToolCall>)>;
 /// What stopped a reply before the watch: decode and parse everything after every token.
 fn parse_every_token(tok: &Tokenizer, n: usize) -> Found {
     let ids: Vec<u32> = (0..n as u32).collect();
+    let tools = offered();
     (0..n).find_map(|i| {
         let text = tok.decode(&ids[..=i]).unwrap();
         crate::test_work::add(Work::Scanned, text.len());
-        parse_tool_calls(&text).map(|calls| (i, calls))
+        parse_tool_calls(&text, &tools).map(|calls| (i, calls))
     })
+}
+
+/// The request has the tools the fragments name.
+fn offered() -> OfferedTools {
+    OfferedTools::named(&["f", "g", "nope"].map(String::from))
 }
 
 fn watch_every_token(tok: &Tokenizer, n: usize) -> Found {
     let (mut text, mut watch) = (StreamText::default(), ToolCallWatch::default());
+    let tools = offered();
     (0..n).find_map(|i| {
         let from = text.push(tok, i as u32);
-        watch.poll(&text, from).map(|calls| (i, calls))
+        watch.poll(&text, from, &tools).map(|calls| (i, calls))
     })
 }
 

@@ -4,7 +4,7 @@ use super::decode_tests::{engine, greedy, run, PROMPT};
 use super::tool_stop::ToolStop;
 use super::*;
 use crate::test_work::{byte_tokenizer, count, cut, Gen, Work};
-use crate::tools::{parse_tool_calls, ToolChoice};
+use crate::tools::{parse_tool_calls, OfferedTools, ToolChoice};
 
 fn with_tools() -> SampleParams {
     SampleParams { tool_choice: ToolChoice::Auto, tool_names: vec!["f".into()], ..greedy(8) }
@@ -12,7 +12,7 @@ fn with_tools() -> SampleParams {
 
 /// The tool stop as it was: decode and parse the whole reply.
 fn whole_reply_is_a_call(tok: &Tokenizer, generated: &[u32]) -> bool {
-    parse_tool_calls(&tok.decode(generated).unwrap_or_default()).is_some()
+    parse_tool_calls(&tok.decode(generated).unwrap_or_default(), &OfferedTools::named(&["f".into()])).is_some()
 }
 
 #[test]

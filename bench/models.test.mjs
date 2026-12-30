@@ -61,3 +61,38 @@ test('a model with blocks is cut from a verified download, outside the cached di
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A model of two blocks, as `open` gives a published file. */
+function publishedToy() {
+  const name = Buffer.from('\x03\0\0\0\0\0\0\0toy');
+  const head = writeHeader({
+    version: 3,
+    meta: [{ key: 'general.architecture', type: 8, raw: name }, { key: 'toy.block_count', type: 4, raw: Buffer.from([2, 0, 0, 0]) }],
+    tensors: [{ name: 'blk.0.a', dims: [8], type: 0, offset: 0 }, { name: 'blk.1.a', dims: [8], type: 0, offset: 32 }],
+  });
+  const bytes = Buffer.concat([head, Buffer.alloc(32 - (head.length % 32)), Buffer.alloc(64, 7)]);
+  return { size: bytes.length, read: (at, length) => bytes.subarray(at, at + length) };
+}
+
+test('a model with ranges is cut out of the published file, never downloaded whole, and held to the hash of its cut', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'models-test-'));
+  const said = t.mock.method(console, 'error', () => {});
+  const opened = [];
+  const model = { repo: 'o/r', rev: 'v1', file: 'm.gguf', sha256: 'f'.repeat(64), blocks: 1, ranges: true };
+  const fetch = (row) => fetchModel(row, join(dir, 'models'), () => assert.fail('downloaded whole'), (...args) => {
+    opened.push(args);
+    return publishedToy();
+  });
+  try {
+    const path = await fetch(model);
+    assert.deepEqual(opened, [['https://huggingface.co/o/r/resolve/v1/m.gguf', model.sha256]]);
+    assert.deepEqual(readHeader(readFileSync(path)).tensors.map((x) => x.name), ['blk.0.a']);
+    const cutSha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+    assert.match(said.mock.calls[0].arguments[0], new RegExp(`^::warning .*not pinned: add cutSha256 '${cutSha256}'`));
+    await fetch({ ...model, cutSha256 });
+    assert.equal(said.mock.callCount(), 1, 'a pinned cut has no warning');
+    await assert.rejects(fetch({ ...model, cutSha256: '0' }), /has SHA256 .*, not 0/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -3,7 +3,7 @@
 // (bench/models.mjs, `blocks`). Its text means nothing; its log-probs can be compared.
 import { closeSync, openSync, readSync, writeSync } from 'node:fs';
 
-const [U32, STRING, ARRAY] = [4, 8, 9];
+const [U16, U32, STRING, ARRAY] = [2, 4, 8, 9];
 /** Bytes of a value, by GGUF type id; strings and arrays carry their length. */
 const SIZES = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 const COPY = 1 << 24;
@@ -83,15 +83,21 @@ export function writeHeader({ version, meta, tensors }) {
 /** The block a tensor name belongs to, -1 for one outside the blocks. */
 const blockOf = (name) => Number(/^blk\.(\d+)\./.exec(name)?.[1] ?? -1);
 
-/** The metadata of a model cut to `blocks`: the count, lists with an item per block, and lists of tensor names. */
+/**
+ * The metadata of a model cut to `blocks`: the count, how many of them are MTP blocks (a model's
+ * last ones, which llama.cpp does not run), lists with an item per block, and lists of tensor names.
+ */
 export function cutMeta(meta, blocks) {
   const arch = meta.find((m) => m.key === 'general.architecture').raw.subarray(8).toString('utf8');
   const count = meta.find((m) => m.key === `${arch}.block_count`);
   if (count?.type !== U32) throw new Error(`no u32 ${arch}.block_count`);
   const all = count.raw.readUInt32LE();
   if (!(blocks > 0 && blocks < all)) throw new Error(`${blocks} of ${all} blocks`);
+  const parts = meta.find((m) => m.key === 'split.count');
+  if (parts?.type === U16 && parts.raw.readUInt16LE() > 1) throw new Error(`one of ${parts.raw.readUInt16LE()} parts of a model: the tensors of the others would be missing`);
   return meta.map((m) => {
     if (m === count) return { ...m, raw: u32(blocks) };
+    if (m.key === `${arch}.nextn_predict_layers` && m.type === U32) return { ...m, raw: u32(Math.max(0, m.raw.readUInt32LE() - (all - blocks))) };
     if (m.type !== ARRAY) return m;
     if (m.key.startsWith(`${arch}.`) && m.items.length === all) return { ...m, items: m.items.slice(0, blocks) };
     if (m.of === STRING && !m.key.startsWith('tokenizer.')) return { ...m, items: m.items.filter((s) => blockOf(s.subarray(8).toString('utf8')) < blocks) };
@@ -99,22 +105,32 @@ export function cutMeta(meta, blocks) {
   });
 }
 
-/** Read a header whose length is not known: twice as much until it is all there. */
-function headerOf(fd, size) {
+/** The header of what `read` reads. Its length is not known: twice as much until it is all there. */
+function headerOf(read, size) {
   for (let length = COPY; ; length *= 2) {
     try {
-      return readHeader(bytesAt(fd, 0, Math.min(length, size)));
+      return readHeader(read(0, Math.min(length, size)));
     } catch (e) {
       if (!(e instanceof RangeError) || length >= size) throw e;
     }
   }
 }
 
-/** Write the first `blocks` blocks of `source`, `size` bytes long, and every tensor outside the blocks to `target`. */
+/** Write the first `blocks` blocks of the file `source`, `size` bytes long, and every tensor outside the blocks to `target`. */
 export function cutGguf(source, size, target, blocks) {
-  const [from, to] = [openSync(source, 'r'), openSync(target, 'w')];
+  const from = openSync(source, 'r');
   try {
-    const header = headerOf(from, size);
+    cutRead((at, length) => bytesAt(from, at, length), size, target, blocks);
+  } finally {
+    closeSync(from);
+  }
+}
+
+/** The same for a GGUF that `read(at, length)` gives the bytes of, no more than COPY of the tensors at a time. */
+export function cutRead(read, size, target, blocks) {
+  const to = openSync(target, 'w');
+  try {
+    const header = headerOf(read, size);
     const align = header.meta.find((m) => m.key === 'general.alignment')?.raw.readUInt32LE() ?? 32;
     const up = (x) => Math.ceil(x / align) * align;
     const data = up(header.end);
@@ -131,14 +147,13 @@ export function cutGguf(source, size, target, blocks) {
     const base = up(head.length);
     writeSync(to, Buffer.concat([head, Buffer.alloc(base - head.length)]));
     for (const t of kept) {
-      for (let done = 0; done < t.length; done += COPY) writeSync(to, bytesAt(from, t.from + done, Math.min(COPY, t.length - done)), 0, undefined, base + t.offset + done);
+      for (let done = 0; done < t.length; done += COPY) writeSync(to, read(t.from + done, Math.min(COPY, t.length - done)), 0, undefined, base + t.offset + done);
     }
     // the last tensor may be short of its padding, which readers expect
     const end = base + offset;
     const written = base + kept.at(-1).offset + kept.at(-1).length;
     if (end > written) writeSync(to, Buffer.alloc(end - written), 0, undefined, written);
   } finally {
-    closeSync(from);
     closeSync(to);
   }
 }

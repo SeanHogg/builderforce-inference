@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { cutGguf, readHeader, writeHeader } from './gguf-head.mjs';
+import { cutGguf, cutMeta, cutRead, readHeader, writeHeader } from './gguf-head.mjs';
 
 const u32 = (x) => Buffer.from(Uint32Array.of(x).buffer);
 const string = (s) => Buffer.concat([Buffer.from(BigUint64Array.of(BigInt(s.length)).buffer), Buffer.from(s)]);
@@ -71,4 +71,39 @@ test('a cut must leave some blocks out and keep some', () => {
   assert.throws(() => cut(0), /0 of 4 blocks/);
   assert.throws(() => readHeader(Buffer.from('nope')), /not a GGUF/);
   assert.throws(() => readHeader(model().subarray(0, 60)), RangeError);
+});
+
+test('the MTP count of a cut leaves out the blocks that were cut off, which are the last ones', () => {
+  const mtp = (count, blocks) => {
+    const meta = [...readHeader(model()).meta, { key: 'toy.nextn_predict_layers', type: 4, raw: u32(count) }];
+    return cutMeta(meta, blocks).at(-1).raw.readUInt32LE();
+  };
+  assert.equal(mtp(1, 2), 0);
+  assert.equal(mtp(2, 3), 1, 'one of the two is kept');
+  assert.equal(mtp(0, 3), 0);
+});
+
+test('one part of a model in several is refused, a single part is not', () => {
+  const split = (count) => cutMeta([...readHeader(model()).meta, { key: 'split.count', type: 2, raw: Buffer.from(Uint16Array.of(count).buffer) }], 2);
+  assert.throws(() => split(3), /one of 3 parts/);
+  assert.doesNotThrow(() => split(1));
+});
+
+test('a cut reads the header and the tensors it keeps, and no other', () => {
+  const whole = model();
+  const dir = mkdtempSync(join(tmpdir(), 'gguf-head-test-'));
+  const asked = [];
+  try {
+    const target = join(dir, 'out.gguf');
+    const read = (at, length) => {
+      asked.push([at, at + length]);
+      return whole.subarray(at, at + length);
+    };
+    cutRead(read, whole.length, target, 2);
+    assert.deepEqual(readFileSync(target), cut(2), 'the same file as from the disk');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const data = Math.ceil(readHeader(whole).end / 32) * 32;
+  assert.deepEqual(asked.slice(1).map(([from]) => (from - data) / 64), [0, 1, 2, 5], 'not blk.2 and blk.3');
 });

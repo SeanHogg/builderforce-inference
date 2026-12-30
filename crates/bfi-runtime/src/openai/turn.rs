@@ -15,7 +15,7 @@ use crate::engine::{judge, Verdict};
 use crate::prompt_error::PromptError;
 use crate::sample::{constrains, masked_next, target, ReplyPrefix, Rng, SampleParams};
 use crate::tokenize::Tokenizer;
-use crate::tools::{ParsedToolCall, ToolCallWatch};
+use crate::tools::{OfferedTools, ParsedToolCall, ToolCallWatch};
 
 /// What the caller does after [`ChatTurn::step`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub struct ChatTurn {
     params: SampleParams,
     stop: Vec<String>,
     tools_on: bool,
+    /// [`ChatPlan::tools`].
+    tools: OfferedTools,
     stream: bool,
     include_usage: bool,
     /// [`ChatPlan::folded`].
@@ -75,6 +77,7 @@ impl ChatTurn {
             stop: plan.stop.clone(),
             max_stop_len: plan.stop.iter().map(String::len).max().unwrap_or(0),
             tools_on: plan.tools_on,
+            tools: plan.tools.clone(),
             stream: plan.stream,
             include_usage: plan.include_usage,
             folded: plan.folded,
@@ -171,7 +174,7 @@ impl ChatTurn {
                 constraint.push(&tok.decode(&[next]).unwrap_or_default());
             }
             if self.tools_on {
-                if let Some(calls) = self.watch.poll(&self.text, changed_from) {
+                if let Some(calls) = self.watch.poll(&self.text, changed_from, &self.tools) {
                     self.tool_calls = Some(calls);
                     self.finish = Some(Finish::ToolCalls);
                 }

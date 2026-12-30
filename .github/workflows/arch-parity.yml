@@ -39,6 +39,7 @@ on:
       - 'bench/parity-*.mjs'
       - 'bench/models.mjs'
       - 'bench/gguf-head.mjs'
+      - 'bench/http-range*.mjs'
       - 'bench/local-server.mjs'
       - 'bench/engines-bench.mjs'
       - '.github/workflows/arch-parity.yml'
@@ -69,7 +70,7 @@ jobs:
           node-version: '22'
 
       - name: Unit tests of the parity script
-        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/local-server.test.mjs
+        run: node --test bench/arch-parity.test.mjs bench/arch-parity-run.test.mjs bench/parity-llama.test.mjs bench/parity-calibrate.test.mjs bench/models.test.mjs bench/gguf-head.test.mjs bench/http-range.test.mjs bench/local-server.test.mjs
 
   parity:
     needs: unit
@@ -83,6 +84,8 @@ jobs:
           - { name: arch-parity, models: llama llama-spm llama-mistral gemma3 phi3 qwen35 }
           - { name: arch-parity-bonsai, models: qwen3-bonsai-1.7b qwen35-bonsai2-2b }
           - { name: arch-parity-bonsai2-9b-first8, models: qwen35-bonsai2-9b-first8 }
+          - { name: arch-parity-qwen3moe, models: qwen3moe }
+          - { name: arch-parity-glm4moe-first3, models: glm4moe-first3 }
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180

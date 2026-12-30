@@ -153,7 +153,7 @@ fn tagged(label: &str, tags: &[(&str, Value)]) -> String {
     line
 }
 
-fn attr(value: &Value, name: &str) -> Value {
+pub(super) fn attr(value: &Value, name: &str) -> Value {
     value.get_attr(name).unwrap_or_default()
 }
 

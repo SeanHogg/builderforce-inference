@@ -26,13 +26,15 @@ const MAX_ENTRIES: usize = 64;
 /// More than [`MAX_ENTRIES`] entries can take with [`MAX_REASON_CHARS`] each.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_REASON_CHARS: usize = 300;
-/// A change takes milliseconds, so a process that holds the lock longer hangs.
-const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 type Entries = BTreeMap<String, Entry>;
 
-/// How long a load waits for another bfi before it takes the CPU. All are estimated.
+/// How long to wait for another bfi: to change the file, and before a load takes the CPU. All
+/// are estimated.
 pub(super) struct Waits {
+    /// For a change of the file: one takes milliseconds, so a process that holds the lock for
+    /// longer than this hangs.
+    pub(super) change: Duration,
     /// For a probe, of any model: it loads on both devices and then measures for about 6 s.
     pub(super) probe: Duration,
     /// For a load of the same model on the GPU: it reads the file and uploads it. 8 GB from a
@@ -44,7 +46,12 @@ pub(super) struct Waits {
 
 impl Default for Waits {
     fn default() -> Self {
-        Self { probe: Duration::from_secs(60), load: Duration::from_secs(60), adapter: Duration::from_secs(15) }
+        Self {
+            change: Duration::from_secs(5),
+            probe: Duration::from_secs(60),
+            load: Duration::from_secs(60),
+            adapter: Duration::from_secs(15),
+        }
     }
 }
 
@@ -138,7 +145,7 @@ impl DeviceCache {
 
     /// Keeps other processes, and other threads, from changing anything until it is dropped.
     pub(super) fn lock(&self) -> Result<Locked<'_>> {
-        Ok(Locked { cache: self, _file: self.lock_file("lock", LOCK_WAIT)? })
+        Ok(Locked { cache: self, _file: self.lock_file("lock", self.waits.change)? })
     }
 
     /// Keeps every other bfi that uses this cache from measuring until the file is closed: two

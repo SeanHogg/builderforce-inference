@@ -114,7 +114,9 @@ fn writers_at_once_lose_nothing() {
     std::thread::scope(|s| {
         for writer in 0..8 {
             // Its own cache, as another process has.
-            let cache = cache_in(&dir);
+            let mut cache = cache_in(&dir);
+            // The lock is polled, so on a slow disk one writer can be passed over for long.
+            cache.waits.change = Duration::from_secs(60);
             s.spawn(move || {
                 for i in 0..5 {
                     cache.record(&key(&format!("{writer}/{i}")), rates(1.0, 2.0), None).unwrap();

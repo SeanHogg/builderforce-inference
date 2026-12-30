@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::chat::{builtin_prompt, ChatMessage, ChatPrompt, ChatTemplate};
 use crate::prompt_error::PromptError;
 use crate::sample::{RequestSeed, SampleParams};
-use crate::tools::{apply_tools, prepend_tools_block, ParsedToolCall, ToolSpec};
+use crate::tools::{apply_tools, prepend_tools_block, OfferedTools, ParsedToolCall, ToolSpec};
 
 mod holdback;
 pub(crate) mod stream_text;
@@ -200,6 +200,8 @@ pub struct ChatPlan {
     pub folded: bool,
     pub params: SampleParams,
     pub tools_on: bool,
+    /// What a tool call of the reply is read by.
+    pub tools: OfferedTools,
     pub stop: Vec<String>,
     pub stream: bool,
     pub include_usage: bool,
@@ -249,6 +251,7 @@ impl ChatRequest {
             folded,
             params,
             tools_on,
+            tools: OfferedTools::new(&tools),
             stop,
             stream: self.stream,
             include_usage,

@@ -30,6 +30,11 @@ impl StreamText {
         self.text.len() - self.tail_text_len
     }
 
+    /// The bytes of the incomplete character the text ends in, if it does.
+    pub(super) fn pending(&self) -> &[u8] {
+        &self.tail
+    }
+
     /// Whether [`Tokenizer::decode`] would succeed on the tokens appended so far.
     pub(crate) fn all_decoded(&self) -> bool {
         !self.undecodable
