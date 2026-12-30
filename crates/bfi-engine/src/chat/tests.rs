@@ -140,7 +140,18 @@ fn regression_live_rows_match_cold_logits_across_edits_and_recurrent_boundaries(
             let live = cache.last_snapshot_id();
             assert!(live.is_some());
             let ids = prompt(len, 1);
+            // A restore allocates new rows while the previous ones are still
+            // held. An exact live hit must keep the same allocation.
+            let address = |runner: &Runner| match runner {
+                Runner::Cpu(s, ..) => s.state().host().unwrap().k[0].as_f32().unwrap().as_ptr(),
+                #[cfg(feature = "webgpu")]
+                Runner::Gpu(_) => unreachable!(),
+            };
+            let before = address(&model);
             let got = block_on(begin(&mut model, &mut cache, live, &ids, &TestHost, &|| false)).unwrap();
+            if len == original.len() {
+                assert_eq!(before, address(&model), "an exact hit rebuilt the KV cache");
+            }
             assert_eq!(got.reused, expected);
             assert_eq!(got.logits, fresh_logits(recurrent, &ids));
             assert_eq!(model.n_past(), len);
