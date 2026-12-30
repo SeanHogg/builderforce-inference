@@ -321,7 +321,7 @@ fn regression_qwen3_prompt_groups_fit_beside_the_prefix_without_cutting_context(
     let mut roomy = loaded(&bytes, 2 * GIB, &opts).unwrap();
     let mut tight = loaded(&bytes, roomy.takes, &opts).unwrap();
     let reserved = loaded(&bytes, roomy.takes + GIB, &json!({ "prefixCacheBudgetBytes": GIB, "kvDtype": "f32" })).unwrap();
-    assert_eq!(roomy.model.prefill_group(), 32);
+    assert_eq!(roomy.model.prefill_group(), 16);
     assert_eq!(tight.model.prefill_group(), 4);
     assert_eq!(reserved.model.prefill_group(), 4);
     assert_eq!(roomy.info(), tight.info());
