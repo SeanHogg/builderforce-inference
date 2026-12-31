@@ -1,6 +1,8 @@
 //! The MoE families loaded tensor by tensor ([`crate::StreamLoader`]) against the file load, on
 //! the toys of [`super::super::moe_fixtures`].
 
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
 use bfi_gguf::writer::write_gguf;
 use bfi_gguf::StreamedTensor;
 
@@ -40,6 +42,29 @@ fn a_streamed_model_gives_the_bits_of_the_file_load() {
         let mut session = loader.finish(8, DType::F32).unwrap();
         assert_eq!((session.architecture(), session.n_ctx(), session.params()), (name, 8, n_elems(&toy)));
         assert_eq!(bits(&steps(&mut session)), want, "{name}");
+    }
+}
+
+#[test]
+fn regression_a_stopped_pass_of_experts_in_memory_leaves_the_tokens_before_it() {
+    // regression: only experts that are read from disk could be told to end a pass.
+    for toy in toys() {
+        let name = toy.family.name;
+        let want = bits(&logits(toy.load().unwrap().as_ref(), 1));
+        let (mut loader, tensors) = arriving(&toy);
+        tensors.into_iter().for_each(|t| loader.accept(t).unwrap());
+        let mut session = loader.finish(8, DType::F32).unwrap();
+        let (before, pass) = TOKENS.split_at(2);
+        session.prefill(before).unwrap();
+        // Once before the first layer's experts are asked for, then before each: one has run.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        session.stop_when(Some(Arc::new(move || count.fetch_add(1, SeqCst) == 2)));
+        let e = session.prefill(pass).unwrap_err();
+        assert!(e.is::<PassStopped>(), "{name}: {e:#}");
+        assert_eq!((calls.load(SeqCst), session.n_past()), (3, 2), "{name}");
+        session.stop_when(None);
+        assert_eq!(bits(&session.forward_each(pass).unwrap()), want[2..], "{name}");
     }
 }
 

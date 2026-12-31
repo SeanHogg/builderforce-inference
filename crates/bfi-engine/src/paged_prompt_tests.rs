@@ -16,7 +16,7 @@ use crate::test_support::TestHost;
 
 /// The `glm4moe` toy with a chat template that is the message alone, where token `t` goes to
 /// experts `t % 4` and the one before it: any four letters in a row need all four.
-fn spread() -> Vec<u8> {
+pub(super) fn spread() -> Vec<u8> {
     let (whole, mut tensors) = taken_apart(&glm());
     let mut metadata = whole.header().metadata.clone();
     metadata.insert("tokenizer.chat_template".into(), MetaValue::String("{{ messages[0].content }}".into()));
@@ -37,18 +37,18 @@ fn spread() -> Vec<u8> {
 }
 
 /// 80 tokens.
-fn long_prompt() -> String {
+pub(super) fn long_prompt() -> String {
     "abcdefgh".repeat(10)
 }
 
-fn ask(loaded: &mut Loaded, content: &str) -> Result<Value, EngineError> {
+pub(super) fn ask(loaded: &mut Loaded, content: &str) -> Result<Value, EngineError> {
     let request = json!({ "messages": [{ "role": "user", "content": content }], "max_tokens": 4, "temperature": 0 });
     let answer = block_on(chat(loaded, &request.to_string(), &TestHost, &mut |_| Ok(()), &|| false))?;
     Ok(serde_json::from_str::<Value>(&answer).unwrap()["choices"].clone())
 }
 
 /// The answer to `content`, and the logits of a token after it.
-fn answered(loaded: &mut Loaded, content: &str) -> (Value, Vec<f32>) {
+pub(super) fn answered(loaded: &mut Loaded, content: &str) -> (Value, Vec<f32>) {
     let answer = ask(loaded, content).unwrap();
     (answer, forward(loaded, &[0]))
 }
@@ -75,7 +75,7 @@ fn regression_a_long_prompt_reads_each_paged_expert_once() {
     let (bytes, file, sizes, _) = toy_on_disk();
     let options = file.and(json!({ "expertMemory": sizes.min_budget }));
     let mut resident = loaded(&bytes, u64::MAX, &json!({})).unwrap();
-    assert_eq!(resident.model.prefill_group(), 4, "experts in memory keep the short groups");
+    assert_eq!(resident.model.prefill_group(), 512, "experts in memory have shorter groups");
     let want = answered(&mut resident, &long_prompt());
 
     let read = |short: bool| {

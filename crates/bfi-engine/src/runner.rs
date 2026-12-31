@@ -9,7 +9,7 @@
 
 #[cfg(feature = "webgpu")]
 use bfi_models::Qwen3Resident;
-use bfi_models::{Logits, Rewind, SeqState, Session, Snapshot, StateCaps};
+use bfi_models::{Logits, Rewind, SeqState, Session, Snapshot, StateCaps, StopCheck};
 use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
@@ -18,7 +18,7 @@ use crate::cpu_passes::CpuPasses;
 use crate::errors::{classify, EngineError, Kind};
 use crate::host::Host;
 
-/// Default CPU yield interval, also kept on wasm and for speculative decoding.
+/// Default CPU yield interval, also kept on wasm and for a draft model.
 pub const CPU_PREFILL_YIELD_TOKENS: usize = 4;
 pub(crate) const SMALL_QWEN_MAX: u64 = 1_000_000_000;
 
@@ -189,6 +189,15 @@ impl Runner {
             Self::Cpu(s, passes) if passes.is_measured_tier() && s.n_past() == 0
                 && s.params() <= SMALL_QWEN_MAX => Some(bfi_models::kv_rows(0, s.n_ctx())),
             _ => None,
+        }
+    }
+
+    /// Let `check` end a pass on the CPU that runs experts.
+    pub(crate) fn stop_passes_when(&self, check: Option<StopCheck>) {
+        match self {
+            Self::Cpu(s, _) => s.stop_when(check),
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(_) => drop(check),
         }
     }
 

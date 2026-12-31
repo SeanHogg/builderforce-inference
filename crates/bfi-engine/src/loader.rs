@@ -155,20 +155,18 @@ impl Loaded {
         }
     }
 
-    /// The `stop` of the next request: one of `flags` is set. It also ends a pass that is running
-    /// and reads its experts from disk, which can take minutes; other passes are short, and run to
-    /// their end. It replaces the flags of the request before.
+    /// The `stop` of the next request: one of `flags` is set. It also ends a running pass of a
+    /// model with experts, which can take minutes; other passes are short, and run to their end.
+    /// It replaces the flags of the request before.
     pub fn stop_on<const N: usize>(&self, flags: [Arc<AtomicBool>; N]) -> StopCheck {
         let stop: StopCheck = Arc::new(move || flags.iter().any(|flag| flag.load(SeqCst)));
         self.stop_passes_when(Some(Arc::clone(&stop)));
         stop
     }
 
-    /// Let `check` end a pass that reads its experts from disk, and with it the request (`aborted`).
+    /// Let `check` end a pass of a model with experts, and with it the request (`aborted`).
     pub(crate) fn stop_passes_when(&self, check: Option<StopCheck>) {
-        if let Some(experts) = self.paged() {
-            experts.stop_when(check);
-        }
+        self.model.stop_passes_when(check);
     }
 
     /// The rules `draft` loads by beside this model. One with experts shares the host's limit: the

@@ -15,7 +15,7 @@ use crate::arch::Model;
 use crate::decoder::{self, Decoder};
 use crate::dense::{residual, Ffn, LayerDims};
 use crate::family::{Family, FamilyConfig};
-use crate::moe::{ExpertStore, MoeFfn};
+use crate::moe::{ExpertStore, MoeFfn, StopCheck, StoppableExperts};
 use crate::state::{Logits, SeqState, StateLayout};
 
 mod attention;
@@ -51,7 +51,7 @@ pub(crate) struct DenseModel {
     output: Option<Tensor>,
     layers: Vec<DenseLayer>,
     /// The experts of every [`LayerFfn::Moe`]; `None` for a dense family.
-    experts: Option<Arc<dyn ExpertStore>>,
+    experts: Option<StoppableExperts>,
 }
 
 /// The final logit soft cap, `c · tanh(x / c)` in place.
@@ -67,7 +67,8 @@ impl DenseModel {
     }
 
     fn experts(&self) -> anyhow::Result<&dyn ExpertStore> {
-        self.experts.as_deref().with_context(|| format!("{}: no expert weights", self.family.name))
+        let experts = self.experts.as_ref().with_context(|| format!("{}: no expert weights", self.family.name))?;
+        Ok(experts)
     }
 }
 
@@ -140,6 +141,11 @@ impl Model for DenseModel {
     }
     fn state_layout(&self) -> StateLayout {
         self.cfg.base.state_layout()
+    }
+    fn stop_when(&self, check: Option<StopCheck>) {
+        if let Some(experts) = &self.experts {
+            experts.stop_when(check);
+        }
     }
 }
 

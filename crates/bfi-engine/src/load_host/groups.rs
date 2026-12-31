@@ -4,6 +4,7 @@ use bfi_core::DType;
 use bfi_gguf::{ModelHeader, TYPE_Q4_K};
 use bfi_models::{step_memory, StepMemory, QWEN3_ARCH};
 
+use crate::cpu_passes::longest_group;
 use crate::runner::SMALL_QWEN_MAX;
 use super::{LoadOptions, CPU_PREFILL_YIELD_TOKENS as DEFAULT};
 
@@ -24,10 +25,10 @@ pub(super) fn plan(header: &ModelHeader, opts: &LoadOptions, kv: DType, ctx: usi
 // packed-cache copy at the full served context, even for the first short prompt.
 fn fitting_group(step: StepMemory, width: u64, ctx: u64, room: u64) -> usize {
     let row = width.saturating_mul(4);
-    [32, 16, 8].into_iter().find(|&n| {
+    longest_group(32, |n| {
         let bytes = step.bytes(n as u64, ctx).saturating_add(row.saturating_mul(n as u64));
         bytes != u64::MAX && bytes <= room
-    }).unwrap_or(DEFAULT)
+    })
 }
 
 /// Bound synchronous work between abort polls more tightly for larger models.

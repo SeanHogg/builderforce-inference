@@ -9,6 +9,7 @@ use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::moe::{ExpertBudget, ExpertStats};
+use crate::moe::StopCheck;
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 use crate::step_memory::StepMemory;
 
@@ -201,6 +202,12 @@ pub trait Model: Send + Sync {
     /// a device pass and a readback of its own.
     fn batched_verify(&self) -> bool {
         true
+    }
+    /// End a pass with [`crate::PassStopped`] once `check` says so, until this is called again;
+    /// `None`: every pass runs to its end. A model with experts asks before each of them runs.
+    /// Others do not ask.
+    fn stop_when(&self, check: Option<StopCheck>) {
+        let _ = check;
     }
     /// MTP / next-n tensors loaded but not run. Default 0.
     fn mtp_loaded(&self) -> usize {

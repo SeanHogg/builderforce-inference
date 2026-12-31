@@ -16,7 +16,7 @@ use crate::family::{Family, FamilyConfig, Fused};
 use crate::host_ops::split_rows;
 use crate::lora::LoraAdapter;
 use crate::mla::LatentAttn;
-use crate::moe::{ExpertStore, MoeFfn, MoeSpec, ResidentExperts};
+use crate::moe::{ExpertStore, MoeFfn, MoeSpec, ResidentExperts, StoppableExperts};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     arch::no_experts,
@@ -138,7 +138,7 @@ pub(crate) fn assemble(
     let experts = match &cfg.moe {
         Some(spec) => {
             let open = open_experts.with_context(|| format!("{}: this load has no expert weights", family.name))?;
-            Some(open(b, spec, &cfg.base)?)
+            Some(StoppableExperts::new(open(b, spec, &cfg.base)?))
         }
         None => None,
     };

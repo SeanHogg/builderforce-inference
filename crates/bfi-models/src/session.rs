@@ -8,6 +8,7 @@
 use anyhow::{ensure, Result};
 
 use crate::arch::Model;
+use crate::moe::StopCheck;
 use crate::state::SeqState;
 
 /// Error text prefix when a request would overrun the allocated KV cache.
@@ -51,6 +52,10 @@ impl Session {
     /// Total weight elements in the GGUF.
     pub fn params(&self) -> u64 {
         self.params
+    }
+    /// Let `check` end the passes of this sequence ([`Model::stop_when`]).
+    pub fn stop_when(&self, check: Option<StopCheck>) {
+        self.model.stop_when(check);
     }
     /// Tokens currently in the cache.
     pub fn n_past(&self) -> usize {

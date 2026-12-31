@@ -22,7 +22,6 @@ use self::reader::{Layer, Projection, Shared, State};
 use super::paged_sizes::{ExpertSize, ExpertSizes};
 use super::paged_stats::ExpertStats;
 use super::spec::MoeSpec;
-use super::stop::PassStopped;
 use super::store::{checked_stacks, Expert, ExpertStore, Stack};
 use crate::weights::{placed_type, WeightSource};
 
@@ -191,16 +190,11 @@ impl ExpertStore for PagedExperts {
         // Of the whole budget: some may have been given up since the caller saw the capacity.
         let room = self.fitting(layer, self.shared.cache_bytes);
         ensure!(experts.len() <= room, "blk.{layer}: {} experts asked for at once, with room for {room}", experts.len());
-        let stop = self.shared.stats.stop_check();
-        let go_on = || if stop.as_ref().is_some_and(|stop| stop()) { Err(PassStopped) } else { Ok(()) };
-        // Before any read is ordered for a pass that ends here.
-        go_on()?;
         // `since` is when the caller began to stand still: once there was room for what it asked, or
         // once it had run an expert.
         let (asked, mut since) = self.shared.ask(layer, experts, placed);
         for held in asked {
             let expert = self.shared.wait_for(held, since)?;
-            go_on()?;
             run(expert)?;
             since = Instant::now();
         }

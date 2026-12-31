@@ -127,8 +127,9 @@ pub(crate) struct Settled {
     pub(crate) prefix_cache: u64,
     /// What is left beside all of it: a draft model's.
     pub(crate) left: Left,
-    /// The part of that which the machine has too: what a long pass takes before the experts lend
-    /// it memory. A stated size and the host's limit say nothing of the machine.
+    /// What a long pass takes before paged experts lend it memory: the part of that which the
+    /// machine has too, for a stated size and the host's limit say nothing of the machine. Of
+    /// experts in memory it is the same as `left`.
     pub(crate) left_to_passes: Left,
 }
 
@@ -183,7 +184,7 @@ impl Room {
     /// Every expert in memory.
     pub(crate) fn resident(self, sizes: &ExpertSizes) -> Settled {
         let experts = Experts::Resident { file_bytes: sizes.total_bytes, token_bytes: sizes.token_bytes };
-        // Its passes are counted in full, so none asks what the machine has.
+        // Its longer passes are optional and small beside it, so none asks what the machine has.
         self.settled(experts, Held { now: self.need, least: self.need, room: self.cap, machine: self.cap }, self.cache)
     }
 

@@ -23,6 +23,9 @@ mod family;
 #[path = "paged_prompt_tests.rs"]
 mod paged_prompt;
 
+#[path = "resident_prompt_tests.rs"]
+mod resident_prompt;
+
 #[path = "expert_sizes_tests.rs"]
 mod sizes_before_a_load;
 

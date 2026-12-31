@@ -105,8 +105,8 @@ read when a token uses them. `expertMemory` says how much memory they get: `'aut
 may take more when the machine has it free, and give it back when other programs need it (not on macOS,
 where the system says too much is free). In a Linux container or a systemd service with a memory limit,
 give a size: not all that counts against the limit is seen. The prompt of a paged
-model is computed up to 2,048 tokens at a time, and an abort or `unload` ends such a pass within a layer of
-the model. A second `BfiEngine` in the process sees
+model is computed up to 2,048 tokens at a time, that of a model with all experts in memory up to 512, and an
+abort or `unload` ends such a pass within a layer of the model. A second `BfiEngine` in the process sees
 only what the first left free, so beside a paged model its own can be refused, or keep the least memory
 for its experts for as long as it is loaded: unload the first one before, or give the first a size.
 `info.experts` says what was chosen, as of the load: `times.readers` is there, and what is

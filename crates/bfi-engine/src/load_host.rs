@@ -19,7 +19,7 @@ use bfi_models::{step_memory, weight_memory, ExpertSizes, LoraAdapter, SequenceS
 use bfi_runtime::{Experts, Tokenizer};
 
 use crate::chat::MAX_DRAFT_LEN;
-use crate::cpu_passes::{CpuPasses, PagedPasses};
+use crate::cpu_passes::{CpuPasses, LongPasses};
 use crate::errors::{classify, error, EngineError, Kind};
 use crate::experts::{self, Room, Settled};
 use crate::fallback::Fallback;
@@ -58,8 +58,8 @@ struct Pending {
     /// The memory it was checked for.
     takes: u64,
     group: usize,
-    /// Of a model whose experts are read from disk, in place of `group`.
-    paged: Option<PagedPasses>,
+    /// Of a model with experts, in place of `group`.
+    long: Option<LongPasses>,
 }
 
 impl CpuSink {
@@ -80,13 +80,13 @@ impl CpuSink {
     /// The model, once every tensor has arrived.
     pub(crate) fn finish(self) -> Result<Loaded, EngineError> {
         let mut opts = self.opts;
-        let Pending { loader, tokenizer, planned, settled, takes, group, paged } =
+        let Pending { loader, tokenizer, planned, settled, takes, group, long } =
             self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
         let session = loader
             .finish(planned, self.kv_dtype)
             .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
         opts.prefix_cache_bytes = settled.as_ref().map(|settled| settled.prefix_cache).or(opts.prefix_cache_bytes);
-        let passes = paged.map_or_else(|| groups::choose(session.params(), group).into(), CpuPasses::from);
+        let passes = long.map_or_else(|| groups::choose(session.params(), group).into(), CpuPasses::from);
         let mut loaded = Loaded::new(Runner::Cpu(session, passes), tokenizer, opts.prefix_cache());
         loaded.fallback = self.instead;
         loaded.takes = takes;
@@ -158,9 +158,26 @@ impl CpuSink {
         } else {
             groups::plan(header, &self.opts, self.kv_dtype, planned, cap.saturating_sub(need))
         };
-        let paged = settled.as_ref().map(|settled| paged_passes(header, &self.opts, self.kv_dtype, settled)).transpose()?.flatten();
-        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group, paged });
+        let long = settled.as_ref().map(|settled| self.long_passes(header, settled)).transpose()?.flatten();
+        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group, long });
         Ok(())
+    }
+
+    /// The passes of a model whose experts are where `settled` says; `None` for one that keeps
+    /// the short groups.
+    fn long_passes(&self, header: &ModelHeader, settled: &Settled) -> Result<Option<LongPasses>, EngineError> {
+        let lender = match &settled.experts {
+            Experts::Paged { stats, .. } => Some(Arc::clone(stats)),
+            // What a draft leaves free is its target's, and the count of a pass does not know what
+            // an adapter changes.
+            Experts::Resident { .. } if self.opts.is_draft || self.adapter.is_some() => return Ok(None),
+            Experts::Resident { .. } => None,
+        };
+        // Beside what a layer holds, the hidden row of each token.
+        let row = header.arch_u64("embedding_length").map_or(u64::MAX, |width| width.saturating_mul(4));
+        let per_token = step_of(header, self.kv_dtype)?.per_token.saturating_add(row);
+        let left = (settled.left, settled.left_to_passes);
+        Ok(Some(LongPasses::new(lender, left, per_token, counted_tokens(&self.opts))))
     }
 }
 
@@ -175,18 +192,9 @@ fn step_of(header: &ModelHeader, kv: DType) -> Result<StepMemory, EngineError> {
 }
 
 /// The tokens of the longest pass a load has to have memory for: a group of a prompt, or the
-/// check of a draft and the token before it. A longer group is optional ([`PagedPasses`]).
+/// check of a draft and the token before it. A longer group is optional ([`LongPasses`]).
 fn counted_tokens(opts: &LoadOptions) -> usize {
     if opts.draft_model.is_some() { MAX_DRAFT_LEN + 1 } else { CPU_PREFILL_YIELD_TOKENS }
-}
-
-/// The passes of a model whose experts are read from disk, `None` for another.
-fn paged_passes(header: &ModelHeader, opts: &LoadOptions, kv: DType, settled: &Settled) -> Result<Option<PagedPasses>, EngineError> {
-    let Experts::Paged { stats, .. } = &settled.experts else { return Ok(None) };
-    // Beside what a layer holds, the hidden row of each token.
-    let row = header.arch_u64("embedding_length").map_or(u64::MAX, |width| width.saturating_mul(4));
-    let per_token = step_of(header, kv)?.per_token.saturating_add(row);
-    Ok(Some(PagedPasses::new(Arc::clone(stats), (settled.left, settled.left_to_passes), per_token, counted_tokens(opts))))
 }
 
 /// What a sequence of `ctx` tokens keeps, in words.
