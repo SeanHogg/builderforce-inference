@@ -46,14 +46,23 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
         },
         recurrent_bytes: (recurrent as u64).saturating_mul(num(o, "recurrentLayerBytes").unwrap_or(0.0) as u64),
     };
-    let budget = num(o, "kvBudgetBytes").map(|v| v as u64);
-    if o.get("backend").and_then(Value::as_str) == Some("cpu") {
+    let cpu = o.get("backend").and_then(Value::as_str) == Some("cpu");
+    // A fully recurrent model needs its fixed state cost and a CPU backend.
+    // Zero attention dimensions with omitted recurrentLayers are incomplete too.
+    if shape.kv.n_layer == 0 {
+        if !cpu || shape.recurrent_bytes == 0 {
+            return 0;
+        }
+    } else if shape.kv.n_head_kv == 0 || shape.kv.head_dim == 0 {
+        return 0;
+    }
+    if cpu {
         // What a CPU `load` serves: its KV type (`kvDtype`, as `load` parses it), no
         // storage-binding cap.
         let opts = crate::load_options::LoadOptions::from_json(Some(o));
         return shape.cpu_served_context(opts.cpu_kv_budget(profile), opts.cpu_kv_dtype());
     }
-    let budget = budget.unwrap_or(DEFAULT_KV_BUDGET_BYTES);
+    let budget = num(o, "kvBudgetBytes").map(|v| v as u64).unwrap_or(DEFAULT_KV_BUDGET_BYTES);
     let binding = num(o, "maxStorageBufferBindingSizeBytes").map(|v| v as u64);
     let buffer = num(o, "maxBufferSizeBytes")
         .or_else(|| num(o, "maxBufferBytes"))
@@ -115,6 +124,26 @@ mod tests {
         }), &HostProfile::WASM);
         assert_eq!(of(2_801_664), 2048);
         assert_eq!(of(2_801_663), 0);
+    }
+
+    #[test]
+    fn regression_mamba_requires_a_cpu_and_a_known_state_cost() {
+        let mut o = json!({
+            "kvHeads": 0, "headDim": 0, "trainedContext": 2048,
+            "layers": 24, "recurrentLayers": 24, "recurrentLayerBytes": 116_736,
+        });
+        assert_eq!(context_for(&o, &HostProfile::WASM), 0, "default backend");
+        for backend in [json!("webgpu"), json!("auto")] {
+            o["backend"] = backend;
+            assert_eq!(context_for(&o, &HostProfile::WASM), 0);
+        }
+        o["backend"] = json!("cpu");
+        assert_eq!(context_for(&o, &HostProfile::WASM), 2048);
+        for key in ["recurrentLayers", "recurrentLayerBytes"] {
+            let mut incomplete = o.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert_eq!(context_for(&incomplete, &HostProfile::WASM), 0, "{key}");
+        }
     }
 
     #[test]

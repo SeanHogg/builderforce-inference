@@ -219,8 +219,9 @@ export interface BfiContextShape {
   kvHeads: number;
   headDim: number;
   trainedContext: number;
-  /** Of `layers`, those without a K/V cache: a `qwen35` file's delta layers, 3 of every 4.
-   *  For `mamba` use all layers, zero kvHeads and zero headDim. Default 0. */
+  /** Of `layers`, those without a K/V cache: a `qwen35` file's delta layers, 3 of every 4. Default 0.
+   *  For `mamba` specify `backend: "cpu"`, all layers, zero kvHeads and zero headDim,
+   *  and a positive recurrentLayerBytes. Missing CPU or state information yields 0. */
   recurrentLayers?: number;
   /** Bytes one of them keeps per conversation, out of the same budget:
    *  `4 · (V · d² + (conv_kernel - 1) · (2 · K + V) · d)`, from the header's `qwen35.ssm.*`
