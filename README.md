@@ -388,7 +388,12 @@ A figure that was not measured is `null`, never 0.
 
 A mixture-of-experts model uses only a few of its experts for each token. On the CPU, bfi can leave the
 experts in the file and read them when a token needs them, keeping the ones used most in memory. The
-answer is the same; it takes longer, by how much depends on the drive and has not been measured yet.
+answer is the same; it takes longer, and by how much depends on the drive and the memory.
+
+On a Ryzen 7 7735HS with 62.8 GiB of memory and an NVMe drive, GLM 4.5 Air Q4_K_M (73 GB) gives 0.9 to 1.2 tokens
+per second by `auto`, and 0.5 to 0.7 with `BFI_EXPERT_MEMORY=14GiB` and `BFI_KV_TYPE=q8_0`. The first token of a short prompt takes about
+25 seconds after a load. That is enough to try such a model, or for work that can wait, and too slow for a chat.
+[The measurements](docs/design/moe.md#what-to-expect) say how they were made.
 
 `BFI_EXPERT_MEMORY` decides, for every command that loads a model:
 
@@ -402,7 +407,9 @@ answer is the same; it takes longer, by how much depends on the drive and has no
 64 GiB, 58 of them available, a model of 50 GiB is all in memory. It counts the weights, a draft model, a
 conversation of 4,096 tokens and a prefix cache of the size you gave (`--prefix-cache-mb`), if you gave one.
 A conversation that grows longer takes memory from the experts on disk, down to what one token's experts
-need; after that the machine has to find it. Only where the system does not say what is available, `auto`
+need; after that the machine has to find it. Other programs get memory from the experts too: while the model is loaded, also between two
+answers, bfi looks once a second at what is available, gives back what they need to keep the 2 GiB free, and
+takes it again when they are done. A size you set does not change. Only where the system does not say what is available, `auto`
 goes by the machine's memory: half of 75% of it. Everything but the experts is always in memory.
 
 A model is refused only when it does not fit with its experts on disk, before any conversation. The error says

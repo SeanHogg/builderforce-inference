@@ -95,7 +95,7 @@ An expert is one slice of each of `ffn_{gate,up,down}_exps.weight` (`[n_expert, 
 - **On Windows the reads go past the system's file cache** (`bfi_gguf::TensorReader`), so the system keeps no second copy of the experts and copies none. Such a read takes whole blocks of the file, into memory that starts on a block. So a reader has a buffer that is up to three blocks of 4,096 bytes larger than the largest projection, and hands out the part that was asked for. A drive or file system that refuses is read through the cache, and one line says so. A single read that the system refuses for lack of memory, or asks to have made through the cache, goes through it too, and the next one past it again. Other systems read through their cache.
 - **An expert takes the memory of one that goes for it.** Each of its three reads carries a weight of the same type and shape that was evicted, and the new one is written over it. A weight that fits nowhere is freed before the reads are queued, and nobody else gets its room before it is free. The memory a job reads into is kept for the next job. So a cache that is full takes no memory from the system, as long as the experts of all layers have the same types and shapes. Where they differ, as in the `Q4_K_M` files above, a weight that finds no match is freed and the new one is allocated. The budget counts all of this from the start (`ExpertSizes`): a reader's buffer at its full size, and a spare weight as the expert it is for.
 - **A paged expert is not reordered.** What a job read is copied once, into the expert's own memory, and `Q5_0` is converted to `Q8_0` on that way. That keeps the memory plan simple: no padding, no second buffer. No gain in speed was seen. **Measured** on 2026-12-30 with GLM 4.5 Air `Q4_K_M` and 14 GiB for its experts, in the second chat of one run each, which read 264 GB: 54.8 s of placing per reader with rows (build `7349b54`, other programs using 3.4 of 16 logical processors on average), 53.1 s with groups of 16 rows (`ea0f86a`, 2.0). What rows cost in the products themselves is **unmeasured**.
-- **The likely cost of placing is `Q5_0`.** Half of that model's `ffn_down_exps` are of that type, 18% of the 264 GB read. **Estimated**, with a plain copy at the 4.4 GB/s per thread seen on Qwen3 30B, which has no `Q5_0`: about 390 of the 438 s of all readers went to converting it, at 0.12 GB/s per thread. It went weight by weight then, and goes eight weights at a time now (`q5_0.rs`). What that gains is **unmeasured**.
+- **The main cost of placing was `Q5_0`.** Half of that model's `ffn_down_exps` are of that type, 18% of the 264 GB read. **Estimated**, with a plain copy at the 4.4 GB/s per thread seen on Qwen3 30B, which has no `Q5_0`: about 390 of the 438 s of all readers went to converting it, at 0.12 GB/s per thread. It went weight by weight then, and goes eight weights at a time now (`q5_0.rs`). **Measured** since: placing the first answer's experts takes 68 and 100 thread-seconds instead of 333 and 401, and tokens come 24 to 46 % faster, by the averages of two runs ("What to expect"; the run that was out of memory is left out).
 - **A layer computes while it reads.** All missing experts of a wave are ordered at once, and each is computed as soon as it is there and those before it are done. They run in ascending order whatever order they come in, so the sums, and a token's bits, are those of a model in memory.
 - A wave reads all its missing experts at once, several reads in flight, because NVMe needs queue depth to reach its rated speed. On Windows, reads through one ordinary file handle are expected to run one at a time (**unmeasured**), so each of up to 8 reader threads has a handle of its own. It is opened from the first handle and not by path, so it is the same file even when the path has been given another. Step 6 measures read speed at 1 and several in flight.
 - The expert used least goes first, and of those the one used longest ago, so experts that are popular across topics survive one unusual prompt. A use counts half after 32 passes over the model, and at most 64 uses are counted, so that no expert stays for its past alone (both **unmeasured**). An expert in use is never evicted.
@@ -150,7 +150,7 @@ What is available:
 
 ### In a host's process: `bfi-node`
 
-`bfi-engine` has the same layer and the same choice (`place_experts`). A family is listed there (`streamed.rs`) after a full-size file of it has run with its output checked: `qwen3moe` is, `glm4moe` and `deepseek2` are not yet, and their files are refused. What differs from `bfi`:
+`bfi-engine` has the same layer and the same choice (`place_experts`). A family is listed there (`streamed.rs`) after a full-size file of it has run with its output checked. `qwen3moe` and `glm4moe` are, both by a run of `bfi`, and by tests that hold the two engines to the same tokens on a toy. `deepseek2` is not yet, and its files are refused. What differs from `bfi`:
 
 - **A host gives a stream, and a stream cannot be read again.** With `modelPath`, the file is opened with the code `bfi` uses, parts included. The stream's header must be the file's byte for byte, then the stream is cancelled and the weights are read from the file. A stream that fails from then on does not fail the load, and a draft's stream follows it as after an end. Another file with the same header is not noticed. Without a path, a model that fits loads from the stream, and one that does not is refused, with a note that a path would help when it would.
 - **The host's memory limit is a ceiling.** The choice goes by what is available, as above, and never takes more than the limit, whatever is free. A model that is over the limit even when paged is refused with the limit named.
@@ -173,7 +173,7 @@ Bytes of routed experts one token reads, at about 4.5 bits per weight (**compute
 | Qwen3 235B-A22B | 140 GB | 8.0 GB |
 | DeepSeek V3 | 400 GB | 11.5 GB |
 
-Decode speed from disk is about `drive speed / (expert bytes × miss rate)`. At 4 GB/s and half the experts cached that is 2.3, 1.0 and 0.7 tokens per second for the last three (**estimated**: DeepSeek V3 on 64 GB would miss far more often than half). The hit rate decides everything. For these larger models it is **unmeasured**.
+Decode speed from disk is about `drive speed / (expert bytes × miss rate)`. At 4 GB/s and half the experts cached that is 2.3, 1.0 and 0.7 tokens per second for the last three (**estimated**: DeepSeek V3 on 64 GB would miss far more often than half). The hit rate decides everything: for GLM 4.5 Air it was 0.34 to 0.39 with 14 GiB and 0.76 to 0.79 with 39 GiB. For the other two it is **unmeasured**.
 
 **Measured** with `bfi` on one PC, Qwen3 30B-A3B Q4_K_M (18.6 GB), the same greedy text both ways:
 
@@ -184,15 +184,30 @@ Decode speed from disk is about `drive speed / (expert bytes × miss rate)`. At 
 
 The paged load took under 1 s. A download was writing to the same disk during the paged run, so its speed is a lower bound.
 
-**Measured** on the same PC (62.8 GiB of memory, about 40 GiB free), GLM 4.5 Air Q4_K_M (73 GB, two files), 47 prompt tokens and 80 answer tokens, with other work running on the PC:
+**Measured** on December 30, 2026 on the same PC (Ryzen 7 7735HS, 62.8 GiB of memory, about 41 GiB free, an NVMe drive), GLM 4.5 Air Q4_K_M (73 GB, two files). Each run loads the model and asks two short questions (47 and 28 prompt tokens), 80 answer tokens each, with other programs using 2 to 11 of the 16 processors on average. The builds are `7349b54`, which converted Q5_0 weights one at a time, and `0da9983`, which converts eight. Two runs each, one before and one after the other build's:
+
+| Experts | Build | First answer, tokens per second | Second answer | First token | Process memory |
+|---|---|---:|---:|---:|---:|
+| `BFI_EXPERT_MEMORY=14GiB`, `BFI_KV_TYPE=q8_0` | `0da9983` | 0.71, 0.65 | 0.62, 0.53 | 25, 28 s | 18 GB |
+| | `7349b54` | 0.53, 0.45 | 0.36, 0.43 | 29, 32 s | 18 GB |
+| `auto` (39 GiB) | `0da9983` | 1.08, 1.18 | 0.91, 1.09 | 27, 26 s | 44 GB |
+| | `7349b54` | 0.86, 0.91 | 0.25, 0.88 | 31, 36 s | 43 GB |
+
+- The text is the same in all runs of a K/V type (`auto` ran with the default, F32). It is also llama.cpp `b13628`'s, word for word, on the first question with the Q8_0 cache and on the second with the F32 one. The other two answers differ from it, one from the first word on, and make sense too. How near the choices were there was not looked at.
+- 24 of this file's 46 expert layers have `ffn_down_exps` in Q5_0, which becomes Q8_0 in memory. Converting it took most of the time that placing took: 333 and 401 thread-seconds in the first answers with 14 GiB before, 68 and 100 after.
+- The answer with 0.25 tokens per second ran while other programs left 0.5 GB of memory free. Since `4cbc235` the experts give memory back then ("Choosing"). With that build another program took 6 GB during an answer: the budget went from 39.2 to 36.1 GiB in about 7 seconds, 1.8 GB or more was free at each look, 3 seconds apart, and the model kept its 1.2 tokens per second. Between two answers a program took 8 GB in 9 seconds; there the free memory fell to 1.0 GB before it was back at 2.0. Both times the whole budget was back within about 15 seconds of use.
+- Experts stay in the file's rows. Grouping them as other weights are made no difference beyond the noise on this model, and cost Qwen3 30B about 5 % at 8 GiB.
+- llama.cpp was run too, but with the PC out of free memory, so its speed is not compared here.
+
+The first measurement of this model, before reads went past the Windows file cache and before the changes above:
 
 | Engine | Tokens per second | First token | Process memory | Hit rate |
 |---|---:|---:|---:|---:|
 | bfi, `BFI_EXPERT_MEMORY=14GiB`, `BFI_KV_TYPE=q8_0` | 0.35 | 58 s | 18 GB | 0.34 to 0.39 |
 | llama.cpp b13628, 4,096-token context | 0.53 | 71 s | 49 GB | |
 
-- The estimate above is far off: it assumes that only the drive limits the speed. The drive gives 3.2 GB/s in blocks of an expert's size, but bfi read 0.8 GB/s, most of it from the Windows file cache, while the drive was nearly idle. Taking new memory for each expert costs about 40 % of the reading speed, which explains about 1 of the 3 seconds a token takes. Where the rest goes is not known yet; the timers beside the hit rate are there to show it. This was before reads went past the file cache on Windows, before experts took the memory of others, and before a layer computed while it read. It has not been measured since.
-- With the default budget (`auto`) this run ended in a refused allocation: the K/V of the whole 131,072-token context, 46 GiB, was allocated at once, which Windows counts in full. K/V grows with its sequence since then. `auto` has not been measured again.
+- The estimate above is far off: it assumes that only the drive limits the speed. The drive gives 3.2 GB/s in blocks of an expert's size, but bfi read 0.8 GB/s, most of it from the Windows file cache, while the drive was nearly idle. Taking new memory for each expert costs about 40 % of the reading speed, which explains about 1 of the 3 seconds a token takes. Much of the rest was the conversion of Q5_0, as the timers beside the hit rate showed later.
+- With the default budget (`auto`) this run ended in a refused allocation: the K/V of the whole 131,072-token context, 46 GiB, was allocated at once, which Windows counts in full. K/V grows with its sequence since then.
 
 Smaller weights help twice: fewer bytes per expert and more experts in memory.
 

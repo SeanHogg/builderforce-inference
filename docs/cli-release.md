@@ -1,16 +1,25 @@
-# bfi CLI 2026.12.31
+# bfi CLI 2026.12.32
 
 This release includes the standalone CLI, which runs on the CPU unless you ask for the GPU, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
 
-## Changes since December 30
+## Changes since 2026.12.31
 
+- **Models larger than your PC's memory now run.** This works for mixture-of-experts models, which use only a few of their experts for each token. bfi leaves the experts in the file, reads them when a token needs them and keeps the ones used most in memory. On a Ryzen 7 7735HS with 62.8 GiB of memory and an NVMe drive, GLM 4.5 Air Q4_K_M (73 GB) generates 0.9 to 1.2 tokens per second, and the first token of a short prompt comes about 25 seconds after a load. That suits work that can wait, not a chat. See [Models larger than memory](https://github.com/SeanHogg/builderforce-inference#models-larger-than-memory).
+- **Mixture-of-experts families:** `qwen3moe` (Qwen3 30B-A3B), `glm4moe` (GLM 4.5 Air) and `deepseek2` (DeepSeek V2, GLM 4.7 Flash). Qwen3 30B-A3B and GLM 4.5 Air have run at full size. `deepseek2` has been compared with llama.cpp on the first three blocks of real models only. They run on the CPU.
+- **Memory is chosen for you.** bfi uses what is free less 2 GiB. While such a model is loaded, bfi gives memory back within a few seconds when other programs need it, and takes it again later. Set `BFI_EXPERT_MEMORY` to a size such as `24GiB` to choose yourself. On macOS the system reports too much free memory, so set a size there if the Mac starts to swap.
+- **Models in several files** (`name-00001-of-00003.gguf`) are one model in `bfi pull`, `bfi ls`, `bfi run` and `bfi rm`.
+- A conversation takes memory as it grows, instead of all of it at the start.
+- `bfi` also reads `Q5_0` weights, and Mamba-1 models from a file.
 - `bfi run` now chats. It puts what you say through the model's chat template, as `bfi serve` does, and prints the answer as it is generated. It samples at temperature 0.8, so two runs can differ. Without a prompt it keeps the conversation: each message is sent with the earlier ones, and `/clear` starts a new one. Before, the model got the bare text, so chat models rambled. `bfi run --raw` gives the model the exact text and decodes greedily, as before. Add it to scripts that compare outputs or count prompt tokens.
+
+## Changes in 2026.12.31
+
 - The CLI can run Qwen3 models on the GPU when you ask for it. See [GPU support in the CLI](#gpu-support-in-the-cli). The default stays the CPU, which can be the faster of the two: on a Ryzen 7 7735HS with integrated Radeon graphics, Qwen3 0.6B Q4_K_M generated 29.9 tokens per second on the CPU and 8.5 on the GPU. That is one run of each, and the only physical GPU tried so far.
 - When a chat runs out of GPU memory in the Node or browser engine, the request now fails with `gpu_out_of_memory`. Before, the reply could turn into garbage text. A finished reply that cannot be cached is still returned, and `prefixCacheError` says why.
 - When several chat engines share a GPU in one process, a GPU error now reaches the engine that caused it.
 - A model store whose `tenant` folder is a link to another place, for example another drive, is now read like any other.
 
-No embedding revision changes in this release.
+No embedding revision changes in either release.
 
 ## Tune CPU threads for a local model
 
