@@ -2,6 +2,7 @@
 
 use super::super::vectors::tests::one_chunk;
 use super::*;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 
 const MINE: &str = "test/hash-64";
 const OTHER: &str = "other";
@@ -96,27 +97,72 @@ fn steps_to_clean(n: i64) -> i64 {
     store.steps.get()
 }
 
+/// Longer than either thread takes to get to the other, on any machine.
+const MEETING_WAIT: Duration = Duration::from_secs(30);
+
+/// A progress handler that holds its connection up from the first moment it keeps `other`
+/// from writing: it says so to `held`, and goes on soon after `met` hears of a write that was
+/// kept out. When none comes, it interrupts the work.
+fn hold_the_lock(other: rusqlite::Connection, held: Sender<()>, met: Receiver<()>) -> impl FnMut() -> bool + Send {
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let mut was_held = false;
+    move || {
+        if was_held {
+            return false;
+        }
+        let tried = other.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        was_held = tried.is_err_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy));
+        if !was_held {
+            return false;
+        }
+        if held.send(()).is_err() || met.recv_timeout(MEETING_WAIT).is_err() {
+            return true;
+        }
+        // Time for the next write to find the lock too. A test thread that is slower than this
+        // only skips the wait: its write succeeds at once, and the test does not fail for that.
+        std::thread::sleep(Duration::from_millis(100));
+        false
+    }
+}
+
 #[test]
 fn a_writer_that_meets_a_running_vacuum_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("i.db");
-    let writer = rusqlite::Connection::open(&db).unwrap();
-    writer.execute_batch("CREATE TABLE ballast(b); INSERT INTO ballast VALUES(zeroblob(64000000));").unwrap();
+    let connect = || rusqlite::Connection::open(&db).unwrap();
+    let writer = connect();
+    // An old release's file, which cannot give its pages back in steps.
+    writer.execute_batch("CREATE TABLE old(b)").unwrap();
     drop(Store::open(&db).unwrap());
-    let writes = |wait: u64| {
-        writer.busy_timeout(Duration::from_secs(wait)).unwrap();
-        writer.execute("INSERT OR REPLACE INTO meta VALUES('written', '1')", [])
-    };
-    std::thread::scope(|s| {
-        let vacuum = s.spawn(|| Store::vacuum(&db));
-        while writes(0).is_ok() {
-            assert!(!vacuum.is_finished(), "the vacuum was over before a write met it");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // As long as an old release waits.
-        writes(5).unwrap();
-        vacuum.join().unwrap().unwrap();
-    });
+
+    // The pragma before the vacuum takes no lock, so the lock that is met is the vacuum's.
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let pragma = connect();
+    pragma.busy_timeout(Duration::ZERO).unwrap();
+    pragma.execute_batch("PRAGMA auto_vacuum=INCREMENTAL").unwrap();
+    drop(pragma);
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    let (held, is_held) = channel();
+    let (met, is_met) = channel();
+    let conn = connect();
+    conn.progress_handler(1, Some(hold_the_lock(connect(), held, is_met)));
+    let vacuum = std::thread::spawn(move || vacuum_over(&conn));
+    if let Err(missed) = is_held.recv_timeout(MEETING_WAIT) {
+        // The sender goes when the vacuum is over, and only then is there a result to show.
+        let ended = (missed == RecvTimeoutError::Disconnected).then(|| vacuum.join());
+        panic!("the vacuum never kept a write out: {ended:?}");
+    }
+
+    let write = || writer.execute("INSERT OR REPLACE INTO meta VALUES('written', '1')", []);
+    writer.busy_timeout(Duration::ZERO).unwrap();
+    assert_eq!(write().unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+    // SQLite's own wait, as every release uses it; longer than any machine needs.
+    writer.busy_timeout(MEETING_WAIT).unwrap();
+    met.send(()).unwrap();
+    write().unwrap();
+    vacuum.join().unwrap().unwrap();
+
     let store = Store::open(&db).unwrap();
     assert_eq!(store.meta("written").unwrap().as_deref(), Some("1"));
     assert!(store.space().unwrap().in_steps);

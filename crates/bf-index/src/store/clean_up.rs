@@ -183,10 +183,7 @@ impl Store {
     /// this process goes on reading. Nobody can write meanwhile. From then on the file can
     /// give its pages back in steps.
     pub fn vacuum(path: &Path) -> Result<()> {
-        let conn = rusqlite::Connection::open(path)?;
-        conn.busy_timeout(VACUUM_WAIT)?;
-        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")?;
-        write_log_back(&conn)
+        vacuum_over(&rusqlite::Connection::open(path)?)
     }
 
     /// The file itself shrinks when the log is written back.
@@ -217,6 +214,13 @@ impl Store {
 
     #[cfg(not(test))]
     fn count_steps(&self, _: &rusqlite::Statement) {}
+}
+
+/// Write the file anew over `conn`, and empty the log that this fills.
+fn vacuum_over(conn: &rusqlite::Connection) -> Result<()> {
+    conn.busy_timeout(VACUUM_WAIT)?;
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")?;
+    write_log_back(conn)
 }
 
 /// Write the log to the file, and then empty the log. The first part lets others write
