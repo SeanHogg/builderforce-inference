@@ -344,9 +344,9 @@ A name that is unknown, or whose device is not there, is an error that lists wha
 `bfi serve` stops at start, and never runs on the CPU instead.
 
 In the release binaries the GPU runs `qwen3` models whose weight matrices are `Q1_0`, `Q8_0`, `F16`,
-`F32`, `Q4_K` or `Q6_K`. It is opt-in because it is not always the faster device: on the
-[one machine measured](docs/bench/ryzen-2026-12-28.md), a Ryzen 7 with integrated Radeon graphics,
-bfi was slower on the GPU than on the CPU.
+`F32`, `Q4_K` or `Q6_K`. It is opt-in because it is not always the faster device: on a
+[Ryzen 7 with integrated Radeon graphics](docs/bench/ryzen-2026-12-28.md) bfi was slower on the GPU than on the CPU.
+A laptop's [GeForce RTX 4050](docs/bench/rtx-4050-windows-2026-12-31.md) has been measured too.
 
 With `BFI_BACKEND=fastest`, bfi times a short prompt and a few generated tokens on the CPU and then
 on the GPU the first time it loads a model. It uses the GPU when a typical request (1,024 prompt

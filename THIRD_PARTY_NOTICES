@@ -38,6 +38,7 @@ name these projects. Where it is unclear whether a file ports or only refers to 
 - bfi-core/src/rope.rs                  RoPE scaling: linear and YaRN frequencies and magnitude (ggml, YaRN)
 - bfi-core/src/cpu/attention.rs         sliding-window attention mask (llama.cpp)
 - bfi-core/src/kernels/bytes.rs         Q8_0 / Q1_0 block decoding on the GPU (ggml, PrismML fork)
+- bfi-core/src/kernels/gemm_k.rs        Q4_K / Q6_K block layouts on the GPU (ggml)
 - bfi-gguf/src/part_name.rs             the names of a model's parts (llama.cpp)
 - bfi-gguf/src/split.rs                 the split keys and what makes a part valid (llama.cpp)
 - bfi-gguf/src/types/mod.rs             the GGML type table: ids, block sizes (ggml, PrismML fork)

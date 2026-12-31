@@ -264,23 +264,31 @@ fn regression_rope_neox_scales_like_the_cpu() {
 
 #[test]
 fn attention_with_f32_cache_matches_cpu() {
-    attention_with_cache(false, 1e-3);
+    attention_with_cache(false, 64, 1e-3, 1.0);
 }
 
 #[test]
 fn attention_with_f16_cache_matches_cpu() {
-    attention_with_cache(true, 5e-3);
+    attention_with_cache(true, 64, 5e-3, 1.0);
+    // Not a multiple of eight: the kernels that read one half at a time.
+    attention_with_cache(true, 12, 5e-3, 1.0);
 }
 
-fn attention_with_cache(f16: bool, tol: f32) {
+#[test]
+fn attention_reads_subnormal_halves_of_an_f16_cache() {
+    // Values up to 5e-5 are below the smallest normal half, 2^-14.
+    attention_with_cache(true, 64, 5e-3, 1e-4);
+}
+
+fn attention_with_cache(f16: bool, d: usize, tol: f32, v_scale: f32) {
     let Some(g) = gpu() else { return };
     let cpu = CpuBackend;
-    let (hq, hkv, d) = (4usize, 2usize, 64usize);
+    let (hq, hkv) = (4usize, 2usize);
     let (n_past, n_tok, ctx) = (5usize, 3usize, 16usize);
     let filled = n_past + n_tok;
     let q = pattern(n_tok * hq * d, 6);
     let k = pattern(filled * hkv * d, 7);
-    let v = pattern(filled * hkv * d, 8);
+    let v: Vec<f32> = pattern(filled * hkv * d, 8).iter().map(|v| v * v_scale).collect();
     let want = cpu
         .attention(
             &cpu.upload_f32(&[n_tok, hq, d], &q).unwrap(),

@@ -15,6 +15,8 @@ use crate::RopeParams;
 use crate::kernels::bytes::{F16Words, F32Words, Q1_0Words, Q8_0Words};
 #[cfg(not(target_family = "wasm"))]
 use crate::kernels::bytes::{Q4KWords, Q6KWords};
+#[cfg(not(target_family = "wasm"))]
+use crate::kernels::{attn_f16, gemm_k};
 use crate::kernels::{elementwise_cubes, gemm, gemm_cubes, lanes, ops, rows};
 
 type R = WgpuRuntime;
@@ -61,6 +63,10 @@ impl Gpu {
     /// `y[t, :] = W · x[t, :]` for `n_tokens` rows of `x` (`[n_tokens, n_in]`).
     pub fn matmul(&self, w: &Weight, x: &DeviceTensor, n_tokens: usize) -> DeviceTensor {
         debug_assert_eq!(x.len, n_tokens * w.n_in as usize);
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(w.ggml_type, bfi_gguf::TYPE_Q4_K | bfi_gguf::TYPE_Q6_K) {
+            return self.matmul_k(w, x, n_tokens);
+        }
         let y = self.empty_f32(n_tokens * w.n_out as usize);
         let (count, row_stride) = gemm_cubes(w.n_out, n_tokens as u32);
         let (w, x, out) = (w.clone(), x.clone(), y.clone());
@@ -95,15 +101,49 @@ impl Gpu {
             }
             match w.ggml_type {
                 TYPE_Q1_0 => launch!(gemm::gemm_q1_0::launch_unchecked::<R>, n_tokens as u32),
-                #[cfg(not(target_family = "wasm"))]
-                bfi_gguf::TYPE_Q4_K => elems!(Q4KWords),
-                #[cfg(not(target_family = "wasm"))]
-                bfi_gguf::TYPE_Q6_K => elems!(Q6KWords),
                 TYPE_Q8_0 => elems!(Q8_0Words),
                 TYPE_F16 => elems!(F16Words),
                 TYPE_F32 => elems!(F32Words),
                 other => unreachable!("upload_weight rejects GGML type {other}"),
             };
+        });
+        y
+    }
+
+    /// [`Self::matmul`] by a K-quant matrix ([`gemm_k`]).
+    #[cfg(not(target_family = "wasm"))]
+    fn matmul_k(&self, w: &Weight, x: &DeviceTensor, n_tokens: usize) -> DeviceTensor {
+        let y = self.empty_f32(n_tokens * w.n_out as usize);
+        let tile = gemm_k::tile(n_tokens);
+        let (count, row_stride) = gemm_k::cubes(w.n_out, n_tokens.div_ceil(tile) as u32);
+        let (w, x, out) = (w.clone(), x.clone(), y.clone());
+        self.launch(move |c| {
+            macro_rules! launch {
+                ($k:path, $weights:expr) => {
+                    unsafe {
+                        $k(
+                            c,
+                            count,
+                            lanes(),
+                            gemm_k::WIDTH,
+                            $weights,
+                            ArrayArg::from_raw_parts(x.handle.clone(), x.len / gemm_k::WIDTH),
+                            arr(&out),
+                            w.n_out,
+                            w.n_in,
+                            n_tokens as u32,
+                            row_stride,
+                            tile,
+                        )
+                    }
+                };
+            }
+            if w.ggml_type == bfi_gguf::TYPE_Q4_K {
+                let vectors = unsafe { ArrayArg::from_raw_parts(w.handle.clone(), w.words / gemm_k::WIDTH) };
+                launch!(gemm_k::gemm_q4_k::launch_unchecked::<R>, vectors);
+            } else {
+                launch!(gemm_k::gemm_q6_k::launch_unchecked::<R>, warr(&w));
+            }
         });
         y
     }
@@ -248,6 +288,27 @@ impl Gpu {
         let score_cubes = CubeCount::Static((s_len as u32).div_ceil(64).max(1), rows as u32, 1);
         let (q, k, s) = (q.clone(), k.clone(), scores.clone());
         self.launch(move |c| {
+            #[cfg(not(target_family = "wasm"))]
+            if k.f16 && d.is_multiple_of(attn_f16::STEP) {
+                unsafe {
+                    attn_f16::attn_scores::launch_unchecked::<R>(
+                        c,
+                        score_cubes,
+                        lanes(),
+                        attn_f16::WIDTH,
+                        ArrayArg::from_raw_parts(q.handle.clone(), q.len / attn_f16::WIDTH),
+                        ArrayArg::from_raw_parts(k.words.handle.clone(), k.words.len / attn_f16::WIDTH),
+                        arr(&s),
+                        hq as u32,
+                        hkv as u32,
+                        d as u32,
+                        s_len as u32,
+                        n_past as u32,
+                        scale,
+                    );
+                }
+                return;
+            }
             macro_rules! scores {
                 ($k:path) => {
                     unsafe {
@@ -288,6 +349,26 @@ impl Gpu {
         let y = self.empty_f32(total);
         let (v, out) = (v.clone(), y.clone());
         self.launch(move |c| {
+            #[cfg(not(target_family = "wasm"))]
+            if v.f16 && d.is_multiple_of(attn_f16::STEP) {
+                unsafe {
+                    attn_f16::attn_values::launch_unchecked::<R>(
+                        c,
+                        CubeCount::Static((d / attn_f16::STEP) as u32, rows as u32, 1),
+                        lanes(),
+                        attn_f16::WIDTH,
+                        arr(&scores),
+                        ArrayArg::from_raw_parts(v.words.handle.clone(), v.words.len / attn_f16::WIDTH),
+                        arr(&out),
+                        hq as u32,
+                        hkv as u32,
+                        d as u32,
+                        s_len as u32,
+                        n_past as u32,
+                    );
+                }
+                return;
+            }
             macro_rules! values {
                 ($k:path) => {
                     unsafe {
