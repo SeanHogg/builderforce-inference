@@ -15,10 +15,11 @@ use bfi_core::{Backend, CpuBackend, DType};
 #[cfg(not(target_arch = "wasm32"))]
 use bfi_gguf::GgufFile;
 use bfi_gguf::{ModelHeader, StreamedTensor};
-use bfi_models::{step_memory, weight_memory, ExpertSizes, LoraAdapter, SequenceShape, StreamLoader};
-use bfi_runtime::Tokenizer;
+use bfi_models::{step_memory, weight_memory, ExpertSizes, LoraAdapter, SequenceShape, StepMemory, StreamLoader};
+use bfi_runtime::{Experts, Tokenizer};
 
 use crate::chat::MAX_DRAFT_LEN;
+use crate::cpu_passes::{CpuPasses, PagedPasses};
 use crate::errors::{classify, error, EngineError, Kind};
 use crate::experts::{self, Room, Settled};
 use crate::fallback::Fallback;
@@ -57,13 +58,15 @@ struct Pending {
     /// The memory it was checked for.
     takes: u64,
     group: usize,
+    /// Of a model whose experts are read from disk, in place of `group`.
+    paged: Option<PagedPasses>,
 }
 
 impl CpuSink {
     pub(crate) fn new(profile: &HostProfile, opts: &LoadOptions, adapter: Option<Arc<LoraAdapter>>) -> Self {
         Self {
             opts: opts.clone(),
-            kv_budget: opts.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes),
+            kv_budget: opts.cpu_kv_budget(profile),
             kv_dtype: opts.cpu_kv_dtype(),
             memory_cap: profile.cpu_memory_cap,
             adapter,
@@ -77,14 +80,14 @@ impl CpuSink {
     /// The model, once every tensor has arrived.
     pub(crate) fn finish(self) -> Result<Loaded, EngineError> {
         let mut opts = self.opts;
-        let Pending { loader, tokenizer, planned, settled, takes, group } =
+        let Pending { loader, tokenizer, planned, settled, takes, group, paged } =
             self.pending.ok_or_else(|| error(Kind::LoadFailed, "empty GGUF stream"))?;
         let session = loader
             .finish(planned, self.kv_dtype)
             .map_err(|e| refused(&self.instead, classify(Kind::LoadFailed, &e)))?;
         opts.prefix_cache_bytes = settled.as_ref().map(|settled| settled.prefix_cache).or(opts.prefix_cache_bytes);
-        let group = groups::choose(session.params(), group);
-        let mut loaded = Loaded::new(Runner::Cpu(session, group), tokenizer, opts.prefix_cache());
+        let passes = paged.map_or_else(|| groups::choose(session.params(), group).into(), CpuPasses::from);
+        let mut loaded = Loaded::new(Runner::Cpu(session, passes), tokenizer, opts.prefix_cache());
         loaded.fallback = self.instead;
         loaded.takes = takes;
         if let Some(settled) = settled {
@@ -155,7 +158,8 @@ impl CpuSink {
         } else {
             groups::plan(header, &self.opts, self.kv_dtype, planned, cap.saturating_sub(need))
         };
-        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group });
+        let paged = settled.as_ref().map(|settled| paged_passes(header, &self.opts, self.kv_dtype, settled)).transpose()?.flatten();
+        self.pending = Some(Pending { loader, tokenizer, planned, settled, takes: need, group, paged });
         Ok(())
     }
 }
@@ -163,10 +167,26 @@ impl CpuSink {
 /// What the longest pass of a model with experts takes in a context of `ctx` tokens. A load counts
 /// it beside `SequenceShape::cpu_memory_bytes`, whose working set is sized for models without.
 pub(crate) fn step_bytes(header: &ModelHeader, opts: &LoadOptions, kv: DType, ctx: usize) -> Result<u64, EngineError> {
-    let step = step_memory(header, kv).map_err(|e| classify(Kind::LoadFailed, &e))?;
-    // A group of a prompt, or the check of a draft and the token before it.
-    let longest = if opts.draft_model.is_some() { MAX_DRAFT_LEN + 1 } else { CPU_PREFILL_YIELD_TOKENS };
-    Ok(step.bytes(longest as u64, ctx as u64))
+    Ok(step_of(header, kv)?.bytes(counted_tokens(opts) as u64, ctx as u64))
+}
+
+fn step_of(header: &ModelHeader, kv: DType) -> Result<StepMemory, EngineError> {
+    step_memory(header, kv).map_err(|e| classify(Kind::LoadFailed, &e))
+}
+
+/// The tokens of the longest pass a load has to have memory for: a group of a prompt, or the
+/// check of a draft and the token before it. A longer group is optional ([`PagedPasses`]).
+fn counted_tokens(opts: &LoadOptions) -> usize {
+    if opts.draft_model.is_some() { MAX_DRAFT_LEN + 1 } else { CPU_PREFILL_YIELD_TOKENS }
+}
+
+/// The passes of a model whose experts are read from disk, `None` for another.
+fn paged_passes(header: &ModelHeader, opts: &LoadOptions, kv: DType, settled: &Settled) -> Result<Option<PagedPasses>, EngineError> {
+    let Experts::Paged { stats, .. } = &settled.experts else { return Ok(None) };
+    // Beside what a layer holds, the hidden row of each token.
+    let row = header.arch_u64("embedding_length").map_or(u64::MAX, |width| width.saturating_mul(4));
+    let per_token = step_of(header, kv)?.per_token.saturating_add(row);
+    Ok(Some(PagedPasses::new(Arc::clone(stats), (settled.left, settled.left_to_passes), per_token, counted_tokens(opts))))
 }
 
 /// What a sequence of `ctx` tokens keeps, in words.

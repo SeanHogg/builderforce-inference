@@ -26,6 +26,8 @@ pub struct Limits {
     pub budget: u64,
     /// What nobody uses; `None` where the system does not say.
     pub available: Option<u64>,
+    /// `available` can be relied on ([`bfi_core::AVAILABLE_MEMORY_IS_EXACT`]).
+    pub exact: bool,
 }
 
 impl Limits {
@@ -39,6 +41,7 @@ impl Limits {
             total: bfi_core::total_memory_bytes(),
             budget: bfi_core::memory_budget_bytes(),
             available: bfi_core::available_memory_bytes(),
+            exact: bfi_core::AVAILABLE_MEMORY_IS_EXACT,
         }
     }
 
@@ -48,6 +51,17 @@ impl Limits {
         match (self.available, self.reserve()) {
             (Some(available), Some(reserve)) => available - reserve,
             _ => self.budget / 2,
+        }
+    }
+
+    /// The memory of a model whose experts give theirs back when other programs need it, on a host
+    /// that lets a model keep `cap`: the room, over `cap` too. Where the system does not say what
+    /// is available, or says too much, nothing would tell the experts in time, and `cap` holds.
+    pub fn paged_room(self, cap: u64) -> u64 {
+        if self.exact && self.available.is_some() {
+            self.room()
+        } else {
+            self.room().min(cap)
         }
     }
 
@@ -70,22 +84,23 @@ impl Limits {
 /// What one model may take of [`Limits`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Allowed {
-    /// [`Limits::room`].
+    /// With all of its experts in memory: [`Limits::room`], inside the host's limit.
     pub(super) room: u64,
-    /// [`Limits::most`].
+    /// With its experts read from disk: [`Limits::paged_room`].
+    pub(super) paged_room: u64,
+    /// Before it is refused: [`Limits::most`], inside the host's limit.
     pub(super) most: u64,
+}
+
+impl Allowed {
+    /// On a host that lets a model keep `cap`.
+    pub(super) fn under(limits: Limits, cap: u64) -> Self {
+        Self { room: limits.room().min(cap), paged_room: limits.paged_room(cap), most: limits.most().min(cap) }
+    }
 }
 
 impl From<Limits> for Allowed {
     fn from(limits: Limits) -> Self {
-        Self { room: limits.room(), most: limits.most() }
-    }
-}
-
-impl Allowed {
-    /// No more than `cap`, if there is one.
-    pub(super) fn within(self, cap: Option<u64>) -> Self {
-        let cap = cap.unwrap_or(u64::MAX);
-        Self { room: self.room.min(cap), most: self.most.min(cap) }
+        Self::under(limits, u64::MAX)
     }
 }

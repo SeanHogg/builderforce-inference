@@ -8,6 +8,17 @@ pub(crate) mod header_fixture;
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+use crate::host::Host;
+
+/// A host without a clock or an event loop.
+pub(crate) struct TestHost;
+impl Host for TestHost {
+    fn now_secs(&self) -> u64 {
+        0
+    }
+    async fn yield_now(&self) {}
+}
+
 /// Drive a future that never pends for long (toy models, in-memory sources) to its end.
 pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);

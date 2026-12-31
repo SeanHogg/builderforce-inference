@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn only_a_budget_that_auto_chose_leaves_the_reserve_of_its_load_free() {
-        let with = |available| Limits { total: 64 * GIB, budget: 48 * GIB, available };
+        let with = |available| Limits { total: 64 * GIB, budget: 48 * GIB, available, exact: true };
         for (available, free) in [(Some(40 * GIB), Some(2 * GIB)), (Some(GIB), Some(GIB / 2)), (None, None)] {
             assert_eq!(ExpertMemory::Auto.keep_free(with(available)), free, "{available:?}");
         }

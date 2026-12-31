@@ -54,7 +54,7 @@ fn events(f: &JsFunction) -> napi::Result<Events> {
 /// What this addon exports, numbered: `index.js` refuses an addon with another number, so the
 /// two are never mixed. 1 is every addon without it.
 #[napi]
-pub const INTERFACE: u32 = 3;
+pub const INTERFACE: u32 = 4;
 
 /// The capability record. `onEvent` gets `done` with its JSON (`BfiSupport`), or `error`.
 #[napi(js_name = "support")]
@@ -67,11 +67,18 @@ pub fn support_json(on_event: Option<JsFunction>) -> napi::Result<()> {
     Ok(())
 }
 
-/// What the experts of the model file at `path` take, from its header. `onEvent` gets `done` with
-/// the JSON (`BfiExpertSizes`, or `null` for a model without experts), or `error`.
+/// The options of a load, as `index.js` sends them.
+fn load_options(json: &str) -> LoadOptions {
+    LoadOptions::from_json(serde_json::from_str(json).ok().as_ref())
+}
+
+/// What the experts of the model file at `path` take, from its header, in a load with these
+/// options (`null` = none). `onEvent` gets `done` with the JSON (`BfiExpertSizes`, or `null` for a
+/// model without experts), or `error`.
 #[napi(js_name = "expertSizes")]
-pub fn expert_sizes_json(path: String, on_event: JsFunction) -> napi::Result<()> {
-    expert_sizes::ask(path, events(&on_event)?);
+pub fn expert_sizes_json(path: String, options_json: Option<String>, on_event: JsFunction) -> napi::Result<()> {
+    let options = options_json.as_deref().map(load_options).unwrap_or_default();
+    expert_sizes::ask(path, options, events(&on_event)?);
     Ok(())
 }
 
@@ -179,7 +186,7 @@ impl NativeEngine {
     pub fn load(&self, total_bytes: f64, options_json: String, on_event: JsFunction) -> napi::Result<()> {
         self.claim()?;
         let events = self.claimed_events(&on_event)?;
-        let options = LoadOptions::from_json(serde_json::from_str(&options_json).ok().as_ref());
+        let options = load_options(&options_json);
         let (tx, rx) = std::sync::mpsc::channel();
         *self.shared.chunks.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
         let chunks = ChannelSource::new(rx, self.shared.chunks.clone(), events.clone());
@@ -223,7 +230,8 @@ impl NativeEngine {
         self.run_abortable(&on_event, |cancel, events| Command::Embed { request_json, cancel, events })
     }
 
-    /// End the running chat at its next step (`aborted`).
+    /// End the running chat (`aborted`): at its next step, or inside a step that reads experts from
+    /// disk.
     #[napi]
     pub fn abort(&self) {
         if let Some(cancel) = self.shared.cancel.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -240,8 +248,8 @@ impl NativeEngine {
         }
     }
 
-    /// Stop the engine thread: a running chat ends `aborted` at its next step, a running
-    /// load at its next chunk (the stream is closed under it), and the model is freed.
+    /// Stop the engine thread: a running chat ends as by [`Self::abort`], a running load at its
+    /// next chunk (the stream is closed under it), and the model is freed.
     #[napi]
     pub fn dispose(&self) {
         self.stop();

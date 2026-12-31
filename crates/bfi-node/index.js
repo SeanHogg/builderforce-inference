@@ -18,7 +18,7 @@ function addonFileName(platform = process.platform, arch = process.arch) {
 
 /** The addon interface this file calls: the `INTERFACE` of `src/lib.rs`. Both change together,
  *  when what the addon exports is no longer that of the last released build with this number. */
-const INTERFACE = 3;
+const INTERFACE = 4;
 
 /** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). Throws an
  *  Error with `code` 'addon_mismatch' when that addon is from another build and has another
@@ -114,9 +114,11 @@ function engineClass(native) {
     }
 
     /** What the experts of the model file at `path` take (`BfiExpertSizes`), from its header; null
-     *  for a model without experts. Opens no device and loads nothing. */
-    static async expertSizes(path) {
-      return JSON.parse(await answerOf((onEvent) => native.expertSizes(path, onEvent)));
+     *  for a model without experts. `options` are those `load` will get: `kvDtype` changes the
+     *  context and the step. Opens no device and loads nothing. */
+    static async expertSizes(path, options) {
+      const wire = options ? JSON.stringify(options) : null;
+      return JSON.parse(await answerOf((onEvent) => native.expertSizes(path, wire, onEvent)));
     }
 
     /** The context `load` will serve for a shape (`BfiContextShape`). */
@@ -287,8 +289,8 @@ function engineClass(native) {
       this.#engine.unload();
     }
 
-    /** Stop the engine thread: a running chat ends `aborted` at its next step, a running
-     *  load at its next chunk; the model is freed. */
+    /** Stop the engine thread: a running chat ends `aborted` at its next step, or inside one that
+     *  reads experts from disk, a running load at its next chunk; the model is freed. */
     dispose() {
       this.#engine.dispose();
     }

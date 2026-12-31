@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn regression_small_qwen_reserves_once_after_abort_and_context_checks() {
-    let make = |params, group| {
+    let make = |params, group: usize| {
         let model = Toy {
             ctx: 512, recurrent: false, forwarded: Arc::new(AtomicUsize::new(0)), vocab: V, skew: None,
         };
-        Runner::Cpu(Session::try_new(Box::new(model), params).unwrap(), group)
+        Runner::Cpu(Session::try_new(Box::new(model), params).unwrap(), group.into())
     };
     let rows = |m: &Runner| match m {
         Runner::Cpu(s, _) => s.state().host().unwrap().k[0].shape[0],

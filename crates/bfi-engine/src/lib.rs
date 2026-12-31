@@ -23,6 +23,7 @@
 
 mod adapter;
 mod chat;
+mod cpu_passes;
 mod device;
 mod draft;
 mod embed;
@@ -64,5 +65,7 @@ pub use plan::context_for;
 pub use state::EngineState;
 pub use stream::ByteSource;
 pub use support::{AdapterInfo, CpuInfo, Support};
+/// What [`Loaded::stop_on`] gives.
+pub use bfi_models::StopCheck;
 /// For a host whose standard library has no random source: a browser.
 pub use bfi_runtime::add_entropy;

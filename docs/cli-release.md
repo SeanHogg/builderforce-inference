@@ -1,4 +1,4 @@
-# bfi CLI 2026.12.32
+# bfi CLI 2026.12.33
 
 This release includes the standalone CLI, which runs on the CPU unless you ask for the GPU, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
 

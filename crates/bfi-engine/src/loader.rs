@@ -6,10 +6,11 @@
 //! them — packed GPU buffers (`load_gpu`) or packed host memory (`load_host`). Either
 //! way `Q1_0` stays 18 B / 128 weights and the host never holds the whole file.
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use bfi_gguf::ModelHeader;
-use bfi_models::ExpertStats;
+use bfi_models::{ExpertStats, StopCheck};
 use bfi_prefix::PrefixCache;
 use bfi_runtime::{token_pieces, Experts, OnceReport, Tokenizer};
 use serde_json::{json, Value};
@@ -20,6 +21,7 @@ use crate::adapter::LoraSummary;
 use crate::device::Device;
 use crate::draft::{check_vocab, Draft, DraftSpec, DraftStatus};
 use crate::errors::{classify, EngineError, Kind};
+use crate::experts::Left;
 use crate::fallback::Fallback;
 use crate::host::HostProfile;
 use crate::load_host::{self, CpuSink};
@@ -96,8 +98,8 @@ pub struct Loaded {
     pub experts: Option<Experts>,
     /// The host memory its load was checked for; 0 for a model on the GPU.
     pub(crate) takes: u64,
-    /// Of a model with experts: what it and its prefix cache leave of the host's limit.
-    pub(crate) left: Option<u64>,
+    /// Of a model with experts: what it and its prefix cache leave to a draft.
+    pub(crate) left: Option<Left>,
     /// Its chat template's failure goes to the host once.
     pub(crate) template_warning: OnceReport,
     pieces: Option<Arc<Vec<String>>>,
@@ -153,11 +155,27 @@ impl Loaded {
         }
     }
 
+    /// The `stop` of the next request: one of `flags` is set. It also ends a pass that is running
+    /// and reads its experts from disk, which can take minutes; other passes are short, and run to
+    /// their end. It replaces the flags of the request before.
+    pub fn stop_on<const N: usize>(&self, flags: [Arc<AtomicBool>; N]) -> StopCheck {
+        let stop: StopCheck = Arc::new(move || flags.iter().any(|flag| flag.load(SeqCst)));
+        self.stop_passes_when(Some(Arc::clone(&stop)));
+        stop
+    }
+
+    /// Let `check` end a pass that reads its experts from disk, and with it the request (`aborted`).
+    pub(crate) fn stop_passes_when(&self, check: Option<StopCheck>) {
+        if let Some(experts) = self.paged() {
+            experts.stop_when(check);
+        }
+    }
+
     /// The rules `draft` loads by beside this model. One with experts shares the host's limit: the
-    /// draft gets what it left of that, and what experts that are read from disk can do without.
+    /// draft gets what it left, and what experts that are read from disk can do without.
     fn beside(&self, profile: &HostProfile, draft: &DraftSpec) -> HostProfile {
         let Some(left) = self.left else { return *profile };
-        let cap = left.saturating_add(self.paged().map_or(0, ExpertStats::spare_bytes));
+        let cap = left.most(self.paged().map_or(0, ExpertStats::spare_bytes));
         // Its buffers need room too.
         let kv = cap.saturating_sub(draft.total_bytes as u64) / 2;
         HostProfile { cpu_kv_budget_bytes: profile.cpu_kv_budget_bytes.min(kv), cpu_memory_cap: cap }
@@ -170,9 +188,7 @@ impl Loaded {
         let target = (&self.tokenizer, &self.model);
         self.draft_status = Some(match check_vocab(target, (&draft.tokenizer, &draft.model)) {
             Ok(()) => {
-                if let Some(experts) = self.paged() {
-                    experts.give_up(draft.takes.saturating_sub(self.left.unwrap_or(0)));
-                }
+                self.model.leave_to_draft(draft.takes);
                 let status = DraftStatus::Ready { arch: draft.model.architecture(), params: draft.model.params() };
                 self.draft = Some(Draft { model: draft.model });
                 status

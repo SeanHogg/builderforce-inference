@@ -100,11 +100,19 @@ its total is not `totalBytes`.
 
 A mixture-of-experts model that is larger than memory needs this: its experts stay in the file and are
 read when a token uses them. `expertMemory` says how much memory they get: `'auto'` (the default),
-`'all'`, or a size such as `'24GiB'`. The model stays inside `support().backends.cpu.maxMemoryBytes`
-either way. `info.experts` says what was chosen, as of the load: `times.readers` is there, and what is
+`'all'`, or a size such as `'24GiB'`. What the model keeps for as long as it is loaded stays inside
+`support().backends.cpu.maxMemoryBytes` either way. With `'auto'`, experts that are read from the file
+may take more when the machine has it free, and give it back when other programs need it (not on macOS,
+where the system says too much is free). In a Linux container or a systemd service with a memory limit,
+give a size: not all that counts against the limit is seen. The prompt of a paged
+model is computed up to 2,048 tokens at a time, and an abort or `unload` ends such a pass within a layer of
+the model. A second `BfiEngine` in the process sees
+only what the first left free, so beside a paged model its own can be refused, or keep the least memory
+for its experts for as long as it is loaded: unload the first one before, or give the first a size.
+`info.experts` says what was chosen, as of the load: `times.readers` is there, and what is
 counted while tokens are made (`hitRate`, `bytesRead`, the other `times`) has not begun. Without a path,
-such a model loads only when all of it fits, else it is `cpu_memory_exceeded:`. The limit holds for all
-of it: a prefix cache is made smaller to stay inside, and a draft model gets what is left or is refused. If the stream fails after the headers
+such a model loads only when all of it fits, else it is `cpu_memory_exceeded:`. A prefix
+cache is made smaller to stay inside the limit, and a draft model gets what is left or is refused. If the stream fails after the headers
 were compared, the load goes on from the file. The families of these here are `qwen3moe` (Qwen3
 30B-A3B) and `glm4moe` (GLM 4.5 to 4.7); `deepseek2` files, GLM 4.7 Flash among them, are refused, and the
 `bfi` CLI runs them. Both full-size models ran in the native engine, not through this package.
@@ -112,9 +120,11 @@ were compared, the load goes on from the file. The families of these here are `q
 GLM 4.5 Air keeps 368 KiB of K/V per token as F32, so the largest default `kvBudgetBytes` (2 GiB) serves
 5,632 tokens. `kvDtype: 'q8_0'` serves about 21,000 in the same budget; a larger budget takes memory from the experts.
 
-`await BfiEngine.expertSizes(path)` says before a load what the experts of a model file take, from its
-header alone: `{ architecture, totalBytes, memoryBytes, tokenBytes, minBudgetBytes, stepBytes }`, or `null`
+`await BfiEngine.expertSizes(path, { kvDtype })` says before a load what the experts of a model file take, from its
+header alone: `{ architecture, totalBytes, memoryBytes, tokenBytes, minBudgetBytes, stepBytes, contextTokens }`, or `null`
 for a model without experts. A host uses it to say whether the model fits, and whether its experts must be read from disk.
+`contextTokens` is the context a CPU load with that `kvDtype` serves on this machine, the one `load` then reports;
+`stepBytes` goes by it too. Without options both are those of a load without options.
 Sizes do not mean that the model loads: `deepseek2` files have them too, and `load` refuses those.
 Compare `architecture` with `support().backends.cpu.architectures`.
 

@@ -107,7 +107,7 @@ pub struct Shared {
     /// A load or chat is dispatched and not yet settled — a second is `busy:`.
     pub busy: AtomicBool,
     /// `unload()` was called: the running load / chat ends `aborted`.
-    pub unload: AtomicBool,
+    pub unload: Arc<AtomicBool>,
     /// The running (or queued) chat's abort flag.
     pub cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Where `pushChunk` sends during a load.
@@ -196,8 +196,8 @@ fn execute(command: Command, state: &mut EngineState, profile: &HostProfile, sha
                     emit(&events, "chunk", c.to_string());
                     Ok(())
                 };
-                let stop = || cancel.load(Ordering::SeqCst) || shared.unload.load(Ordering::SeqCst);
-                let answer = block_on(EngineState::chat(&mut loaded, &request_json, &NativeHost, &mut chunk, &stop));
+                let stop = loaded.stop_on([cancel, Arc::clone(&shared.unload)]);
+                let answer = block_on(EngineState::chat(&mut loaded, &request_json, &NativeHost, &mut chunk, &*stop));
                 if shared.unload.load(Ordering::SeqCst) {
                     state.unload();
                 }
@@ -211,8 +211,8 @@ fn execute(command: Command, state: &mut EngineState, profile: &HostProfile, sha
         }
         Command::Embed { request_json, cancel, events } => {
             let result = state.begin_chat().and_then(|mut loaded| {
-                let stop = || cancel.load(Ordering::SeqCst) || shared.unload.load(Ordering::SeqCst);
-                let answer = block_on(EngineState::embed(&mut loaded, &request_json, &NativeHost, &stop));
+                let stop = loaded.stop_on([cancel, Arc::clone(&shared.unload)]);
+                let answer = block_on(EngineState::embed(&mut loaded, &request_json, &NativeHost, &*stop));
                 if shared.unload.load(Ordering::SeqCst) {
                     state.unload();
                 }

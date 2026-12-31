@@ -23,7 +23,8 @@ pub struct HostProfile {
     /// The KV budget a CPU `load` (and `contextFor({ backend: 'cpu' })`) uses by default.
     pub cpu_kv_budget_bytes: u64,
     /// The hard ceiling weights + KV + working set must fit under on the CPU: wasm32's
-    /// 4 GiB linear memory, or natively the RAM share the host plans to use.
+    /// 4 GiB linear memory, or natively the RAM share the host plans to use. Experts that give
+    /// their memory back may be over it.
     pub cpu_memory_cap: u64,
 }
 

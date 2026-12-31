@@ -22,6 +22,7 @@ use self::reader::{Layer, Projection, Shared, State};
 use super::paged_sizes::{ExpertSize, ExpertSizes};
 use super::paged_stats::ExpertStats;
 use super::spec::MoeSpec;
+use super::stop::PassStopped;
 use super::store::{checked_stacks, Expert, ExpertStore, Stack};
 use crate::weights::{placed_type, WeightSource};
 
@@ -32,6 +33,13 @@ const MAX_READERS: u64 = 8;
 const BUFFER_SHARE: u64 = 8;
 /// The passes over the model after which a use of an expert counts half. Not measured yet.
 const HALF_LIFE_PASSES: usize = 32;
+
+impl ExpertSizes {
+    /// The most memory that paging them can use: all of them, and every reader's buffer.
+    pub fn max_budget(&self) -> u64 {
+        self.memory_bytes.saturating_add(self.read_buffer.saturating_mul(MAX_READERS))
+    }
+}
 
 /// How a budget is divided.
 #[derive(Clone)]
@@ -183,11 +191,17 @@ impl ExpertStore for PagedExperts {
         // Of the whole budget: some may have been given up since the caller saw the capacity.
         let room = self.fitting(layer, self.shared.cache_bytes);
         ensure!(experts.len() <= room, "blk.{layer}: {} experts asked for at once, with room for {room}", experts.len());
+        let stop = self.shared.stats.stop_check();
+        let go_on = || if stop.as_ref().is_some_and(|stop| stop()) { Err(PassStopped) } else { Ok(()) };
+        // Before any read is ordered for a pass that ends here.
+        go_on()?;
         // `since` is when the caller began to stand still: once there was room for what it asked, or
         // once it had run an expert.
         let (asked, mut since) = self.shared.ask(layer, experts, placed);
         for held in asked {
-            run(self.shared.wait_for(held, since)?)?;
+            let expert = self.shared.wait_for(held, since)?;
+            go_on()?;
+            run(expert)?;
             since = Instant::now();
         }
         Ok(())

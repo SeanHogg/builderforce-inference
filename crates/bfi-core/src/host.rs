@@ -88,6 +88,12 @@ pub fn available_memory_bytes() -> Option<u64> {
     Memory::now().available
 }
 
+/// Whether [`available_memory_bytes`] is good enough to fill the memory by: not on macOS, as said
+/// there. Linux has an exception that is not seen here: in a control group, tmpfs files and kernel
+/// memory count as free, and a `MemoryMax` that systemd sets may be missed. There a stated size
+/// for the experts (`expertMemory`, `BFI_EXPERT_MEMORY`) keeps a model inside the group's limit.
+pub const AVAILABLE_MEMORY_IS_EXACT: bool = !cfg!(target_os = "macos");
+
 /// `sysinfo` gives 0 for a figure it could not read.
 fn said(bytes: u64) -> Option<u64> {
     (bytes > 0).then_some(bytes)

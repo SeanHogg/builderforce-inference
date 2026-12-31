@@ -16,6 +16,7 @@ mod paged_stats;
 mod paged_times;
 mod route;
 mod spec;
+mod stop;
 mod store;
 
 pub(crate) use arriving::ArrivingExperts;
@@ -27,6 +28,7 @@ pub(crate) use paged::{PagedExperts, Room};
 pub use paged_sizes::ExpertSizes;
 pub use paged_stats::{ExpertStats, ExpertUse};
 pub use paged_times::ExpertTimes;
+pub use stop::{PassStopped, StopCheck};
 pub(crate) use spec::{Gating, MoeRules, MoeSpec, SelectionBias};
 pub(crate) use store::{ExpertStore, ResidentExperts};
 

@@ -68,7 +68,7 @@ pub use arch::{load_model_paged, PagedModel};
 #[cfg(not(target_arch = "wasm32"))]
 pub use moe::ExpertBudget;
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
-pub use moe::{ExpertSizes, ExpertStats, ExpertTimes, ExpertUse};
+pub use moe::{ExpertSizes, ExpertStats, ExpertTimes, ExpertUse, PassStopped, StopCheck};
 pub use decoder::Decoder;
 pub use embed_recipes::{EmbedRecipe, EMBED_RECIPES};
 pub use passes::in_passes;

@@ -89,12 +89,12 @@ fn with_room(room: u64) -> Limits {
 
 /// A large machine with only `available` left.
 fn with_left(available: u64) -> Limits {
-    Limits { total: 1 << 60, budget: 3 << 58, available: Some(available) }
+    Limits { total: 1 << 60, budget: 3 << 58, available: Some(available), exact: true }
 }
 
 #[test]
 fn a_model_may_take_what_is_available_less_a_reserve() {
-    let room = |budget, available| Limits { total: 64 * GIB, budget, available }.room();
+    let room = |budget, available| Limits { total: 64 * GIB, budget, available, exact: true }.room();
     assert_eq!(room(48 * GIB, Some(40 * GIB)), 38 * GIB);
     assert_eq!(room(48 * GIB, None), 24 * GIB, "a system that does not say has not said there is plenty");
     assert_eq!([1, GIB, 50 * GIB].map(|room| with_room(room).room()), [1, GIB, 50 * GIB]);
@@ -103,7 +103,7 @@ fn a_model_may_take_what_is_available_less_a_reserve() {
 #[test]
 fn regression_what_is_known_to_be_available_is_not_cut_to_the_machines_share() {
     // regression: a 50 GiB model was read from disk on a 64 GiB PC with 58 GiB available.
-    let limits = Limits { total: 64 * GIB, budget: 48 * GIB, available: Some(58 * GIB) };
+    let limits = Limits { total: 64 * GIB, budget: 48 * GIB, available: Some(58 * GIB), exact: true };
     let sizes = sizes();
     let takes = Takes { load: 50 * GIB, planned: GIB, kept: 1, pass: PASS };
     assert_eq!((limits.room(), auto(&sizes, takes, limits)), (56 * GIB, Ok(Place::Memory)));
@@ -140,7 +140,7 @@ fn regression_only_what_the_load_takes_refuses_it() {
     let refused = refused.to_string();
     assert!(refused.contains(&format!("needs {}", format_bytes(least))) && refused.contains("BFI_EXPERT_MEMORY"), "{refused}");
     // Of a machine that does not say what is left, all of its share.
-    let silent = |budget| auto(&sizes, takes, Limits { total: 1 << 60, budget, available: None });
+    let silent = |budget| auto(&sizes, takes, Limits { total: 1 << 60, budget, available: None, exact: true });
     assert!(silent(least).is_ok() && silent(least - 1).is_err());
 }
 
@@ -278,11 +278,11 @@ fn regression_a_model_too_large_for_the_machine_does_not_ask_for_room() {
     // regression: each request for it dropped the model that worked.
     let toy = Toy::new();
     let least = toy.sizes.least(toy.takes.load);
-    let machine = |total| Limits { total, budget: total / 4 * 3, available: Some(total / 2) };
+    let machine = |total| Limits { total, budget: total / 4 * 3, available: Some(total / 2), exact: true };
     assert_eq!(asks(&toy.path, machine(least)), [true; 2]);
     assert_eq!(asks(&toy.path, machine(least - 1)), [false; 2]);
     assert!(toy.load(machine(least - 1)).is_err(), "and its load is refused");
-    let silent = |budget| Limits { total: 1 << 60, budget, available: None };
+    let silent = |budget| Limits { total: 1 << 60, budget, available: None, exact: true };
     assert_eq!([silent(least), silent(least - 1)].map(|limits| asks(&toy.path, limits)[0]), [true, false]);
     // By a setting: a size too small is always refused, and all of them never.
     let never = |setting| never_loads(setting, &toy.sizes, toy.takes, 1);
@@ -301,10 +301,11 @@ fn regression_a_model_without_experts_needs_the_room_of_one_that_pages() {
 }
 
 #[test]
-fn a_hosts_own_limit_is_never_passed_whatever_is_free() {
+fn a_hosts_own_limit_is_never_passed_where_the_free_memory_is_not_known_exactly() {
     let sizes = sizes();
     let whole = GIB + sizes.memory_bytes;
-    let in_plenty = |setting, cap| place_experts(setting, &sizes, HostPlan { load: whole, planned: 0, cap, limits: with_room(1 << 50) });
+    let limits = Limits { exact: false, ..with_room(1 << 50) };
+    let in_plenty = |setting, cap| place_experts(setting, &sizes, HostPlan { load: whole, planned: 0, cap, limits });
     let over = |needs| Err(MemoryRefusal::OverCap { needs, cap: needs - 1 });
 
     assert_eq!(in_plenty(ExpertMemory::Auto, whole), Ok(Place::Memory));
@@ -327,6 +328,36 @@ fn a_hosts_own_limit_is_never_passed_whatever_is_free() {
 }
 
 #[test]
+fn regression_experts_that_give_memory_back_may_be_over_a_hosts_limit() {
+    // regression: a host that lets a model keep half the RAM left 18 GiB of a 64 GiB PC unused.
+    let sizes = sizes();
+    let load = GIB + sizes.memory_bytes;
+    let least = sizes.least(load);
+    let on = |setting, planned, cap, limits| place_experts(setting, &sizes, HostPlan { load, planned, cap, limits });
+    let auto = |cap, limits| on(ExpertMemory::Auto, 100, cap, limits);
+    let paged = |room| Ok(Place::Disk(room - GIB - 100));
+
+    for room in [load - 1, load + GIB] {
+        assert_eq!(auto(least, with_room(room)), paged(room), "what the machine leaves, not the limit");
+    }
+    assert_eq!(auto(load + 99, with_room(load + GIB)), paged(load + GIB), "whole in memory is never given back");
+    assert_eq!(auto(load + 100, with_room(load + GIB)), Ok(Place::Memory));
+    let over = |needs| Err(MemoryRefusal::OverCap { needs, cap: needs - 1 });
+    assert_eq!(auto(least - 1, with_room(1 << 50)), over(least));
+
+    // Nobody knows what is free, or the figure is too high.
+    let plenty = with_room(1 << 50);
+    for limits in [Limits { exact: false, ..plenty }, Limits { available: None, ..plenty }] {
+        assert_eq!(auto(least + 107, limits), Ok(Place::Disk(sizes.min_budget + 7)), "{limits:?}");
+    }
+
+    let size = sizes.min_budget + 1;
+    assert_eq!(on(ExpertMemory::Bytes(size), 100, GIB + size, plenty), Ok(Place::Disk(size)));
+    assert_eq!(on(ExpertMemory::Bytes(size), 100, GIB + size - 1, plenty), over(GIB + size));
+    assert_eq!(on(ExpertMemory::All, 100, load - 1, plenty), over(load));
+}
+
+#[test]
 fn a_hosts_limit_does_not_add_to_what_is_free() {
     let sizes = sizes();
     let whole = GIB + sizes.memory_bytes;
@@ -341,7 +372,7 @@ fn a_hosts_limit_does_not_add_to_what_is_free() {
 fn what_a_host_plans_beside_a_model_pages_it_and_never_refuses_it() {
     let sizes = sizes();
     let load = GIB + sizes.memory_bytes;
-    let limits = with_room(1 << 50);
+    let limits = Limits { exact: false, ..with_room(1 << 50) };
     let on = |setting, planned, cap| place_experts(setting, &sizes, HostPlan { load, planned, cap, limits });
     assert_eq!(on(ExpertMemory::Auto, 100, load + 100), Ok(Place::Memory));
     assert_eq!(on(ExpertMemory::Auto, 100, load + 99), Ok(Place::Disk(sizes.memory_bytes - 1)), "both have their place");

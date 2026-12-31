@@ -147,13 +147,15 @@ pub struct HostPlan {
     pub load: u64,
     /// What it should have beside that. It chooses between memory and disk, and refuses nothing.
     pub planned: u64,
-    /// The most the host gives a model, whatever is free.
+    /// The most a model may keep for as long as it is loaded, whatever is free. Under `auto`,
+    /// experts that are read from disk may take more: they give it back ([`Limits::paged_room`]).
     pub cap: u64,
     /// The memory there is.
     pub limits: Limits,
 }
 
-/// Where the experts of a model go by `setting`, for a host that loads models itself.
+/// Where the experts of a model go by `setting`, for a host that loads models itself. With a lot
+/// of room over the host's limit, `auto` may give more than all of the experts can use.
 pub fn place_experts(setting: ExpertMemory, sizes: &ExpertSizes, plan: HostPlan) -> Result<Place, MemoryRefusal> {
     let HostPlan { load, planned, cap, limits } = plan;
     placed(setting, sizes, Takes { load, planned, kept: 0, pass: StepMemory::default() }, limits, Some(cap))
@@ -173,7 +175,7 @@ fn placed(setting: ExpertMemory, sizes: &ExpertSizes, takes: Takes, limits: Limi
     }
     match asked {
         Some(place) => Ok(place),
-        None => auto(sizes, takes, Allowed::from(limits).within(cap)),
+        None => auto(sizes, takes, Allowed::under(limits, cap.unwrap_or(u64::MAX))),
     }
 }
 
@@ -188,7 +190,7 @@ fn stated(sizes: &ExpertSizes, asked: u64) -> Result<Place, MemoryRefusal> {
 /// the memory that everything but the experts leaves, or the least there can be. Refused when
 /// not even the load fits with that.
 fn auto(sizes: &ExpertSizes, takes: Takes, allowed: impl Into<Allowed>) -> Result<Place, MemoryRefusal> {
-    let Allowed { room, most: may_take } = allowed.into();
+    let Allowed { room, paged_room, most: may_take } = allowed.into();
     if takes.whole() <= room {
         return Ok(Place::Memory);
     }
@@ -196,7 +198,7 @@ fn auto(sizes: &ExpertSizes, takes: Takes, allowed: impl Into<Allowed>) -> Resul
     if needs > may_take {
         return Err(MemoryRefusal::NotEvenPaged { needs, may_take });
     }
-    let left = room.saturating_sub(sizes.others(takes.whole()));
+    let left = paged_room.saturating_sub(sizes.others(takes.whole()));
     if left < sizes.min_budget {
         eprintln!(
             "bfi: memory is short: the model's experts get the least they run in, {}, and a long conversation may not fit",

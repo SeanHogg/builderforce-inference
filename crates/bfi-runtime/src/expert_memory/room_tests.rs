@@ -13,7 +13,7 @@ fn regression_a_model_that_would_not_fit_in_the_held_ones_place_does_not_get_it(
     let load = 20 * GIB + sizes.memory_bytes - sizes.min_budget;
     let takes = Takes { load, planned: GIB, kept: 1, pass: PASS };
     // 14 GiB are other programs', and 8 the held model's.
-    let limits = Limits { total: 32 * GIB, budget: 24 * GIB, available: Some(10 * GIB) };
+    let limits = Limits { total: 32 * GIB, budget: 24 * GIB, available: Some(10 * GIB), exact: true };
     let never = |held: u64| never_loads(ExpertMemory::Auto, &sizes, takes, limits.without(held));
     assert_eq!([8 * GIB, 10 * GIB - 1, 10 * GIB].map(never), [true, true, false]);
     assert_eq!(limits.without(u64::MAX), limits.total, "no more than there is");
@@ -73,6 +73,7 @@ fn the_machine_is_read_into_the_figures_it_is_asked_for() {
     assert_eq!((now.total, now.budget), (bfi_core::total_memory_bytes(), bfi_core::memory_budget_bytes()));
     assert!(now.budget < now.total, "a share of it");
     assert_eq!(now.available.is_some(), bfi_core::available_memory_bytes().is_some());
+    assert_eq!(now.exact, bfi_core::AVAILABLE_MEMORY_IS_EXACT);
 }
 
 #[test]

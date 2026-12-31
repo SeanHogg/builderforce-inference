@@ -295,7 +295,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bf-compress"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "hex",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "bf-context"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bf-compress",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "bf-home"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "bf-index"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bfi-gguf",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "bf-teach"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "accessibility",
  "accessibility-sys",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "bfi"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bf-home",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-core"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bfi-gguf",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-engine"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bfi-core",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-gguf"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "half",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-models"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bfi-core",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-node"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "bfi-core",
  "bfi-engine",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-prefix"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bfi-core",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-runtime"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "bf-home",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-server"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "anyhow",
  "axum",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "bfi-web"
-version = "2026.12.32"
+version = "2026.12.33"
 dependencies = [
  "bfi-core",
  "bfi-engine",

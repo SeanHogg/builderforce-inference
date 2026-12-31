@@ -138,9 +138,11 @@ export interface BfiContextShape {
    *  `4 · (V · d² + (conv_kernel - 1) · (2 · K + V) · d)`, from the header's `qwen35.ssm.*`
    *  (V = time_step_rank, K = group_count, d = state_size). Default 0. */
   recurrentLayerBytes?: number;
-  /** Which backend's rule to apply (default `webgpu`). `cpu`: f32 KV, no buffer cap,
-   *  512 MiB default budget — what a CPU `load` serves. */
+  /** Which backend's rule to apply (default `webgpu`). `cpu`: f32 KV unless `kvDtype`,
+   *  no buffer cap, 512 MiB default budget — what a CPU `load` serves. */
   backend?: BfiBackend;
+  /** With `backend: "cpu"`: the `kvDtype` that `load` will get. */
+  kvDtype?: "f16" | "f32" | "q8_0";
   kvBudgetBytes?: number; f16?: boolean;
   maxStorageBufferBindingSizeBytes?: number;
   maxBufferSizeBytes?: number;

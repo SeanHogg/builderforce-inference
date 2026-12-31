@@ -1,5 +1,6 @@
 //! `expert_sizes`: what a host is told of a file before a load is what the load goes by.
 
+use bfi_gguf::le_bytes_of;
 use bfi_gguf::writer::write_gguf;
 use bfi_models::{sequence_shape, streamed_architectures, weight_memory, StreamBackend};
 
@@ -10,8 +11,66 @@ use crate::expert_sizes;
 /// The host of `loaded`, which has the same K/V budget.
 const HOST: HostProfile = HostProfile { cpu_kv_budget_bytes: 1 << 20, cpu_memory_cap: u64::MAX };
 
+fn asked(path: &str, options: &Value) -> Result<Option<Value>, EngineError> {
+    expert_sizes(path, &LoadOptions::from_json(Some(options)), &HOST)
+}
+
 fn told(file: &OnDisk) -> Option<Value> {
-    expert_sizes(file.path.to_str().unwrap(), &HOST).unwrap()
+    asked(file.path.to_str().unwrap(), &json!({})).unwrap()
+}
+
+/// The toy with heads of 32 values, which a `q8_0` cache packs: it keeps the 16 of [`moe`] as F32.
+fn wide_moe() -> Vec<u8> {
+    let (metadata, mut tensors) = as_family("qwen3moe", &[("attention.key_length", 32)]);
+    for tensor in &mut tensors {
+        tensor.dims = match tensor.name.as_str() {
+            "blk.0.attn_q.weight" => vec![32, 64],
+            "blk.0.attn_k.weight" | "blk.0.attn_v.weight" => vec![32, 32],
+            "blk.0.attn_output.weight" => vec![64, 32],
+            "blk.0.attn_q_norm.weight" | "blk.0.attn_k_norm.weight" => vec![32],
+            _ => continue,
+        };
+        tensor.data = le_bytes_of(&vec![1.0f32; tensor.dims.iter().product::<u64>() as usize]);
+    }
+    write_gguf(&metadata, &tensors).unwrap()
+}
+
+#[test]
+fn regression_the_context_and_the_step_told_are_those_of_the_load_with_the_same_options() {
+    // regression: a host was not told the context, and got the step of an F32 cache for a load
+    // with `q8_0`.
+    let bytes = wide_moe();
+    let file = OnDisk::new(&bytes);
+    let header = ModelHeader::from_bytes(&bytes).unwrap();
+    let shape = sequence_shape(&header).unwrap();
+    let figures = |options: Value| {
+        let told = asked(file.path.to_str().unwrap(), &options).unwrap().expect("a model with experts");
+        let [ctx, step] = ["contextTokens", "stepBytes"].map(|key| told[key].as_u64().unwrap());
+        let loaded = loaded(&bytes, u64::MAX, &options).unwrap();
+        assert_eq!(ctx, loaded.info().context_tokens as u64, "{options}");
+        let kv = LoadOptions::from_json(Some(&options)).cpu_kv_dtype();
+        let without = shape.cpu_memory_bytes(weight_memory(&header).unwrap(), ctx as usize, kv);
+        assert_eq!(without + step, loaded.takes, "{options}");
+        (ctx, step)
+    };
+    let default = figures(json!({}));
+    let unpacked = figures(json!({ "kvDtype": "f32" }));
+    let packed = figures(json!({ "kvDtype": "q8_0" }));
+    // 1 MiB at 256 and at 68 bytes a token, in steps of 256 tokens; the model allows 32,768.
+    assert_eq!((unpacked.0, packed.0), (4096, 15_360));
+    assert!(packed.1 > unpacked.1, "a packed cache is read through an F32 copy");
+    assert_eq!(figures(json!({ "kvDtype": "q8_0", "kvBudgetBytes": 1 << 18 })).0, 3840);
+    assert_eq!(figures(json!({ "kvDtype": "bf16" })), default, "a load ignores a type it does not know");
+}
+
+#[test]
+fn regression_options_that_the_load_refuses_are_refused_in_its_words() {
+    let (bytes, ..) = moe();
+    let file = OnDisk::new(&bytes);
+    let options = file.and(json!({ "expertMemory": "lots" }));
+    let e = asked(file.path.to_str().unwrap(), &options).unwrap_err().to_string();
+    assert!(e.starts_with("load_failed: "), "{e}");
+    assert_eq!(e, refusal(loaded(&bytes, u64::MAX, &options)).to_string());
 }
 
 #[test]
@@ -26,6 +85,7 @@ fn a_file_says_what_its_load_goes_by() {
         "tokenBytes": sizes.token_bytes,
         "minBudgetBytes": sizes.min_budget,
         "stepBytes": step,
+        "contextTokens": loaded(&bytes, u64::MAX, &json!({})).unwrap().info().context_tokens,
     });
     assert_eq!(told, want);
 
@@ -64,8 +124,8 @@ fn a_model_without_experts_has_no_sizes() {
 
 #[test]
 fn a_file_that_cannot_be_read_is_an_error_that_names_it() {
-    let e = expert_sizes("no such file.gguf", &HOST).unwrap_err().to_string();
+    let e = asked("no such file.gguf", &json!({})).unwrap_err().to_string();
     assert!(e.starts_with("load_failed: ") && e.contains("(modelPath no such file.gguf)"), "{e}");
-    let e = expert_sizes(OnDisk::new(b"not a model").path.to_str().unwrap(), &HOST).unwrap_err();
+    let e = asked(OnDisk::new(b"not a model").path.to_str().unwrap(), &json!({})).unwrap_err();
     assert_eq!(e.kind, Kind::LoadFailed, "{e}");
 }

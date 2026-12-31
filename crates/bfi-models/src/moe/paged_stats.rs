@@ -1,10 +1,12 @@
 //! What paged experts did so far, readable by anyone at any time: it takes no lock a request
 //! holds, and keeps no expert in memory. The engine also says here how much of their memory it
-//! needs for something else ([`ExpertStats::give_up`]).
+//! needs for something else ([`ExpertStats::give_up`]), and when a pass is to end
+//! ([`ExpertStats::stop_when`]).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::paged_times::{Clocks, ExpertTimes};
+use super::stop::{Stop, StopCheck};
 
 /// The counters of one loaded model.
 #[derive(Debug, Default)]
@@ -33,6 +35,7 @@ pub struct ExpertStats {
     held_bytes: AtomicU64,
     peak_bytes: AtomicU64,
     clocks: Clocks,
+    stop: Stop,
 }
 
 /// [`ExpertStats`] at one moment.
@@ -74,6 +77,12 @@ impl ExpertStats {
         self.spare_bytes
     }
 
+    /// End a pass with [`super::PassStopped`] once `check` says so, until this is called again.
+    /// `None`: every pass runs to its end.
+    pub fn stop_when(&self, check: Option<StopCheck>) {
+        self.stop.set(check);
+    }
+
     /// What of the budget the experts do without: what was asked of them, what the system refused
     /// them, or what other programs need, whichever is most. Each is seen in what is available, so
     /// their sum would count the same memory twice.
@@ -109,6 +118,11 @@ impl ExpertStats {
 
     pub(super) fn clocks(&self) -> &Clocks {
         &self.clocks
+    }
+
+    /// The check of [`Self::stop_when`].
+    pub(super) fn stop_check(&self) -> Option<StopCheck> {
+        self.stop.check()
     }
 
     /// The system has no memory for the last `bytes` of the budget: do without them, as far as the

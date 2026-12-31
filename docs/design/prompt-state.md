@@ -27,7 +27,7 @@ Rust callers that accessed the fields on `Loaded` should use `model()`, `prefix(
 | Neoverse N2 × 4 | 1.7B | 16 | 5103 → 3168 | 91.40 → 147.29 | 34.78 → 34.37 | 1371 → 1371 |
 | Neoverse N2 × 4 | 4B | 8 | 12430 → 9383 | 37.50 → 49.69 | 17.97 → 17.68 | 2692 → 2708 |
 
-Larger groups delay cancellation. The 4B model on EPYC reached a maximum delay of 248 ms with eight tokens after an abort requested 75 ms into a separate chat. The median limit was 250 ms. Larger groups exceeded the cancellation target. The loader reserves space for the prefix cache and temporary work. WebAssembly, drafts, adapters and expert models retain four-token polls. These results cover native CPU chat. They do not measure llama.cpp, WebLLM or GPU inference.
+Larger groups delay cancellation. The 4B model on EPYC reached a maximum delay of 248 ms with eight tokens after an abort requested 75 ms into a separate chat. The median limit was 250 ms. Larger groups exceeded the cancellation target. The loader reserves space for the prefix cache and temporary work. WebAssembly, drafts, adapters and models with all experts in memory retain four-token polls. With experts read from disk the groups are long, and a stop ends one while it runs ([moe.md](moe.md)). These results cover native CPU chat. They do not measure llama.cpp, WebLLM or GPU inference.
 
 ## Long prompts and memory
 

@@ -13,6 +13,7 @@ use crate::errors::classify;
 #[cfg(target_arch = "wasm32")]
 use crate::errors::error;
 use crate::errors::{EngineError, Kind};
+use crate::host::HostProfile;
 
 /// Prefix-cache budget when `load` is not told one: native hosts (`bfi-node`) use the same
 /// 1 GiB as the native engine; a wasm32 build shares its 4 GiB address space with the
@@ -172,6 +173,11 @@ impl LoadOptions {
             Some(KvDtype::Q8_0) => DType::Q8_0,
             None => bfi_models::kv_cache::kv_dtype(),
         }
+    }
+
+    /// The K/V budget of a CPU load on the host of `profile`: the request, else the host's.
+    pub(crate) fn cpu_kv_budget(&self, profile: &HostProfile) -> u64 {
+        self.kv_budget_bytes.unwrap_or(profile.cpu_kv_budget_bytes)
     }
 
     /// The prefix-cache budget this load uses: the request or the default, clamped to

@@ -14,6 +14,7 @@ use bfi_prefix::PrefixCache;
 
 #[cfg(feature = "webgpu")]
 use crate::errors::error;
+use crate::cpu_passes::CpuPasses;
 use crate::errors::{classify, EngineError, Kind};
 use crate::host::Host;
 
@@ -24,7 +25,7 @@ pub(crate) const SMALL_QWEN_MAX: u64 = 1_000_000_000;
 pub enum Runner {
     #[cfg(feature = "webgpu")]
     Gpu(Box<Qwen3Resident>),
-    Cpu(Session, usize),
+    Cpu(Session, CpuPasses),
 }
 
 impl Runner {
@@ -177,7 +178,7 @@ impl Runner {
         match self {
             #[cfg(feature = "webgpu")]
             Self::Gpu(m) => m.prefill_yield_tokens(),
-            Self::Cpu(_, group) => *group,
+            Self::Cpu(_, passes) => passes.group(),
         }
         .max(1)
     }
@@ -185,9 +186,18 @@ impl Runner {
     /// Only the measured native Qwen3 tier opts in, on a fresh prompt.
     pub(crate) fn fresh_prompt_boundary(&self) -> Option<usize> {
         match self {
-            Self::Cpu(s, group) if *group > CPU_PREFILL_YIELD_TOKENS && s.n_past() == 0
+            Self::Cpu(s, passes) if passes.is_measured_tier() && s.n_past() == 0
                 && s.params() <= SMALL_QWEN_MAX => Some(bfi_models::kv_rows(0, s.n_ctx())),
             _ => None,
+        }
+    }
+
+    /// A draft model that takes `bytes` stays beside this one.
+    pub(crate) fn leave_to_draft(&mut self, bytes: u64) {
+        match self {
+            Self::Cpu(_, passes) => passes.leave_to_draft(bytes),
+            #[cfg(feature = "webgpu")]
+            Self::Gpu(_) => (),
         }
     }
 
@@ -207,8 +217,8 @@ impl Runner {
                 let _ = host;
                 m.prefill_group(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
-            Self::Cpu(s, _) => {
-                s.prefill(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+            Self::Cpu(s, passes) => {
+                passes.run(tokens.len(), || s.prefill(tokens)).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(())
             }
@@ -229,8 +239,8 @@ impl Runner {
                 }
                 Ok(rows)
             }
-            Self::Cpu(s, _) => {
-                let rows = s.forward_each(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+            Self::Cpu(s, passes) => {
+                let rows = passes.run(tokens.len(), || s.forward_each(tokens)).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(rows)
             }
@@ -248,8 +258,9 @@ impl Runner {
                 let _ = (tokens, host);
                 Err(error(Kind::Engine, "embeddings need the CPU backend: create the engine with backend 'cpu'"))
             }
-            Self::Cpu(s, _) => {
-                let vector = s.embed(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+            Self::Cpu(s, passes) => {
+                let longest = tokens.len().min(Session::EMBED_PASS_TOKENS);
+                let vector = passes.run(longest, || s.embed(tokens)).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(vector)
             }
@@ -264,8 +275,8 @@ impl Runner {
                 let _ = host;
                 m.logits(tokens).await.map_err(|e| classify(Kind::Engine, &e))
             }
-            Self::Cpu(s, _) => {
-                let logits = s.forward(tokens).map_err(|e| classify(Kind::Engine, &e))?;
+            Self::Cpu(s, passes) => {
+                let logits = passes.run(tokens.len(), || s.forward(tokens)).map_err(|e| classify(Kind::Engine, &e))?;
                 host.yield_now().await;
                 Ok(logits)
             }

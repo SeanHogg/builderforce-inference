@@ -1,14 +1,15 @@
 //! Where a load onto the CPU puts the experts of a model that has some: all in memory, or read
 //! from the model's file when a token needs them. The rule is `bfi_runtime::place_experts`, the
 //! one bfi's own engine goes by; here is what is particular to a host with a memory limit of its
-//! own, which the prefix cache and a draft model stay inside too.
+//! own. The limit is for what a model keeps, its prefix cache and draft model included. What
+//! experts that are read from disk give back may be over it.
 
 use bfi_models::ExpertSizes;
 #[cfg(not(target_arch = "wasm32"))]
 use bfi_models::{ExpertBudget, StreamLoader};
 use bfi_runtime::Experts;
 #[cfg(not(target_arch = "wasm32"))]
-use bfi_runtime::{format_bytes, place_experts, ExpertMemory, HostPlan, MemoryRefusal, Place};
+use bfi_runtime::{format_bytes, place_experts, ExpertMemory, HostPlan, Limits, MemoryRefusal, Place};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::errors::{classify, error, EngineError, Kind};
@@ -44,7 +45,18 @@ pub(crate) mod process {
 
     /// A machine with `bytes` available.
     pub(crate) const fn with_left(bytes: u64) -> Limits {
-        Limits { total: u64::MAX, budget: u64::MAX, available: Some(bytes) }
+        Limits { total: u64::MAX, budget: u64::MAX, available: Some(bytes), exact: true }
+    }
+
+    /// A machine that says too much is available: the host's limit holds for the experts too.
+    pub(crate) const INEXACT: Limits = Limits { exact: false, ..with_left(u64::MAX) };
+
+    /// What `load` makes on the machine of `limits`.
+    pub(crate) fn on<T>(limits: Limits, load: impl FnOnce() -> T) -> T {
+        let before = LIMITS.replace(limits);
+        let loaded = load();
+        LIMITS.set(before);
+        loaded
     }
 
     thread_local! {
@@ -97,7 +109,7 @@ pub(crate) fn would_page(_: &LoadOptions, _: &ExpertSizes, _: u64, _: u64) -> Op
 pub(crate) struct Room {
     /// What it takes with every expert in memory, and no prefix cache.
     need: u64,
-    /// The most the host lets it take, with its prefix cache and its draft model.
+    /// The most the host lets it keep, with its prefix cache and its draft model.
     cap: u64,
     /// The largest prefix cache: the one that was asked for, or the default one.
     cache: u64,
@@ -113,8 +125,49 @@ pub(crate) struct Settled {
     pub(crate) experts: Experts,
     /// The size of the prefix cache.
     pub(crate) prefix_cache: u64,
-    /// What the limit leaves beside all of it: a draft model's.
-    pub(crate) left: u64,
+    /// What is left beside all of it: a draft model's.
+    pub(crate) left: Left,
+    /// The part of that which the machine has too: what a long pass takes before the experts lend
+    /// it memory. A stated size and the host's limit say nothing of the machine.
+    pub(crate) left_to_passes: Left,
+}
+
+/// What a model takes beside its prefix cache and its draft.
+struct Held {
+    /// With its experts, as many as may be in memory.
+    now: u64,
+    /// What of that it never gives back: beside the least it runs in, the buffers of all readers.
+    least: u64,
+    /// The most `now` may be, with the prefix cache and the draft.
+    room: u64,
+    /// The machine's room for all of it.
+    machine: u64,
+}
+
+/// The memory a model with experts leaves to a draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Nobody has it.
+    free: u64,
+    /// What the host's limit leaves beside the memory that is never given back.
+    limit: u64,
+}
+
+impl Left {
+    #[cfg(test)]
+    pub(crate) fn of(free: u64, limit: u64) -> Self {
+        Self { free, limit }
+    }
+
+    /// The most a draft may take, `spare` of it from experts that can do without.
+    pub(crate) fn most(self, spare: u64) -> u64 {
+        self.free.saturating_add(spare).min(self.limit)
+    }
+
+    /// What the experts give up for a draft, or a long pass, that takes `bytes`.
+    pub(crate) fn missing(self, bytes: u64) -> u64 {
+        bytes.saturating_sub(self.free)
+    }
 }
 
 impl Room {
@@ -130,15 +183,19 @@ impl Room {
     /// Every expert in memory.
     pub(crate) fn resident(self, sizes: &ExpertSizes) -> Settled {
         let experts = Experts::Resident { file_bytes: sizes.total_bytes, token_bytes: sizes.token_bytes };
-        self.settled(experts, self.need, self.cache)
+        // Its passes are counted in full, so none asks what the machine has.
+        self.settled(experts, Held { now: self.need, least: self.need, room: self.cap, machine: self.cap }, self.cache)
     }
 
-    /// A model that takes `held` bytes with its `experts`, and a prefix cache of at most `cache`:
-    /// it can shrink and a draft model cannot, so it gets what that leaves.
-    fn settled(self, experts: Experts, held: u64, cache: u64) -> Settled {
-        let left = self.cap.saturating_sub(held);
-        let prefix_cache = cache.min(left.saturating_sub(self.draft));
-        Settled { experts, prefix_cache, left: left - prefix_cache }
+    /// A model that takes what `held` says with its `experts`, and a prefix cache of at most
+    /// `cache`: it can shrink and a draft model cannot, so it gets what that leaves.
+    fn settled(self, experts: Experts, held: Held, cache: u64) -> Settled {
+        let free = held.room.saturating_sub(held.now);
+        let limit = self.cap.saturating_sub(held.least);
+        let prefix_cache = cache.min(free.min(limit).saturating_sub(self.draft));
+        let left = Left { free: free - prefix_cache, limit: limit - prefix_cache };
+        let machine = held.machine.saturating_sub(held.now).saturating_sub(prefix_cache);
+        Settled { experts, prefix_cache, left, left_to_passes: Left { free: left.free.min(machine), ..left } }
     }
 
     /// `bytes` for experts that are read from disk, and the largest prefix cache beside them.
@@ -152,6 +209,20 @@ impl Room {
         }
         let cache = self.cache.min(bytes.saturating_sub(sizes.min_budget) / 2);
         (bytes - cache, cache)
+    }
+
+    /// What the model holds with a `budget` for experts that are read from disk, which can do
+    /// without `spare` of it. Only those of `auto` give memory back to other programs, so only
+    /// they may be over the limit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn held(self, sizes: &ExpertSizes, setting: ExpertMemory, limits: Limits, (budget, spare): (u64, u64)) -> Held {
+        let room = match setting {
+            ExpertMemory::Auto => limits.paged_room(self.cap).max(self.cap),
+            _ => self.cap,
+        };
+        let now = sizes.others(self.need).saturating_add(budget);
+        // Without a limit of the host's, that is the machine's room.
+        Held { now, least: now.saturating_sub(spare), room, machine: limits.paged_room(u64::MAX) }
     }
 }
 
@@ -183,10 +254,13 @@ pub(crate) fn from_file(
         return Ok(Some(room.resident(sizes)));
     };
     let (budget, cache) = room.divided(sizes, setting, bytes);
+    // What all of the experts could not use stays free. A stated size stays what it is.
+    let budget = if setting == ExpertMemory::Auto { budget.min(sizes.max_budget()) } else { budget };
     let shared = ExpertBudget::new(budget, setting.keep_free(limits), process::available_later());
     let stats = loader.page_experts(file, shared).map_err(|e| classify(Kind::LoadFailed, &e))?;
+    let held = room.held(sizes, setting, limits, (budget, stats.spare_bytes()));
     let experts = Experts::Paged { file_bytes: sizes.total_bytes, memory_bytes: sizes.memory_bytes, stats };
-    Ok(Some(room.settled(experts, sizes.others(room.need).saturating_add(budget), cache)))
+    Ok(Some(room.settled(experts, held, cache)))
 }
 
 /// The refusal in the words of a host whose settings are options of `load`.
@@ -223,13 +297,28 @@ mod tests {
         let sizes = sizes();
         let of = |cap, cache, draft| {
             let settled = Room { need: 2 * GIB, cap, cache, cache_asked: true, draft }.resident(&sizes);
-            (settled.prefix_cache, settled.left)
+            (settled.prefix_cache, settled.left.most(0))
         };
         assert_eq!(of(4 * GIB, GIB, 0), (GIB, GIB));
         assert_eq!(of(2 * GIB + 100, GIB, 0), (100, 0));
         assert_eq!(of(2 * GIB, GIB, 0), (0, 0));
         assert_eq!(of(3 * GIB, GIB, 100), (GIB - 100, 100), "the cache shrinks for the draft");
         assert_eq!(of(2 * GIB + 50, GIB, 100), (0, 50));
+    }
+
+    #[test]
+    fn regression_the_buffers_of_all_readers_are_inside_the_limit() {
+        // regression: only one was counted, and the prefix cache took the place of the others.
+        let sizes = sizes();
+        let (need, buffers) = (GIB + sizes.memory_bytes, 700);
+        let least = GIB + sizes.min_budget;
+        let room = Room { need, cap: least + buffers + 100, cache: GIB, cache_asked: true, draft: 0 };
+        let budget = sizes.min_budget + buffers + GIB;
+        let held = room.held(&sizes, ExpertMemory::Auto, process::with_left(u64::MAX), (budget, GIB));
+        assert_eq!((held.now, held.least), (GIB + budget, least + buffers));
+        let experts = Experts::Resident { file_bytes: 0, token_bytes: 0 };
+        let settled = room.settled(experts, held, GIB);
+        assert_eq!((settled.prefix_cache, settled.left.most(u64::MAX)), (100, 0));
     }
 
     #[test]

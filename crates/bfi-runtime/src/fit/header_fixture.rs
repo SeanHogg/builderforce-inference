@@ -19,9 +19,15 @@ pub(super) fn f32_tensor(name: &str, n: u64) -> TensorWrite {
     }
 }
 
+/// The families that get experts in every block, and the keys a load of each requires for them.
+const WITH_EXPERTS: [(&str, &[(&str, u32)]); 2] = [
+    ("qwen3moe", &[("expert_count", 4), ("expert_used_count", 2), ("expert_feed_forward_length", 16)]),
+    ("glm4moe", &[("expert_count", 4), ("expert_used_count", 2), ("expert_feed_forward_length", 16), ("expert_shared_count", 1)]),
+];
+
 /// A header of these `{arch}.*` keys and the others a load requires: a feed-forward width, a
 /// trained context; for `qwen35`, delta layers with the full layers' K/V heads and no conv
-/// history; and for `qwen3moe`, experts in every block.
+/// history; and for a family of [`WITH_EXPERTS`], its keys there and the stacks of its experts.
 pub(crate) fn gguf(arch: &str, keys: &[(&str, u32)], layer_types: Option<Vec<MetaValue>>) -> Vec<u8> {
     let mut sizes = BTreeMap::from([("feed_forward_length", 16), ("context_length", 32_768)]);
     sizes.extend(keys.iter().copied());
@@ -31,9 +37,9 @@ pub(crate) fn gguf(arch: &str, keys: &[(&str, u32)], layer_types: Option<Vec<Met
         sizes.extend([("ssm.conv_kernel", 1), ("ssm.inner_size", heads * width)]);
     }
     let mut tensors = vec![f32_tensor("token_embd.weight", 8)];
-    if arch == "qwen3moe" {
+    if let Some((_, required)) = WITH_EXPERTS.iter().find(|(family, _)| *family == arch) {
         // A load checks every stack of experts by the header.
-        for (key, default) in [("expert_count", 4), ("expert_used_count", 2), ("expert_feed_forward_length", 16)] {
+        for &(key, default) in *required {
             sizes.entry(key).or_insert(default);
         }
         let [width, hidden, experts] = ["embedding_length", "expert_feed_forward_length", "expert_count"].map(|key| u64::from(sizes[key]));

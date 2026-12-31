@@ -144,6 +144,9 @@ pub fn classify(default: Kind, e: &anyhow::Error) -> EngineError {
         return error(Kind::EmbeddingRefused, refusal);
     }
     for cause in e.chain() {
+        if cause.is::<bfi_models::PassStopped>() {
+            return error(Kind::Aborted, "");
+        }
         if let Some(refused) = cause.downcast_ref() {
             return prompt_error(refused);
         }

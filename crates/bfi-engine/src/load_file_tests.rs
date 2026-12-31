@@ -11,6 +11,7 @@ use bfi_models::ExpertSizes;
 
 use super::*;
 use crate::errors::error;
+use crate::experts::process::{on, INEXACT};
 use crate::test_support::{block_on, header_fixture::moe_gguf};
 
 #[path = "load_room_tests.rs"]
@@ -18,6 +19,9 @@ mod room;
 
 #[path = "load_family_tests.rs"]
 mod family;
+
+#[path = "paged_prompt_tests.rs"]
+mod paged_prompt;
 
 #[path = "expert_sizes_tests.rs"]
 mod sizes_before_a_load;
@@ -238,7 +242,7 @@ fn a_model_too_large_for_its_host_pages_from_its_file_only() {
 
     let file = OnDisk::new(&bytes);
     let mut source = Streams::of(&[&bytes]);
-    let mut paged = load_from(&mut source, takes - 1, &file.and(json!({}))).unwrap();
+    let mut paged = on(INEXACT, || load_from(&mut source, takes - 1, &file.and(json!({})))).unwrap();
     assert_eq!(source.skipped, 1);
     let experts = paged.info().to_json()["experts"].clone();
     assert_eq!((&experts["memory"], &experts["fileBytes"], &experts["bytesRead"]), (&json!("paged"), &json!(sizes.total_bytes), &json!(0)));
@@ -255,7 +259,7 @@ fn a_model_too_large_for_its_host_pages_from_its_file_only() {
 }
 
 #[test]
-fn the_hosts_limit_is_a_ceiling_for_every_setting() {
+fn the_hosts_limit_is_a_ceiling_for_every_setting_where_the_free_memory_is_not_known_exactly() {
     let (bytes, sizes, takes) = moe();
     let file = OnDisk::new(&bytes);
     let least = sizes.least(takes);
@@ -263,7 +267,7 @@ fn the_hosts_limit_is_a_ceiling_for_every_setting() {
     let sized = sizes.others(takes) + size;
     for (setting, enough, budget_then) in [("auto".to_string(), least, sizes.min_budget), (size.to_string(), sized, size)] {
         let options = file.and(json!({ "expertMemory": setting }));
-        assert_eq!(budget(&loaded(&bytes, enough, &options).unwrap()), budget_then, "{setting}");
+        assert_eq!(budget(&on(INEXACT, || loaded(&bytes, enough, &options)).unwrap()), budget_then, "{setting}");
         let e = refusal(loaded(&bytes, enough - 1, &options));
         assert!(e.to_string().starts_with("cpu_memory_exceeded: the model needs "), "{setting}: {e}");
     }

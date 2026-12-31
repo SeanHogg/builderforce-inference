@@ -20,7 +20,7 @@ pub(super) fn as_family(arch: &str, keys: &[(&str, u32)]) -> (BTreeMap<String, M
 /// A `glm4moe` file: half a head is rotated, Q has a bias, the router has one too, one expert is
 /// shared, and an MTP block follows that is not run. Matrices differ from row to row, so that the
 /// answer follows the prompt and the experts chosen.
-fn glm() -> Vec<u8> {
+pub(super) fn glm() -> Vec<u8> {
     let keys = [("block_count", 2), ("nextn_predict_layers", 1), ("expert_shared_count", 1), ("rope.dimension_count", 8)];
     let (metadata, mut tensors) = as_family("glm4moe", &keys);
     let norm = tensors.iter_mut().find(|t| t.name == "blk.0.ffn_norm.weight").unwrap();

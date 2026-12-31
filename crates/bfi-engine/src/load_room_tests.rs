@@ -3,6 +3,8 @@
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
+use bfi_runtime::Limits;
+
 use super::*;
 use crate::experts::process::{with_left, AVAILABLE, LIMITS};
 
@@ -65,9 +67,64 @@ fn regression_the_prefix_cache_beside_resident_experts_is_inside_the_limit() {
     // One that was asked for pages the experts, when there is a file.
     let options = file.and(asked);
     assert!(loaded(&bytes, takes + GIB, &options).unwrap().paged().is_none());
-    let paged = loaded(&bytes, takes + GIB - 1, &options).unwrap();
+    let paged = on(INEXACT, || loaded(&bytes, takes + GIB - 1, &options)).unwrap();
     assert_eq!(budget(&paged), sizes.memory_bytes - 1);
     assert_cache(&paged, GIB, "all that was asked for");
+}
+
+#[test]
+fn regression_the_experts_that_auto_pages_may_be_over_the_limit() {
+    // regression: GLM 4.5 Air had 23 GiB for its experts and left 18 GiB of the machine unused.
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    let least = sizes.least(takes);
+    let auto = |limits, cap| on(limits, || loaded(&bytes, cap, &file.and(json!({}))));
+
+    let plenty = auto(with_left(u64::MAX), least + 100).unwrap();
+    assert_eq!(budget(&plenty), sizes.max_budget(), "no more than all of them can use");
+    assert_cache(&plenty, 100, "the limit holds for what is not given back");
+    assert_eq!(refusal(auto(with_left(u64::MAX), least - 1)).kind, Kind::CpuMemoryExceeded);
+    assert!(auto(with_left(u64::MAX), takes).unwrap().paged().is_none());
+
+    // Half of what is left is the reserve.
+    let room = takes - 1;
+    let some = auto(with_left(2 * room), least + 100).unwrap();
+    assert!(budget(&some) > sizes.min_budget + 100, "{}", budget(&some));
+    assert_cache(&some, 100, "beside less room");
+    assert!(sizes.others(takes) + budget(&some) + 100 <= room, "all of it fits the machine");
+
+    for limits in [INEXACT, Limits { available: None, ..INEXACT }, Limits { available: None, exact: true, ..INEXACT }] {
+        let kept = auto(limits, least + 100).unwrap();
+        assert!(budget(&kept) <= sizes.min_budget + 100, "{limits:?}: {}", budget(&kept));
+    }
+}
+
+#[test]
+fn regression_a_prefix_cache_that_was_asked_for_beside_experts_over_the_limit_is_inside_it() {
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    let cap = sizes.least(takes) + GIB;
+    let paged = loaded(&bytes, cap, &file.and(json!({ "prefixCacheBudgetBytes": GIB }))).unwrap();
+    assert_eq!(budget(&paged), sizes.max_budget());
+    assert_cache(&paged, GIB, "all that was asked for");
+    let kept = sizes.others(takes) + budget(&paged) - paged.paged().unwrap().spare_bytes();
+    assert!(kept + GIB <= cap, "{kept} bytes are never given back");
+}
+
+#[test]
+fn regression_a_draft_beside_experts_over_the_limit_is_inside_it() {
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    let options = file.and(json!({ "draftModel": { "totalBytes": bytes.len() } }));
+    let with_draft = |cap| load_from(&mut Streams::of(&[&bytes, &bytes]), cap, &options).unwrap();
+    let least = sizes.least(with_draft(u64::MAX).takes);
+    let both = with_draft(least + takes);
+    assert_drafts(&both);
+    assert_cache(&both, 0, "the draft goes before a cache of the default size");
+    assert_eq!(budget(&both), sizes.max_budget(), "the machine has room for both");
+    let over = with_draft(least + takes - 1);
+    assert_eq!(refused_draft(&over), Kind::CpuMemoryExceeded);
+    assert_eq!(budget(&over), sizes.max_budget());
 }
 
 #[test]

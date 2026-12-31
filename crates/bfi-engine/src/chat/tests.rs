@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bfi_models::{Logits, Model, SeqState, Session, StateLayout};
 
 use super::*;
-use crate::test_support::block_on;
+use crate::test_support::{block_on, TestHost};
 
 const V: usize = 64;
 const CTX: usize = 128;
@@ -84,14 +84,6 @@ impl Model for Toy {
     }
 }
 
-struct TestHost;
-impl Host for TestHost {
-    fn now_secs(&self) -> u64 {
-        0
-    }
-    async fn yield_now(&self) {}
-}
-
 fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {
     toy_runner(recurrent, V, None)
 }
@@ -99,7 +91,7 @@ fn runner(recurrent: bool) -> (Runner, Arc<AtomicUsize>) {
 fn toy_runner(recurrent: bool, vocab: usize, skew: Option<usize>) -> (Runner, Arc<AtomicUsize>) {
     let forwarded = Arc::new(AtomicUsize::new(0));
     let model = Toy { ctx: CTX, recurrent, forwarded: forwarded.clone(), vocab, skew };
-    (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap(), crate::runner::CPU_PREFILL_YIELD_TOKENS), forwarded)
+    (Runner::Cpu(Session::try_new(Box::new(model), 0).unwrap(), crate::runner::CPU_PREFILL_YIELD_TOKENS.into()), forwarded)
 }
 
 /// A prompt of `n` tokens from `salt` (distinct salts share no prefix).
@@ -375,10 +367,10 @@ fn regression_cpu_prefill_polls_for_abort_between_larger_groups_and_keeps_the_ta
     let ids = prompt(67, 1);
     let (mut baseline, _) = runner(false);
     let expected = block_on(prefill(&mut baseline, &ids, &TestHost, &|| false)).unwrap();
-    for group in [8, 16, 32] {
+    for group in [8usize, 16, 32] {
         let (mut model, forwarded) = runner(false);
         match &mut model {
-            Runner::Cpu(_, limit) => *limit = group,
+            Runner::Cpu(_, passes) => *passes = group.into(),
             #[cfg(feature = "webgpu")]
             Runner::Gpu(_) => unreachable!(),
         }
