@@ -6,13 +6,17 @@ Run GGUF models inside a Node process, such as an editor's extension host, with 
 npm install @seanhogg/bfi-node
 ```
 
-- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families on every core,
+- **CPU:** runs the `mamba`, `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families on every core,
   including PrismML's 1-bit **Bonsai**.
 - **GPU:** runs `qwen3` files in selected formats on **native wgpu** (Vulkan; Metal on macOS).
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
 
 It exposes the same `BfiEngine` class as `@seanhogg/bfi-web` (Builderforce spec 34 §3.1), so a
 host's `bfi` page engine takes either module.
+
+Mamba-1 GGUFs use the CPU. The F16 Mamba-130M base checkpoint has no chat template.
+Every layer uses fixed recurrent state. See `BfiContextShape` for the sequence budget.
+Mamba adapters, Mamba-2 and Mamba-3 are unsupported.
 
 The engine is `bfi-engine` — the state machine, load, chat and `contextFor` that
 `bfi-web` runs in a browser. This crate is its napi face: one engine thread per engine

@@ -7,7 +7,7 @@ npm install @seanhogg/bfi-web
 ```
 
 - **WebGPU:** runs `qwen3` files in selected formats, such as PrismML's 1-bit **Bonsai** (GGUF `Q1_0`).
-- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families, and is the
+- **CPU** (wasm SIMD128): runs the `mamba`, `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families, and is the
   fallback when there is no GPU. No published `glm4moe` model fits in a browser's 4 GiB.
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
 
@@ -182,7 +182,7 @@ const info = await engine.load(baseRes.body!, baseBytes, onProgress, {
 ```
 
 - The adapter's bytes are read **first**, before the base GGUF; progress restarts at 0 for the base.
-- Every family the CPU runs takes one, except `qwen3moe` and `glm4moe`. Each target (`q/k/v/o_proj`, `gate/up/down_proj`; phi3's
+- Every family the CPU runs takes one, except `mamba`, `qwen3moe` and `glm4moe`. Each target (`q/k/v/o_proj`, `gate/up/down_proj`; phi3's
   `qkv_proj` and `gate_up_proj`; qwen35's `linear_attn.*`) gets `W += scale·B·A`
   with `scale = alpha/r` (`alpha/sqrt(r)` with rsLoRA). A merged tensor is held as f32
   (4 bytes per weight), counted toward the CPU memory limit.
@@ -293,6 +293,9 @@ bytes are read once, so the host loads the file again on a `cpu` engine.
 here and in the native engine with the same answers (`scripts/family-check.mjs`), and the native
 engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about them:
 
+- `mamba` covers Mamba-1. The F16 Mamba-130M base checkpoint has no chat template.
+  Every layer uses fixed recurrent state. See `BfiContextShape` for the sequence budget.
+  Mamba-2 and Mamba-3 are unsupported.
 - `llama` also covers Mistral files. That check ran a small base model whose file has no chat
   template (TinyMistral 248M), so no Mistral chat model has been checked.
 - `qwen35` was checked with Qwen 3.5 0.8B and with Bonsai 2 at 2B and 4B, no larger file. Bonsai 2

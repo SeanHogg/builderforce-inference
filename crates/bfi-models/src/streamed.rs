@@ -29,6 +29,7 @@ use crate::family::registry::DEEPSEEK2;
 use crate::family::registry::{GEMMA3, GLM4MOE, LLAMA, PHI3, QWEN3MOE};
 use crate::kv_plan::SequenceShape;
 use crate::lora::LoraAdapter;
+use crate::mamba;
 use crate::moe::{ExpertStore, MoeSpec};
 use crate::qwen3::{self, Qwen3Config};
 use crate::qwen35;
@@ -48,14 +49,42 @@ pub(crate) fn required(take: &mut Take<'_>, backend: &dyn Backend, name: &str) -
     take(backend, name)?.with_context(|| format!("missing tensor {name}"))
 }
 
+/// State whose context limit is set once the host has budgeted the sequence.
+pub(crate) enum StreamContext<'a> {
+    Attention(&'a mut Qwen3Config),
+    Recurrent { shape: SequenceShape, limit: &'a mut usize },
+}
+
+impl StreamContext<'_> {
+    pub(crate) fn configure(self, n_ctx: usize, kv: DType) {
+        match self {
+            Self::Attention(base) => {
+                base.cap_context(n_ctx);
+                base.set_kv_dtype(kv);
+            }
+            Self::Recurrent { limit, .. } => *limit = n_ctx.min(*limit).max(1),
+        }
+    }
+}
+
 /// A family's parsed header, ready to become a model once its tensors have arrived.
 pub(crate) trait StreamedConfig: Send {
-    /// The attention config, whose served context and KV type the load sets.
-    fn attention(&mut self) -> &mut Qwen3Config;
+    fn context(&mut self) -> StreamContext<'_>;
+
+    /// Only attention families can load experts.
+    fn attention(&mut self) -> anyhow::Result<&mut Qwen3Config> {
+        match self.context() {
+            StreamContext::Attention(base) => Ok(base),
+            StreamContext::Recurrent { .. } => bail!("a recurrent-only model has no attention layers"),
+        }
+    }
 
     /// What a sequence of the model keeps at its trained context.
     fn sequence_shape(&mut self) -> SequenceShape {
-        self.attention().kv_shape().into()
+        match self.context() {
+            StreamContext::Attention(base) => base.kv_shape().into(),
+            StreamContext::Recurrent { shape, .. } => shape,
+        }
     }
 
     /// `adapter`, whose deltas are to plain weights, for weights the file stores in another
@@ -106,6 +135,7 @@ static FAMILIES: &[StreamedFamily] = &[
         backends: &[StreamBackend::Cpu, StreamBackend::WebGpu],
         open: |header| Ok(Box::new(qwen3::dense_config(header)?)),
     },
+    StreamedFamily { name: mamba::ARCH_NAME, backends: &[StreamBackend::Cpu], open: mamba::open_streamed },
     // Mistral files too.
     StreamedFamily { name: LLAMA.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&LLAMA, header) },
     StreamedFamily { name: GEMMA3.name, backends: &[StreamBackend::Cpu], open: |header| open_streamed(&GEMMA3, header) },

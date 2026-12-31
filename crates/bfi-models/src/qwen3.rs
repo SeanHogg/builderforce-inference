@@ -18,7 +18,7 @@ use crate::lora::LoraAdapter;
 #[cfg(any(test, feature = "webgpu"))]
 use crate::lora::StreamMerge;
 use crate::step_memory::{Products, StepMemory, Values};
-use crate::streamed::{Assemble, StreamedConfig, Take};
+use crate::streamed::{Assemble, StreamContext, StreamedConfig, Take};
 use crate::rope_scaling::RopeScaling;
 use crate::tutil;
 use crate::weights::{check_in_out, refuse_biases, WeightSource};
@@ -277,8 +277,8 @@ pub(crate) fn assemble(
 }
 
 impl StreamedConfig for Qwen3Config {
-    fn attention(&mut self) -> &mut Qwen3Config {
-        self
+    fn context(&mut self) -> StreamContext<'_> {
+        StreamContext::Attention(self)
     }
 }
 

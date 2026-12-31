@@ -9,7 +9,9 @@ use super::*;
 /// A small file of every streamed family.
 fn toys() -> Vec<(&'static str, Vec<u8>)> {
     let hybrid = Hybrid::quantized(TYPE_Q8_0);
+    let (meta, tensors) = crate::mamba::fixture::parts(false);
     let mut toys = vec![
+        ("mamba", write_gguf(&meta, &tensors).unwrap()),
         ("qwen3", synthetic_qwen3_two_layer()),
         ("qwen35", write_gguf(&hybrid.meta, &hybrid.tensors).unwrap()),
     ];
@@ -36,7 +38,7 @@ fn regression_a_header_says_what_a_loaded_sequence_keeps_in_every_family() {
         let shape = sequence_shape(header).unwrap();
         let loader = StreamLoader::new(Arc::new(CpuBackend), header).unwrap();
         assert_eq!(loader.sequence_shape(), shape, "{arch}: the streamed load");
-        assert_eq!(shape.recurrent_bytes > 0, arch == "qwen35", "{arch}");
+        assert_eq!(shape.recurrent_bytes > 0, matches!(arch, "qwen35" | "mamba"), "{arch}");
 
         let kept = kv_plan::kv_bytes_per_token(&shape.kv, false) * TOKENS as u64 + shape.recurrent_bytes;
         let mut session = crate::test_fixtures::stream_session(&gguf, None, 8).unwrap();

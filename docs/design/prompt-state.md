@@ -4,9 +4,11 @@
 
 A model file determines the architecture, vocabulary and chat template. Choose a file the target backend supports. Keep its tokenizer and any adapter tied to that checkpoint. Compare answer quality on the workload before comparing timing. A faster small model may fail the task.
 
-The native host file loader accepts Mamba-1 GGUF with architecture `mamba`, standard projections, F32 convolution and A weights, and no dt/B/C RMS normalization. It accepts tied or separate output heads. Adapters, Mamba-2, Mamba-3 and streamed Node or browser loads of these files are outside this implementation. A base checkpoint without a chat template is suitable for raw text completion. The existing `qwen35` decoder uses gated delta layers and full attention. It exercises a different code path.
+The native file loader and the Node and browser CPU stream loaders accept Mamba-1 GGUF with architecture `mamba`, standard projections, F32 convolution and A weights, and no dt/B/C RMS normalization. They accept tied or separate output heads. Mamba adapters, Mamba-2, Mamba-3 and Mamba on WebGPU remain unsupported. A base checkpoint without a chat template is suitable for raw text completion. The existing `qwen35` decoder uses gated delta layers and full attention. It exercises a different code path.
 
 The [Mamba-1 reference fixture](https://huggingface.co/mradermacher/Mamba-130M-GGUF/tree/499448714df0a20b054780e9f3f86766810a7df7) is `Mamba-130M.f16.gguf`, SHA-256 `796c4b341055dc9cd9efd8ead79721be26dd288f82ef92c71bba2f145158b602`. Each layer retains a causal convolution tail and selective state for each channel. That takes `4 × layers × inner × (conv − 1 + state)` bytes, or 2,801,664 bytes per sequence on this fixture. Model weights, temporary work, snapshots, token IDs and logits are additional costs. A recurrent snapshot can resume only at its exact end.
+
+For `BfiEngine.contextFor` use the CPU backend, set `kvHeads` and `headDim` to zero and set `recurrentLayers` equal to `layers`. For this fixture each of the 24 layers keeps 116,736 bytes. When the fixed state fits the sequence budget, the whole trained context is available. Below 2,801,664 bytes the prediction is zero and the load fails with `cpu_memory_exceeded`. The host memory ceiling still applies to the entire model.
 
 ## Chat prefix reuse
 

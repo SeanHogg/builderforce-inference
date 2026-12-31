@@ -40,7 +40,7 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
             n_layer: layers as usize - recurrent as usize,
             n_head_kv: kv_heads as usize,
             head_dim: head_dim as usize,
-            // Every family a `load` here accepts has a value tensor.
+            // Every attention layer accepted here has a separate value tensor.
             values: KvValues::Separate,
             trained_ctx: trained as usize,
         },
@@ -50,8 +50,8 @@ pub fn context_for(o: &Value, profile: &HostProfile) -> usize {
     if o.get("backend").and_then(Value::as_str) == Some("cpu") {
         // What a CPU `load` serves: its KV type (`kvDtype`, as `load` parses it), no
         // storage-binding cap.
-        let kv = crate::load_options::LoadOptions::from_json(Some(o)).cpu_kv_dtype();
-        return shape.cpu_served_context(budget.unwrap_or(profile.cpu_kv_budget_bytes), kv);
+        let opts = crate::load_options::LoadOptions::from_json(Some(o));
+        return shape.cpu_served_context(opts.cpu_kv_budget(profile), opts.cpu_kv_dtype());
     }
     let budget = budget.unwrap_or(DEFAULT_KV_BUDGET_BYTES);
     let binding = num(o, "maxStorageBufferBindingSizeBytes").map(|v| v as u64);
@@ -105,6 +105,16 @@ mod tests {
         assert_eq!(of(hybrid(1 << 20)), 8_960);
         assert_eq!(of(json!({ "recurrentLayers": 21 })), 32_768, "the GPU's rule too: 9_216 with K/V in every layer");
         assert_eq!(of(json!({ "backend": "cpu", "recurrentLayers": 0 })), 2_304, "every layer has K/V");
+    }
+
+    #[test]
+    fn regression_mamba_needs_fixed_state_at_every_context() {
+        let of = |bytes| context_for(&json!({
+            "backend": "cpu", "kvHeads": 0, "headDim": 0, "trainedContext": 2048,
+            "layers": 24, "recurrentLayers": 24, "recurrentLayerBytes": 116_736, "kvBudgetBytes": bytes,
+        }), &HostProfile::WASM);
+        assert_eq!(of(2_801_664), 2048);
+        assert_eq!(of(2_801_663), 0);
     }
 
     #[test]

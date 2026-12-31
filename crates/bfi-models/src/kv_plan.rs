@@ -91,6 +91,10 @@ impl SequenceShape {
 
     /// [`cpu_served_context`] in a budget that also holds the recurrent layers' state.
     pub fn cpu_served_context(&self, budget_bytes: u64, kv: DType) -> usize {
+        // Without attention, shortening the context cannot shrink this allocation.
+        if self.kv.n_layer == 0 && self.recurrent_bytes != 0 {
+            return if self.recurrent_bytes <= budget_bytes { self.kv.trained_ctx } else { 0 };
+        }
         cpu_served_context(&self.kv, self.kv_budget(budget_bytes), kv)
     }
 

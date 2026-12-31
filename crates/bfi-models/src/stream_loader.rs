@@ -77,7 +77,7 @@ impl StreamLoader {
         }
         let experts = match cfg.moe() {
             Some(spec) => {
-                let base = cfg.attention();
+                let base = cfg.attention()?;
                 Some(ArrivingExperts::of(header, &spec, base.n_layer, base.n_embd)?)
             }
             None => None,
@@ -102,7 +102,7 @@ impl StreamLoader {
             return Err(no_experts(file.header().architecture().unwrap_or_default()));
         };
         let room = Room::of(&sizes, budget)?;
-        let base = self.cfg.attention();
+        let base = self.cfg.attention()?;
         let layers = (base.n_layer, base.n_embd);
         let experts = PagedExperts::open(&WeightSource::new(file, None), Arc::clone(&self.backend), &spec, layers, &sizes, room)?;
         let stats = experts.stats();
@@ -148,8 +148,7 @@ impl StreamLoader {
         if let Some(experts) = experts.filter(|_| !paged) {
             cfg.set_experts(Arc::new(experts.finish()?));
         }
-        cfg.attention().cap_context(n_ctx);
-        cfg.attention().set_kv_dtype(kv_dtype);
+        cfg.context().configure(n_ctx, kv_dtype);
         let model = cfg.assemble_boxed(backend, &mut |_, name| Ok(tensors.remove(name)))?;
         Session::try_new(model, params)
     }
@@ -157,3 +156,5 @@ impl StreamLoader {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::streamed;

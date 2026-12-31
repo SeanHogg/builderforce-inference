@@ -37,14 +37,14 @@ fn regression_support_lists_the_architectures_of_each_backend() {
         backends["cpu"],
         json!({
             "supported": true, "simd": true, "threads": 4, "kvBudgetBytes": 1, "maxMemoryBytes": 2,
-            "architectures": ["qwen3", "llama", "gemma3", "phi3", "qwen35", "qwen3moe", "glm4moe"],
+            "architectures": ["qwen3", "mamba", "llama", "gemma3", "phi3", "qwen35", "qwen3moe", "glm4moe"],
             "weightTypes": ["F32", "F16", "Q4_0", "Q5_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "PQ2_0", "PTQ1_0", "Q1_0"],
         })
     );
     let none = support(AdapterInfo::unsupported("no adapter"));
     assert_eq!(none["backends"]["webgpu"]["architectures"], json!([]));
     assert_eq!(none["backends"]["webgpu"]["weightTypes"], json!([]));
-    assert_eq!(none["backends"]["cpu"]["architectures"], json!(["qwen3", "llama", "gemma3", "phi3", "qwen35", "qwen3moe", "glm4moe"]));
+    assert_eq!(none["backends"]["cpu"]["architectures"], json!(["qwen3", "mamba", "llama", "gemma3", "phi3", "qwen35", "qwen3moe", "glm4moe"]));
 }
 
 /// A GGUF in small chunks, counting the bytes a load took.
@@ -93,4 +93,19 @@ fn regression_a_load_accepts_the_listed_architectures_and_refuses_others_at_the_
         assert_eq!(error, format!("load_failed: architecture '{arch}' is not supported by the CPU engine ({only} only)"));
         assert!(read <= 1024, "{arch}: refused after {read} bytes, with weights read");
     }
+}
+
+#[path = "../../bfi-models/src/mamba/fixture.rs"]
+mod mamba_fixture;
+
+#[test]
+fn regression_mamba_load_refuses_a_budget_below_fixed_state() {
+    let (meta, tensors) = mamba_fixture::parts(false);
+    let mut source = Chunks { file: write_gguf(&meta, &tensors).unwrap(), at: 0 };
+    let total = source.file.len() as f64;
+    let opts = LoadOptions { kv_budget_bytes: Some(127), ..Default::default() };
+    let mut progress = |_, _| ();
+    let load = crate::load_host::load(&HostProfile::WASM, &mut source, total, &mut progress, opts, None);
+    let error = block_on(load).err().expect("a fixed state cannot shrink").to_string();
+    assert!(error.contains("cpu_memory_exceeded: 128 bytes of recurrent state exceed kvBudgetBytes (127)"), "{error}");
 }

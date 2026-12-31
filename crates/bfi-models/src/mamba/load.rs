@@ -5,12 +5,14 @@ use anyhow::{ensure, Context, Result};
 use bfi_gguf::{MetaValue, TYPE_BF16, TYPE_F16, TYPE_F32};
 
 use super::{Arc, Backend, Config, GgufFile, Layer, Mamba, Model, ModelHeader, ARCH_NAME};
+use crate::streamed::{required, Assemble, StreamContext, StreamedConfig, Take};
 use crate::weights::{placed_type, WeightSource};
 
 fn dimension(h: &ModelHeader, key: &str, max: usize) -> Result<usize> {
     let name = format!("{ARCH_NAME}.{key}");
-    let value = h.get(&name).filter(|v| !matches!(v, MetaValue::Bool(_))).and_then(MetaValue::as_u64)
-        .with_context(|| format!("missing or invalid GGUF metadata {name}"))?;
+    let raw = h.get(&name).with_context(|| format!("missing GGUF metadata {name}"))?;
+    ensure!(!matches!(raw, MetaValue::Bool(_)), "invalid GGUF metadata {name}");
+    let value = raw.as_u64().with_context(|| format!("invalid GGUF metadata {name}"))?;
     ensure!((1..=max as u64).contains(&value), "{name} {value} is outside 1..={max}");
     Ok(value as usize)
 }
@@ -46,7 +48,8 @@ pub(super) fn config(h: &ModelHeader) -> Result<Config> {
     if let Some(tokens) = h.get("tokenizer.ggml.tokens") {
         ensure!(matches!(tokens, MetaValue::Array(items) if items.len() == vocab), "mamba: token table size differs from embedding");
     }
-    let c = Config { layers, width, vocab, ctx, inner, state, conv, rank, eps };
+    let untied = h.tensor("output.weight").is_ok();
+    let c = Config { layers, width, vocab, ctx, inner, state, conv, rank, eps, untied };
     validate(h, &c)?;
     Ok(c)
 }
@@ -66,8 +69,7 @@ fn validate(h: &ModelHeader, c: &Config) -> Result<()> {
     };
     check("token_embd.weight", &[c.width, c.vocab], false)?;
     check("output_norm.weight", &[c.width], false)?;
-    let untied = h.tensor("output.weight").is_ok();
-    if untied {
+    if c.untied {
         check("output.weight", &[c.width, c.vocab], false)?;
     }
     for i in 0..c.layers {
@@ -83,32 +85,47 @@ fn validate(h: &ModelHeader, c: &Config) -> Result<()> {
         layer("ssm_d", &[c.inner], false)?;
         layer("ssm_out.weight", &[c.inner, c.width], false)?;
     }
-    ensure!(h.tensors.len() == 2 + usize::from(untied) + 10 * c.layers, "mamba: unexpected extra tensors");
+    ensure!(h.tensors.len() == 2 + usize::from(c.untied) + 10 * c.layers, "mamba: unexpected extra tensors");
     Ok(())
 }
 
 pub(super) fn model(file: &GgufFile, backend: Arc<dyn Backend>) -> Result<Box<dyn Model>> {
     let cfg = config(file.header())?;
     let src = WeightSource::new(file, None);
-    let b = backend.as_ref();
-    let embedding = src.load(b, "token_embd.weight")?;
-    let norm = src.load(b, "output_norm.weight")?;
-    let output = src.optional(b, "output.weight")?;
-    let mut layers = Vec::with_capacity(cfg.layers);
-    for i in 0..cfg.layers {
-        let get = |name| src.load(b, &format!("blk.{i}.{name}"));
-        layers.push(Layer {
-            norm: get("attn_norm.weight")?,
-            input: get("ssm_in.weight")?,
-            kernel: get("ssm_conv1d.weight")?,
-            bias: get("ssm_conv1d.bias")?,
-            x: get("ssm_x.weight")?,
-            dt: get("ssm_dt.weight")?,
-            dt_bias: get("ssm_dt.bias")?,
-            a: get("ssm_a")?,
-            d: get("ssm_d")?,
-            output: get("ssm_out.weight")?,
-        });
+    Ok(Box::new(cfg.assemble(backend, &mut |b, name| src.optional(b, name))?))
+}
+
+impl StreamedConfig for Config {
+    fn context(&mut self) -> StreamContext<'_> {
+        StreamContext::Recurrent { shape: self.shape(), limit: &mut self.ctx }
     }
-    Ok(Box::new(Mamba { backend, recurrent: vec![true; cfg.layers], cfg, embedding, norm, output, layers }))
+}
+
+impl Assemble for Config {
+    type Built = Mamba;
+
+    fn assemble(self, backend: Arc<dyn Backend>, take: &mut Take<'_>) -> Result<Mamba> {
+        let cfg = self;
+        let b = backend.as_ref();
+        let embedding = required(take, b, "token_embd.weight")?;
+        let norm = required(take, b, "output_norm.weight")?;
+        let output = cfg.untied.then(|| required(take, b, "output.weight")).transpose()?;
+        let mut layers = Vec::with_capacity(cfg.layers);
+        for i in 0..cfg.layers {
+            let mut get = |name| required(take, b, &format!("blk.{i}.{name}"));
+            layers.push(Layer {
+                norm: get("attn_norm.weight")?,
+                input: get("ssm_in.weight")?,
+                kernel: get("ssm_conv1d.weight")?,
+                bias: get("ssm_conv1d.bias")?,
+                x: get("ssm_x.weight")?,
+                dt: get("ssm_dt.weight")?,
+                dt_bias: get("ssm_dt.bias")?,
+                a: get("ssm_a")?,
+                d: get("ssm_d")?,
+                output: get("ssm_out.weight")?,
+            });
+        }
+        Ok(Mamba { backend, recurrent: vec![true; cfg.layers], cfg, embedding, norm, output, layers })
+    }
 }

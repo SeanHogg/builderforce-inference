@@ -14,12 +14,19 @@ use crate::lora::LoraAdapter;
 use crate::state::{Logits, SeqState, StateLayout};
 use crate::step_memory::StepMemory;
 
+#[cfg(test)]
+pub(crate) mod fixture;
 mod load;
 mod scan;
 #[cfg(test)]
 mod tests;
 
-const ARCH_NAME: &str = "mamba";
+pub(crate) const ARCH_NAME: &str = "mamba";
+
+pub(crate) fn open_streamed(h: &ModelHeader) -> Result<Box<dyn crate::streamed::AssembleBoxed>> {
+    Ok(Box::new(load::config(h)?))
+}
+
 struct MambaArch;
 inventory::submit! { ArchReg(&MambaArch) }
 
@@ -33,6 +40,7 @@ struct Config {
     conv: usize,
     rank: usize,
     eps: f32,
+    untied: bool,
 }
 
 impl Config {

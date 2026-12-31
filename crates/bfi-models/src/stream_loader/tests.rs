@@ -19,7 +19,7 @@ fn cpu() -> Arc<dyn Backend> {
 }
 
 /// Stream `bytes` into a loader in `chunk`-byte pieces, as `ReadableStream` chunks arrive.
-fn streamed(bytes: &[u8], chunk: usize) -> StreamLoader {
+pub(crate) fn streamed(bytes: &[u8], chunk: usize) -> StreamLoader {
     let mut stream = TensorStream::new();
     let mut loader: Option<StreamLoader> = None;
     let feed = |stream: &TensorStream, loader: &mut Option<StreamLoader>, done: Vec<bfi_gguf::StreamedTensor>| {
@@ -227,7 +227,7 @@ fn regression_a_load_and_a_prompt_do_not_need_the_memory_of_the_whole_context() 
     let prompt: Vec<u32> = (0..300).map(|i| i % 16).collect();
     let run = |n_ctx: usize| {
         let mut loader = streamed(&bytes, 4096);
-        loader.cfg.attention().n_ctx = n_ctx;
+        loader.cfg.attention().unwrap().n_ctx = n_ctx;
         let mut session = loader.finish(usize::MAX, DType::F32).unwrap();
         assert_eq!(session.n_ctx(), n_ctx);
         let first = session.forward(&prompt[..5]).unwrap();

@@ -12,9 +12,9 @@ Run open models on your own machine, and give coding agents fast local code cont
 | `bf-context` | Code search, repo maps and prompt compression over loopback | [Commands](#bf-context-commands) |
 | BuilderForce Desktop | Desktop app with the engine built in | [BuilderForce Desktop](#builderforce-desktop) |
 
-See [prompt processing and recurrent state](docs/design/prompt-state.md) for native Mamba-1 support, prefix reuse and CPU chat measurements.
+See [prompt processing and recurrent state](docs/design/prompt-state.md) for Mamba-1 support, prefix reuse and CPU chat measurements.
 
-The CPU engine loads `mamba` (native file loading only), `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` and `deepseek2` are compared with llama.cpp on the first three blocks of real models). Llama 3.1+ and
+The CPU engine loads `mamba` (Mamba-1 on CPU, including Node and browser streams), `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe` and `deepseek2` GGUF files (`glm4moe` and `deepseek2` are compared with llama.cpp on the first three blocks of real models). Llama 3.1+ and
 long-context Phi-3 RoPE scaling are refused for now. It reads tensors in `F32`, `F16`, `BF16`, `Q4_0`,
 `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` and the 1-bit and ternary Bonsai types, which covers the
 `Q4_K_M` files of these families whose headers were checked.

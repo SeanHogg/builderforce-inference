@@ -16,8 +16,7 @@ use crate::hadamard::Folding;
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::layer_kinds::{is_mtp_name, run_layers};
 use crate::lora::LoraAdapter;
-use crate::qwen3::Qwen3Config;
-use crate::streamed::{required, Assemble, StreamedConfig, Take};
+use crate::streamed::{required, Assemble, StreamContext, StreamedConfig, Take};
 use crate::weights::refuse_biases;
 
 /// Default 3+1 hybrid: full attention iff `(il + 1) % 4 == 0` (~25%).
@@ -60,8 +59,8 @@ pub(crate) fn parse_config(h: &ModelHeader) -> anyhow::Result<Qwen35Config> {
 }
 
 impl StreamedConfig for Qwen35Config {
-    fn attention(&mut self) -> &mut Qwen3Config {
-        &mut self.base
+    fn context(&mut self) -> StreamContext<'_> {
+        StreamContext::Attention(&mut self.base)
     }
 
     fn sequence_shape(&mut self) -> SequenceShape {

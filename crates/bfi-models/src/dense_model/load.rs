@@ -23,7 +23,7 @@ use crate::{
     moe::{ExpertBudget, ExpertSizes, ExpertStats, PagedExperts, Room},
 };
 use crate::qwen3::Qwen3Config;
-use crate::streamed::{required, Assemble, AssembleBoxed, StreamedConfig, Take};
+use crate::streamed::{required, Assemble, AssembleBoxed, StreamContext, StreamedConfig, Take};
 use crate::weights::WeightSource;
 
 /// Load `file` as `family`, merging `adapter` (if any) as weights are placed.
@@ -85,8 +85,8 @@ pub(crate) fn open_streamed(family: &'static Family, h: &ModelHeader) -> anyhow:
 }
 
 impl StreamedConfig for Streamed {
-    fn attention(&mut self) -> &mut Qwen3Config {
-        &mut self.cfg.base
+    fn context(&mut self) -> StreamContext<'_> {
+        StreamContext::Attention(&mut self.cfg.base)
     }
 
     fn moe(&self) -> Option<MoeSpec> {

@@ -9,7 +9,7 @@
  *
  *   node scripts/family-check.mjs --bfi <bfi> --node <package dir> --web <dir of bfi_web.js>
  *     --dir <models> [--quantize <llama-quantize>] [--template-tools <template_tools>]
- *     <name in bench/models.mjs>...
+ *     <name in bench/models.mjs or mamba>...
  *
  * With `--template-tools` (crates/bfi-runtime/examples/template_tools.rs) each model's line about
  * whether its chat template renders offered tools is printed, and added to CI's job summary.
@@ -52,12 +52,20 @@ const SHORT = { prompt: 'What is the capital of France? Answer with one word.', 
 const END_MARKER = /<\|\w+\|>|<end_of_turn>|<\/s>/;
 /** For a model that always thinks first (Bonsai 2: some 100 tokens here): long enough to be the only one. */
 const THOUGHT = { ...SHORT, max: 160, within: 140, limitMs: 25 * MINUTE };
+// The F16 base checkpoint compared against llama.cpp b13628 in run 52822343856.
+const MAMBA = {
+  name: 'mamba', repo: 'mradermacher/Mamba-130M-GGUF', file: 'Mamba-130M.f16.gguf',
+  rev: '499448714df0a20b054780e9f3f86766810a7df7',
+  sha256: '796c4b341055dc9cd9efd8ead79721be26dd288f82ef92c71bba2f145158b602',
+};
 /** The questions of a model that is not asked those two. */
 const QUESTIONS = {
   // It thinks first, for longer than that, unless told not to.
   qwen3: [LONG, { ...SHORT, prompt: `${SHORT.prompt} /no_think` }],
   // The file has no chat template: nothing tells the model that its turn is over.
   'llama-mistral': [LONG],
+  // Another base checkpoint. Compare completions including multibyte input.
+  mamba: [LONG, { ...LONG, prompt: 'const café = 42; // 東京' }],
   // A merge tuned to write fiction: nothing says that it ends a short answer in time. Its 0.9 GB
   // are whole in Chrome's 4 GiB, which a full-size file of this family is too large for.
   qwen3moe: [LONG],
@@ -190,7 +198,8 @@ const report = (result) => {
   failed += result.startsWith('ok') ? 0 : 1;
 };
 if (templateTools !== undefined) summarize('### Offered tools in chat templates\n');
-for (const model of pickModels(positionals)) {
+if (!positionals.length) throw new Error('no model named');
+for (const model of positionals.map((name) => name === MAMBA.name ? MAMBA : pickModels([name])[0])) {
   // Alone in its folder, which `bfi serve` takes as its store.
   const dir = resolve(values.dir, model.name);
   mkdirSync(dir, { recursive: true });

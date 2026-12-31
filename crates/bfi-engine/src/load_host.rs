@@ -114,19 +114,25 @@ impl CpuSink {
         let mut loader = StreamLoader::new_adapted(backend, header, self.adapter.clone()).map_err(failed)?;
         let shape = loader.sequence_shape();
         let planned = shape.cpu_served_context(self.kv_budget, self.kv_dtype);
+        if planned == 0 {
+            let why = format!("{} bytes of recurrent state exceed kvBudgetBytes ({})", shape.recurrent_bytes, self.kv_budget);
+            return Err(error(Kind::CpuMemoryExceeded, why));
+        }
         // Merged adapter targets are held as f32, not packed.
         let merged = self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header));
         let weights = weight_memory(header).map_err(failed)? + merged;
         let sizes = ExpertSizes::of(header).map_err(failed)?;
         let mut need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
-        if sizes.is_some() {
+        if sizes.is_some() || shape.kv.n_layer == 0 {
             need = need.saturating_add(step_bytes(header, &self.opts, self.kv_dtype, planned)?);
         }
         let cap = self.memory_cap;
         let over = || {
             let kept = kept(&shape, planned);
-            let budget = self.kv_budget;
-            let why = format!("{weights} bytes of weights + {kept} need {need} bytes, over this host's {cap} for the CPU backend; lower kvBudgetBytes ({budget})");
+            let mut why = format!("{weights} bytes of weights + {kept} need {need} bytes, over this host's {cap} for the CPU backend");
+            if shape.kv.n_layer != 0 {
+                why.push_str(&format!("; lower kvBudgetBytes ({})", self.kv_budget));
+            }
             error(Kind::CpuMemoryExceeded, why)
         };
         let settled = match &sizes {
@@ -201,6 +207,7 @@ fn counted_tokens(opts: &LoadOptions) -> usize {
 fn kept(shape: &SequenceShape, ctx: usize) -> String {
     match shape.recurrent_bytes {
         0 => format!("a {ctx}-token KV cache"),
+        bytes if shape.kv.n_layer == 0 => format!("{bytes} bytes of recurrent state"),
         bytes => format!("a {ctx}-token KV cache + {bytes} bytes of recurrent state"),
     }
 }

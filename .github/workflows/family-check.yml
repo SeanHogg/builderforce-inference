@@ -60,7 +60,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: models
-          key: family-check-${{ hashFiles('bench/models.mjs') }}
+          key: family-check-${{ hashFiles('bench/models.mjs', 'scripts/family-check.mjs') }}
       - name: Build bfi, the addon, the wasm artifact and the template report
         run: |
           set -euo pipefail
@@ -76,6 +76,12 @@ jobs:
       - name: The server's and the command line's tests
         run: cargo test --release -p bfi-server -p bfi
       - run: node --test bench/release-probe.test.mjs bench/run-probe.test.mjs
+      - name: Mamba-1 streamed in Node and Chrome, against the native file loader
+        run: |
+          set -euo pipefail
+          node scripts/family-check.mjs --bfi target/release/bfi --node crates/bfi-node --web crates/bfi-web/pkg --dir models mamba
+          export MAMBA_GGUF="$PWD/models/mamba/Mamba-130M.f16.gguf"
+          bash scripts/cargo-test-at-least.sh 1 --locked --release -p bfi-models --lib -- --ignored regression_real_mamba_stream_matches_file
       # bench/arch-parity.mjs compares the same files with llama.cpp. qwen3 is the control.
       # The two Bonsai 2 files take about half an hour together, too long for every push to main.
       - name: A long and a short answer, native, Node and Chrome
