@@ -1,5 +1,6 @@
 // The two shell wrappers CI runs the Rust tests through, against a stand-in `cargo`.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -78,4 +79,34 @@ test('a test failure is never run again, nor any other failure', () => {
     const run = retried([[text, 101], [result(2), 0]]);
     assert.deepEqual([run.status, run.calls], [101, 1], text);
   }
+});
+
+// `cargo test` builds every example and test of a crate, so one that needs the GPU feature must
+// say so in Cargo.toml, or gate the code itself. Otherwise the builds without that feature break.
+test('examples and tests that use GPU-only code declare the feature', () => {
+  const GPU_ONLY = /\bbfi_core::(resident|kernels)\b|\bload_resident_model\b|\bQwen3Resident|\bcubecl::/;
+  const crates = new URL('../crates/', import.meta.url);
+  const undeclared = [];
+  let checked = 0;
+  for (const crate of fs.readdirSync(crates)) {
+    const manifest = new URL(`${crate}/Cargo.toml`, crates);
+    if (!fs.existsSync(manifest)) continue;
+    const targets = fs.readFileSync(manifest, 'utf8').split(/^(?=\[)/m);
+    for (const [dir, kind] of [['examples', 'example'], ['tests', 'test']]) {
+      const folder = new URL(`${crate}/${dir}/`, crates);
+      if (!fs.existsSync(folder)) continue;
+      for (const file of fs.readdirSync(folder).filter((f) => f.endsWith('.rs'))) {
+        const source = fs.readFileSync(new URL(file, folder), 'utf8');
+        if (!GPU_ONLY.test(source) || /cfg\(.*feature = "(webgpu|test-hooks)"/.test(source)) continue;
+        checked += 1;
+        const name = `name = "${file.slice(0, -3)}"`;
+        const declared = targets.some(
+          (t) => t.startsWith(`[[${kind}]]`) && t.includes(name) && /^required-features = .*"(webgpu|test-hooks)"/m.test(t),
+        );
+        if (!declared) undeclared.push(`${crate}/${dir}/${file}`);
+      }
+    }
+  }
+  assert.ok(checked > 0, 'found no GPU-only example or test: has the pattern gone stale?');
+  assert.deepEqual(undeclared, [], 'add [[example]] or [[test]] with required-features to the crate\'s Cargo.toml');
 });
