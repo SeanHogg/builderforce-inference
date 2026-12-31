@@ -114,12 +114,13 @@ impl Gpu {
     #[cfg(not(target_family = "wasm"))]
     fn matmul_k(&self, w: &Weight, x: &DeviceTensor, n_tokens: usize) -> DeviceTensor {
         let y = self.empty_f32(n_tokens * w.n_out as usize);
-        let tile = gemm_k::tile(n_tokens);
-        let (count, row_stride) = gemm_k::cubes(w.n_out, n_tokens.div_ceil(tile) as u32);
+        let staged = n_tokens > gemm_k::MAX_TILE;
+        let (rows, tile) = if staged { (gemm_k::STAGE, gemm_k::STAGE) } else { (gemm_k::ROWS, gemm_k::tile(n_tokens)) };
+        let (count, row_stride) = gemm_k::cubes(w.n_out, rows as u32, n_tokens.div_ceil(tile) as u32);
         let (w, x, out) = (w.clone(), x.clone(), y.clone());
         self.launch(move |c| {
             macro_rules! launch {
-                ($k:path, $weights:expr) => {
+                ($k:path, $weights:expr $(, $tile:expr)?) => {
                     unsafe {
                         $k(
                             c,
@@ -133,16 +134,17 @@ impl Gpu {
                             w.n_in,
                             n_tokens as u32,
                             row_stride,
-                            tile,
+                            $($tile,)?
                         )
                     }
                 };
             }
-            if w.ggml_type == bfi_gguf::TYPE_Q4_K {
-                let vectors = unsafe { ArrayArg::from_raw_parts(w.handle.clone(), w.words / gemm_k::WIDTH) };
-                launch!(gemm_k::gemm_q4_k::launch_unchecked::<R>, vectors);
-            } else {
-                launch!(gemm_k::gemm_q6_k::launch_unchecked::<R>, warr(&w));
+            let vectors = || unsafe { ArrayArg::from_raw_parts(w.handle.clone(), w.words / gemm_k::WIDTH) };
+            match (w.ggml_type == bfi_gguf::TYPE_Q4_K, staged) {
+                (true, true) => launch!(gemm_k::gemm_staged_q4_k::launch_unchecked::<R>, vectors()),
+                (true, false) => launch!(gemm_k::gemm_q4_k::launch_unchecked::<R>, vectors(), tile),
+                (false, true) => launch!(gemm_k::gemm_staged_q6_k::launch_unchecked::<R>, warr(&w)),
+                (false, false) => launch!(gemm_k::gemm_q6_k::launch_unchecked::<R>, warr(&w), tile),
             }
         });
         y
