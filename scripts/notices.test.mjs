@@ -22,6 +22,7 @@ const MENTIONS_ONLY = {
   'bfi-gguf/src/header_cursor.rs': "undoes the padding ggml's writer gives a tensor's dims",
   'bfi-gguf/src/lib.rs': 'points at types/ (listed)',
   'bfi-models/src/header_shape.rs': "the same block limit as llama.cpp's loader",
+  'bfi-models/src/streamed.rs': 'says which families had their text compared with llama.cpp',
   'bfi-models/src/weights.rs': 'why an unread bias tensor is refused',
   'bfi-runtime/src/chat/render.rs': 'names the Jinja whitespace settings also used by llama.cpp and transformers',
   'bfi-runtime/src/engine/generate.rs': 'its output is compared with llama.cpp',
