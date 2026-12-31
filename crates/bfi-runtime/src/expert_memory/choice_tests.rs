@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::*;
 use crate::engine::{Engine, LoraDir, SpecDraft};
@@ -8,6 +9,8 @@ use crate::SampleParams;
 
 #[path = "room_tests.rs"]
 mod room;
+#[path = "shared_tests.rs"]
+mod shared;
 
 const GIB: u64 = 1 << 30;
 /// A byte for each token of a pass.
@@ -18,6 +21,8 @@ const AHEAD: u64 = PLANNED_CONTEXT as u64 / 8;
 thread_local! {
     /// The memory there is, for what this thread loads and asks.
     pub(crate) static GIVEN: Cell<Option<Limits>> = const { Cell::new(None) };
+    /// What is available later to a model that this thread loaded: plenty, until a test says less.
+    pub(crate) static AVAILABLE: Arc<AtomicU64> = Arc::new(AtomicU64::new(u64::MAX));
 }
 
 /// Run `load` in a machine of these `limits`. The machine before it is back afterwards, also when

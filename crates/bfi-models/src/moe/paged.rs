@@ -1,8 +1,10 @@
 //! Experts read from the file when a token needs them, for a model larger than memory
 //! (`docs/design/moe.md`, "Paging"). [`cache`] decides which stay, inside the budget; [`reader`]
-//! has the threads that read and place the others.
+//! has the threads that read and place the others; [`pressure`] cuts the budget while other
+//! programs need the memory.
 
 mod cache;
+mod pressure;
 mod reader;
 
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,6 +16,8 @@ use bfi_core::Backend;
 use bfi_gguf::TensorReader;
 
 use self::cache::Cache;
+pub use self::pressure::ExpertBudget;
+use self::pressure::{Sharing, Watcher};
 use self::reader::{Layer, Projection, Shared, State};
 use super::paged_sizes::{ExpertSize, ExpertSizes};
 use super::paged_stats::ExpertStats;
@@ -30,17 +34,20 @@ const BUFFER_SHARE: u64 = 8;
 const HALF_LIFE_PASSES: usize = 32;
 
 /// How a budget is divided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Room {
     budget: u64,
     readers: u64,
     /// For what the readers read into, one projection each.
     buffers: u64,
+    /// When other programs may cut the budget.
+    shared: Option<Sharing>,
 }
 
 impl Room {
     /// Divide `budget` for the experts of a model, refusing one that is too small for it.
-    pub(crate) fn of(sizes: &ExpertSizes, budget: u64) -> anyhow::Result<Self> {
+    pub(crate) fn of(sizes: &ExpertSizes, budget: impl Into<ExpertBudget>) -> anyhow::Result<Self> {
+        let ExpertBudget { bytes: budget, shared } = budget.into();
         let Some(spare) = budget.checked_sub(sizes.min_budget) else {
             let mib = |bytes: u64| bytes.div_ceil(1 << 20);
             bail!(
@@ -53,7 +60,7 @@ impl Room {
         let each = sizes.read_buffer;
         let affordable = 1 + spare / each;
         let readers = (budget / BUFFER_SHARE / each).min(affordable).clamp(1, MAX_READERS);
-        Ok(Self { budget, readers, buffers: readers * each })
+        Ok(Self { budget, readers, buffers: readers * each, shared })
     }
 }
 
@@ -62,6 +69,8 @@ pub(crate) struct PagedExperts {
     shared: Arc<Shared>,
     n_expert: usize,
     readers: Vec<JoinHandle<()>>,
+    /// Of a budget that other programs may cut, when the experts can do without a part of it.
+    watcher: Option<Watcher>,
 }
 
 impl PagedExperts {
@@ -106,14 +115,23 @@ impl PagedExperts {
             refused: Default::default(),
         });
         // Made first: dropped after a thread that did not start, it ends those that did.
-        let mut paged = Self { shared, n_expert: spec.n_expert, readers: Vec::new() };
+        let mut paged = Self { shared, n_expert: spec.n_expert, readers: Vec::new(), watcher: None };
         for (i, reader) in readers.into_iter().enumerate() {
             let shared = Arc::clone(&paged.shared);
             let thread = std::thread::Builder::new().name(format!("bfi-experts-{i}"));
             let thread = thread.spawn(move || shared.read_until_closed(reader)).context("starting a thread that reads experts")?;
             paged.readers.push(thread);
         }
+        if let Some(sharing) = room.shared.filter(|_| spare > 0) {
+            paged.watcher = Some(Watcher::start(Arc::clone(&paged.shared), sharing)?);
+        }
         Ok(paged)
+    }
+
+    /// Whether other programs may cut the budget.
+    #[cfg(test)]
+    pub(crate) fn is_watched(&self) -> bool {
+        self.watcher.is_some()
     }
 
     /// The counters, which outlive the experts.
@@ -183,6 +201,7 @@ impl ExpertStore for PagedExperts {
 impl Drop for PagedExperts {
     fn drop(&mut self) {
         self.shared.close();
+        drop(self.watcher.take());
         for reader in self.readers.drain(..) {
             // Its panics are answers to callers, so it has none of its own.
             let _ = reader.join();

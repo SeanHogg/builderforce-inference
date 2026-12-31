@@ -4,6 +4,19 @@
 /// than half of it: a small model fits in a small machine. Not measured.
 pub(super) const RESERVE_BYTES: u64 = 2 << 30;
 
+/// Says what is available for as long as a model is loaded, on whichever thread asks.
+#[cfg(not(test))]
+pub(crate) fn available_later() -> impl Fn() -> Option<u64> + Send + Sync + 'static {
+    bfi_core::available_memory_bytes
+}
+
+/// The machine of a test is that of the thread which loads.
+#[cfg(test)]
+pub(crate) fn available_later() -> impl Fn() -> Option<u64> + Send + Sync + 'static {
+    let available = super::choice::tests::AVAILABLE.with(std::sync::Arc::clone);
+    move || Some(available.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The memory there is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -32,10 +45,15 @@ impl Limits {
     /// The memory a model should stay in: what is available, less the reserve. Where the system
     /// does not say, half the budget: other programs may have the rest.
     pub(super) fn room(self) -> u64 {
-        match self.available {
-            Some(available) => available - RESERVE_BYTES.min(available / 2),
-            None => self.budget / 2,
+        match (self.available, self.reserve()) {
+            (Some(available), Some(reserve)) => available - reserve,
+            _ => self.budget / 2,
         }
+    }
+
+    /// What of the available memory is left to other programs.
+    pub(super) fn reserve(self) -> Option<u64> {
+        self.available.map(|available| RESERVE_BYTES.min(available / 2))
     }
 
     /// The memory a load may take before it is refused.

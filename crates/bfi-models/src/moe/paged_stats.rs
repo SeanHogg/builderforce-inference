@@ -15,9 +15,18 @@ pub struct ExpertStats {
     spare_bytes: u64,
     /// What of that is given up now.
     given_bytes: AtomicU64,
-    /// What of that the system had no memory for. It stays given up: nothing says when there is
-    /// more, and to fill the last of a machine's memory again would leave none for a pass.
+    /// What of that the system had no memory for. It stays given up until [`Self::saw_room`] finds
+    /// that there is more. Where nobody looks, that is for good: nothing says when there is, and to
+    /// fill the last of a machine's memory again would leave none for a pass.
     refused_bytes: AtomicU64,
+    /// How often something was refused while nothing was given up for it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    refusals: AtomicU64,
+    /// Looks in a row that found room since the last refusal.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    looks_with_room: AtomicU64,
+    /// What of that other programs need now.
+    others_bytes: AtomicU64,
     asked: AtomicU64,
     hits: AtomicU64,
     bytes_read: AtomicU64,
@@ -53,8 +62,9 @@ impl ExpertStats {
     }
 
     /// Leave `bytes` of the budget to what else the model keeps, as far as the experts can do
-    /// without; each call says all of it, so a smaller number gives the experts memory back. It
-    /// holds from the next expert that is asked for.
+    /// without; each call says all of it, so a smaller number gives the experts memory back. The
+    /// experts over it go when the next one is asked for, or at the next look at the machine's memory
+    /// where there is one, whichever comes first.
     pub fn give_up(&self, bytes: u64) {
         self.given_bytes.store(bytes.min(self.spare_bytes), Relaxed);
     }
@@ -64,10 +74,11 @@ impl ExpertStats {
         self.spare_bytes
     }
 
-    /// What of the budget the experts do without: what was asked of them, or what the system
-    /// refused them, whichever is more.
+    /// What of the budget the experts do without: what was asked of them, what the system refused
+    /// them, or what other programs need, whichever is most. Each is seen in what is available, so
+    /// their sum would count the same memory twice.
     pub(super) fn given_up(&self) -> u64 {
-        self.given_bytes.load(Relaxed).max(self.refused_bytes.load(Relaxed))
+        [&self.given_bytes, &self.refused_bytes, &self.others_bytes].into_iter().fold(0, |most, bytes| most.max(bytes.load(Relaxed)))
     }
 
     pub fn now(&self) -> ExpertUse {
@@ -103,7 +114,38 @@ impl ExpertStats {
     /// The system has no memory for the last `bytes` of the budget: do without them, as far as the
     /// experts can.
     pub(super) fn refused(&self, bytes: u64) {
-        self.refused_bytes.fetch_max(bytes.min(self.spare_bytes), Relaxed);
+        let bytes = bytes.min(self.spare_bytes);
+        if self.refused_bytes.fetch_max(bytes, Relaxed) == 0 && bytes > 0 {
+            self.refusals.fetch_add(1, Relaxed);
+        }
+        self.looks_with_room.store(0, Relaxed);
+    }
+
+    /// Whether a look at the machine's memory found `room` for more than the budget is now: all of the
+    /// room there is, and not the half of it by which a budget that others cut rises. What was
+    /// refused may be had again after 2 such looks in a row, and after twice as many each time that
+    /// it is refused again: a limit that the machine's figures do not show, such as one of this
+    /// process alone, is then met ever more rarely.
+    pub(super) fn saw_room(&self, room: bool) {
+        if !room || self.refused_bytes.load(Relaxed) == 0 {
+            self.looks_with_room.store(0, Relaxed);
+            return;
+        }
+        let looks = self.looks_with_room.fetch_add(1, Relaxed) + 1;
+        if looks >= 1u64 << self.refusals.load(Relaxed).min(32) {
+            self.refused_bytes.store(0, Relaxed);
+        }
+    }
+
+    /// What [`Self::leave_to_others`] left to them.
+    pub(super) fn left_to_others(&self) -> u64 {
+        self.others_bytes.load(Relaxed)
+    }
+
+    /// Other programs need `bytes` of the budget now: do without them, as far as the experts can.
+    /// Each call says all of it, as with [`Self::give_up`].
+    pub(super) fn leave_to_others(&self, bytes: u64) {
+        self.others_bytes.store(bytes.min(self.spare_bytes), Relaxed);
     }
 
     pub(super) fn count_asked(&self, asked: usize, hits: usize) {
@@ -166,6 +208,38 @@ mod tests {
         }
         stats.refused(u64::MAX);
         assert_eq!(stats.now().budget_bytes, 40, "never below what the experts run in");
+    }
+
+    #[test]
+    fn regression_what_was_refused_is_had_again_once_there_is_room() {
+        // regression: a machine that was full for a moment left the experts less for good.
+        let stats = ExpertStats::new(100, 10).with_spare(60);
+        let looks = |rooms: &[bool]| {
+            rooms.iter().for_each(|&room| stats.saw_room(room));
+            stats.now().budget_bytes
+        };
+        // Two of one shortage.
+        stats.refused(30);
+        stats.refused(40);
+        assert_eq!([looks(&[true]), looks(&[false, true]), looks(&[true])], [60, 60, 100], "two in a row");
+        stats.refused(40);
+        assert_eq!([looks(&[true; 3]), looks(&[true])], [60, 100], "refused again, four");
+        looks(&[true; 100]);
+        stats.refused(40);
+        assert_eq!([looks(&[true; 7]), looks(&[true])], [60, 100], "and then eight, whatever was seen before");
+        stats.refused(40);
+        stats.leave_to_others(20);
+        assert_eq!(looks(&[true; 16]), 80, "what others need is still theirs");
+    }
+
+    #[test]
+    fn what_others_need_is_not_added_to_what_was_given_up_and_comes_back() {
+        let stats = ExpertStats::new(100, 10).with_spare(60);
+        stats.give_up(20);
+        for (needed, budget) in [(10, 80), (30, 70), (u64::MAX, 40), (0, 80)] {
+            stats.leave_to_others(needed);
+            assert_eq!(stats.now().budget_bytes, budget, "{needed} needed by others");
+        }
     }
 
     #[test]

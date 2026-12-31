@@ -21,6 +21,8 @@ mod store;
 pub(crate) use arriving::ArrivingExperts;
 pub(crate) use forward::MoeFfn;
 #[cfg(not(target_arch = "wasm32"))]
+pub use paged::ExpertBudget;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use paged::{PagedExperts, Room};
 pub use paged_sizes::ExpertSizes;
 pub use paged_stats::{ExpertStats, ExpertUse};

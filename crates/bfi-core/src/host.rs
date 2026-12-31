@@ -4,6 +4,9 @@
 use sysinfo::{CpuRefreshKind, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 mod commit;
+mod trim;
+
+pub use trim::return_freed_memory;
 
 /// The CPU's name as its maker gives it; `None` when the system does not say.
 pub fn cpu_name() -> Option<String> {

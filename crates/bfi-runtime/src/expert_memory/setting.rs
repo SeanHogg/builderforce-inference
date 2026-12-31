@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, Error, Result};
 
+use super::limits::Limits;
+
 pub(super) const ENV: &str = "BFI_EXPERT_MEMORY";
 
 /// How much memory the experts of a model may take.
@@ -42,6 +44,16 @@ impl ExpertMemory {
         };
         ASKED.get_or_init(read).clone().map_err(Error::msg)
     }
+
+    /// What experts that are read from disk leave free for as long as the model is loaded, when it
+    /// was loaded by `limits`: the reserve of that load. `None` for a stated size, which stays
+    /// what it is, and where the system does not say what is available.
+    pub fn keep_free(self, limits: Limits) -> Option<u64> {
+        match self {
+            Self::Auto => limits.reserve(),
+            Self::All | Self::Bytes(_) => None,
+        }
+    }
 }
 
 /// Whether `BFI_EXPERT_MEMORY` can be read, for a host to check when it starts.
@@ -75,6 +87,15 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn only_a_budget_that_auto_chose_leaves_the_reserve_of_its_load_free() {
+        let with = |available| Limits { total: 64 * GIB, budget: 48 * GIB, available };
+        for (available, free) in [(Some(40 * GIB), Some(2 * GIB)), (Some(GIB), Some(GIB / 2)), (None, None)] {
+            assert_eq!(ExpertMemory::Auto.keep_free(with(available)), free, "{available:?}");
+        }
+        assert_eq!([ExpertMemory::All, ExpertMemory::Bytes(GIB)].map(|asked| asked.keep_free(with(Some(40 * GIB)))), [None; 2]);
+    }
 
     #[test]
     fn the_setting_is_auto_all_or_a_size() {

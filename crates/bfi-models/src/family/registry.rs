@@ -245,7 +245,7 @@ impl Architecture for Family {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn load_gguf_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<crate::arch::PagedModel> {
+    fn load_gguf_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: crate::ExpertBudget) -> anyhow::Result<crate::arch::PagedModel> {
         let (model, experts) = self.load_paged(file, backend, budget)?;
         let model: Box<dyn Model> = Box::new(model);
         Ok((model, experts))

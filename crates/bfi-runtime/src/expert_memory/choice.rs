@@ -124,17 +124,20 @@ pub(crate) struct Choice {
     pub(crate) place: Place,
     /// For a budget that `auto` chose: what a conversation takes beside it.
     pub(crate) growth: Option<Growth>,
+    /// And what it leaves free for other programs ([`ExpertMemory::keep_free`]).
+    pub(crate) keep_free: Option<u64>,
 }
 
 /// How the model `header` describes is loaded with `options`; `None` for one without experts.
 pub(crate) fn choose(header: &ModelHeader, options: &EngineOptions) -> Result<Option<Choice>> {
     let Some(sizes) = ExpertSizes::of(header)? else { return Ok(None) };
     let (setting, takes) = (ExpertMemory::from_env()?, Takes::of(header, options)?);
-    let place = placed(setting, &sizes, takes, Limits::now(), None)?;
+    let limits = Limits::now();
+    let place = placed(setting, &sizes, takes, limits, None)?;
     // A stated size stays what it is.
     let growth = (setting == ExpertMemory::Auto)
         .then_some(Growth { planned_bytes: takes.planned, kept_bytes: takes.kept, pass: takes.pass });
-    Ok(Some(Choice { sizes, place, growth }))
+    Ok(Some(Choice { sizes, place, growth, keep_free: setting.keep_free(limits) }))
 }
 
 /// What a host that has a limit of its own counts for a model with experts, all of them in memory.

@@ -25,7 +25,7 @@ use crate::weights::Tables;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     arch::no_experts,
-    moe::{ExpertSizes, ExpertStats, PagedExperts, Room},
+    moe::{ExpertBudget, ExpertSizes, ExpertStats, PagedExperts, Room},
     weights::WeightSource,
 };
 
@@ -93,10 +93,11 @@ impl StreamLoader {
     }
 
     /// Read the experts from `file`, the one whose header this loader was made from, when a
-    /// token needs them, through `budget` bytes; from now on [`Self::wants`] none of them. The
-    /// counters are returned. A budget they cannot run in is refused.
+    /// token needs them, through `budget`, which in bytes is a stated size; from now on
+    /// [`Self::wants`] none of them. The counters are returned. A budget they cannot run in is
+    /// refused.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn page_experts(&mut self, file: &bfi_gguf::GgufFile, budget: u64) -> Result<Arc<ExpertStats>> {
+    pub fn page_experts(&mut self, file: &bfi_gguf::GgufFile, budget: impl Into<ExpertBudget>) -> Result<Arc<ExpertStats>> {
         let (Some(spec), Some(sizes)) = (self.cfg.moe(), ExpertSizes::of(file.header())?) else {
             return Err(no_experts(file.header().architecture().unwrap_or_default()));
         };

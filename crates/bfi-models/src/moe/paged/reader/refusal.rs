@@ -1,5 +1,6 @@
-//! What a reader does when the system has no memory for an expert: it tries again when some may
-//! have come free, and it gives up only when none can.
+//! What goes back to the system when memory is short. A reader that is refused memory for an expert
+//! tries again when some may have come free, and gives up only when none can. And experts over a
+//! budget that fell go without waiting for the next to be asked for.
 
 use std::sync::PoisonError;
 
@@ -80,14 +81,47 @@ impl Shared {
     fn do_with_less(&self, state: &mut State, layer: usize) -> bool {
         let one = self.layers[layer].as_ref().map_or(0, |layer| layer.placed);
         let share = state.cache.used() / GIVEN_BACK_SHARE;
-        let freed = state.cache.drop_idle(one.max(share));
+        let freed = self.free_idle(state, one.max(share));
+        if freed {
+            self.stats.refused(self.cache_bytes.saturating_sub(state.cache.used()));
+        }
+        freed
+    }
+
+    /// Free experts of `bytes` or a little more that nobody uses. False when there are none.
+    fn free_idle(&self, state: &mut State, bytes: u64) -> bool {
+        let freed = state.cache.drop_idle(bytes);
         // Back to the system, before anybody is told that there is more.
         drop(state.cache.take_evicted());
         if freed > 0 {
             state.freed.given_back += 1;
-            self.stats.refused(self.cache_bytes.saturating_sub(state.cache.used()));
             self.show_held(state);
         }
         freed > 0
+    }
+
+    /// Free what the experts take over their budget as it is now, as far as nobody uses them. A
+    /// [`GIVEN_BACK_SHARE`]th at a time, so that callers wait for the lock no longer than when a
+    /// reader is refused. Once the budget is the least there is, the buffers that no job has go too;
+    /// before that they would be counted as held and as available both.
+    pub(in crate::moe::paged) fn keep_to_budget(&self) {
+        loop {
+            let mut state = self.lock();
+            if state.closed {
+                return;
+            }
+            if self.stats.given_up() == self.stats.spare_bytes() && state.idle_buffers.free() {
+                state.freed.given_back += 1;
+            }
+            let used = state.cache.used();
+            let over = used.saturating_sub(self.cache_bytes_now());
+            let share = (used / GIVEN_BACK_SHARE).max(1);
+            if !self.free_idle(&mut state, over.min(share)) {
+                return;
+            }
+            drop(state);
+            // There is room for a caller that waits for some.
+            self.arrived.notify_all();
+        }
     }
 }

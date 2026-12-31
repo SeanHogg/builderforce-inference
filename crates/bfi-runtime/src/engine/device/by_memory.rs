@@ -6,11 +6,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use bfi_core::Backend;
 use bfi_gguf::GgufFile;
-use bfi_models::{ExpertSizes, LoraAdapter};
+use bfi_models::{ExpertBudget, ExpertSizes, LoraAdapter};
 
 use super::{host, Placed, Placement};
 use crate::engine::EngineOptions;
 use crate::expert_memory::choice::{choose, Choice, Place};
+use crate::expert_memory::limits::available_later;
 use crate::expert_memory::{Conversation, Experts};
 
 /// [`host`], but a model whose experts do not fit in memory reads them from `file`.
@@ -22,8 +23,8 @@ pub(super) fn host_by_memory(
 ) -> Result<Placed> {
     // No model with experts takes an adapter: that load says so.
     let choice = if adapter.is_none() { choose(file.header(), options)? } else { None };
-    let Some(Choice { sizes, place, growth }) = choice else { return host(file, backend, adapter) };
-    let mut placed = with_experts(file, backend, &sizes, place)?;
+    let Some(Choice { sizes, place, growth, keep_free }) = choice else { return host(file, backend, adapter) };
+    let mut placed = with_experts(file, backend, &sizes, place, keep_free)?;
     if let (Some(growth), Some(Experts::Paged { stats, .. })) = (growth, &placed.placement.experts) {
         placed.placement.conversation = Some(Conversation {
             stats: Arc::clone(stats),
@@ -35,11 +36,19 @@ pub(super) fn host_by_memory(
     Ok(placed)
 }
 
-fn with_experts(file: &GgufFile, backend: Arc<dyn Backend>, sizes: &ExpertSizes, place: Place) -> Result<Placed> {
+/// `keep_free`: what experts on disk leave to other programs, of a budget that `auto` chose.
+fn with_experts(
+    file: &GgufFile,
+    backend: Arc<dyn Backend>,
+    sizes: &ExpertSizes,
+    place: Place,
+    keep_free: Option<u64>,
+) -> Result<Placed> {
     let file_bytes = sizes.total_bytes;
     let (mut placed, experts) = match place {
         Place::Memory => (host(file, backend, None)?, Experts::Resident { file_bytes, token_bytes: sizes.token_bytes }),
-        Place::Disk(budget) => {
+        Place::Disk(bytes) => {
+            let budget = ExpertBudget::new(bytes, keep_free, available_later());
             let (model, stats) = bfi_models::load_model_paged(file, Arc::clone(&backend), budget)?;
             let placement = Placement::host(backend.name());
             let experts = Experts::Paged { file_bytes, memory_bytes: sizes.memory_bytes, stats };
@@ -66,7 +75,7 @@ mod tests {
         let file = GgufFile::open(&path).unwrap();
         let sizes = ExpertSizes::of(file.header()).unwrap().unwrap();
         let run = |place| {
-            let placed = with_experts(&file, Arc::new(CpuBackend), &sizes, place).unwrap();
+            let placed = with_experts(&file, Arc::new(CpuBackend), &sizes, place, None).unwrap();
             let mut state = placed.model.new_state(4).unwrap();
             let logits = placed.model.forward(&[1], &[0], &mut state).unwrap().values;
             (logits, placed.placement.experts.expect("a model with experts"))
@@ -160,7 +169,7 @@ mod tests {
     fn a_size_too_small_is_refused_with_the_model_named() {
         let file = GgufFile::from_bytes("moe.gguf", moe_gguf()).unwrap();
         let sizes = ExpertSizes::of(file.header()).unwrap().unwrap();
-        let refused = with_experts(&file, Arc::new(CpuBackend), &sizes, Place::Disk(1)).err().expect("one byte is too few");
+        let refused = with_experts(&file, Arc::new(CpuBackend), &sizes, Place::Disk(1), None).err().expect("one byte is too few");
         let refused = format!("{refused:#}");
         assert!(refused.contains("moe.gguf") && refused.contains(&format!("need {} bytes", sizes.min_budget)), "{refused}");
     }

@@ -5,7 +5,7 @@
 
 use bfi_models::ExpertSizes;
 #[cfg(not(target_arch = "wasm32"))]
-use bfi_models::StreamLoader;
+use bfi_models::{ExpertBudget, StreamLoader};
 use bfi_runtime::Experts;
 #[cfg(not(target_arch = "wasm32"))]
 use bfi_runtime::{format_bytes, place_experts, ExpertMemory, HostPlan, MemoryRefusal, Place};
@@ -26,12 +26,19 @@ mod process {
     pub(super) fn limits() -> Limits {
         Limits::now()
     }
+
+    /// Says what is available for as long as a model is loaded, on whichever thread asks.
+    pub(super) fn available_later() -> impl Fn() -> Option<u64> + Send + Sync + 'static {
+        bfi_core::available_memory_bytes
+    }
 }
 
 /// What a test says instead: no setting, and a machine of its own with memory in plenty.
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) mod process {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Arc;
 
     use bfi_runtime::{ExpertMemory, Limits};
 
@@ -43,6 +50,8 @@ pub(crate) mod process {
     thread_local! {
         /// The memory there is, for what this thread loads.
         pub(crate) static LIMITS: Cell<Limits> = const { Cell::new(with_left(u64::MAX)) };
+        /// What is available later to a model that this thread loaded.
+        pub(crate) static AVAILABLE: Arc<AtomicU64> = Arc::new(AtomicU64::new(u64::MAX));
     }
 
     pub(super) fn setting() -> anyhow::Result<ExpertMemory> {
@@ -51,6 +60,11 @@ pub(crate) mod process {
 
     pub(super) fn limits() -> Limits {
         LIMITS.get()
+    }
+
+    pub(super) fn available_later() -> impl Fn() -> Option<u64> + Send + Sync + 'static {
+        let available = AVAILABLE.with(Arc::clone);
+        move || Some(available.load(SeqCst))
     }
 }
 
@@ -163,12 +177,14 @@ pub(crate) fn from_file(
     let setting = setting(opts)?;
     // A draft that finds no room is refused later, and the model runs without it.
     let planned = room.draft.saturating_add(if room.cache_asked { room.cache } else { 0 });
-    let plan = HostPlan { load: room.need, planned, cap: room.cap, limits: process::limits() };
+    let limits = process::limits();
+    let plan = HostPlan { load: room.need, planned, cap: room.cap, limits };
     let Place::Disk(bytes) = place_experts(setting, sizes, plan).map_err(refused)? else {
         return Ok(Some(room.resident(sizes)));
     };
     let (budget, cache) = room.divided(sizes, setting, bytes);
-    let stats = loader.page_experts(file, budget).map_err(|e| classify(Kind::LoadFailed, &e))?;
+    let shared = ExpertBudget::new(budget, setting.keep_free(limits), process::available_later());
+    let stats = loader.page_experts(file, shared).map_err(|e| classify(Kind::LoadFailed, &e))?;
     let experts = Experts::Paged { file_bytes: sizes.total_bytes, memory_bytes: sizes.memory_bytes, stats };
     Ok(Some(room.settled(experts, sizes.others(room.need).saturating_add(budget), cache)))
 }

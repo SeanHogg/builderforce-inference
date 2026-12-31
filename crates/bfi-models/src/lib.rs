@@ -65,6 +65,8 @@ pub use arch::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use arch::{load_model_paged, PagedModel};
+#[cfg(not(target_arch = "wasm32"))]
+pub use moe::ExpertBudget;
 pub use lora::{LoraAdapter, LoraConfig, LoraError};
 pub use moe::{ExpertSizes, ExpertStats, ExpertTimes, ExpertUse};
 pub use decoder::Decoder;

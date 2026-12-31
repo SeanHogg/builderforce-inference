@@ -41,7 +41,7 @@ pub use interleaved::Interleaved;
 pub use rope::RopePairs;
 pub use selection::{check_backend_env, device_from_env, fastest_from_env, select_device_from, DeviceChoice};
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{available_memory_bytes, cpu_load, cpu_name, memory_budget_bytes, total_memory_bytes};
+pub use host::{available_memory_bytes, cpu_load, cpu_name, memory_budget_bytes, return_freed_memory, total_memory_bytes};
 #[cfg(not(target_arch = "wasm32"))]
 pub use par::init_global_pool_with_hint;
 pub use par::{

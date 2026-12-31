@@ -8,7 +8,7 @@ use crate::decoder::{self, Decoder};
 use crate::kv_plan::{KvShape, SequenceShape};
 use crate::lora::LoraAdapter;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::moe::ExpertStats;
+use crate::moe::{ExpertBudget, ExpertStats};
 use crate::state::{Logits, SeqState, StateCaps, StateLayout};
 use crate::step_memory::StepMemory;
 
@@ -85,10 +85,10 @@ pub trait Architecture: Send + Sync {
         adapter: Option<&LoraAdapter>,
     ) -> anyhow::Result<Box<dyn Model>>;
     /// Load everything but the experts, which are read from `file` when a token needs them and
-    /// take at most `budget` bytes. The default refuses: an architecture without experts has
-    /// none to read.
+    /// take at most `budget`. The default refuses: an architecture without experts has none to
+    /// read.
     #[cfg(not(target_arch = "wasm32"))]
-    fn load_gguf_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<PagedModel> {
+    fn load_gguf_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: ExpertBudget) -> anyhow::Result<PagedModel> {
         let _ = (file, backend, budget);
         Err(no_experts(self.name()))
     }
@@ -278,11 +278,11 @@ pub fn load_model_with(
 }
 
 /// [`load_model`] for a model with experts that is larger than memory
-/// ([`Architecture::load_gguf_paged`]).
+/// ([`Architecture::load_gguf_paged`]). A budget in bytes is a stated size.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_model_paged(file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<PagedModel> {
+pub fn load_model_paged(file: &GgufFile, backend: Arc<dyn Backend>, budget: impl Into<ExpertBudget>) -> anyhow::Result<PagedModel> {
     let arch = registered(file.header())?;
-    arch.load_gguf_paged(file, backend, budget).with_context(|| loading(arch, file))
+    arch.load_gguf_paged(file, backend, budget.into()).with_context(|| loading(arch, file))
 }
 
 fn loading(arch: &dyn Architecture, file: &GgufFile) -> String {

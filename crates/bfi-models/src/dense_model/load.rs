@@ -20,7 +20,7 @@ use crate::moe::{ExpertStore, MoeFfn, MoeSpec, ResidentExperts};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     arch::no_experts,
-    moe::{ExpertSizes, ExpertStats, PagedExperts, Room},
+    moe::{ExpertBudget, ExpertSizes, ExpertStats, PagedExperts, Room},
 };
 use crate::qwen3::Qwen3Config;
 use crate::streamed::{required, Assemble, AssembleBoxed, StreamedConfig, Take};
@@ -43,16 +43,21 @@ pub(crate) fn load(
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Family {
-    /// [`load`] with the experts read when they are needed, through `budget` bytes, and their
-    /// counters. A budget they cannot run in is refused before any weight is placed.
-    pub(crate) fn load_paged(&self, file: &GgufFile, backend: Arc<dyn Backend>, budget: u64) -> anyhow::Result<(DenseModel, Arc<ExpertStats>)> {
+    /// [`load`] with the experts read when they are needed, through `budget`, and their counters.
+    /// A budget they cannot run in is refused before any weight is placed.
+    pub(crate) fn load_paged(
+        &self,
+        file: &GgufFile,
+        backend: Arc<dyn Backend>,
+        budget: ExpertBudget,
+    ) -> anyhow::Result<(DenseModel, Arc<ExpertStats>)> {
         let sizes = ExpertSizes::of(file.header())?.ok_or_else(|| no_experts(self.name))?;
         let room = Room::of(&sizes, budget)?;
         let cfg = self.parse(file.header())?;
         let src = WeightSource::new(file, None);
         let (placer, stats) = (Arc::clone(&backend), OnceCell::new());
         let paged = |_: &dyn Backend, spec: &MoeSpec, base: &Qwen3Config| -> anyhow::Result<Arc<dyn ExpertStore>> {
-            let experts = PagedExperts::open(&src, Arc::clone(&placer), spec, (base.n_layer, base.n_embd), &sizes, room)?;
+            let experts = PagedExperts::open(&src, Arc::clone(&placer), spec, (base.n_layer, base.n_embd), &sizes, room.clone())?;
             // Opened once.
             let _ = stats.set(experts.stats());
             Ok(Arc::new(experts))

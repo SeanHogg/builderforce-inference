@@ -15,6 +15,8 @@ use crate::moe::{Expert, ExpertStore, PagedExperts, ResidentExperts, Room};
 use crate::test_recording::Recording;
 use crate::weights::WeightSource;
 
+#[path = "lib_moe_paged_pressure_tests.rs"]
+mod pressure;
 #[path = "lib_moe_paged_reader_tests.rs"]
 mod readers;
 #[path = "lib_moe_paged_storage_tests.rs"]
@@ -44,7 +46,7 @@ fn paged(toy: &MoeToy, file: &GgufFile, budget: u64) -> PagedExperts {
     paged_on(Arc::new(CpuBackend), toy, file, budget)
 }
 
-fn paged_on(backend: Arc<dyn Backend>, toy: &MoeToy, file: &GgufFile, budget: u64) -> PagedExperts {
+fn paged_on(backend: Arc<dyn Backend>, toy: &MoeToy, file: &GgufFile, budget: impl Into<ExpertBudget>) -> PagedExperts {
     let cfg = toy.family.parse(file.header()).unwrap();
     let (sizes, src) = (sizes(file), WeightSource::new(file, None));
     let room = Room::of(&sizes, budget).unwrap();
@@ -142,7 +144,7 @@ fn a_model_without_experts_is_not_paged() {
     // One dense family of the shared decoder, and an architecture with a load of its own.
     for name in ["llama", "qwen3"] {
         let file = GgufFile::from_bytes("m.gguf", write_gguf(&super::family_tests::toy_meta(name, 1), &[]).unwrap()).unwrap();
-        let err = format!("{:#}", load_model_paged(&file, Arc::new(CpuBackend), 1 << 30).err().expect("nothing to page"));
+        let err = format!("{:#}", load_model_paged(&file, Arc::new(CpuBackend), 1u64 << 30).err().expect("nothing to page"));
         assert!(err.ends_with(&format!("architecture '{name}': expert paging needs a mixture-of-experts model")), "{err}");
     }
 }

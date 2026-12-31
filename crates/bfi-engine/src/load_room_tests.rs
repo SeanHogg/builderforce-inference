@@ -1,7 +1,10 @@
 //! What shares the host's limit with a model that has experts: its prefix cache and its draft.
 
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
+
 use super::*;
-use crate::experts::process::{with_left, LIMITS};
+use crate::experts::process::{with_left, AVAILABLE, LIMITS};
 
 /// Why the draft of `loaded` was refused.
 fn refused_draft(loaded: &Loaded) -> Kind {
@@ -94,4 +97,35 @@ fn what_is_free_counts_for_a_load_from_a_file() {
     LIMITS.set(with_left(u64::MAX));
     assert!(streamed.paged().is_none() && asked.paged().is_none());
     assert_eq!(budget(&read), sizes.min_budget, "half of what is free is left for other programs");
+}
+
+#[test]
+fn a_loaded_model_leaves_others_the_reserve_it_was_loaded_with() {
+    let (bytes, sizes, takes) = moe();
+    let file = OnDisk::new(&bytes);
+    // One byte short of all of it. Half of what is free is less than 2 GiB: that is the reserve.
+    let reserve = takes - 1;
+    assert!(reserve < 2 * GIB);
+    LIMITS.set(with_left(2 * reserve));
+    let loaded = loaded(&bytes, u64::MAX, &file.and(json!({}))).unwrap();
+    LIMITS.set(with_left(u64::MAX));
+    // The model's own thread looks once a second, and only a test that fails waits for all of this.
+    let wait_for = |bytes: u64, what: &str| {
+        let start = Instant::now();
+        while budget(&loaded) != bytes {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}: {}, and not {bytes}", budget(&loaded));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (least, planned) = (sizes.min_budget, budget(&loaded));
+    let part = (least + planned) / 2;
+    assert!(least < part && part < planned);
+    let available = AVAILABLE.with(Arc::clone);
+    // No expert is in memory yet, so what they may take is what is available less the reserve.
+    available.store(reserve + part, SeqCst);
+    wait_for(part, "others need some of it");
+    available.store(0, SeqCst);
+    wait_for(least, "others need all of it");
+    available.store(u64::MAX, SeqCst);
+    wait_for(planned, "and leave");
 }
