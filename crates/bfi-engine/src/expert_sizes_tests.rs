@@ -1,11 +1,9 @@
 //! `expert_sizes`: what a host is told of a file before a load is what the load goes by.
 
-use std::collections::BTreeMap;
-
 use bfi_gguf::writer::write_gguf;
-use bfi_gguf::MetaValue;
 use bfi_models::{sequence_shape, streamed_architectures, weight_memory, StreamBackend};
 
+use super::family::as_family;
 use super::*;
 use crate::expert_sizes;
 
@@ -49,17 +47,14 @@ fn a_model_in_two_files_is_sized_by_the_path_of_its_first() {
 
 #[test]
 fn the_sizes_of_a_family_the_load_refuses_name_it() {
-    let (whole, tensors) = taken_apart(&moe().0);
-    let named = whole.header().metadata.iter().map(|(key, value)| (key.replace("qwen3moe.", "glm4moe."), value.clone()));
-    let mut metadata: BTreeMap<_, _> = named.collect();
-    metadata.insert("general.architecture".into(), MetaValue::String("glm4moe".into()));
-    metadata.insert("glm4moe.expert_shared_count".into(), MetaValue::U32(0));
+    let keys = [("expert_shared_count", 0), ("attention.kv_lora_rank", 8), ("rope.dimension_count", 8)];
+    let (metadata, tensors) = as_family("deepseek2", &keys);
     let bytes = write_gguf(&metadata, &tensors).unwrap();
     let file = OnDisk::new(&bytes);
-    assert_eq!(told(&file).expect("a model with experts")["architecture"], "glm4moe");
+    assert_eq!(told(&file).expect("a model with experts")["architecture"], "deepseek2");
     let e = refusal(loaded(&bytes, u64::MAX, &file.and(json!({})))).to_string();
-    assert!(e.contains("architecture 'glm4moe' is not supported"), "{e}");
-    assert!(!streamed_architectures(StreamBackend::Cpu).contains(&"glm4moe"), "what `support()` lists");
+    assert!(e.contains("architecture 'deepseek2' is not supported"), "{e}");
+    assert!(!streamed_architectures(StreamBackend::Cpu).contains(&"deepseek2"), "what `support()` lists");
 }
 
 #[test]

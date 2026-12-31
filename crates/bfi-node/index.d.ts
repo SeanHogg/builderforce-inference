@@ -273,8 +273,8 @@ export declare class BfiEngine {
   /** The sizes of the experts of the model file at `path`, the first one of a model in several
    *  parts; `null` for a model without experts. Reads headers only, and opens no device. Rejects
    *  with `load_failed:` for a file that cannot be read. Give an absolute path. Sizes do not mean
-   *  that the model loads: `load` refuses some families that have them (`glm4moe`, `deepseek2`),
-   *  so compare `architecture` with `support().backends.cpu.architectures`. Not in `bfi-web`. */
+   *  that the model loads: `load` refuses a family that has them (`deepseek2`), so
+   *  compare `architecture` with `support().backends.cpu.architectures`. Not in `bfi-web`. */
   static expertSizes(path: string): Promise<BfiExpertSizes | null>;
   /** Where the loaded model runs; before a load and after `unload`, the backend `create` opened.
    *  On an `auto` engine it can change with every `load` (see `BfiModelInfo.fallback`), so read

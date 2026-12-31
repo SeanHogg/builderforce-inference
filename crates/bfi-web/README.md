@@ -7,8 +7,8 @@ npm install @seanhogg/bfi-web
 ```
 
 - **WebGPU:** runs `qwen3` files in selected formats, such as PrismML's 1-bit **Bonsai** (GGUF `Q1_0`).
-- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3` and `qwen3moe` families, and is the
-  fallback when there is no GPU.
+- **CPU** (wasm SIMD128): runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families, and is the
+  fallback when there is no GPU. No published `glm4moe` model fits in a browser's 4 GiB.
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
 
 It uses the same crates as the native `bfi` binary (`bfi-gguf`, `bfi-core`, `bfi-models`,
@@ -144,7 +144,7 @@ promptly — host it in a Worker to keep a page responsive.
 | OpenAI field | bfi |
 |---|---|
 | `messages` (string or content parts; `tool_calls`, `tool_call_id`, `name`) | rendered with the GGUF `tokenizer.chat_template` (minijinja + Python-method shims), ChatML fallback |
-| `tools`, `tool_choice` | template `tools`; `required` / named choice → JSON-constrained decode; output parsed into `tool_calls` (`<tool_call>` XML or JSON) |
+| `tools`, `tool_choice` | template `tools`; `required` / named choice → JSON-constrained decode; output parsed into `tool_calls` (`<tool_call>` around JSON or around GLM's keys and values, or JSON alone) |
 | `max_tokens` / `max_completion_tokens` | capped by the loaded context; omitted = until context end |
 | `temperature` (default 0.8), `top_p`, `top_k`, `min_p`, `presence_penalty`, `seed` | `bfi_runtime::SampleParams` |
 | `stop` (string or array) | held back while partially matched, cut on match |
@@ -182,7 +182,7 @@ const info = await engine.load(baseRes.body!, baseBytes, onProgress, {
 ```
 
 - The adapter's bytes are read **first**, before the base GGUF; progress restarts at 0 for the base.
-- Every family the CPU runs takes one. Each target (`q/k/v/o_proj`, `gate/up/down_proj`; phi3's
+- Every family the CPU runs takes one, except `qwen3moe` and `glm4moe`. Each target (`q/k/v/o_proj`, `gate/up/down_proj`; phi3's
   `qkv_proj` and `gate_up_proj`; qwen35's `linear_attn.*`) gets `W += scale·B·A`
   with `scale = alpha/r` (`alpha/sqrt(r)` with rsLoRA). A merged tensor is held as f32
   (4 bytes per weight), counted toward the CPU memory limit.
@@ -289,7 +289,7 @@ bytes are read once, so the host loads the file again on a `cpu` engine.
 
 ### The model families on the CPU
 
-`s.backends.cpu.architectures` lists the families a load accepts. For each, real files were run
+`s.backends.cpu.architectures` lists the families a load accepts. For each but `glm4moe`, real files were run
 here and in the native engine with the same answers (`scripts/family-check.mjs`), and the native
 engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about them:
 
@@ -301,6 +301,10 @@ engine was compared with llama.cpp (`bench/arch-parity.mjs`). What to know about
 - `qwen3moe` (mixture of experts) is checked here with one small model, 4 experts of 0.6B, on the start
   of one long answer; how it ends a short one is not checked. All of a model must fit in the 4 GiB
   a browser gives here, so Qwen3 30B-A3B does not load: it was run in the native engine only.
+- `glm4moe` (GLM 4.5 to 4.7) is listed because the loader is the one `bfi-node` has. Its real files are far
+  larger than 4 GiB, so `load` refuses them here with `cpu_memory_exceeded:`. GLM 4.5 Air was run in the
+  native engine only: with one of two K/V types it gave llama.cpp's text
+  on each of two prompts, and with the other type another text that made sense too.
 - The template in Microsoft's Phi-3 files has no system role and drops system messages. Put such
   text in the first user message.
 - An answer ends at any token the vocabulary marks as an end of turn (`<|im_end|>`, `<|end|>`,

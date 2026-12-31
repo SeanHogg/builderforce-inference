@@ -1,6 +1,7 @@
 # A real file of every family `BfiEngine` lists for its CPU backend answers there as the native
 # engine does (scripts/family-check.mjs): what a new row in
-# crates/bfi-models/src/streamed.rs needs before it lands.
+# crates/bfi-models/src/streamed.rs needs before it lands. `glm4moe` is not run here: its
+# whole models are too large.
 name: Families on BfiEngine's CPU backend
 
 on:

@@ -255,14 +255,14 @@ fn a_rope_no_family_runs_is_refused_by_key() {
 }
 
 #[test]
-fn a_streamed_load_takes_qwen3moe_on_the_cpu_alone_and_refuses_glm4moe() {
-    let toy = MoeToy::qwen3moe();
-    let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
-    let mut session = crate::test_fixtures::stream_session(&bytes, None, 8).unwrap();
-    assert_eq!(session.architecture(), "qwen3moe");
-    assert!(session.forward(&TOKENS).unwrap().iter().all(|v| v.is_finite()));
-    assert_not_on_a_gpu(&toy);
-    assert_not_streamed(&MoeToy::glm4moe());
+fn a_streamed_load_takes_qwen3moe_and_glm4moe_on_the_cpu_alone() {
+    for toy in toys() {
+        let bytes = write_gguf(&toy.meta, &toy.tensors).unwrap();
+        let mut session = crate::test_fixtures::stream_session(&bytes, None, 8).unwrap();
+        assert_eq!(session.architecture(), toy.family.name);
+        assert!(session.forward(&TOKENS).unwrap().iter().all(|v| v.is_finite()), "{}", toy.family.name);
+        assert_not_on_a_gpu(&toy);
+    }
 }
 
 /// A browser loads the family neither for its CPU nor for its GPU, and says its name.

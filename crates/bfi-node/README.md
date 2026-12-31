@@ -6,7 +6,7 @@ Run GGUF models inside a Node process, such as an editor's extension host, with 
 npm install @seanhogg/bfi-node
 ```
 
-- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3` and `qwen3moe` families on every core,
+- **CPU:** runs the `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe` and `glm4moe` families on every core,
   including PrismML's 1-bit **Bonsai**.
 - **GPU:** runs `qwen3` files in selected formats on **native wgpu** (Vulkan; Metal on macOS).
 - `support().backends.*.architectures` and `weightTypes` list what each backend accepts.
@@ -105,14 +105,18 @@ either way. `info.experts` says what was chosen, as of the load: `times.readers`
 counted while tokens are made (`hitRate`, `bytesRead`, the other `times`) has not begun. Without a path,
 such a model loads only when all of it fits, else it is `cpu_memory_exceeded:`. The limit holds for all
 of it: a prefix cache is made smaller to stay inside, and a draft model gets what is left or is refused. If the stream fails after the headers
-were compared, the load goes on from the file. The one family of these here is `qwen3moe` (Qwen3 30B-A3B);
-`glm4moe` and `deepseek2` files are refused, and the `bfi` CLI runs them.
+were compared, the load goes on from the file. The families of these here are `qwen3moe` (Qwen3
+30B-A3B) and `glm4moe` (GLM 4.5 to 4.7); `deepseek2` files, GLM 4.7 Flash among them, are refused, and the
+`bfi` CLI runs them. Both full-size models ran in the native engine, not through this package.
+
+GLM 4.5 Air keeps 368 KiB of K/V per token as F32, so the largest default `kvBudgetBytes` (2 GiB) serves
+5,632 tokens. `kvDtype: 'q8_0'` serves about 21,000 in the same budget; a larger budget takes memory from the experts.
 
 `await BfiEngine.expertSizes(path)` says before a load what the experts of a model file take, from its
 header alone: `{ architecture, totalBytes, memoryBytes, tokenBytes, minBudgetBytes, stepBytes }`, or `null`
 for a model without experts. A host uses it to say whether the model fits, and whether its experts must be read from disk.
-Sizes do not mean that the model loads: `glm4moe` and `deepseek2` files have them too, and `load` refuses
-those. Compare `architecture` with `support().backends.cpu.architectures`.
+Sizes do not mean that the model loads: `deepseek2` files have them too, and `load` refuses those.
+Compare `architecture` with `support().backends.cpu.architectures`.
 
 A file with quantized weights may answer differently on the CPU of a browser and of a desktop where
 two tokens are nearly equally likely: the AVX2 and NEON kernels a desktop runs for such weights

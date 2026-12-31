@@ -16,6 +16,9 @@ use crate::test_support::{block_on, header_fixture::moe_gguf};
 #[path = "load_room_tests.rs"]
 mod room;
 
+#[path = "load_family_tests.rs"]
+mod family;
+
 #[path = "expert_sizes_tests.rs"]
 mod sizes_before_a_load;
 
@@ -100,8 +103,12 @@ fn refusal(result: Result<Loaded, EngineError>) -> EngineError {
 }
 
 fn logits(loaded: &mut Loaded) -> Vec<f32> {
+    forward(loaded, &[0, 1, 2])
+}
+
+fn forward(loaded: &mut Loaded, tokens: &[u32]) -> Vec<f32> {
     match &mut loaded.model {
-        Runner::Cpu(session, _) => session.forward(&[0, 1, 2]).unwrap(),
+        Runner::Cpu(session, _) => session.forward(tokens).unwrap(),
         #[cfg(feature = "webgpu")]
         Runner::Gpu(_) => panic!("a load onto the CPU"),
     }
