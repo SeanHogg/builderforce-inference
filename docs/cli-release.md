@@ -1,8 +1,18 @@
-# bfi CLI 2026.12.34
+# bfi CLI 2026.12.35
 
 This release includes the standalone CLI, which runs on the CPU unless you ask for the GPU, the bf-context local code search service and Teach-once helpers for Windows and macOS. The binaries are unsigned. Verify each download against SHA256SUMS. For BuilderForce Desktop, use the latest v-series release.
 
-## Changes since 2026.12.31
+## Changes since 2026.12.34
+
+The CLI already loaded Mamba-1 files. Now `@seanhogg/bfi-node` and `@seanhogg/bfi-web` can stream the same GGUF weights on the CPU. Select `backend: "cpu"` and check for `mamba` in `BfiEngine.support()` under `backends.cpu.architectures`. Mamba adapters, Mamba-2, Mamba-3 and GPU execution of Mamba remain unsupported.
+
+Mamba-1 keeps a fixed state per sequence. The 130M F16 checkpoint needs 2,801,664 bytes for that state in addition to weights and working memory. A smaller sequence budget cannot shorten the state. With the [recurrent shape](https://github.com/SeanHogg/builderforce-inference/blob/bfi-v2026.12.35/docs/design/prompt-state.md#choosing-a-model) supplied, `contextFor` predicts zero if the state does not fit, and `load` reports `cpu_memory_exceeded`.
+
+## Changes in 2026.12.34
+
+For mixture-of-experts models with all experts in memory, the Node CPU backend can process up to 512 prompt tokens per pass when memory allows. Browser passes stay at four tokens. This changes prompt processing and leaves the context limit and prefix cache unchanged.
+
+## Changes in 2026.12.33
 
 - **Models larger than your PC's memory now run.** This works for mixture-of-experts models, which use only a few of their experts for each token. bfi leaves the experts in the file, reads them when a token needs them and keeps the ones used most in memory. On a Ryzen 7 7735HS with 62.8 GiB of memory and an NVMe drive, GLM 4.5 Air Q4_K_M (73 GB) generates 0.9 to 1.2 tokens per second, and the first token of a short prompt comes about 25 seconds after a load. That suits work that can wait, not a chat. See [Models larger than memory](https://github.com/SeanHogg/builderforce-inference#models-larger-than-memory).
 - **Mixture-of-experts families:** `qwen3moe` (Qwen3 30B-A3B), `glm4moe` (GLM 4.5 Air) and `deepseek2` (DeepSeek V2, GLM 4.7 Flash). Qwen3 30B-A3B and GLM 4.5 Air have run at full size. `deepseek2` has been compared with llama.cpp on the first three blocks of real models only. They run on the CPU.
