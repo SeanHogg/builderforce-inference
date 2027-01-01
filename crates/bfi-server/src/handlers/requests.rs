@@ -49,7 +49,8 @@ pub struct ChatCompletionRequest {
     pub(super) tool_choice: Option<Value>,
     #[serde(default)]
     pub(super) response_format: Option<Value>,
-    /// llama.cpp / Ollama GBNF. Parsed here; sampler constraint is M4 runtime.
+    /// llama.cpp / Ollama GBNF. Only the subset the sampler enforces is accepted
+    /// (`handlers::constraint` parses it against `bfi_runtime::grammar_supported`).
     #[serde(default)]
     pub(super) grammar: Option<String>,
 }
@@ -117,14 +118,14 @@ pub(super) struct OllamaOptions {
 /// Ollama's `seed` for "a random one", its default.
 const OLLAMA_RANDOM_SEED: i128 = -1;
 
+/// `/api/show`, `/api/pull`, `/api/delete`: a model by `model` or `name` (any other
+/// field a client sends, like Ollama's `stream`, is ignored — pull/delete refuse it all).
 #[derive(Debug, Deserialize)]
 pub struct ModelNameRequest {
     #[serde(default)]
     model: String,
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    pub(super) stream: Option<bool>,
 }
 
 impl ModelNameRequest {

@@ -1,20 +1,20 @@
 //! OpenAI `response_format` / llama.cpp `grammar`: parsed, then applied as sampling
 //! constraints.
 
-use bfi_runtime::SampleParams;
+use bfi_runtime::{grammar_supported, JSON_SCHEMA_UNSUPPORTED, SampleParams};
 use serde_json::Value;
 
 /// OpenAI `response_format` / llama.cpp `grammar` after parse.
 /// The sampler constrains tokens to it (`bfi_runtime::sample::constraint::apply_constraint`,
 /// called from the engine's logit mask) for a subset: a token-id union grammar
 /// (`root ::= id(N) | …`), a single-literal grammar (`root ::= "…"`), and a JSON object
-/// (a brace/string prefix scan). `json_schema` is constrained as a JSON object — the schema
-/// itself is not validated — and any other grammar decodes unconstrained.
+/// (a brace/string prefix scan). `json_schema` is refused — the schema would not be
+/// enforced — and so is any grammar outside the subset ([`grammar_supported`]), which
+/// would decode unconstrained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutputConstraint {
     Free,
     JsonObject,
-    JsonSchema,
     Grammar,
 }
 
@@ -27,7 +27,12 @@ pub(super) fn parse_output_constraint(
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_response_format(v)?),
     };
-    if grammar.is_some() {
+    if let Some(g) = grammar {
+        if !grammar_supported(g) {
+            return Err(format!(
+                "unsupported grammar '{g}'; expected a token-id union `root ::= id(N) | ...` or a single literal `root ::= \"literal\"`"
+            ));
+        }
         return Ok(OutputConstraint::Grammar);
     }
     Ok(format.unwrap_or(OutputConstraint::Free))
@@ -39,7 +44,7 @@ fn parse_response_format(v: &Value) -> Result<OutputConstraint, String> {
             "text" => Ok(OutputConstraint::Free),
             "json" | "json_object" => Ok(OutputConstraint::JsonObject),
             other => Err(format!(
-                "unsupported response_format '{other}'; expected text, json_object, or json_schema"
+                "unsupported response_format '{other}'; expected text or json_object"
             )),
         },
         Value::Object(obj) => {
@@ -51,20 +56,16 @@ fn parse_response_format(v: &Value) -> Result<OutputConstraint, String> {
                 "text" => Ok(OutputConstraint::Free),
                 "json" | "json_object" => Ok(OutputConstraint::JsonObject),
                 "json_schema" => {
-                    let schema = obj.get("json_schema").ok_or_else(|| {
-                        "response_format.json_schema is required when type is json_schema"
-                            .to_string()
-                    })?;
-                    if schema.is_null() {
-                        return Err(
-                            "response_format.json_schema is required when type is json_schema"
-                                .into(),
-                        );
+                    let missing = || {
+                        "response_format.json_schema is required when type is json_schema".to_string()
+                    };
+                    if obj.get("json_schema").ok_or_else(missing)?.is_null() {
+                        return Err(missing());
                     }
-                    Ok(OutputConstraint::JsonSchema)
+                    Err(JSON_SCHEMA_UNSUPPORTED.into())
                 }
                 other => Err(format!(
-                    "unsupported response_format.type '{other}'; expected text, json_object, or json_schema"
+                    "unsupported response_format.type '{other}'; expected text or json_object"
                 )),
             }
         }
@@ -79,7 +80,7 @@ pub(super) fn apply_output_constraint(
 ) {
     match c {
         OutputConstraint::Free => {}
-        OutputConstraint::JsonObject | OutputConstraint::JsonSchema => {
+        OutputConstraint::JsonObject => {
             params.json_object = true;
         }
         OutputConstraint::Grammar => {
@@ -113,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn output_constraint_honors_json_modes_and_grammar() {
+    fn output_constraint_honors_json_modes_and_supported_grammars() {
         assert_eq!(
             parse_output_constraint(None, None).unwrap(),
             OutputConstraint::Free
@@ -131,23 +132,20 @@ mod tests {
             OutputConstraint::JsonObject
         );
         assert_eq!(
-            parse_output_constraint(
-                Some(&json!({
-                    "type": "json_schema",
-                    "json_schema": {"name": "out", "schema": {"type": "object"}}
-                })),
-                None
-            )
-            .unwrap(),
-            OutputConstraint::JsonSchema
+            parse_output_constraint(None, Some("root ::= id(1) | id(2)")).unwrap(),
+            OutputConstraint::Grammar
         );
         assert_eq!(
-            parse_output_constraint(None, Some("root ::= object")).unwrap(),
+            parse_output_constraint(None, Some("root ::= \"yes\"")).unwrap(),
             OutputConstraint::Grammar
         );
         assert_eq!(
             parse_output_constraint(Some(&json!({"type": "json_object"})), Some("  ")).unwrap(),
             OutputConstraint::JsonObject
+        );
+        assert_eq!(
+            parse_output_constraint(None, Some("")).unwrap(),
+            OutputConstraint::Free
         );
     }
 
@@ -156,8 +154,40 @@ mod tests {
         let err = parse_output_constraint(Some(&json!({"type": "xml"})), None).unwrap_err();
         assert!(err.contains("xml"), "{err}");
         let err = parse_output_constraint(Some(&json!({"type": "json_schema"})), None).unwrap_err();
-        assert!(err.contains("json_schema"), "{err}");
+        assert!(err.contains("json_schema is required"), "{err}");
+        let err = parse_output_constraint(
+            Some(&json!({"type": "json_schema", "json_schema": null})),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("json_schema is required"), "{err}");
         let err = parse_output_constraint(Some(&json!(1)), None).unwrap_err();
         assert!(err.contains("object"), "{err}");
+    }
+
+    #[test]
+    fn json_schema_is_refused_even_when_structurally_valid() {
+        // regression: the schema was accepted and silently constrained as a JSON object.
+        let err = parse_output_constraint(
+            Some(&json!({
+                "type": "json_schema",
+                "json_schema": {"name": "out", "schema": {"type": "object"}}
+            })),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("json_schema"), "{err}");
+        assert!(err.contains("not enforced"), "{err}");
+    }
+
+    #[test]
+    fn unsupported_grammars_are_refused_before_they_decode_unconstrained() {
+        for g in ["root ::= object", "root ::= [a-z]+", "nonsense"] {
+            let err = parse_output_constraint(None, Some(g)).unwrap_err();
+            assert!(err.contains("unsupported grammar"), "{g}: {err}");
+        }
+        // An unsupported grammar loses to a format error the request also carries.
+        let err = parse_output_constraint(Some(&json!({"type": "xml"})), Some("root ::= object")).unwrap_err();
+        assert!(err.contains("xml"), "{err}");
     }
 }

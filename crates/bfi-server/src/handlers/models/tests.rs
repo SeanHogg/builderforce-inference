@@ -1,3 +1,5 @@
+use axum::http::StatusCode;
+
 use super::*;
 
 fn plain_model() -> InstalledModel {
@@ -102,22 +104,46 @@ fn context_length_entry_none_when_key_missing() {
     assert_eq!(context_length_entry(&h), None);
 }
 
-#[test]
-fn pull_ndjson_has_status_total_completed() {
-    let body = pull_ndjson_body();
-    let mut last = None;
-    let mut saw_progress = false;
-    for line in body.lines().filter(|l| !l.is_empty()) {
-        let v: Value = serde_json::from_str(line).unwrap();
-        if v.get("total").and_then(Value::as_u64) == Some(1)
-            && v.get("completed").and_then(Value::as_u64).is_some()
-        {
-            saw_progress = true;
-        }
-        last = v.get("status").and_then(Value::as_str).map(str::to_string);
+/// The refusal `api_pull` / `api_delete` give `body`, as a response.
+async fn refused(delete: bool, body: &str) -> axum::response::Response {
+    let req = serde_json::from_str(body).unwrap();
+    let e = if delete {
+        api_delete(Json(req)).await.expect_err("delete refuses")
+    } else {
+        api_pull(Json(req)).await.expect_err("pull refuses")
+    };
+    assert!(matches!(&e, ApiError::NotImplemented(_)), "{body}: {}", e.message());
+    assert!(e.message().contains("not implemented"), "{body}: {}", e.message());
+    e.into_response()
+}
+
+#[tokio::test]
+async fn api_pull_and_delete_are_501_json_errors() {
+    // regression: a scripted NDJSON stream answered "success" and nothing was pulled.
+    // The store stays untouched; that is proven against the real store wiring in
+    // `crates/bfi-server/tests/pull_delete_refuse.rs`.
+    for body in [r#"{"model":"x"}"#, r#"{"model":"x","stream":true}"#, r#"{"model":"x","stream":false}"#] {
+        let res = refused(false, body).await;
+        assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "{body}");
+        let ctype = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        assert!(ctype.starts_with("application/json"), "the refusal precedes any NDJSON/SSE headers: {ctype}");
+        let (status, v) = crate::test_support::body_json(res).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+        assert!(v["error"].as_str().unwrap().contains("pull of model 'x' is not implemented"), "{body}: {v}");
     }
-    assert!(saw_progress);
-    assert_eq!(last.as_deref(), Some("success"));
+    let (status, v) = crate::test_support::body_json(refused(true, r#"{"model":"x"}"#).await).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert!(v["error"].as_str().unwrap().contains("delete of model 'x' is not implemented"), "{v}");
+}
+
+#[tokio::test]
+async fn api_pull_and_delete_still_require_a_model_name() {
+    for body in [r#"{}"#, r#"{"model":""}"#, r#"{"name":""}"#] {
+        let req = serde_json::from_str(body).unwrap();
+        assert!(matches!(api_pull(Json(req)).await, Err(ApiError::BadRequest(_))), "{body}");
+        let req = serde_json::from_str(body).unwrap();
+        assert!(matches!(api_delete(Json(req)).await, Err(ApiError::BadRequest(_))), "{body}");
+    }
 }
 
 /// `/api/ps` on `state`, as JSON.

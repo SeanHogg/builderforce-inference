@@ -12,7 +12,7 @@ mod filter;
 mod prefix;
 mod seed;
 
-pub use constraint::{apply_constraint, token_pieces};
+pub use constraint::{apply_constraint, grammar_supported, token_pieces};
 pub(crate) use constraint::{constrains, masked_next};
 use constraint::parse_id_union;
 #[cfg(test)]

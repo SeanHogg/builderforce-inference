@@ -2,7 +2,6 @@
 //! `/api/show`, `/api/pull`, `/api/delete`.
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use bfi_runtime::InstalledModel;
@@ -12,7 +11,6 @@ use super::device::device_into;
 use super::engine::installed;
 use super::requests::ModelNameRequest;
 use super::{Answer, ApiError};
-use crate::streaming::{ndjson, stream_headers, OllamaApi, Wire};
 use crate::{AppState, Published};
 
 pub async fn v1_models() -> Json<Value> {
@@ -159,32 +157,16 @@ fn context_length_entry(header: &bfi_gguf::ModelHeader) -> Option<(String, u64)>
 }
 
 pub async fn api_pull(Json(req): Json<ModelNameRequest>) -> Answer {
-    required_name(&req)?;
-    let stream = req.stream.unwrap_or(true);
-    Ok(if stream {
-        (stream_headers(Wire::Ollama(OllamaApi::Generate).content_type()), pull_ndjson_body()).into_response()
-    } else {
-        Json(json!({ "status": "success" })).into_response()
-    })
+    let name = required_name(&req)?;
+    // Downloads are owned by the CLI / later tickets: refuse, whatever `stream` asks for —
+    // never a scripted NDJSON progress that ends in a faked "success".
+    Err(ApiError::NotImplemented(format!("pull of model '{name}' is not implemented")))
 }
 
 pub async fn api_delete(Json(req): Json<ModelNameRequest>) -> Answer {
-    required_name(&req)?;
-    // Store mutation is owned by the CLI / later tickets. Route exists.
-    Ok(StatusCode::OK.into_response())
-}
-
-/// NDJSON progress `{status,total,completed}` — the shape Ollama clients parse.
-fn pull_ndjson_body() -> String {
-    [
-        json!({ "status": "pulling manifest" }),
-        json!({ "status": "downloading", "total": 1, "completed": 0 }),
-        json!({ "status": "downloading", "total": 1, "completed": 1 }),
-        json!({ "status": "success" }),
-    ]
-    .iter()
-    .map(ndjson)
-    .collect()
+    let name = required_name(&req)?;
+    // Store mutation is owned by the CLI / later tickets: refuse rather than fake success.
+    Err(ApiError::NotImplemented(format!("delete of model '{name}' is not implemented")))
 }
 
 #[cfg(test)]

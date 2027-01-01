@@ -137,6 +137,14 @@ fn constrain_text<S: AsRef<str>>(logits: &mut [f32], generated: &[u32], p: &Samp
     }
 }
 
+/// Whether `g` is a grammar the constrained decoder enforces: the token-id union
+/// `root ::= id(N) | ...` ([`parse_id_union`]) or the single literal `root ::= "..."`
+/// ([`parse_literal_root`]). Anything else (full GBNF is out of scope) would decode
+/// unconstrained, so a host refuses it up front instead of silently sampling freely.
+pub fn grammar_supported(g: &str) -> bool {
+    parse_id_union(g).is_some() || parse_literal_root(g).is_some()
+}
+
 /// `root ::= id(1) | id(2)` — token-id union, no tokenizer required.
 pub(super) fn parse_id_union(g: &str) -> Option<HashSet<u32>> {
     let rest = strip_root(g)?;
@@ -153,12 +161,14 @@ pub(super) fn parse_id_union(g: &str) -> Option<HashSet<u32>> {
     }
 }
 
-/// `root ::= "hello"` — character-literal (no escapes besides the closing quote).
+/// `root ::= "hello"` — character-literal (no escapes besides the closing quote). Only
+/// whitespace may follow the closing quote: an alternative (`"a" | "b"`) or trailing
+/// junk is not one literal and must never be enforced as its first one.
 pub(super) fn parse_literal_root(g: &str) -> Option<&str> {
     let rest = strip_root(g)?;
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
-    Some(&rest[..end])
+    rest[end + 1..].trim().is_empty().then_some(&rest[..end])
 }
 
 fn strip_root(g: &str) -> Option<&str> {

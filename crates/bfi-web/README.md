@@ -150,7 +150,7 @@ promptly — host it in a Worker to keep a page responsive.
 | `stop` (string or array) | held back while partially matched, cut on match |
 | `stream` | `true` → `onChunk` receives `chat.completion.chunk` JSON; `false` → only the resolved completion |
 | `stream_options.include_usage` | final usage-only chunk |
-| `response_format: json_object / json_schema` | JSON-object-constrained decode |
+| `response_format: json_object` | JSON-object-constrained decode. `json_schema` is refused as unsupported: the schema is never enforced |
 
 The KV cache keeps the previous turn's tokens: a follow-up request that repeats
 the conversation so far only prefills the new suffix.

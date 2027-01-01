@@ -147,7 +147,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
   - A paged KV cache for full-attention layers.
   - A fixed-size recurrent state per sequence for delta-net layers. This is why 262K context is affordable on `qwen35`: only 25% of layers grow with the context.
   - `StateLayout` (from the model) tells the runtime what to allocate.
-- **Sampler:** greedy, temperature, top-k, top-p, min-p, repetition/presence penalty and seed. Constrained decoding masks logits for a subset (`sample/constraint.rs`): token-id union grammars (`root ::= id(N) | …`), single-literal grammars, a JSON-object prefix scan, and forced tool calls. `json_schema` is constrained as a JSON object without validating the schema, and any other GBNF decodes unconstrained; full GBNF and schema validation remain.
+- **Sampler:** greedy, temperature, top-k, top-p, min-p, repetition/presence penalty and seed. Constrained decoding masks logits for a subset (`sample/constraint.rs`): token-id union grammars (`root ::= id(N) | …`), single-literal grammars, a JSON-object prefix scan, and forced tool calls. The server refuses a request for `json_schema` or a grammar outside this subset with a 400 before streaming (`grammar_supported` judges the GBNF); Node/browser reject `json_schema` in `ChatRequest::plan`, through the host's error path. Nothing is decoded unenforced; full GBNF and JSON Schema enforcement remain.
 - **Scheduler:** M3 is a single sequence. Sequential `generate_batch` (reuse one loaded Engine; no concurrent token mixing) and prompt-prefix caching landed 2026-10-12 (`e4c07ee`). Concurrent decode mixing / paged attention remains.
 - **Model store:** `~/.builderforce/models/` (shared with Synapse). The layout follows the HF cache (`<repo>/<revision>/<file>`), plus `aliases.toml`, which ships in the repo and can be overridden by the user. Example: `bonsai2:27b = "prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0"`.
 
@@ -161,7 +161,7 @@ Each crate depends only on the crates below it in the diagram. **No crate may gr
 - **Anthropic:** `POST /v1/messages`, streaming event types included, with `tools` and `tool_use`/`tool_result` blocks.
 - **Ollama:**
   - `GET /api/version`, `GET /api/tags`, `GET /api/ps`
-  - `POST /api/show`, `POST /api/pull` (NDJSON progress `{status,total,completed}`, the shape Ollama clients parse), `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`
+  - `POST /api/show`, `POST /api/pull`, `DELETE /api/delete`, `POST /api/chat`, `POST /api/generate`. Pull and delete return 501 with a JSON error until they do real work — store mutation is owned by the CLI (`bfi pull`, `bfi rm`); the routes never answer a faked success.
 - `GET /health` is unauthenticated.
 - **Bind and auth:**
   - Binds to `127.0.0.1` only. The default port is 11434; if that port is taken (Ollama running), it uses the next free port. `--port` and `BFI_HOST` override this.
@@ -212,7 +212,7 @@ The Tauri sidecar, `bf-local` and its port-11435 supervisor and proxy are gone. 
    - `/api/tags` carries the same provenance block in each model's `details`.
 3. **Model tab** (brain-ui `PromptOptionsMenu` → Model tab):
    - It lists the models `bfi serve` reports under a "This machine" group, and tenant models with their provenance (base, license, eval scores).
-   - A curated catalog with `bfi fit` per entry is data in the extension; **Install** calls `POST /api/pull` and shows the NDJSON progress inline. When the pull finishes, the model is selectable.
+   - A curated catalog with `bfi fit` per entry is data in the extension; **Install** downloads through the extension's own verified downloader (`hostModelProvisioner` / `store.download`) into the shared store and shows the progress inline. When the download finishes, the model is selectable. The server's `POST /api/pull` returns 501 until the public route does real work, so the extension never calls it.
    - The fixed-list rule applies: these are data rows, not a model call.
    - All new strings go through brain-ui's existing i18n catalogs in all five locales. Styling uses theme tokens only (both themes, narrow widths).
 4. **Serve timings** (own-model spec §4a, the `own_model.serve` stage): every generating response carries them, from the one generation clock (`bfi_runtime::serve_metrics::GenerationClock`, the clock `bfi run --metrics-json` uses), so the extension records the stage without timing it itself.

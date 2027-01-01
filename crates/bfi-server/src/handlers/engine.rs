@@ -36,6 +36,9 @@ pub(crate) enum ApiError {
     BadRequest(String),
     /// What the request names does not exist (404).
     NotFound(String),
+    /// The route exists but its operation is not implemented yet (501): the request is
+    /// refused, never answered with a faked success.
+    NotImplemented(String),
     NoModel,
     /// The model names a LoRA adapter that cannot be applied over its base (422):
     /// `adapter_refused: <refusal>`, the message `bfi-engine` gives the same refusal.
@@ -62,6 +65,7 @@ impl ApiError {
             ApiError::NoModel => "no model loaded".into(),
             ApiError::BadRequest(msg)
             | ApiError::NotFound(msg)
+            | ApiError::NotImplemented(msg)
             | ApiError::AdapterRefused(msg)
             | ApiError::EmbeddingRefused(msg)
             | ApiError::BaseMissing(msg)
@@ -75,6 +79,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             ApiError::NoModel | ApiError::BaseMissing(_) | ApiError::NoMemory(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::AdapterRefused(_) | ApiError::EmbeddingRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,

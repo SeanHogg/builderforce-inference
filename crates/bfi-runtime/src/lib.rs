@@ -67,7 +67,7 @@ pub use fit::{fit, format_bytes, FitBreakdown, FitReport, FitShape, RUNTIME_OVER
 pub use prompt_error::PromptError;
 /// For a host to check when it starts, before a model needs the backend.
 pub use bfi_core::check_backend_env;
-pub use sample::{add_entropy, apply_constraint, fresh_seed, sample, token_pieces, RequestSeed, SampleParams};
+pub use sample::{add_entropy, apply_constraint, fresh_seed, grammar_supported, sample, token_pieces, RequestSeed, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
     aliases, list_models, list_models_in, model_path, model_path_with, models_dir, name_lookups, options_with_adapter, reported_aliases,
@@ -75,7 +75,7 @@ pub use store::{
     InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
 pub use tokenize::{mark_cut, EmbedInput, EmbedRefusal, Tokenizer};
-pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage};
+pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage, JSON_SCHEMA_UNSUPPORTED};
 pub use tools::{
     apply_tools, parse_tool_calls, parse_tool_choice, parse_tool_specs, prepend_tools_block,
     tools_system_block, OfferedTools, ParsedToolCall, ToolChoice, ToolSpec,

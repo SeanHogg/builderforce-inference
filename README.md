@@ -280,7 +280,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 | `crates/bfi-gguf` | GGUF v2/v3 reader and GGML type registry (including PrismML `PQ2_0` / `PTQ1_0`) |
 | `crates/bfi-core` | Tensor and Backend trait; CPU kernels, and the optional WebGPU backend |
 | `crates/bfi-models` | Architecture registry (`mamba`, `qwen3`, `qwen35`, `llama`, `gemma3`, `phi3`, `qwen3moe`, `glm4moe`, `deepseek2`); PEFT LoRA adapters merged at load |
-| `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` is constrained as a JSON object, the schema is not validated; other grammars decode unconstrained), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
+| `crates/bfi-runtime` | Tokenizer, sampler, `mix_decode` concurrent token mixing and `generate_batch`, prefix cache, grammar-constrained decode (a GBNF subset: token-id unions, single literals and a JSON-object prefix; `json_schema` and grammars outside the subset are refused up front, never decoded unenforced), embeddings, model store with tenant manifests, `own_model.serve` metrics, `bfi fit` |
 | `crates/bfi-prefix` | The shared, byte-bounded prefix cache |
 | `crates/bfi-engine` | Load and chat engine shared by the Node and browser packages |
 | `crates/bfi-node` | The Node addon, `@seanhogg/bfi-node` |

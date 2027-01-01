@@ -309,6 +309,7 @@ fn every_error_is_its_message_in_json_with_its_status() {
     for (e, status) in [
         (ApiError::BadRequest("model is required".into()), StatusCode::BAD_REQUEST),
         (ApiError::NotFound("model 'x' not found".into()), StatusCode::NOT_FOUND),
+        (ApiError::NotImplemented("pull of model 'x' is not implemented".into()), StatusCode::NOT_IMPLEMENTED),
         (ApiError::NoModel, StatusCode::SERVICE_UNAVAILABLE),
         (ApiError::Generate("boom".into()), StatusCode::INTERNAL_SERVER_ERROR),
         (ApiError::ClientGone, StatusCode::from_u16(499).unwrap()),

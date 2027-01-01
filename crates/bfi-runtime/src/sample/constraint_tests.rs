@@ -153,6 +153,52 @@ fn an_unconstrained_reply_is_never_copied_and_an_id_grammar_never_needs_pieces()
 }
 
 #[test]
+fn grammar_supported_is_exactly_the_enforced_subset() {
+    for g in [
+        "root ::= id(1)",
+        "root ::= id(1) | id(2) | id(42)",
+        "  root ::= id(3) | id(9)  ",
+        "root ::= \"hello\"",
+        "root ::= \"{}\"",
+        "root ::= \"\"",
+        "root ::= \"hello\"  ",
+    ] {
+        assert!(grammar_supported(g), "{g:?}");
+    }
+    for g in [
+        "",
+        "   ",
+        "root ::= object",
+        "root ::= [a-z]+",
+        "nonsense",
+        "root ::= id()",
+        "root ::= id(\"1\")",
+        "root := \"missing one colon\"",
+        "root ::= \"yes\" | \"no\"",
+        "root ::= \"yes\" junk",
+    ] {
+        assert!(!grammar_supported(g), "{g:?}");
+    }
+}
+
+#[test]
+fn regression_a_literal_with_an_alternative_or_trailing_junk_is_not_enforced_as_its_first_literal() {
+    // regression: `root ::= "yes" | "no"` (and trailing junk after the closing quote)
+    // parsed as the literal "yes" alone, so "no" was masked out instead of allowed.
+    for g in ["root ::= \"yes\" | \"no\"", "root ::= \"yes\" junk"] {
+        let p = SampleParams { grammar: Some(g.into()), ..SampleParams::default() };
+        assert!(ReplyPrefix::new(&p).is_none(), "{g:?} leaves the text unconstrained");
+        assert!(!grammar_supported(g), "{g:?}");
+    }
+    // The single literal stays enforced, with whitespace after the closing quote allowed.
+    for g in ["root ::= \"yes\"", "root ::= \"yes\"  ", "root ::= \"\""] {
+        let p = SampleParams { grammar: Some(g.into()), ..SampleParams::default() };
+        assert!(ReplyPrefix::new(&p).is_some(), "{g:?}");
+        assert!(grammar_supported(g), "{g:?}");
+    }
+}
+
+#[test]
 fn token_pieces_is_decode_of_each_id() {
     let tok = Tokenizer::from_parts(vec!["a".into(), "<0xC3>".into(), "\u{e9}".into()], vec![]);
     let pieces = token_pieces(&tok);

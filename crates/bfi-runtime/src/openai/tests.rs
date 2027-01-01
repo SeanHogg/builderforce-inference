@@ -145,6 +145,28 @@ fn plan_maps_sampling_fields_and_validates() {
 }
 
 #[test]
+fn regression_json_schema_is_refused_before_planning() {
+    // regression: a valid schema silently set json_object, so nothing the schema asked
+    // was enforced. The refusal is reported before anything else of the plan runs:
+    // `tool_choice: "required"` without tools also errors, but only later in plan().
+    let schema = r#""response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}}"#;
+    let err = ChatRequest::from_json(&format!(
+        r#"{{"messages":[{{"role":"user","content":"hi"}}],"stream":true,"tool_choice":"required",{schema}}}"#
+    ))
+    .unwrap()
+    .plan(None)
+    .unwrap_err();
+    assert!(err.contains("json_schema"), "{err}");
+    let err = ChatRequest::from_json(
+        r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"tool_choice":"required"}"#,
+    )
+    .unwrap()
+    .plan(None)
+    .unwrap_err();
+    assert!(err.contains("required"), "without the schema the later refusal is reported: {err}");
+}
+
+#[test]
 fn plan_uses_chatml_fallback_for_unrenderable_chatml_template() {
     let req = ChatRequest::from_json(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
     let p = req.plan(Some("<|im_start|>{{ broken( }}")).unwrap();

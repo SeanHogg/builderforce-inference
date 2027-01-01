@@ -1,7 +1,6 @@
 use super::*;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
 use tower::ServiceExt;
 use bfi_runtime::SpecLookup;
 
@@ -185,38 +184,55 @@ async fn api_version_shape() {
 }
 
 #[tokio::test]
-async fn pull_ndjson_shape() {
+async fn pull_is_a_501_json_error_whatever_stream_asks() {
+    // regression: the route answered a scripted NDJSON stream ending in "success";
+    // nothing was pulled.
     let app = router(AppState::new(ServerConfig::default()));
-    let res = send(app, "POST", "/api/pull", r#"{"model":"x"}"#, None).await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let ctype = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(ctype.contains("ndjson"), "{ctype}");
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    let body = String::from_utf8(bytes.to_vec()).unwrap();
-    let mut last = None;
-    let mut saw = false;
-    for line in body.lines().filter(|l| !l.is_empty()) {
-        let v: serde_json::Value = serde_json::from_str(line).unwrap();
-        if v.get("total").is_some() && v.get("completed").is_some() {
-            saw = true;
-        }
-        last = v.get("status").and_then(|s| s.as_str()).map(str::to_string);
+    for body in [r#"{"model":"x"}"#, r#"{"model":"x","stream":true}"#, r#"{"model":"x","stream":false}"#] {
+        let res = send(app.clone(), "POST", "/api/pull", body, None).await;
+        let ctype = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(ctype.starts_with("application/json"), "no NDJSON/SSE headers: {ctype}");
+        let (status, v) = body_json(res).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+        assert!(v["error"].as_str().unwrap().contains("not implemented"), "{body}: {v}");
     }
-    assert!(saw);
-    assert_eq!(last.as_deref(), Some("success"));
+    // The model name is still validated first.
+    let res = send(app, "POST", "/api/pull", r#"{}"#, None).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
-async fn delete_and_show_exist() {
+async fn delete_is_a_501_json_error_and_show_still_404s() {
     let app = router(AppState::new(ServerConfig::default()));
     let del = send(app.clone(), "DELETE", "/api/delete", r#"{"model":"x"}"#, None).await;
-    assert_eq!(del.status(), StatusCode::OK);
+    let (status, v) = body_json(del).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert!(v["error"].as_str().unwrap().contains("not implemented"), "{v}");
+    let res = send(app.clone(), "DELETE", "/api/delete", r#"{}"#, None).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "the model name is still validated first");
     let show = send(app, "POST", "/api/show", r#"{"model":"missing"}"#, None).await;
     assert_eq!(show.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pull_and_delete_stay_behind_the_router_auth() {
+    let app = router(AppState::new(ServerConfig {
+        api_key: Some("secret".into()),
+        ..ServerConfig::default()
+    }));
+    let denied = send(app.clone(), "POST", "/api/pull", r#"{"model":"x"}"#, None).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let ok = send(app.clone(), "POST", "/api/pull", r#"{"model":"x"}"#, Some("secret")).await;
+    assert_eq!(ok.status(), StatusCode::NOT_IMPLEMENTED);
+    let denied = send(app.clone(), "DELETE", "/api/delete", r#"{"model":"x"}"#, None).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let ok = send(app, "DELETE", "/api/delete", r#"{"model":"x"}"#, Some("secret")).await;
+    assert_eq!(ok.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
 #[tokio::test]
@@ -263,7 +279,7 @@ async fn route_table_is_not_404() {
     for (method, uri, body) in routes {
         let res = send(app.clone(), method, uri, body, None).await;
         // POST /api/show is a real route; Ollama returns 404 when the
-        // named model is not installed (see `delete_and_show_exist`).
+        // named model is not installed (see `delete_is_a_501_json_error_and_show_still_404s`).
         if method == "POST" && uri == "/api/show" {
             assert_ne!(
                 res.status(),

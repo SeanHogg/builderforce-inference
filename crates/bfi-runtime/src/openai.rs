@@ -23,6 +23,11 @@ pub use turn::{ChatTurn, Step};
 /// Sampling temperature when the request omits it (same as `bfi serve`).
 pub const DEFAULT_TEMPERATURE: f32 = 0.8;
 
+/// Why every host refuses a `json_schema` response format: the schema is never
+/// enforced, so accepting it would silently decode plain text.
+pub const JSON_SCHEMA_UNSUPPORTED: &str =
+    "unsupported response_format.type 'json_schema': schemas are not enforced yet";
+
 /// One OpenAI / Anthropic-style message as clients send it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncomingMessage {
@@ -231,8 +236,11 @@ impl ChatRequest {
         if let Some(rf) = &self.response_format {
             match rf.get("type").and_then(Value::as_str).unwrap_or("text") {
                 "text" => {}
-                "json_object" | "json_schema" => params.json_object = true,
-                other => return Err(format!("unsupported response_format.type '{other}'")),
+                "json_object" => params.json_object = true,
+                // The schema would never be enforced, so accepting it would silently
+                // decode plain text: refuse instead.
+                "json_schema" => return Err(JSON_SCHEMA_UNSUPPORTED.into()),
+                other => return Err(format!("unsupported response_format.type '{other}'; expected text or json_object")),
             }
         }
         let (tools, tools_on) = apply_tools(&mut params, self.tools.as_ref(), self.tool_choice.as_ref())?;
