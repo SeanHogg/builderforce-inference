@@ -249,3 +249,19 @@ The current Qwen LoRA experiment does **not** pass promotion. [Run 53068944252](
 A same-day recheck confirmed the P0 findings, repository counts, CI conclusions, LoRA rejection, model-card figures, and the compatibility table. It also corrected the family list, free-disk figure, Qwen3.5 reuse ratios, decode/prompt dates, RTX 4050 scope, LoRA/MoE limits, citations, Synapse snapshot, Flash-Next licence name, and GLM-5.3-Flash residual assumption. Those corrections are now in the sections above.
 
 The recheck used engine checkout `743072c`, `origin/main` `3d8cd0b`, Synapse HEAD `6345097c5`, and installed `bfi 2026.12.35`. Full-model generation and coding benchmarks were still not rerun. An earlier note that an isolated browser fixture grew about 1.5% had no source in the Builderforce.ai tree and is omitted until a source is attached.
+
+## P1 implementation and verification — 2027-01-01
+
+**Status: implemented and verified locally. Interface-5 packaging and CI remain deferred by product choice.**
+
+The P1 review findings are resolved: promotion recomputes and vetoes losing decisions, evaluation compares paired rows with floor/margin and cancellation, evaluation records are strict and digest-bound, dataset manifests load through the declared blob dependency, tenant fit uses the load-admission plan when the addon provides it, the release gate fails closed on insufficient evidence, and the duplicate gates are clean.
+
+Verification completed:
+
+- `cargo test -p bfi-store -p bfi -p bfi-engine -p bfi-runtime -p bfi-server`: all suites passed, including 140 `bfi-engine` tests and the LoRA merge-growth/adapter-boundary regressions.
+- Release-gate tests: 58 passed. Inference duplicate scan: 0 → 0 (JS/TS, Rust, Python). Builderforce.ai duplicate scan: 1 → 0 (JS/TS, Rust, Python).
+- Isolated VSIX verification: linked builds passed; 61 focused tests passed, including adapter memoization, local evaluation, fit reports, panel abort, and bridge timeout. Model Studio: 20 focused tests passed. Model artifact: 278 tests passed. API evaluation: 51 tests passed.
+- Native smoke: 14 assertions passed with real Qwen3-0.6B Q8_0 and TLDR LoRA artifacts. `BfiEngine.fit`, base+adapter loading, greedy generation, and abort were exercised (`docs/bench/native-lora-smoke-2027-01-01.md`).
+- Qwen3.8-27B Q8_0 baseline: fit 30.68 GB, pp512 2.363 tok/s, tg128 0.243 tok/s, load 198.8 s, resident 27.35 GiB, peak 36.89 GiB. Reduced agent-loop runs showed no prefix reuse. **Tasks/hour is explicitly unmeasured:** no deterministic coding task completed within the recorded token/time budgets at the template's default xhigh reasoning (`docs/bench/qwen38-27b-q8-baseline-2027-01-01.md`).
+
+The VSIX worktree was removed after verification. The only type-check errors were four unrelated pre-existing `creation-canvas-contract/src/objectFootprint.ts` errors. Interface-4 vendored addons remain unchanged: exact fit is optional and the documented estimate fallback remains until an interface-5 CI build is re-vendored for every platform. Local commits have not been pushed, so CI has not run.
