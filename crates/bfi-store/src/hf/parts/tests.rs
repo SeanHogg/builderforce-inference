@@ -46,6 +46,15 @@ fn pull(store: &Path, parts: [&'static [u8]; 2], replies: Vec<Reply>) -> (Result
     (outcome, server.ranges())
 }
 
+/// Pull `files` into `store`, each given to `on_file` as it is confirmed.
+fn pull_confirming(store: &Path, files: &[RemoteFile], cancel: &Cancel, mut on_file: impl FnMut(&RemoteFile)) -> Result<PathBuf> {
+    pull_into_watching(store, &spec(), files, cancel, |progress| {
+        if let Progress::Confirmed { file } = progress {
+            on_file(file);
+        }
+    })
+}
+
 /// The names of the models in `store`, and how many are refused.
 fn listed(store: &Path) -> (Vec<String>, usize) {
     let scan = scan_store(store).unwrap();
@@ -170,7 +179,7 @@ fn a_reporting_pull_names_every_file_once_and_a_failed_one_none_of_the_rest() {
     let store = tempfile::tempdir().unwrap();
     let server = TestServer::replying(parts.map(|part| ("200 OK", part)).into());
     let mut reported = Vec::new();
-    pull_into_reporting(store.path(), &spec(), &remote(&server.url, parts), |file| reported.push(file.path.clone())).unwrap();
+    pull_confirming(store.path(), &remote(&server.url, parts), &Cancel::new(), |file| reported.push(file.path.clone())).unwrap();
     assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
 
     // One that stops on the second part reports the first alone; the pull that goes on
@@ -178,12 +187,12 @@ fn a_reporting_pull_names_every_file_once_and_a_failed_one_none_of_the_rest() {
     let store = tempfile::tempdir().unwrap();
     let server = TestServer::replying(vec![("200 OK", parts[0]), ("200 OK", &parts[1][..10])]);
     let mut reported = Vec::new();
-    let outcome = pull_into_reporting(store.path(), &spec(), &remote(&server.url, parts), |file| reported.push(file.path.clone()));
+    let outcome = pull_confirming(store.path(), &remote(&server.url, parts), &Cancel::new(), |file| reported.push(file.path.clone()));
     assert!(format!("{:#}", outcome.unwrap_err()).contains("pull again to resume it"));
     assert_eq!(reported, [format!("Q4/{FIRST}")], "{reported:?}");
     let resumed = TestServer::replying(vec![("200 OK", parts[1])]);
     let mut reported = Vec::new();
-    pull_into_reporting(store.path(), &spec(), &remote(&resumed.url, parts), |file| reported.push(file.path.clone())).unwrap();
+    pull_confirming(store.path(), &remote(&resumed.url, parts), &Cancel::new(), |file| reported.push(file.path.clone())).unwrap();
     assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
     assert_eq!(resumed.ranges().len(), 1, "the second part alone was asked for");
 }
@@ -196,7 +205,7 @@ fn a_reporting_pull_of_a_present_model_reports_every_file() {
     pull_into(store.path(), &spec(), &remote(&server.url, parts)).unwrap();
     let mut reported = Vec::new();
     // No server listens now: every file is confirmed from the store.
-    pull_into_reporting(store.path(), &spec(), &remote("http://127.0.0.1:1/never-asked", parts), |file| reported.push(file.path.clone())).unwrap();
+    pull_confirming(store.path(), &remote("http://127.0.0.1:1/never-asked", parts), &Cancel::new(), |file| reported.push(file.path.clone())).unwrap();
     assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
 }
 
@@ -208,7 +217,7 @@ fn a_pull_cancelled_as_its_last_part_lands_publishes_nothing_and_the_next_pull_r
     let cancel = Cancel::new();
     let stop = cancel.clone();
     let mut reported = Vec::new();
-    let outcome = pull_into_cancelling(store.path(), &spec(), &remote(&server.url, parts), &cancel, |file| {
+    let outcome = pull_confirming(store.path(), &remote(&server.url, parts), &cancel, |file| {
         reported.push(file.path.clone());
         if reported.len() == 2 {
             // Too late to keep the bytes out — never too late to keep the model unpublished.
@@ -233,9 +242,114 @@ fn a_pull_cancelled_before_it_starts_never_asks_and_stores_nothing() {
     let cancel = Cancel::new();
     cancel.cancel();
     // No server listens: a request would fail, and none is made.
-    let outcome = pull_into_cancelling(store.path(), &spec(), &remote("http://127.0.0.1:1/never-asked", parts), &cancel, |_| {});
+    let outcome = pull_confirming(store.path(), &remote("http://127.0.0.1:1/never-asked", parts), &cancel, |_| {});
     assert!(format!("{:#}", outcome.unwrap_err()).contains("cancelled"));
     assert_eq!(listed(store.path()), (vec![], 0));
     let first_partial = partial_path(&remote("", parts)[0], &dest_path(store.path(), &spec(), FIRST));
     assert!(!first_partial.exists(), "no partial was started");
+}
+
+/// A file of 9 MiB, from a server of its own: long enough for one report on its way.
+fn long_file() -> (TestServer, [RemoteFile; 1]) {
+    let body: &'static [u8] = vec![1u8; 9 << 20].leak();
+    let server = TestServer::replying(vec![("200 OK", body)]);
+    let file = RemoteFile { path: "m.gguf".into(), url: server.url.clone(), size: Some(9 << 20), sha256: None };
+    (server, [file])
+}
+
+#[test]
+fn regression_a_watched_pull_reports_the_bytes_as_they_arrive() {
+    // regression: a pull told of a file only once it was whole, so one of 20 GiB stood still.
+    let store = tempfile::tempdir().unwrap();
+    let (_server, files) = long_file();
+    let mut told = Vec::new();
+    pull_into_watching(store.path(), &spec(), &files, &Cancel::new(), |progress| {
+        told.push(match progress {
+            Progress::Received { held, .. } => Some(held),
+            Progress::Confirmed { .. } => None,
+        });
+    })
+    .unwrap();
+    let [Some(held), None] = told[..] else { panic!("{told:?}") };
+    assert!((8 << 20..9 << 20).contains(&held), "{held}");
+}
+
+#[test]
+fn a_pull_cancelled_while_it_reports_keeps_exactly_what_it_reported() {
+    let store = tempfile::tempdir().unwrap();
+    let (_server, files) = long_file();
+    let cancel = Cancel::new();
+    let mut last = 0;
+    let outcome = pull_into_watching(store.path(), &spec(), &files, &cancel, |progress| {
+        if let Progress::Received { held, .. } = progress {
+            last = held;
+            cancel.cancel();
+        }
+    });
+    let err = outcome.unwrap_err();
+    assert!(matches!(StoreError::in_chain(&err), Some(StoreError::Cancelled(_))), "{err:?}");
+    let dest = dest_path(store.path(), &spec(), "m.gguf");
+    assert!(!dest.exists());
+    assert_eq!(partial_path(&files[0], &dest).metadata().unwrap().len(), last);
+}
+
+#[test]
+fn regression_a_pull_the_disk_has_no_room_for_asks_for_nothing() {
+    let huge = |path: &str| RemoteFile { path: path.into(), url: "http://127.0.0.1:1/never-asked".into(), size: Some(1 << 60), sha256: None };
+    for files in [vec![huge("m.gguf")], vec![huge(FIRST), huge(SECOND)]] {
+        let store = tempfile::tempdir().unwrap();
+        if bf_home::free_disk_space(store.path()).is_err() {
+            // Nothing to refuse it by: the decision itself is tested in `space`.
+            return;
+        }
+        let err = pull_into(store.path(), &spec(), &files).unwrap_err();
+        assert!(matches!(StoreError::in_chain(&err), Some(StoreError::NoRoom(_))), "{err:?}");
+        assert!(!partial_path(&files[0], &dest_path(store.path(), &spec(), &files[0].path)).exists());
+    }
+}
+
+/// A file the Hub lists at `path`, `body` to be had at `url`.
+fn file_at(path: &str, url: &str, body: &[u8]) -> RemoteFile {
+    RemoteFile { path: path.into(), url: url.into(), size: Some(body.len() as u64), sha256: None }
+}
+
+fn of_quant(quant: &str) -> ModelSpec {
+    ModelSpec { repo: "org/m".into(), quant: Some(quant.into()) }
+}
+
+#[test]
+fn regression_two_quants_that_only_their_folders_tell_apart_are_two_models() {
+    // regression: both were `model.gguf` in the store: the second replaced the first, and
+    // neither was found by the name it was pulled by.
+    let store = tempfile::tempdir().unwrap();
+    for (quant, body) in [("Q4", &b"GGUF4"[..]), ("Q8", &b"GGUF8"[..])] {
+        let server = TestServer::replying(vec![("200 OK", body)]);
+        let file = file_at(&format!("{quant}/model.gguf"), &server.url, body);
+        pull_into(store.path(), &of_quant(quant), &[file]).unwrap();
+    }
+    for (quant, body) in [("Q4", b"GGUF4"), ("Q8", b"GGUF8")] {
+        let name = format!("org/m:{quant}");
+        let found = scan_store(store.path()).unwrap().resolve_in_store(store.path(), &name).unwrap();
+        assert_eq!(fs::read(&found.path).unwrap(), body);
+        remove_from_store(store.path(), &name).unwrap();
+        assert!(!found.path.exists());
+    }
+    assert_eq!(listed(store.path()), (vec![], 0));
+}
+
+#[test]
+fn a_file_keeps_its_folder_only_for_a_quant_its_name_does_not_say() {
+    let place = |path: &str, spec: &ModelSpec| place_of(&file_at(path, "", b""), spec);
+    assert_eq!(place("gguf/Q4_K_M/model.gguf", &of_quant("q4_k_m")).unwrap(), Path::new("gguf/Q4_K_M/model.gguf"));
+    for (path, flat, spec) in [
+        ("Q4/m-Q4.gguf", "m-Q4.gguf", of_quant("Q4")),
+        ("Q4/model.gguf", "model.gguf", spec()),
+        ("BF16/model.gguf", "model.gguf", of_quant("F16")),
+    ] {
+        assert_eq!(place(path, &spec).unwrap(), Path::new(flat), "{path}");
+    }
+    for hostile in ["../Q4/model.gguf", "Q4/../../model.gguf", "/Q4/model.gguf", "C:/Q4/model.gguf", "..\\x/Q4/model.gguf", "Q4//model.gguf"] {
+        let err = place(hostile, &of_quant("Q4")).unwrap_err();
+        assert!(matches!(StoreError::in_chain(&err), Some(StoreError::Upstream(_))), "{hostile}: {err:?}");
+    }
 }

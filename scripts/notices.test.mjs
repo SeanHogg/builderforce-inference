@@ -26,6 +26,8 @@ const MENTIONS_ONLY = {
   'bfi-models/src/weights.rs': 'why an unread bias tensor is refused',
   'bfi-runtime/src/chat/render.rs': 'names the Jinja whitespace settings also used by llama.cpp and transformers',
   'bfi-runtime/src/engine/generate.rs': 'its output is compared with llama.cpp',
+  'bfi-runtime/src/openai.rs': "accepts llama.cpp's `grammar` request field",
+  'bfi-runtime/src/output_constraint.rs': "parses llama.cpp's `grammar` request field",
   'bfi-server/src/handlers/requests.rs': "accepts llama.cpp's `grammar` request field",
   'bfi-web/src/lib.rs': 'names the publisher of the Bonsai models',
   'bfi-core/src/cpu/kv.rs': "stores rows in bfi-gguf's Q8_0 block, quantized by simd/act.rs (listed)",
@@ -34,7 +36,6 @@ const MENTIONS_ONLY = {
   'bfi-models/src/lora/names.rs': "maps PEFT names to the GGUF file format's tensor names",
   'bfi-models/src/qwen3.rs': "reads the GGUF file format's tensor names",
   'bfi-runtime/src/byte_level.rs': "GPT-2's published byte alphabet; llama.cpp is named as another reader of it",
-  'bfi-server/src/handlers/constraint.rs': "accepts llama.cpp's `grammar` request field",
 };
 
 /** Every crate source file, tests left out. */

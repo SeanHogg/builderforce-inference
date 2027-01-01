@@ -90,6 +90,12 @@ pub struct AnthropicRequest {
     pub(super) tools: Option<Value>,
     #[serde(default)]
     pub(super) tool_choice: Option<Value>,
+    /// Its `format` asks for structured output, which is refused; the rest is not read.
+    #[serde(default)]
+    pub(super) output_config: Option<Value>,
+    /// The older spelling of `output_config.format`.
+    #[serde(default)]
+    pub(super) output_format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +107,7 @@ pub struct OllamaChatRequest {
     #[serde(default)]
     pub(super) stream: bool,
     /// Ollama `format`: `"json"` constrains decode to a JSON object; a raw schema object
-    /// or `json_schema` is refused, never decoded unconstrained.
+    /// or `json_schema` is refused, never decoded unconstrained. `""` is no format.
     #[serde(default)]
     pub(super) format: Option<Value>,
     pub(super) options: Option<OllamaOptions>,

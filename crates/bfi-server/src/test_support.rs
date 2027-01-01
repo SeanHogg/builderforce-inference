@@ -1,6 +1,7 @@
 //! Test-only helpers: requests through the real router, reading their bodies, and a
 //! server whose loaded model is the scripted engine.
 
+use std::path::Path;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -10,15 +11,47 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::engine_port::scripted::Scripted;
+use crate::handlers::Source;
 use crate::{router, AppState, Loaded, ServerConfig};
 
 /// Long enough for a loaded test machine, short enough that a hang fails the test.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Load `engine` into `state` as the model `name`.
+/// Load `engine` into `state` as the model `name`, from no file.
 pub(crate) fn install(state: &AppState, name: &str, engine: Scripted) {
+    install_with(state, name, engine, None);
+}
+
+/// [`install`], as if it had been loaded from the GGUF at `path`, which must be there.
+pub(crate) fn install_from(state: &AppState, name: &str, path: &Path, engine: Scripted) {
+    let source = Source::of(name, path, None).expect("the model's file is there");
+    install_with(state, name, engine, Some(source));
+}
+
+fn install_with(state: &AppState, name: &str, engine: Scripted, source: Option<Source>) {
     let mut slot = state.inner.engine.lock();
-    state.inner.install(&mut slot, Loaded { trace_id: None, name: name.into(), engine: Box::new(engine), unreported_load_ms: 0.0, source: None, template_warning: Default::default() });
+    state.inner.install(&mut slot, Loaded { trace_id: None, name: name.into(), engine: Box::new(engine), unreported_load_ms: 0.0, source, template_warning: Default::default() });
+}
+
+/// Put a tenant's base `tenant/b1` and the adapter `tenant/l1` over it in `store`, each a
+/// manifest and its files.
+pub(crate) fn add_tenant_models(store: &Path) {
+    let manifest = |id: &str, format: &str, extra: &str| {
+        format!(r#"{{"id":"{id}","tenantId":1,"format":"{format}","architecture":"qwen3","license":"mit"{extra}}}"#)
+    };
+    let gguf_files = r#","files":[{"path":"model.gguf","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":4}]"#;
+    let adapter_files = r#","adapterOf":"b1","files":[{"path":"adapter_config.json","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":7},{"path":"adapter_model.safetensors","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":1}]"#;
+    for (id, format, extra, files) in [
+        ("b1", "gguf", gguf_files, vec![("model.gguf", &b"GGUF"[..])]),
+        ("l1", "lora-adapter", adapter_files, vec![("adapter_config.json", br#"{"r":8}"#), ("adapter_model.safetensors", b"x")]),
+    ] {
+        let art = store.join("tenant").join(id);
+        std::fs::create_dir_all(&art).unwrap();
+        std::fs::write(art.join("manifest.json"), manifest(id, format, extra)).unwrap();
+        for (file, bytes) in files {
+            std::fs::write(art.join(file), bytes).unwrap();
+        }
+    }
 }
 
 /// A server whose loaded model "m" is `engine`.

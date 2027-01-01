@@ -1,11 +1,13 @@
 //! A Hugging Face repo's file listing: the tree API's entry types, and every page of the
 //! tree followed (`Link: rel="next"`, [`super::link`]) on the endpoint's own origin.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 
 use super::link::{next_link_of, origin};
-use super::{apply_auth, hf_endpoint, hf_err};
+use super::hf_endpoint;
+use super::request::{hf_err, hub_get};
+use crate::StoreError;
 
 #[derive(Debug, Deserialize)]
 struct HfEntry {
@@ -61,9 +63,9 @@ pub fn list_repo_files(repo: &str) -> Result<Vec<RemoteFile>> {
 /// needs the process-global `HF_ENDPOINT`.
 pub fn list_repo_files_at(endpoint: &str, repo: &str) -> Result<Vec<RemoteFile>> {
     collect_tree(endpoint, repo, |url| {
-        let resp = apply_auth(ureq::get(url)).call().map_err(|e| hf_err(repo, e))?;
-        let next = next_link_of(&resp.all("link")).map_err(|e| anyhow!("Hugging Face tree for {repo}: {e}"))?;
-        let entries: Vec<HfEntry> = resp.into_json().context("HF tree JSON")?;
+        let resp = hub_get(url).call().map_err(|e| hf_err(repo, e))?;
+        let next = next_link_of(&resp.all("link")).map_err(|e| StoreError::Upstream(format!("Hugging Face tree for {repo}: {e}")))?;
+        let entries: Vec<HfEntry> = resp.into_json().map_err(|e| StoreError::Upstream(format!("HF tree JSON: {e}")))?;
         Ok(TreePage { entries, next })
     })
 }
@@ -94,11 +96,11 @@ fn collect_tree(endpoint: &str, repo: &str, mut fetch: impl FnMut(&str) -> Resul
         }
         match page.next {
             Some(next) if origin(&next).is_some_and(|o| o.eq_ignore_ascii_case(home)) => url = next,
-            Some(next) => bail!("Hugging Face tree for {repo}: next page {next} is not on {home}; refusing to follow it"),
+            Some(next) => bail!(StoreError::Upstream(format!("Hugging Face tree for {repo}: next page {next} is not on {home}; refusing to follow it"))),
             None => return Ok(out),
         }
     }
-    bail!("Hugging Face tree for {repo} has more than {MAX_TREE_PAGES} pages; refusing to list further")
+    bail!(StoreError::Upstream(format!("Hugging Face tree for {repo} has more than {MAX_TREE_PAGES} pages; refusing to list further")))
 }
 
 #[cfg(test)]

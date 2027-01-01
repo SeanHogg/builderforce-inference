@@ -276,17 +276,22 @@ prints a generated one (it is also the `token` in `bfi.json`).
 `POST /api/pull` and `DELETE /api/delete` change the store, so by default they answer 403. They work when the
 server starts with `--allow-model-writes` (or `BFI_ALLOW_MODEL_WRITES=1`) AND `--auth`, loopback only — the
 server refuses to bind otherwise. A pull resolves the repo's GGUF on the Hub (or `HF_ENDPOINT`), refuses files
-whose size the Hub did not report and anything over a 256 GiB total cap, and downloads with the CLI's resumable,
-sha256-checking code (`crates/bfi-store`), atomically published. Streaming pulls answer NDJSON
-(`pulling manifest`, then `downloading` lines with real `total`/`completed`, then `success`, or one `error`
-line); the success payload carries `verified: true|false` — false when the Hub offered no digest to check the
-bytes against, so unverified bytes are never called verified. One pull or delete runs at a time (a second is
-409); a delete is 409 while a model is loaded or still loading, or when the model is a tenant base with
+whose size the Hub did not report, anything over a 256 GiB total cap and anything the disk has no room for,
+and downloads with the CLI's resumable, sha256-checking code (`crates/bfi-store`), atomically published. Streaming
+pulls answer NDJSON (`pulling manifest`, then `downloading` lines with real `total`/`completed` as the bytes
+arrive, then `success`, or one `error` line); the success payload carries `verified: true|false` — false when the
+Hub offered no digest to check the bytes against, so unverified bytes are never called verified. A failure after the
+stream began is its `error` line (status 200); with `"stream": false` it is a status: 404 no such file or quant (or
+repo, when the Hub says so), 409 another pull of the file, 502 the Hub, which also covers a repo it denies (its answer
+for one that does not exist), 507 no room.
+
+Chat, show and delete take the name a model was pulled by (`org/name:quant`, or its alias) as well as the one
+`bfi ls` lists. One pull or delete runs at a time (a second is 409). A delete unloads the model first when it is
+loaded and idle; it is 409 while the engine is loading or generating, or when the model is a tenant base with
 adapters over it (delete those first), and 404 when the model is not installed. A client that leaves stops its
-pull: the download never finishes detached, what it fetched stays as a resumable partial, and the next pull
-goes on from it. Every Hub request has an overall deadline of one hour — the whole body read included, so a
-stalled socket ends the pull instead of pinning the write slot (`BFI_HF_TIMEOUT_MS`, in milliseconds, tunes
-it); it is an overall deadline, not an inactivity one, so a big model on a slow link is never cut.
+pull: the download never finishes detached, what it fetched stays as a resumable partial, and the next pull goes on
+from it. A Hub connection that sends nothing for 60 seconds ends the pull (`BFI_HF_TIMEOUT_MS`, in milliseconds,
+tunes it); there is no limit on the whole download, so a big model on a slow link is not cut.
 
 ## Layout
 

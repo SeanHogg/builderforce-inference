@@ -29,6 +29,15 @@ impl Named {
         self.name.eq_ignore_ascii_case(name) || self.is_at(name) || self.files.iter().any(|file| is_named(file, name))
     }
 
+    /// Whether `name` is its listed name to the letter, as a name that runs it must be.
+    pub(super) fn is_listed_as(&self, name: &str) -> bool {
+        self.name == name
+    }
+
+    pub(super) fn first_file(&self) -> Option<&Path> {
+        self.files.first().map(PathBuf::as_path)
+    }
+
     /// Whether `path` is one of its files: that is never another model's.
     pub(super) fn is_at(&self, path: &str) -> bool {
         self.files.iter().any(|file| file == Path::new(path) || file.to_string_lossy() == path)

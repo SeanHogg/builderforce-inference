@@ -40,11 +40,13 @@ pub(crate) enum ApiError {
     /// What the request names does not exist (404).
     NotFound(String),
     /// The request clashes with what the server is doing or holding (409): a second store
-    /// mutation while one runs, a delete while a model is loaded or a base has adapters.
+    /// mutation while one runs, a delete while the engine is busy or a base has adapters.
     Conflict(String),
     /// The upstream the request needed failed it (502): the Hub's answer, or bytes that
     /// failed their check.
     Upstream(String),
+    /// The store's disk has no room for what the request would put there (507).
+    NoRoom(String),
     NoModel,
     /// The model names a LoRA adapter that cannot be applied over its base (422):
     /// `adapter_refused: <refusal>`, the message `bfi-engine` gives the same refusal.
@@ -74,6 +76,7 @@ impl ApiError {
             | ApiError::NotFound(msg)
             | ApiError::Conflict(msg)
             | ApiError::Upstream(msg)
+            | ApiError::NoRoom(msg)
             | ApiError::AdapterRefused(msg)
             | ApiError::EmbeddingRefused(msg)
             | ApiError::BaseMissing(msg)
@@ -90,6 +93,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            ApiError::NoRoom(_) => StatusCode::INSUFFICIENT_STORAGE,
             ApiError::NoModel | ApiError::BaseMissing(_) | ApiError::NoMemory(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::AdapterRefused(_) | ApiError::EmbeddingRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -122,24 +126,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Held while a model load runs ([`with_loaded`], around `ensure_loaded` alone): a delete
-/// answers 409 for its duration instead of racing the publish. It is dropped the moment the
-/// load returns — success or error — and never spans the generation that follows.
-pub(crate) struct LoadGuard(Arc<Inner>);
-
-impl LoadGuard {
-    pub(crate) fn begin(inner: &Arc<Inner>) -> Self {
-        inner.load_in_flight.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(inner))
-    }
-}
-
-impl Drop for LoadGuard {
-    fn drop(&mut self) {
-        self.0.load_in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Run `f` on the loaded engine (loading `model` first when needed), holding the engine
 /// for its duration. `gone` is asked once the engine is free, before any load or prefill:
 /// a request whose client has left by then does nothing.
@@ -153,11 +139,8 @@ pub(crate) fn with_loaded<T>(
     if gone() {
         return Err(ApiError::ClientGone);
     }
-    let loaded = {
-        let _loading = LoadGuard::begin(&state.inner);
-        ensure_loaded(&mut slot, &state.inner, model)?;
-        slot.as_mut().ok_or(ApiError::NoModel)?
-    };
+    ensure_loaded(&mut slot, &state.inner, model)?;
+    let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
     let answer = f(loaded);
     state.inner.publish_usage(loaded);
     answer

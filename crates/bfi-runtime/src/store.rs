@@ -14,11 +14,13 @@ use crate::engine::{EngineOptions, LoraDir};
 use crate::manifest::{is_tenant_dir_name, tally, tenant_artifact_id, Provenance, MANIFEST_FILE, TENANT_DIR};
 
 mod parts;
+mod pulled;
 mod resolve;
 mod root;
 mod tenant;
 mod walk;
 
+pub use pulled::{match_quant_file, models_led_to, named_model, names_quant};
 pub use resolve::{Resolved, Unresolved};
 
 /// The ONE human hint for a tenant adapter whose base is not installed, printed after the
@@ -53,7 +55,7 @@ fn local_or(name: &str, in_store: impl FnOnce() -> PathBuf) -> PathBuf {
 /// store (where it would be). What a server request name resolves through; the caller
 /// still holds the result to the store ([`StoreScan::resolve_in_store`]).
 pub(crate) fn store_path(name: &str, store: &Path) -> PathBuf {
-    store_path_with(name, store, |name| aliases_for_resolve(store, |line| eprintln!("{line}")).remove(name))
+    store_path_with(name, store, |name| reported_aliases_in(store).remove(name))
 }
 
 /// The files whose coming, going or change may lead `name` elsewhere in the store `store`
@@ -258,7 +260,12 @@ pub fn aliases() -> Result<AliasMap> {
 /// a file that cannot be read is reported on stderr, by the rule every resolution follows
 /// ([`aliases_for_resolve`]), and reads as no aliases.
 pub fn reported_aliases() -> AliasMap {
-    aliases_for_resolve(&models_dir(), |line| eprintln!("{line}"))
+    reported_aliases_in(&models_dir())
+}
+
+/// [`reported_aliases`] of the model store `store`.
+pub fn reported_aliases_in(store: &Path) -> AliasMap {
+    aliases_for_resolve(store, |line| eprintln!("{line}"))
 }
 
 /// The alias file's name in the store.

@@ -24,7 +24,7 @@ use crate::AppState;
 pub use self::anthropic::v1_messages;
 pub(crate) use self::engine::{now_secs, with_loaded, ApiError, Source};
 #[cfg(test)]
-pub(crate) use self::engine::{installed_in, LoadGuard};
+pub(crate) use self::engine::installed_in;
 pub use self::manage::{api_delete, api_pull};
 pub use self::models::{api_ps, api_show, api_tags, v1_models};
 pub use self::ollama::{api_chat, api_generate};

@@ -274,3 +274,36 @@ fn a_download_cancelled_as_it_ends_keeps_the_checked_partial_unpublished() {
     assert_eq!(download_resumable(&remote("http://127.0.0.1:1/never-asked"), &dest).unwrap(), dest);
     assert_eq!(fs::read(&dest).unwrap(), BODY);
 }
+
+#[test]
+fn regression_a_failed_download_says_whether_the_hub_or_another_pull_is_why() {
+    // regression: the server told these apart by words in their messages.
+    let replies: [Reply; 4] = [("500 X", b""), ("200 OK", &BODY[..20]), ("200 OK", b"GGUF and the rest of a model file and more"), ("200 OK", &[b'x'; 33])];
+    for reply in replies {
+        let err = pull(b"", vec![reply]).0.unwrap_err();
+        assert!(matches!(StoreError::in_chain(&err), Some(StoreError::Upstream(_))), "{err:?}");
+    }
+    let moved = pull(&BODY[..10], vec![("206 X\r\nContent-Range: bytes 0-32/33", BODY)]).0.unwrap_err();
+    assert!(matches!(StoreError::in_chain(&moved), Some(StoreError::Upstream(_))), "{moved:?}");
+
+    let (_dir, dest, _) = started(b"");
+    let _running = lock(&dest).unwrap();
+    let err = download_resumable(&remote("http://127.0.0.1:1/never-asked"), &dest).unwrap_err();
+    assert!(matches!(StoreError::in_chain(&err), Some(StoreError::Busy(_))), "{err:?}");
+}
+
+#[test]
+fn a_download_that_cannot_be_written_is_not_the_hubs_fault() {
+    let (_dir, _dest, path) = started(b"GGUF");
+    // Open to read alone: whatever arrives cannot be written.
+    let mut partial = Partial::hashed(path.clone(), File::open(&path).unwrap(), 4).unwrap();
+    let err = partial.receive(&BODY[4..], Some(33), &Cancel::new()).unwrap_err();
+    assert_eq!(StoreError::in_chain(&err), None, "{err:?}");
+}
+
+#[test]
+fn regression_a_disk_that_fills_up_is_no_room_and_any_other_write_error_is_not() {
+    let kind = |kind: ErrorKind| StoreError::in_chain(&write_failed(Path::new("m.partial"), kind.into())).cloned();
+    assert!(matches!(kind(ErrorKind::StorageFull), Some(StoreError::NoRoom(said)) if said.contains("m.partial")));
+    assert_eq!(kind(ErrorKind::PermissionDenied), None);
+}

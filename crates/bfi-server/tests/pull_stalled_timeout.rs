@@ -3,6 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -23,19 +25,22 @@ async fn request(app: axum::Router, method: &str, uri: &str, body: &str) -> (Sta
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// A Hub that lists `toy.gguf` and then never finishes its download.
-fn stalled_hub() -> String {
+/// A Hub that lists `toy.gguf` and then never finishes its download: its URL, and how many
+/// downloads it was asked for.
+fn stalled_hub() -> (String, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&downloads);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            serve(conn);
+            serve(conn, &asked);
         }
     });
-    url
+    (url, downloads)
 }
 
-fn serve(mut conn: TcpStream) {
+fn serve(mut conn: TcpStream, downloads: &AtomicUsize) {
     let mut head = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -60,6 +65,7 @@ fn serve(mut conn: TcpStream) {
         let _ = conn.write_all(body);
         return;
     }
+    downloads.fetch_add(1, Ordering::Relaxed);
     // The download: its head, then silence — the connection stays open forever.
     let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 33\r\n\r\n");
     let _ = conn.flush();
@@ -70,20 +76,23 @@ fn serve(mut conn: TcpStream) {
 
 #[tokio::test]
 async fn a_stalled_download_times_out_publishes_nothing_and_frees_the_write() {
-    // The overall Hub deadline, made tiny for the test; the default is an hour.
-    std::env::set_var("BFI_HF_TIMEOUT_MS", "250");
+    // How long the Hub may send nothing, made short for the test but long
+    // enough for the listing on a busy machine; the default is a minute.
+    std::env::set_var("BFI_HF_TIMEOUT_MS", "1000");
+    let (hub, downloads) = stalled_hub();
     let store = tempfile::tempdir().unwrap();
     let cfg = bfi_server::ServerConfig {
         api_key: Some("k".into()),
         allow_model_writes: true,
         models_dir: Some(store.path().to_path_buf()),
-        hf_endpoint: Some(stalled_hub()),
+        hf_endpoint: Some(hub),
         ..bfi_server::ServerConfig::default()
     };
     let app = bfi_server::router(bfi_server::AppState::new(cfg));
 
     let (status, v) = request(app.clone(), "POST", "/api/pull", r#"{"model":"org/toy","stream":false}"#).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "the stalled socket's deadline, not a hang: {v}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "the silence ends the pull, not a hang: {v}");
+    assert!(downloads.load(Ordering::Relaxed) > 0, "it was the download that stalled, not the listing");
 
     let main = store.path().join("org--toy").join("resolve").join("main");
     assert!(!main.join("toy.gguf").exists(), "never published");

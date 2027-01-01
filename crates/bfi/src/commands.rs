@@ -74,11 +74,15 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
 
 fn cmd_pull(spec_raw: &str) -> Result<()> {
     let spec = parse_spec(spec_raw, &reported_aliases());
-    if hf::looks_like_path(&spec.repo) {
-        bail!("pull expects a Hugging Face repo[:quant] or alias, got {}", spec.repo);
+    if hf::looks_like_path(&spec.repo) || !hf::is_repo_id(&spec.repo) {
+        bail!("pull expects a Hugging Face repo[:quant] (org/name) or alias, got {}", spec.repo);
     }
-    let path = hf::pull_into_store(&models_dir(), &spec)?;
+    let files = hf::resolve_remote(&spec)?;
+    let path = hf::pull_into(&models_dir(), &spec, &files)?;
     println!("pulled {}", path.display());
+    if !hf::all_have_digests(&files) {
+        eprintln!("bfi pull: not verified: Hugging Face gives no sha256 for every file of this model");
+    }
     Ok(())
 }
 
@@ -258,6 +262,14 @@ mod tests {
         let line = serve_banner(addr, &d);
         assert!(line.starts_with("bfi serve on 127.0.0.1:11435 "), "{line}");
         assert!(!line.contains("11434"), "{line}");
+    }
+
+    #[test]
+    fn regression_a_pull_of_a_name_no_model_could_have_asks_for_nothing() {
+        for name in ["tenant/foo", "tenant/foo:Q4"] {
+            let refused = cmd_pull(name).unwrap_err().to_string();
+            assert_eq!(refused, "pull expects a Hugging Face repo[:quant] (org/name) or alias, got tenant/foo");
+        }
     }
 
     #[test]

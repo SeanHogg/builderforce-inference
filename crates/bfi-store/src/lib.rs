@@ -1,16 +1,17 @@
 //! Model-store operations the `bfi` CLI and `bfi serve` share: Hugging Face resolve and
-//! download ([`hf`]), store listing and removal, and the one complete pull
-//! ([`hf::pull_into_store`]).
+//! download ([`hf`]), and store listing and removal.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use bfi_runtime::{scan_store, StoreRefusal, BASE_MISSING_HINT};
+use bfi_runtime::{models_led_to, reported_aliases_in, scan_store, StoreRefusal, BASE_MISSING_HINT};
 
 pub mod hf;
 
+mod error;
 mod named;
+pub use error::StoreError;
 pub use named::ls_lines;
 use named::Named;
 
@@ -23,42 +24,99 @@ pub fn list_store(dir: &Path) -> Result<Vec<StoreEntry>> {
     bfi_runtime::list_models_in(dir)
 }
 
-/// Delete a model by its name, or the stem, name or path of any of its files. A model in
-/// several parts is removed whole, and one with a part missing as what is left of it. When
-/// more than one model has the name, none is removed: the error lists a path for each, and a
-/// path is always one model's.
+/// Delete a model by its name ([`find_in_store`]).
+pub fn remove_from_store(dir: &Path, name: &str) -> Result<PathBuf> {
+    find_in_store(dir, name)?.remove()
+}
+
+/// The model of a name, or of the stem, name or path of any of its files: one in several parts
+/// whole, and one with a part missing as what is left of it. When no model has the name, or it is
+/// an alias, what it leads to counts as much ([`models_led_to`]: a file in the store, or the
+/// `org/name[:quant]` it was pulled by), read as it is and as what it is an alias of. An alias
+/// that leads to no model either way leaves only a model listed by exactly that name, as it runs.
+/// When these are more than one model, none is found, whichever of them the name runs: the error
+/// lists a path for each, and a path is always one model's.
 ///
-/// A tenant artifact is removed as its whole directory — the one its provenance records (never
+/// A tenant artifact is found as its whole directory — the one its provenance records (never
 /// the folder its GGUF happens to sit in), served or refused; for an adapter that is the
 /// adapter, never its base. It is selected only by its `tenant/<id>` name, never by a file.
-pub fn remove_from_store(dir: &Path, name: &str) -> Result<PathBuf> {
+pub fn find_in_store(dir: &Path, name: &str) -> Result<Found> {
     let scan = scan_store(dir)?;
     if let Some(artifact) = scan.artifact_dir(name) {
-        fs::remove_dir_all(artifact).with_context(|| format!("remove {}", artifact.display()))?;
-        return Ok(artifact.to_path_buf());
+        return Ok(Found(Content::Artifact(artifact.to_path_buf())));
     }
-    let mut found: Vec<Named> = Named::all(&scan).into_iter().filter(|model| model.answers_to(name)).collect();
-    if let Some(place) = found.iter().position(|model| model.is_at(name)) {
-        return remove_files(&found.swap_remove(place).files);
+    let models = Named::all(&scan);
+    let mut found: Vec<&Named> = models.iter().filter(|model| model.answers_to(name)).collect();
+    let by_path = found.iter().any(|model| model.is_at(name));
+    if by_path {
+        found.retain(|model| model.is_at(name));
+    }
+    let alias = if by_path { None } else { reported_aliases_in(dir).remove(name) };
+    if found.is_empty() || alias.is_some() {
+        let readings = [Some(name), alias.as_deref()].into_iter().flatten();
+        let led: Vec<&Named> = readings.flat_map(|target| models_led_to(&models, Named::first_file, dir, target)).collect();
+        if led.is_empty() {
+            found.retain(|model| model.is_listed_as(name));
+        }
+        for model in led {
+            if !found.iter().any(|other| std::ptr::eq(*other, model)) {
+                found.push(model);
+            }
+        }
     }
     match found.as_slice() {
-        [] => bail!("model not found in store: {name}"),
-        [model] => remove_files(&model.files),
+        [] => bail!(StoreError::NotFound(format!("model not found in store: {name}"))),
+        [model] => Ok(Found(Content::Files(model.files.clone()))),
         several => {
-            let first = several.iter().filter_map(|model| model.files.first());
+            let first = several.iter().filter_map(|model| model.first_file());
             let paths: String = first.map(|file| format!("\n  {}", file.display())).collect();
-            bail!("{} models in the store are named {name}, and none is removed; bfi rm the path of one:{paths}", several.len())
+            let count = several.len();
+            bail!(StoreError::Ambiguous(format!(
+                "{count} models in the store are named {name}, and none is removed; bfi rm the path of one:{paths}"
+            )))
         }
     }
 }
 
-/// Remove `files`, in their order: the first of them. The first part goes first, so a removal
-/// that stops leaves a model that is not whole, and is listed as that.
-fn remove_files(files: &[PathBuf]) -> Result<PathBuf> {
-    for file in files {
-        fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
+/// A model found in the store, to remove ([`find_in_store`]).
+#[derive(Debug)]
+pub struct Found(Content);
+
+#[derive(Debug)]
+enum Content {
+    /// A tenant artifact's directory.
+    Artifact(PathBuf),
+    /// A model's files, the first part first.
+    Files(Vec<PathBuf>),
+}
+
+impl Found {
+    /// Whether `file`, however its path is written, goes when this model is removed.
+    pub fn holds(&self, file: &Path) -> bool {
+        let real = |path: &Path| bf_home::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let file = real(file);
+        match &self.0 {
+            Content::Artifact(dir) => file.starts_with(real(dir)),
+            Content::Files(files) => files.iter().any(|own| real(own) == file),
+        }
     }
-    files.first().cloned().context("the model's files are gone")
+
+    /// Remove it: the directory, or the first of the files, that went. The first part goes
+    /// first, so a removal that stops leaves a model that is not whole, and is listed as that.
+    pub fn remove(self) -> Result<PathBuf> {
+        match self.0 {
+            Content::Artifact(dir) => {
+                fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+                Ok(dir)
+            }
+            Content::Files(files) => {
+                for file in &files {
+                    fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
+                }
+                files.into_iter().next().context("the model's files are gone")
+            }
+        }
+    }
 }
 
 /// One listing row: name and size, plus a tenant artifact's provenance.
@@ -78,6 +136,8 @@ pub fn ls_refusal_line(r: &StoreRefusal) -> String {
     format!("bfi ls: not served: {} ({}{hint})", r.path.display(), r.reason)
 }
 
+#[cfg(test)]
+mod found_tests;
 #[cfg(test)]
 mod same_name_tests;
 #[cfg(test)]

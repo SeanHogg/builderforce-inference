@@ -4,25 +4,31 @@ use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::Json;
 use bfi_runtime::{apply_output_constraint, parse_output_constraint, to_chat_messages, SampleParams};
+use serde_json::Value;
 
-use super::requests::{ollama_params, OllamaChatRequest, OllamaGenerateRequest};
+use super::requests::{ollama_params, OllamaChatRequest, OllamaGenerateRequest, OllamaOptions};
 use super::{answer, Answer, ApiError};
 use crate::streaming::{ollama_body, OllamaApi, Prompt, Wire};
 use crate::AppState;
 
 pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatRequest>) -> Answer {
-    let constraint = parse_output_constraint(req.format.as_ref(), None).map_err(ApiError::BadRequest)?;
-    let mut params = ollama_params(&req.options)?;
-    apply_output_constraint(&mut params, constraint, None);
+    let params = constrained_params(req.format.as_ref(), &req.options)?;
     let prompt = Prompt::Chat(to_chat_messages(&req.messages));
     ollama(&state, &req.model, prompt, params, req.stream, OllamaApi::Chat).await
 }
 
 pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Answer {
-    let constraint = parse_output_constraint(req.format.as_ref(), None).map_err(ApiError::BadRequest)?;
-    let mut params = ollama_params(&req.options)?;
-    apply_output_constraint(&mut params, constraint, None);
+    let params = constrained_params(req.format.as_ref(), &req.options)?;
     ollama(&state, &req.model, Prompt::Raw(req.prompt), params, req.stream, OllamaApi::Generate).await
+}
+
+/// The sampling `options` ask for, held to `format`. Ollama's clients send `""` for none.
+fn constrained_params(format: Option<&Value>, options: &Option<OllamaOptions>) -> Result<SampleParams, ApiError> {
+    let format = format.filter(|f| f.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let constraint = parse_output_constraint(format, None).map_err(ApiError::BadRequest)?;
+    let mut params = ollama_params(options)?;
+    apply_output_constraint(&mut params, constraint, None);
+    Ok(params)
 }
 
 /// A live NDJSON stream, or the whole response: the stream's final object with all of

@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -63,7 +63,7 @@ pub(crate) struct Published {
 }
 
 pub(crate) struct Inner {
-    /// Held for a whole generation.
+    /// Held for a load and the whole generation after it, and by a delete while it removes files.
     pub engine: Mutex<Option<Loaded>>,
     /// The loaded model, readable while a generation holds `engine`.
     pub published: RwLock<Option<Published>>,
@@ -85,9 +85,6 @@ pub(crate) struct Inner {
     pub hf_endpoint: Option<String>,
     /// One store mutation at a time (`/api/pull`, `/api/delete`): a second is a 409.
     pub write_active: AtomicBool,
-    /// Model loads in flight (the `LoadGuard` of `handlers::engine`): a delete is a 409
-    /// while one runs, never racing the publish.
-    pub load_in_flight: AtomicUsize,
 }
 
 impl Inner {
@@ -141,7 +138,6 @@ impl AppState {
                 models_dir: cfg.models_dir,
                 hf_endpoint: cfg.hf_endpoint,
                 write_active: AtomicBool::new(false),
-                load_in_flight: AtomicUsize::new(0),
             }),
         }
     }

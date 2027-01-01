@@ -4,18 +4,22 @@
 //! them before the file is given its name.
 
 use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use bfi_runtime::digest::{digest_file, DigestAlg, Digester};
 
 use super::range::{check_partial, length_past_end};
-use super::{apply_auth, Cancel, RemoteFile};
+use super::request::{hub_get, request_failed};
+use super::space::check_room;
+use super::watch::Run;
+use super::{Cancel, RemoteFile};
+use crate::StoreError;
 
 /// How much of a body one read takes.
 const READ_BYTES: usize = 64 * 1024;
-/// How many bytes pass between two progress lines.
+/// How many bytes pass between two reports of progress.
 const PROGRESS_BYTES: u64 = 8 * 1024 * 1024;
 /// How many hex digits of the remote file's sha256 name its partial.
 const PARTIAL_SHA_DIGITS: usize = 16;
@@ -26,19 +30,20 @@ pub fn download_resumable(remote: &RemoteFile, dest: &Path) -> Result<PathBuf> {
     download_resumable_cancelling(remote, dest, &Cancel::new())
 }
 
-/// [`download_resumable`] that stops when `cancel` says: checked before the request, on
+/// [`download_resumable`] that stops when `run` says: checked before the request, on
 /// every read of the body, and before the file is given its name. What it downloaded by
 /// then stays as the partial the next pull resumes; the file is never half-published.
-pub(super) fn download_resumable_cancelling(remote: &RemoteFile, dest: &Path, cancel: &Cancel) -> Result<PathBuf> {
+pub(super) fn download_resumable_cancelling(remote: &RemoteFile, dest: &Path, run: &dyn Run) -> Result<PathBuf> {
     create_folder_of(dest)?;
     let _running = lock(dest)?;
-    cancel.check()?;
+    run.check()?;
     // Asked under the lock: a pull that just ended may have put it there.
     if is_present(remote, dest)? {
         eprintln!("already present {}", dest.display());
         return Ok(dest.to_path_buf());
     }
-    fetched(remote, dest, cancel)?.promote(dest, remote.sha256.as_deref(), cancel)?;
+    check_room(&[(remote, dest)])?;
+    fetched(remote, dest, run)?.promote(dest, remote.sha256.as_deref(), run)?;
     Ok(dest.to_path_buf())
 }
 
@@ -51,11 +56,11 @@ pub(super) fn create_folder_of(dest: &Path) -> Result<()> {
 
 /// The whole of `remote`, not yet checked, in the partial of `dest`; under the lock of the
 /// pull. What an earlier pull left there is gone on from.
-pub(super) fn fetched(remote: &RemoteFile, dest: &Path, cancel: &Cancel) -> Result<Partial> {
+pub(super) fn fetched(remote: &RemoteFile, dest: &Path, run: &dyn Run) -> Result<Partial> {
     // What is already on disk is hashed before the request, so the server never waits on it.
     let mut partial = Partial::open(partial_path(remote, dest), remote.size)?;
     if partial.held == 0 || !partial.is_whole(remote) {
-        partial.fetch(remote, cancel)?;
+        partial.fetch(remote, run)?;
     }
     Ok(partial)
 }
@@ -75,7 +80,9 @@ pub(super) fn lock(dest: &Path) -> Result<File> {
     let file = File::options().write(true).create(true).truncate(false).open(&path).with_context(context)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => bail!("another bfi pull of this file is running ({})", dest.display()),
+        Err(TryLockError::WouldBlock) => {
+            bail!(StoreError::Busy(format!("another bfi pull of this file is running ({})", dest.display())))
+        }
         Err(TryLockError::Error(e)) => Err(e).with_context(context),
     }
 }
@@ -162,7 +169,7 @@ impl Partial {
 
     /// Ask for `remote` from where the partial ends.
     fn ask(&self, remote: &RemoteFile) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
-        let mut req = apply_auth(ureq::get(&remote.url));
+        let mut req = hub_get(&remote.url);
         if self.held > 0 {
             req = req.set("Range", &format!("bytes={}-", self.held));
             eprintln!("resuming {} at byte {}", remote.path, self.held);
@@ -172,8 +179,8 @@ impl Partial {
         req.call().map_err(Box::new)
     }
 
-    /// Download the rest of `remote`, stopping at the next read once `cancel` says.
-    fn fetch(&mut self, remote: &RemoteFile, cancel: &Cancel) -> Result<()> {
+    /// Download the rest of `remote`, stopping at the next read once `run` says.
+    fn fetch(&mut self, remote: &RemoteFile, run: &dyn Run) -> Result<()> {
         let mut reply = self.ask(remote);
         // Nothing of the file is behind what is held. That is all of the file when the server
         // says it is that long and the listing says nothing of it; a listed size or sha256 has
@@ -194,46 +201,52 @@ impl Partial {
             self.restart()?;
             reply = self.ask(remote);
         }
-        let resp = reply.map_err(|e| anyhow!("download {}: {e}", remote.url))?;
+        let resp = reply.map_err(|e| request_failed(&e, format!("download {}: {e}", remote.url)))?;
         if self.held > 0 && resp.status() == 200 {
             // Server ignored Range: this is the file from its start.
             self.restart()?;
         } else if self.held > 0 {
             check_partial(&resp, self.held).with_context(|| format!("resume {}", remote.url))?;
         }
-        self.receive(resp.into_reader(), remote.size, cancel).with_context(|| format!("download {}", remote.url))?;
+        self.receive(resp.into_reader(), remote.size, run).with_context(|| format!("download {}", remote.url))?;
         // A body cut short stays as the partial the next pull resumes; it is not corrupt.
         if let Some(total) = remote.size.filter(|total| self.held != *total) {
-            bail!("download {} ended at {} of {total} bytes; pull again to resume it", remote.url, self.held);
+            let ended = format!("download {} ended at {} of {total} bytes; pull again to resume it", remote.url, self.held);
+            bail!(StoreError::Upstream(ended));
         }
         Ok(())
     }
 
     /// Write `body` behind what is held, hashing it. One that goes past `total` is refused
-    /// where it does, and not read on. Once `cancel` says stop, what arrived after it is
-    /// not kept: the partial holds only bytes from before the stop.
-    fn receive(&mut self, mut body: impl Read, total: Option<u64>, cancel: &Cancel) -> Result<()> {
+    /// where it does, and not read on. Once `run` says stop, what arrived after it is
+    /// not kept: the partial holds only bytes from before the stop. An error of the body is the
+    /// server's ([`StoreError::Upstream`]), one of the file is not.
+    fn receive(&mut self, mut body: impl Read, total: Option<u64>, run: &dyn Run) -> Result<()> {
         self.file.set_len(self.held)?;
         self.file.seek(SeekFrom::Start(self.held))?;
         let mut buf = [0u8; READ_BYTES];
         loop {
-            cancel.check()?;
+            run.check()?;
             let n = match body.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => bail!(StoreError::Upstream(e.to_string())),
             };
-            cancel.check()?;
+            run.check()?;
             let held = self.held + n as u64;
             if let Some(total) = total.filter(|total| held > *total) {
-                bail!("the server sent more than the file's {total} bytes");
+                bail!(StoreError::Upstream(format!("the server sent more than the file's {total} bytes")));
             }
-            self.file.write_all(&buf[..n])?;
+            self.file.write_all(&buf[..n]).map_err(|e| write_failed(&self.path, e))?;
             self.sha.update(&buf[..n]);
+            let passed_a_mark = self.held / PROGRESS_BYTES < held / PROGRESS_BYTES;
             self.held = held;
-            if let Some(total) = total.filter(|_| held % PROGRESS_BYTES < READ_BYTES as u64) {
-                eprint!("\r{:.1}%  {held} / {total}", (held as f64 / total as f64) * 100.0);
+            if passed_a_mark {
+                if let Some(total) = total {
+                    eprint!("\r{:.1}%  {held} / {total}", (held as f64 / total as f64) * 100.0);
+                }
+                run.received(held);
             }
         }
         eprintln!();
@@ -243,9 +256,9 @@ impl Partial {
     /// Give the finished file its name, `dest`, when it is the file wanted ([`Self::checked`])
     /// and nobody cancelled: a cancel that lands as the download ends never publishes. The
     /// rename replaces an older `dest`, which stays as it is when anything here fails.
-    fn promote(self, dest: &Path, want: Option<&str>, cancel: &Cancel) -> Result<()> {
+    fn promote(self, dest: &Path, want: Option<&str>, run: &dyn Run) -> Result<()> {
         let checked = self.checked(dest, want)?;
-        cancel.check()?;
+        run.check()?;
         rename(&checked, dest)
     }
 
@@ -262,10 +275,20 @@ impl Partial {
         if let Some(want) = want.filter(|want| !hashes_equal(&got, want)) {
             drop(file);
             fs::remove_file(&path).with_context(|| format!("remove the corrupt {}", path.display()))?;
-            bail!("sha256 mismatch for {}: got {got}, expected {want}; pull again to restart it", dest.display());
+            let mismatch = format!("sha256 mismatch for {}: got {got}, expected {want}; pull again to restart it", dest.display());
+            bail!(StoreError::Upstream(mismatch));
         }
         file.sync_all().with_context(|| format!("sync {}", path.display()))?;
         Ok(path)
+    }
+}
+
+/// Why `path` was not written: a disk that filled up is the pull's own reason to fail.
+fn write_failed(path: &Path, e: io::Error) -> anyhow::Error {
+    let context = format!("write {}", path.display());
+    match e.kind() {
+        ErrorKind::StorageFull => StoreError::NoRoom(format!("{context}: {e}")).into(),
+        _ => anyhow::Error::new(e).context(context),
     }
 }
 

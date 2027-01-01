@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
+use super::watch::Run;
+use crate::StoreError;
+
 /// A pull's cancellation. Cloning shares the one flag: `cancel` on any clone stops the
 /// pull at its next checkpoint.
 #[derive(Clone, Default)]
@@ -27,11 +30,12 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+}
 
-    /// Err once cancelled: the download loop's checkpoint.
-    pub(crate) fn check(&self) -> Result<()> {
+impl Run for Cancel {
+    fn check(&self) -> Result<()> {
         if self.is_cancelled() {
-            bail!("the pull was cancelled; pull again to resume it");
+            bail!(StoreError::Cancelled("the pull was cancelled; pull again to resume it".into()));
         }
         Ok(())
     }

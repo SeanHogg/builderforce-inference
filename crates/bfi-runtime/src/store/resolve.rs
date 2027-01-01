@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use bfi_gguf::model_files;
 
+use super::pulled::pulled_by;
 use super::root::StoreRoot;
 use super::{model_path, models_dir, options_with_adapter, store_path, InstalledModel, StoreRefusal, StoreScan};
 use crate::engine::{EngineOptions, LoraDir};
@@ -59,7 +60,8 @@ impl StoreScan {
     /// Resolve `name`: a tenant model (`tenant/<artifactId>`) first, never as a path; then a
     /// refused tenant model, as its refusal; then a path or store name ([`model_path`]);
     /// then an installed model's name (`/v1/models` and `bfi ls` list file stems; pulled
-    /// files sit in repo subdirectories).
+    /// files sit in repo subdirectories); then the name it was pulled by (`org/name:quant`,
+    /// [`pulled_by`]) or an alias of that.
     pub fn resolve(&self, name: &str) -> Result<Resolved, Unresolved> {
         self.resolve_with(name, &models_dir(), || {
             let path = model_path(name);
@@ -100,7 +102,9 @@ impl StoreScan {
 
     /// The one order: a served tenant model by name; a refused one, as its refusal; an
     /// unknown tenant name, not found; then `path_of` (a file that loads, or where it would
-    /// be); then an installed model's listed name.
+    /// be); then an installed model's listed name, and the name it was pulled by. Both are
+    /// the scan's, which lists nothing that leads into `tenant/`. [`super::named_model`] has the
+    /// same order.
     fn resolve_with(&self, name: &str, store: &Path, path_of: impl FnOnce() -> Result<PathBuf, PathBuf>) -> Result<Resolved, Unresolved> {
         // The one pass over the listed names, for the tenant check and the last resort alike.
         let listed = self.models.iter().inspect(|_| tally::model_name()).find(|m| m.name == name);
@@ -117,7 +121,7 @@ impl StoreScan {
         }
         match path_of() {
             Ok(path) => Ok(Resolved::plain(path)),
-            Err(path) => listed.map(Resolved::of).ok_or(Unresolved::NotFound(path)),
+            Err(path) => listed.or_else(|| pulled_by(&self.models, store, name)).map(Resolved::of).ok_or(Unresolved::NotFound(path)),
         }
     }
 }

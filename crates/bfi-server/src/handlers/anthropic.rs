@@ -6,7 +6,7 @@ use axum::Json;
 use bfi_runtime::{content_text, to_chat_messages, ChatMessage, OfferedTools};
 use serde_json::{json, Value};
 
-use super::{chat_answer, tool_calls, Answer, Chat, ChatWriters};
+use super::{chat_answer, tool_calls, Answer, ApiError, Chat, ChatWriters};
 use super::requests::{sample_params, AnthropicRequest};
 use crate::streaming::{
     anthropic_envelope, anthropic_message_end, anthropic_message_start, content_block_start, content_block_stop, stream_headers,
@@ -15,6 +15,7 @@ use crate::streaming::{
 use crate::AppState;
 
 pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<AnthropicRequest>) -> Answer {
+    refuse_structured_output(&req)?;
     let mut messages = Vec::new();
     if let Some(system) = req.system.as_ref() {
         let text = content_text(system);
@@ -37,6 +38,17 @@ pub async fn v1_messages(State(state): State<AppState>, Json(req): Json<Anthropi
         tool_choice: req.tool_choice.as_ref(),
     };
     chat_answer(&state, chat, ChatWriters { wire: Wire::Anthropic, streamed: sse_anthropic, whole: anthropic_message }).await
+}
+
+/// A schema the decoder does not enforce is a 400, never an answer that ignores it.
+fn refuse_structured_output(req: &AnthropicRequest) -> Result<(), ApiError> {
+    let format = req.output_config.as_ref().and_then(|config| config.get("format")).filter(|format| !format.is_null());
+    let asked = match (format, &req.output_format) {
+        (Some(_), _) => "output_config.format",
+        (None, Some(_)) => "output_format",
+        (None, None) => return Ok(()),
+    };
+    Err(ApiError::BadRequest(format!("unsupported {asked}: structured output is not enforced yet")))
 }
 
 fn anthropic_message(model: &str, text: &str, tools: Option<&OfferedTools>, usage: Usage) -> Value {

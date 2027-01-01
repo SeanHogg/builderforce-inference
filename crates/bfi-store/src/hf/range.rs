@@ -3,20 +3,21 @@
 
 use std::io::{self, Read};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 
-use super::apply_auth;
+use super::request::{hub_get, request_failed};
+use crate::StoreError;
 
 /// Refuse a reply to a range from `start` that is not a partial body from there: HTTP 206
 /// with a `Content-Range` that starts at `start`.
 pub(super) fn check_partial(resp: &ureq::Response, start: u64) -> Result<()> {
     if resp.status() != 206 {
-        bail!("HTTP {} for bytes {start}-, not a partial body", resp.status());
+        bail!(StoreError::Upstream(format!("HTTP {} for bytes {start}-, not a partial body", resp.status())));
     }
     let range = resp.header("Content-Range").unwrap_or("(none)");
     let from = range.trim().strip_prefix("bytes ").and_then(|r| r.split_once('-')).and_then(|(from, _)| from.parse().ok());
     if from != Some(start) {
-        bail!("asked for bytes {start}-, the Content-Range is {range}");
+        bail!(StoreError::Upstream(format!("asked for bytes {start}-, the Content-Range is {range}")));
     }
     Ok(())
 }
@@ -31,10 +32,10 @@ pub(super) fn length_past_end(resp: &ureq::Response) -> Option<u64> {
 /// a server that ignores the range (HTTP 200) is read only as far as `end`, and refused
 /// past the first range, whose bytes it would send again.
 fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
-    let resp = apply_auth(ureq::get(url))
+    let resp = hub_get(url)
         .set("Range", &format!("bytes={start}-{end}"))
         .call()
-        .map_err(|e| anyhow!("range GET {url}: {e}"))?;
+        .map_err(|e| request_failed(&e, format!("range GET {url}: {e}")))?;
     if start > 0 || resp.status() == 206 {
         check_partial(&resp, start).with_context(|| format!("range GET {url}"))?;
     }
@@ -42,7 +43,7 @@ fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
     resp.into_reader()
         .take(end - start + 1)
         .read_to_end(&mut buf)
-        .context("read range body")?;
+        .map_err(|e| StoreError::Upstream(format!("read range body: {e}")))?;
     Ok(buf)
 }
 

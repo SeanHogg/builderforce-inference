@@ -71,8 +71,8 @@ pub use bfi_core::check_backend_env;
 pub use sample::{add_entropy, apply_constraint, fresh_seed, grammar_supported, sample, token_pieces, RequestSeed, SampleParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
-    aliases, list_models, list_models_in, model_path, model_path_with, models_dir, name_lookups, options_with_adapter, reported_aliases,
-    scan_store, AliasMap,
+    aliases, list_models, list_models_in, match_quant_file, model_path, model_path_with, models_dir, models_led_to, name_lookups,
+    named_model, names_quant, options_with_adapter, reported_aliases, reported_aliases_in, scan_store, AliasMap,
     InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
 pub use tokenize::{mark_cut, EmbedInput, EmbedRefusal, Tokenizer};

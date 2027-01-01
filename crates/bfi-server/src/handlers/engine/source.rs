@@ -44,7 +44,7 @@ impl Source {
     /// replaced during it never passes for what was loaded. `None` for a GGUF that is not
     /// there or cannot be read, which is then not loaded. One whose first part alone is there
     /// has a source: the load names the part that is missing.
-    pub(super) fn of(name: &str, path: &Path, adapter: Option<&LoraDir>) -> Option<Self> {
+    pub(crate) fn of(name: &str, path: &Path, adapter: Option<&LoraDir>) -> Option<Self> {
         // A path with no canonical form (some virtual drives) stands for itself.
         let real = |file: PathBuf| {
             bf_home::canonicalize(&file).unwrap_or_else(|e| {
@@ -79,10 +79,20 @@ impl Source {
         self
     }
 
+    /// Every file it was loaded from: the model's, its adapter's and its draft model's.
+    fn files(&self) -> impl Iterator<Item = &StampedFile> {
+        let Identity { model, adapter_files, draft, .. } = &self.identity;
+        model.iter().chain(adapter_files).chain(draft)
+    }
+
+    /// Where the files it was loaded from are.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files().map(StampedFile::path)
+    }
+
     /// Whether every file it was loaded from is still the one on disk: a stat of each.
     fn files_unchanged(&self) -> bool {
-        let Identity { model, adapter_files, draft, .. } = &self.identity;
-        model.iter().chain(adapter_files).chain(draft).all(StampedFile::is_unchanged)
+        self.files().all(StampedFile::is_unchanged)
     }
 
     /// [`Self::files_unchanged`], and each of `resolved_by` is unchanged too.

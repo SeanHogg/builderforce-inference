@@ -4,6 +4,7 @@
 use super::{now, Index, Phase};
 use crate::store::Store;
 use anyhow::{Context, Result};
+use bf_home::free_disk_space;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -146,11 +147,15 @@ impl Index {
         // SQLite writes the new file to the temporary directory, then to its log.
         let need = 2 * (space.total_bytes - space.free_bytes);
         for place in [&self.db, &sqlite_temp_dir()] {
-            if free_disk_space(place)? <= need {
-                let root = self.root.display();
-                self.no_room.say(Some(format!("the disk of {} has no room to shrink the index of {root}", place.display())));
-                return Ok(false);
-            }
+            let root = self.root.display();
+            let not_now = match free_disk_space(place) {
+                Ok(free) if free > need => continue,
+                Ok(_) => format!("the disk of {} has no room to shrink the index of {root}", place.display()),
+                // Shrinking is no need: without it the next vectors go into the free pages.
+                Err(e) => format!("the index of {root} is not shrunk, as the room on its disk is not known: {e:#}"),
+            };
+            self.no_room.say(Some(not_now));
+            return Ok(false);
         }
         self.no_room.say(None);
         Store::vacuum(&self.db).context("shrinking the index file")?;
@@ -172,15 +177,6 @@ fn sqlite_temp_dir() -> PathBuf {
     let usual = ["/var/tmp", "/usr/tmp", "/tmp"].map(PathBuf::from);
     let found = if cfg!(unix) { named.chain(usual).find(|dir| dir.is_dir()) } else { None };
     found.unwrap_or_else(std::env::temp_dir)
-}
-
-/// The free space of the disk that holds `path`.
-fn free_disk_space(path: &Path) -> Result<u64> {
-    let path = std::path::absolute(path)?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let holding = disks.list().iter().filter(|d| path.starts_with(d.mount_point()));
-    let disk = holding.max_by_key(|d| d.mount_point().as_os_str().len());
-    Ok(disk.with_context(|| format!("no disk found for {}", path.display()))?.available_space())
 }
 
 #[cfg(test)]

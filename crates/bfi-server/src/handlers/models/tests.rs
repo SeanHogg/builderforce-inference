@@ -176,11 +176,11 @@ async fn regression_api_show_scans_off_the_runtime_and_reads_the_window_of_a_lar
         assert_ne!(std::thread::current().id(), runtime_thread, "on the blocking pool");
         vec![InstalledModel { name: "m".into(), path, ..plain_model() }]
     };
-    let res = show_of(scan, "m".into()).await.expect("shown");
+    let res = show_of(scan, dir.path().into(), "m".into()).await.expect("shown");
     let (status, shown) = crate::test_support::body_json(res).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(shown["model_info"], json!({ "qwen3.context_length": 4096 }), "{shown}");
-    let missing = show_of(Vec::new, "m".into()).await;
+    let missing = show_of(Vec::new, dir.path().into(), "m".into()).await;
     assert!(matches!(missing, Err(ApiError::NotFound(_))));
     assert!(model_info(std::path::Path::new("no such file")).is_empty(), "logged, never a failed answer");
 }

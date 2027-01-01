@@ -333,6 +333,7 @@ version = "2026.12.35"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
+ "sysinfo",
  "tempfile",
 ]
 
@@ -341,6 +342,7 @@ name = "bf-index"
 version = "2026.12.35"
 dependencies = [
  "anyhow",
+ "bf-home",
  "bfi-gguf",
  "blake3",
  "ignore",
@@ -349,7 +351,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sysinfo",
  "tempfile",
  "tree-sitter",
  "tree-sitter-c-sharp",
@@ -540,6 +541,7 @@ name = "bfi-store"
 version = "2026.12.35"
 dependencies = [
  "anyhow",
+ "bf-home",
  "bfi-gguf",
  "bfi-runtime",
  "serde",

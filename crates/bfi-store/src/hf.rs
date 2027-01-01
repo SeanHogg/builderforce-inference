@@ -1,32 +1,41 @@
 //! Hugging Face resolve. The resumable, hashed download of a file is [`download`], and of a
 //! model in one file or several [`parts`]; reading part of a remote file is [`range`]; the
 //! repo listing (tree pages and their types) is [`tree`]; `Link` header paging and its
-//! origin check are [`link`]; stopping a pull from outside it is [`Cancel`].
+//! origin check are [`link`]; stopping a pull from outside it is [`Cancel`], and
+//! following it [`Progress`]; the room it needs is asked for in [`space`]; every request is
+//! made in [`request`].
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
-use bfi_gguf::{ModelHeader, PartName, HEADER_HINT_BYTES};
+use anyhow::{Context, Result};
+use bfi_gguf::{ModelHeader, HEADER_HINT_BYTES};
+use bfi_runtime::manifest::{is_hf_repo, is_tenant_dir_name};
 use bfi_runtime::AliasMap;
+
+use crate::StoreError;
 
 mod cancel;
 mod download;
 mod link;
 mod parts;
 mod range;
+mod request;
+mod space;
 #[cfg(test)]
 mod test_server;
 mod tree;
+mod watch;
 
+pub use bfi_runtime::match_quant_file;
 pub use cancel::Cancel;
 pub use download::download_resumable;
-pub use parts::{pull_into, pull_into_cancelling, pull_into_reporting};
+pub use parts::{pull_into, pull_into_watching};
 pub(crate) use range::ranged_reader;
+pub use request::hf_token;
 pub use tree::{list_repo_files, list_repo_files_at, RemoteFile};
-
-const UA: &str = concat!("bfi/", env!("CARGO_PKG_VERSION"));
+pub use watch::Progress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -61,6 +70,13 @@ pub fn parse_spec(raw: &str, aliases: &AliasMap) -> ModelSpec {
     }
 }
 
+/// Whether `name` is a Hub repo that can be pulled, `org/name`: then it is one folder in the
+/// store, and only a path in a request. Never one of `tenant/`: that name is a tenant
+/// artifact's in the store, so the model could not be used by it.
+pub fn is_repo_id(name: &str) -> bool {
+    is_hf_repo(name) && !name.split('/').next().is_some_and(is_tenant_dir_name)
+}
+
 pub fn looks_like_path(s: &str) -> bool {
     let p = Path::new(s);
     if p.exists() {
@@ -80,69 +96,13 @@ pub fn hf_endpoint() -> String {
         .unwrap_or_else(|| "https://huggingface.co".into())
 }
 
-pub fn hf_token() -> Option<String> {
-    std::env::var("HF_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
-        .filter(|s| !s.is_empty())
-}
-
-fn apply_auth(mut req: ureq::Request) -> ureq::Request {
-    req = req.set("User-Agent", UA).timeout(hf_timeout());
-    if let Some(token) = hf_token() {
-        req = req.set("Authorization", &format!("Bearer {token}"));
-    }
-    req
-}
-
-/// The overall deadline of one Hub request, response-body reads included (ureq's
-/// `Request::timeout`): one hour, so a stalled socket ends the pull — a server pull
-/// answers 502 and frees its write slot — while a big model on a slow link still fits. It
-/// is NOT an inactivity deadline: a download making progress is never cut by it.
-/// `BFI_HF_TIMEOUT_MS` (positive milliseconds) overrides it, for tuning and tests.
-fn hf_timeout() -> std::time::Duration {
-    std::env::var("BFI_HF_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(std::time::Duration::from_secs(3600))
-}
-
-/// Pick a GGUF in the repo matching `quant` (case-insensitive substring); the first part of
-/// one in several.
-pub fn match_quant_file<'a>(paths: &'a [String], quant: Option<&str>) -> Option<&'a str> {
-    // No quant is the empty string, which every name contains.
-    let quant = quant.unwrap_or_default().to_ascii_lowercase();
-    let matches = |path: &&str| {
-        let is_later_part = PartName::parse(path).is_some_and(|name| name.no() > 1);
-        let path = path.to_ascii_lowercase();
-        path.ends_with(".gguf") && path.contains(&quant) && !is_later_part
-    };
-    paths.iter().map(String::as_str).filter(matches).min_by_key(|path| path.len())
-}
-
-pub fn dest_path(models_dir: &Path, spec: &ModelSpec, filename: &str) -> PathBuf {
+pub fn dest_path(models_dir: &Path, spec: &ModelSpec, filename: impl AsRef<Path>) -> PathBuf {
     let model_dir = spec.repo.replace('/', "--");
     models_dir
         .join(model_dir)
         .join("resolve")
         .join("main")
         .join(filename)
-}
-
-fn hf_err(repo: &str, e: ureq::Error) -> anyhow::Error {
-    match &e {
-        ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => anyhow!(
-            "Hugging Face denied {repo} (HTTP {status}). Set HF_TOKEN for gated repos.",
-            status = match &e {
-                ureq::Error::Status(s, _) => *s,
-                _ => 0,
-            }
-        ),
-        ureq::Error::Status(status, _) => anyhow!("Hugging Face HTTP {status} for {repo}"),
-        _ => anyhow!("Hugging Face request for {repo}: {e}"),
-    }
 }
 
 /// Every file of the model `spec` names, the first one first. The endpoint of
@@ -159,19 +119,19 @@ pub fn resolve_remote_at(endpoint: Option<&str>, spec: &ModelSpec) -> Result<Vec
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let picked = match_quant_file(&paths, spec.quant.as_deref())
         .ok_or_else(|| {
-            anyhow!(
+            StoreError::NotFound(format!(
                 "no GGUF matching {:?} in {}",
                 spec.quant.as_deref().unwrap_or("(any)"),
                 spec.repo
-            )
+            ))
         })?;
     parts::all_files(picked, files, &spec.repo)
 }
 
-/// The one complete pull: the model `spec` names resolved ([`resolve_remote`]) and pulled
-/// into `models_dir` ([`pull_into`]). The path the model is opened by.
-pub fn pull_into_store(models_dir: &Path, spec: &ModelSpec) -> Result<PathBuf> {
-    pull_into(models_dir, spec, &resolve_remote(spec)?)
+/// Whether the Hub gave a sha256 for every one of `files`: a pull checks each by it, and is
+/// never called verified when one has none.
+pub fn all_have_digests(files: &[RemoteFile]) -> bool {
+    files.iter().all(|file| file.sha256.is_some())
 }
 
 /// The header alone, by HTTP ranges of [`HEADER_HINT_BYTES`], so a fit estimate works before
@@ -222,6 +182,17 @@ mod tests {
     }
 
     #[test]
+    fn regression_a_repo_of_the_tenant_folders_name_is_not_one_to_pull() {
+        // regression: it was downloaded, and then no name found it.
+        for refused in ["tenant/foo", "Tenant/foo", "tenant./foo", "foo", "org/../foo"] {
+            assert!(!is_repo_id(refused), "{refused}");
+        }
+        for repo in ["org/tenant", "tenants/foo", "Qwen/Qwen3-0.6B-GGUF"] {
+            assert!(is_repo_id(repo), "{repo}");
+        }
+    }
+
+    #[test]
     fn match_quant_prefers_named_gguf() {
         let paths = vec![
             "README.md".into(),
@@ -234,6 +205,13 @@ mod tests {
             Some("Qwen3-0.6B-Q4_K_M.gguf")
         );
         assert!(match_quant_file(&paths, Some("PTQ1_0")).is_none());
+    }
+
+    #[test]
+    fn one_file_without_a_digest_leaves_a_pull_unverified() {
+        let file = |sha256: Option<&str>| RemoteFile { path: "m.gguf".into(), url: String::new(), size: None, sha256: sha256.map(str::to_string) };
+        assert!(all_have_digests(&[file(Some("ab")), file(Some("cd"))]));
+        assert!(!all_have_digests(&[file(Some("ab")), file(None)]));
     }
 
     #[test]

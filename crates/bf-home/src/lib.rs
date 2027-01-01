@@ -1,11 +1,14 @@
 //! `~/.builderforce` — the one per-user state directory every Builderforce service keeps
 //! its files under (the desktop context service, the bfi server, the model store), the one
-//! user-only write its discovery files use, and how processes share a file there.
+//! user-only write its discovery files use, how processes share a file there, and the room
+//! its disk has.
 
+mod disk;
 mod shared_file;
 
 use std::path::{Path, PathBuf};
 
+pub use disk::free_disk_space;
 pub use shared_file::{lock_within, remove_if_there, replace_file};
 
 /// `~/.builderforce` (`./.builderforce` when the OS reports no home directory).

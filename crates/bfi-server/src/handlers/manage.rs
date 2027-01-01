@@ -3,52 +3,53 @@
 //! ([`crate::check_model_writes`], checked again here for an AppState built without
 //! `serve`); otherwise they are a 403 and the store is never touched. One mutation runs at
 //! a time ([`WritePermit`]): a second is a 409. The download and the removal are
-//! `bfi_store`'s — the code `bfi pull` and `bfi rm` run — on the blocking pool, never
-//! holding the generation lock. A client that leaves stops its pull ([`Cancel`]): the
-//! download never completes detached, what it fetched stays as a resumable partial, and
-//! the permit is released when the worker actually stops.
+//! `bfi_store`'s — the code `bfi pull` and `bfi rm` run — on the blocking pool. A download
+//! never holds the engine; a removal does, so no model is loaded while its files go. A client
+//! that leaves stops its pull ([`Cancel`]): the download never completes detached, what it
+//! fetched stays as a resumable partial, and the permit is released when the worker stops.
 
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use bfi_runtime::manifest::tenant_artifact_id;
-use bfi_store::hf::{self, Cancel, ModelSpec, RemoteFile};
+use bfi_runtime::{list_models_in, AliasMap, InstalledModel};
+use bfi_store::hf::{self, Cancel, ModelSpec, Progress, RemoteFile};
+use bfi_store::{find_in_store, Found, StoreError};
 use serde_json::json;
 
-use super::models::required_name;
+use super::models::{alias_of, required_name};
 use super::requests::ModelNameRequest;
 use super::{Answer, ApiError};
-use crate::{AppState, Inner};
+use crate::{AppState, Inner, Loaded};
 
 /// The most one pull downloads: far past any model this engine runs, so a name that
 /// resolves to more is refused before a byte moves.
 pub(crate) const MAX_PULL_BYTES: u64 = 256 << 30;
 
+/// How long a delete waits for the engine: a generation lets go of it just after its client
+/// has the end of the answer, and a delete sent right then is not refused for that.
+const ENGINE_PATIENCE: Duration = Duration::from_millis(250);
+
 pub async fn api_pull(State(state): State<AppState>, Json(req): Json<ModelNameRequest>) -> Answer {
     let name = required_name(&req)?;
     writes_enabled(&state)?;
-    let spec = hf::parse_spec(&name, &bfi_runtime::reported_aliases());
-    if hf::looks_like_path(&spec.repo) {
-        return Err(ApiError::BadRequest(format!("pull expects a Hugging Face repo[:quant] or alias, got {}", spec.repo)));
-    }
-    // A repo is `org/name`, never a path in disguise: `/` is its only separator and `..`
-    // no part of it — on Windows a `\` or a `..` in its store folder's name would reach
-    // outside the store.
-    if spec.repo.contains('\\') || spec.repo.split('/').any(|part| part == "..") {
-        return Err(ApiError::BadRequest(format!("pull expects a Hugging Face repo[:quant], not a path, got {}", spec.repo)));
+    let named = alias_of(&state, &name).await?.unwrap_or(name);
+    let spec = hf::parse_spec(&named, &AliasMap::new());
+    // Nothing else becomes a folder's name in the store, or a part of a request to the Hub.
+    if !hf::is_repo_id(&spec.repo) {
+        return Err(ApiError::BadRequest(format!("pull expects a Hugging Face repo[:quant] (org/name) or an alias of one, got {named}")));
     }
     let permit = WritePermit::begin(&state.inner)
         .ok_or_else(|| ApiError::Conflict("a model write is already running; wait for it to finish".into()))?;
     let files = resolve_files(&state, &spec).await?;
     let total = checked_total(&spec, &files)?;
-    let verified = verified(&files);
+    let verified = hf::all_have_digests(&files);
     if req.wants_stream() {
         return Ok(pull_streamed(&state, permit, spec, files, total, verified));
     }
@@ -57,13 +58,13 @@ pub async fn api_pull(State(state): State<AppState>, Json(req): Json<ModelNameRe
     let worker_cancel = cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        hf::pull_into_cancelling(&store, &spec, &files, &worker_cancel, |_| {})
+        hf::pull_into_watching(&store, &spec, &files, &worker_cancel, |_| {})
     });
     // Dropped with this future (the client went away), the guard stops the download: the
     // worker leaves a resumable partial and releases the permit when it ends — a pull is
     // never detached to finish on its own.
     let _stop = CancelOnDrop(cancel);
-    worker.await?.map_err(pull_error)?;
+    worker.await?.map_err(store_error)?;
     Ok(Json(json!({ "status": "success", "verified": verified })).into_response())
 }
 
@@ -72,22 +73,39 @@ pub async fn api_delete(State(state): State<AppState>, Json(req): Json<ModelName
     writes_enabled(&state)?;
     let permit = WritePermit::begin(&state.inner)
         .ok_or_else(|| ApiError::Conflict("a model write is already running; wait for it to finish".into()))?;
-    // Never deleted from under a load coming up or a running engine; both are readable
-    // while a generation holds the engine, so this never waits on one.
-    if state.inner.load_in_flight.load(Ordering::Relaxed) != 0 {
-        return Err(ApiError::Conflict(format!("a model is loading; delete of model '{name}' waits for it to finish")));
-    }
-    if state.inner.published.read().is_some() {
-        return Err(ApiError::Conflict(format!("a model is loaded; delete of model '{name}' waits for it to be unloaded")));
-    }
-    let store = state.store_dir();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        refuse_base_with_dependents(&store, &name)?;
-        bfi_store::remove_from_store(&store, &name).map_err(delete_error)
+        remove(&state, &name)
     })
     .await??;
     Ok(Json(json!({ "status": "success" })).into_response())
+}
+
+/// Remove the model `name` from the store. The engine is held throughout, so none is loaded
+/// from files that are going; one that is loading or generating makes it a 409. The loaded
+/// model is unloaded when it is the one removed (Windows keeps the files of a loaded one),
+/// and only once nothing else refuses the removal.
+fn remove(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let mut slot = state
+        .inner
+        .engine
+        .try_lock_for(ENGINE_PATIENCE)
+        .ok_or_else(|| ApiError::Conflict(format!("a model is loading or generating; delete '{name}' once it is done")))?;
+    let store = state.store_dir();
+    let found = find_in_store(&store, name).map_err(store_error)?;
+    // A store that cannot be listed may have an adapter over it: nothing goes then.
+    let installed = list_models_in(&store).map_err(store_error)?;
+    refuse_base_with_dependents(&installed, &found, name)?;
+    if slot.as_ref().is_some_and(|loaded| is_loaded_from(loaded, &found)) {
+        state.inner.evict(&mut slot, None);
+    }
+    found.remove().map_err(store_error)?;
+    Ok(())
+}
+
+/// Whether `loaded` uses a file of `found`, whatever name it was loaded by.
+fn is_loaded_from(loaded: &Loaded, found: &Found) -> bool {
+    loaded.source.as_ref().is_some_and(|source| source.paths().any(|file| found.holds(file)))
 }
 
 /// The management gate, checked in the handler too (an AppState may be built without
@@ -130,17 +148,13 @@ impl Drop for CancelOnDrop {
 }
 
 /// The files of the model `spec` names, resolved on the blocking pool against the
-/// configured endpoint (else `HF_ENDPOINT`, else the Hub). The Hub's failure is a 502; a
-/// repo without such a GGUF a 404.
+/// configured endpoint (else `HF_ENDPOINT`, else the Hub).
 async fn resolve_files(state: &AppState, spec: &ModelSpec) -> Result<Vec<RemoteFile>, ApiError> {
     let endpoint = state.inner.hf_endpoint.clone();
     let spec = spec.clone();
     tokio::task::spawn_blocking(move || hf::resolve_remote_at(endpoint.as_deref(), &spec))
         .await?
-        .map_err(|e| {
-            let text = format!("{e:#}");
-            if text.contains("no GGUF matching") { ApiError::NotFound(text) } else { ApiError::Upstream(text) }
-        })
+        .map_err(store_error)
 }
 
 /// The pull's total size, or why it is refused: this server pulls only files whose size the
@@ -163,15 +177,37 @@ fn checked_total(spec: &ModelSpec, files: &[RemoteFile]) -> Result<u64, ApiError
     Ok(total)
 }
 
-/// Whether every file's bytes are checked against the sha256 the Hub's listing gave, as the
-/// success answer says: never "verified" for bytes no trusted digest covered.
-fn verified(files: &[RemoteFile]) -> bool {
-    files.iter().all(|f| f.sha256.is_some())
+/// How far a pull is, over all its files.
+struct Tally {
+    total: u64,
+    /// The sizes of the files confirmed.
+    confirmed: u64,
+    /// The last figure given: a file the server sends again from its start never takes it back.
+    given: u64,
 }
 
-/// The pull as an NDJSON stream: "pulling manifest", one "downloading" line per file as it
-/// is confirmed (real totals; file-level progress), then "success" — or one "error" line.
-/// Nothing is scripted: every line after the first reports what the download just did.
+impl Tally {
+    fn new(total: u64) -> Self {
+        Self { total, confirmed: 0, given: 0 }
+    }
+
+    /// The "downloading" line that reports `progress`.
+    fn line(&mut self, progress: &Progress) -> String {
+        let (file, completed) = match progress {
+            Progress::Received { file, held } => (file, self.confirmed.saturating_add(*held)),
+            Progress::Confirmed { file } => {
+                self.confirmed = self.confirmed.saturating_add(file.size.unwrap_or(0));
+                (file, self.confirmed)
+            }
+        };
+        self.given = self.given.max(completed.min(self.total));
+        json!({ "status": format!("downloading {}", file.path), "total": self.total, "completed": self.given }).to_string()
+    }
+}
+
+/// The pull as an NDJSON stream: "pulling manifest", "downloading" lines with the bytes there
+/// so far (as they arrive, and as each file is confirmed), then "success" — or one "error"
+/// line. Nothing is scripted: every line after the first reports what the download just did.
 fn pull_streamed(state: &AppState, permit: WritePermit, spec: ModelSpec, files: Vec<RemoteFile>, total: u64, verified: bool) -> Response {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let _ = tx.send(json!({ "status": "pulling manifest" }).to_string());
@@ -180,10 +216,9 @@ fn pull_streamed(state: &AppState, permit: WritePermit, spec: ModelSpec, files: 
     let worker_cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut completed = 0u64;
-        let outcome = hf::pull_into_cancelling(&store, &spec, &files, &worker_cancel, |file| {
-            completed = completed.saturating_add(file.size.unwrap_or(0));
-            if tx.send(json!({ "status": format!("downloading {}", file.path), "total": total, "completed": completed }).to_string()).is_err() {
+        let mut tally = Tally::new(total);
+        let outcome = hf::pull_into_watching(&store, &spec, &files, &worker_cancel, |progress| {
+            if tx.send(tally.line(&progress)).is_err() {
                 // The stream is gone with its client: stop the download, which ends the
                 // worker and releases the permit.
                 worker_cancel.cancel();
@@ -223,37 +258,24 @@ impl Drop for Ndjson {
     }
 }
 
-/// What a failed pull is to the client: bytes that failed their check or never came whole
-/// are the upstream's (502); anything local (a full disk, a store that cannot be written)
-/// is ours (500). Either way nothing was published as a model.
-fn pull_error(e: anyhow::Error) -> ApiError {
+/// What a failed resolve, pull or delete is to the client, by what the store says went wrong;
+/// what it does not say (a store that cannot be read or written) is ours (500).
+fn store_error(e: anyhow::Error) -> ApiError {
     let text = format!("{e:#}");
-    let upstream = ["sha256 mismatch", "Hugging Face", "download ", "pull again to resume"];
-    if upstream.iter().any(|m| text.contains(m)) { ApiError::Upstream(text) } else { ApiError::Generate(text) }
-}
-
-/// What a failed delete is to the client: no such model a 404, a name that is more than one
-/// model's a 409 (none is removed), anything else ours (500).
-fn delete_error(e: anyhow::Error) -> ApiError {
-    let text = format!("{e:#}");
-    if text.contains("not found") {
-        ApiError::NotFound(text)
-    } else if text.contains("models in the store are named") {
-        ApiError::Conflict(text)
-    } else {
-        ApiError::Generate(text)
+    match StoreError::in_chain(&e) {
+        Some(StoreError::NotFound(_)) => ApiError::NotFound(text),
+        Some(StoreError::Ambiguous(_) | StoreError::Busy(_)) => ApiError::Conflict(text),
+        Some(StoreError::NoRoom(_)) => ApiError::NoRoom(text),
+        Some(StoreError::Upstream(_)) => ApiError::Upstream(text),
+        Some(StoreError::Cancelled(_)) | None => ApiError::Generate(text),
     }
 }
 
-/// A tenant base with adapters over it stays: deleting it would strand them. A `name` that
-/// is no `tenant/<id>` cannot be a base.
-fn refuse_base_with_dependents(store: &Path, name: &str) -> Result<(), ApiError> {
-    let Some(base) = tenant_artifact_id(name) else { return Ok(()) };
-    let dependents: Vec<String> = super::engine::installed_in(store)
-        .into_iter()
-        .filter(|m| m.provenance.as_ref().is_some_and(|p| p.manifest.adapter_of.as_deref() == Some(base)))
-        .map(|m| m.name)
-        .collect();
+/// A base with adapters over it stays, a tenant's or a pulled one: deleting it would strand
+/// them.
+fn refuse_base_with_dependents(installed: &[InstalledModel], found: &Found, name: &str) -> Result<(), ApiError> {
+    let over_it = installed.iter().filter(|m| m.adapter.is_some() && found.holds(&m.path));
+    let dependents: Vec<&str> = over_it.map(|m| m.name.as_str()).collect();
     if dependents.is_empty() {
         return Ok(());
     }

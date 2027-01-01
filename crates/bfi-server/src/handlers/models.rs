@@ -1,10 +1,12 @@
 //! The model list routes: `/v1/models`, `/api/tags`, `/api/ps`, `/api/show`. The routes
 //! that change the store (`/api/pull`, `/api/delete`) are [`super::manage`].
 
+use std::path::PathBuf;
+
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::Json;
-use bfi_runtime::InstalledModel;
+use bfi_runtime::{named_model, reported_aliases_in, InstalledModel};
 use serde_json::{json, Value};
 
 use super::device::device_into;
@@ -105,16 +107,26 @@ pub(super) fn required_name(req: &ModelNameRequest) -> Result<String, ApiError> 
 }
 
 pub async fn api_show(State(state): State<AppState>, Json(req): Json<ModelNameRequest>) -> Answer {
-    show_of(move || installed_in(&state.store_dir()), required_name(&req)?).await
+    let name = required_name(&req)?;
+    let store = state.store_dir();
+    let scanned = store.clone();
+    show_of(move || installed_in(&scanned), store, name).await
 }
 
-/// `/api/show` of the model `name` in the store `scan` lists, as [`v1_models_of`]. The scan
-/// and the header read (megabytes, for a large vocabulary) both run on the blocking pool.
-async fn show_of(scan: impl FnOnce() -> Vec<InstalledModel> + Send + 'static, name: String) -> Answer {
+/// What the server's store has `name` as an alias of. The alias file is read on the blocking
+/// pool.
+pub(super) async fn alias_of(state: &AppState, name: &str) -> Result<Option<String>, ApiError> {
+    let (store, name) = (state.store_dir(), name.to_string());
+    Ok(tokio::task::spawn_blocking(move || reported_aliases_in(&store).remove(&name)).await?)
+}
+
+/// `/api/show` of the model `name` of `store` ([`named_model`]), whose models `scan` lists, as
+/// [`v1_models_of`]. The scan and the header read (megabytes, for a large vocabulary) both run
+/// on the blocking pool.
+async fn show_of(scan: impl FnOnce() -> Vec<InstalledModel> + Send + 'static, store: PathBuf, name: String) -> Answer {
     let (m, model_info) = tokio::task::spawn_blocking(move || {
-        let m = scan()
-            .into_iter()
-            .find(|m| m.name == name)
+        let m = named_model(&scan(), &store, &name)
+            .cloned()
             .ok_or_else(|| ApiError::NotFound(format!("model '{name}' not found")))?;
         let info = model_info(&m.path);
         Ok::<_, ApiError>((m, info))

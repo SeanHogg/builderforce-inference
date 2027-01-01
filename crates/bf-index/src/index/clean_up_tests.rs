@@ -95,6 +95,25 @@ fn a_full_disk_puts_the_shrinking_off_and_is_no_error() {
 }
 
 #[test]
+fn regression_a_disk_nothing_is_known_of_puts_the_shrinking_off_and_is_no_error() {
+    let dir = tempfile::tempdir().unwrap();
+    old_file(dir.path());
+    let index = three_sets(dir.path(), 100);
+    let start = now();
+    for day in 0..=17 {
+        let done = index.clean_up_with(start + day * DAY, |_| Err(anyhow::anyhow!("no disk found"))).unwrap();
+        assert!(!done.vacuumed, "day {day}");
+    }
+    assert!(index.no_room.stands(), "and it is said");
+    assert!(index.clean_up_with(start + 18 * DAY, |_| Ok(u64::MAX)).unwrap().vacuumed);
+}
+
+#[test]
 fn the_disk_of_the_temporary_files_is_known() {
-    assert!(free_disk_space(&sqlite_temp_dir()).unwrap() > 0);
+    let temp = sqlite_temp_dir();
+    assert!(temp.is_dir(), "{}", temp.display());
+    // Nothing is known of a memory file system, where some have it: then the disk of this
+    // crate's folder shows that the question is answered at all.
+    let free = free_disk_space(&temp).or_else(|_| free_disk_space(Path::new(env!("CARGO_MANIFEST_DIR"))));
+    assert!(free.unwrap() > 0);
 }
