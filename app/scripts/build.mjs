@@ -9,8 +9,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  appRootPath, BFI_DIR, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
+  appRootPath, BFI_DIR, bfiBinaryName, builtinExtensionsPath, BUNDLED_MODEL, gulpTask, installerName, mergeProduct, MODEL_LICENCE_FILES,
+  MODELS_DIR,
 } from './lib.mjs';
+import { fetchModel, pickModels } from '../../bench/models.mjs';
 import { copyNotices } from '../../scripts/notices.mjs';
 import { assertWelcomeCommands } from './welcome.mjs';
 import { brandWorkbench } from './branding.mjs';
@@ -153,6 +155,22 @@ function installBfi(bfi, { platform, arch }) {
   console.log(`installed bfi into ${dest}`);
 }
 
+/** Step 5c: the model and its licence in `<appRoot>/bfi/models/`. Downloaded once into the build folder and checked against its pinned SHA256. */
+async function installModel({ platform, arch }) {
+  const [model] = pickModels([BUNDLED_MODEL]);
+  const cache = join(BUILD, 'models');
+  mkdirSync(cache, { recursive: true });
+  const dest = join(BUILD, ...appRootPath(platform, arch), BFI_DIR, MODELS_DIR);
+  mkdirSync(dest, { recursive: true });
+  cpSync(await fetchModel(model, cache), join(dest, model.file));
+  for (const file of MODEL_LICENCE_FILES) {
+    const response = await fetch(`https://huggingface.co/${model.repo}/resolve/${model.rev}/${file}`);
+    if (!response.ok) throw new Error(`${file} of ${model.repo}: HTTP ${response.status}`);
+    writeFileSync(join(dest, file), await response.text());
+  }
+  console.log(`installed ${model.file} into ${dest}`);
+}
+
 const GULP_ENV = { NODE_OPTIONS: '--max-old-space-size=8192' };
 
 /**
@@ -198,7 +216,7 @@ function collectOutputs({ platform, arch, version }) {
   });
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const ctx = { platform: opts.platform, arch: opts.arch, version: opts.version };
   gulpTask(ctx.platform, ctx.arch); // fail fast on an unsupported target
@@ -212,6 +230,7 @@ function main() {
     installVsix(opts['builderforce-vsix'], 'builderforce.builderforce-ai', ctx);
     installVsix(opts['spawn-vsix'], 'builderforce.spawn', ctx);
     installBfi(opts.bfi, ctx);
+    await installModel(ctx);
   }
   if (stage === 'installer' || stage === 'all') {
     buildInstaller(ctx);
@@ -219,4 +238,4 @@ function main() {
   }
 }
 
-main();
+await main();

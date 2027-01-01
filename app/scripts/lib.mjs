@@ -1,4 +1,5 @@
 // Pure helpers for build.mjs (no IO, so they are unit-tested in lib.test.mjs).
+import { pickModels } from '../../bench/models.mjs';
 import { BFI_NOTICES } from '../../scripts/notices.mjs';
 
 /** The app's display name: product.json's nameShort and nameLong, and so the .exe and .app names. */
@@ -93,9 +94,20 @@ export function bfiBinaryName(platform) {
   return platform === 'win32' ? 'bfi.exe' : 'bfi';
 }
 
+/**
+ * The model a new install chats with at once, without a download or an account: `name` in bench/models.mjs, which pins its
+ * revision and SHA256. It lies in `<appRoot>/bfi/models/` beside the files its licence (Apache-2.0) asks us to pass on.
+ * On first start the Builderforce extension copies every `.gguf` there into the person's model store.
+ */
+export const BUNDLED_MODEL = 'qwen3-bonsai-1.7b';
+export const MODELS_DIR = 'models';
+export const MODEL_LICENCE_FILES = ['LICENSE', 'NOTICE.txt'];
+const MODEL_FILE = pickModels([BUNDLED_MODEL])[0].file;
+
 /** Every file the bundled `bfi` folder must hold, relative to the app root. */
 export function bfiBundleFiles(platform) {
-  return [bfiBinaryName(platform), ...BFI_NOTICES].map((f) => `${BFI_DIR}/${f}`);
+  const model = [MODEL_FILE, ...MODEL_LICENCE_FILES].map((f) => `${MODELS_DIR}/${f}`);
+  return [bfiBinaryName(platform), ...BFI_NOTICES, ...model].map((f) => `${BFI_DIR}/${f}`);
 }
 
 /** The bundle files missing from `present` (app-root-relative paths, `/`-separated). */

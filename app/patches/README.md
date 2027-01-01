@@ -36,3 +36,7 @@ folder after `nameShort`, so renaming the product would hide existing settings a
 the macOS Keychain and Linux keyring key that decrypts saved sign-ins after it, so with a new name
 the kept folder would hold sign-ins the app cannot read. On Windows, gulp-electron names the executable
 after the package, so the package uses the same product name as Inno Setup.
+
+`008-builderforce-is-the-chat.patch` hides the built-in Chat view, its status bar item and its banners.
+Upstream hides them only through a default chat agent's setup state, which BuilderForce Desktop does not have,
+so an empty Chat opened in the secondary sidebar in front of the BuilderForce chat.

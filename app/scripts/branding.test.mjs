@@ -89,3 +89,9 @@ test('regression: gulp-electron names the Windows executable exactly as Inno exp
   assert.equal(product.nameShort + '.exe', 'BuilderForce Desktop.exe');
   assert.match(patch, /^\+\t\tconst packageJsonUpdates: Record<string, unknown> = \{ name: platform === 'win32' \? product\.nameShort : name, version \};$/m);
 });
+
+test('regression: with no built-in agent the built-in Chat stays hidden, so BuilderForce is the chat that opens', () => {
+  const chat = read('../patches/008-builderforce-is-the-chat.patch');
+  assert.match(chat, /if \(!productService\.defaultChatAgent\) \{\r?\n\+\t\t\tChatEntitlementContextKeys\.Setup\.hidden\.bindTo\(this\.contextKeyService\)\.set\(true\);.*\r?\n \t\t\treturn;/);
+  assert.equal(JSON.parse(read('../product.json')).defaultChatAgent, null);
+});

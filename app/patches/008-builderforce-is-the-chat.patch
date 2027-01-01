@@ -1,0 +1,12 @@
+diff --git a/src/vs/workbench/services/chat/common/chatEntitlementService.ts b/src/vs/workbench/services/chat/common/chatEntitlementService.ts
+index c84b31c..c87407d 100644
+--- a/src/vs/workbench/services/chat/common/chatEntitlementService.ts
++++ b/src/vs/workbench/services/chat/common/chatEntitlementService.ts
+@@ -456,6 +456,7 @@ export class ChatEntitlementService extends Disposable implements IChatEntitleme
+ 		}
+ 
+ 		if (!productService.defaultChatAgent) {
++			ChatEntitlementContextKeys.Setup.hidden.bindTo(this.contextKeyService).set(true); // no built-in agent: BuilderForce is the chat
+ 			return; // we need a default chat agent configured going forward from here
+ 		}
+ 
