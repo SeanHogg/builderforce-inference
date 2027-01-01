@@ -50,7 +50,7 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub(super) response_format: Option<Value>,
     /// llama.cpp / Ollama GBNF. Only the subset the sampler enforces is accepted
-    /// (`handlers::constraint` parses it against `bfi_runtime::grammar_supported`).
+    /// (`bfi_runtime::output_constraint` parses it against `bfi_runtime::grammar_supported`).
     #[serde(default)]
     pub(super) grammar: Option<String>,
 }
@@ -66,6 +66,12 @@ pub struct CompletionRequest {
     pub(super) seed: Option<RequestSeed>,
     #[serde(default)]
     pub(super) stream: bool,
+    /// As on `/v1/chat/completions`; parsed before any model work.
+    #[serde(default)]
+    pub(super) response_format: Option<Value>,
+    /// llama.cpp / Ollama GBNF; only the enforced subset is accepted.
+    #[serde(default)]
+    pub(super) grammar: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +100,10 @@ pub struct OllamaChatRequest {
     pub(super) messages: Vec<IncomingMessage>,
     #[serde(default)]
     pub(super) stream: bool,
+    /// Ollama `format`: `"json"` constrains decode to a JSON object; a raw schema object
+    /// or `json_schema` is refused, never decoded unconstrained.
+    #[serde(default)]
+    pub(super) format: Option<Value>,
     pub(super) options: Option<OllamaOptions>,
 }
 
@@ -105,6 +115,9 @@ pub struct OllamaGenerateRequest {
     pub(super) prompt: String,
     #[serde(default = "default_true")]
     pub(super) stream: bool,
+    /// Ollama `format`: as on `/api/chat`.
+    #[serde(default)]
+    pub(super) format: Option<Value>,
     pub(super) options: Option<OllamaOptions>,
 }
 

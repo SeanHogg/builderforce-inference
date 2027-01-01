@@ -1,24 +1,33 @@
-//! OpenAI `response_format` / llama.cpp `grammar`: parsed, then applied as sampling
-//! constraints.
+//! OpenAI `response_format` / llama.cpp `grammar`: parsed once, then applied as sampling
+//! constraints. Every host (`bfi serve`, Node, browser) parses through here, so all of
+//! them accept and refuse exactly the same forms.
 
-use bfi_runtime::{grammar_supported, JSON_SCHEMA_UNSUPPORTED, SampleParams};
 use serde_json::Value;
 
+use crate::sample::{grammar_supported, SampleParams};
+
+/// Why every host refuses a `json_schema` response format: the schema is never
+/// enforced, so accepting it would silently decode any JSON object it asked for none of.
+pub const JSON_SCHEMA_UNSUPPORTED: &str =
+    "unsupported response_format.type 'json_schema': schemas are not enforced yet";
+
 /// OpenAI `response_format` / llama.cpp `grammar` after parse.
-/// The sampler constrains tokens to it (`bfi_runtime::sample::constraint::apply_constraint`,
-/// called from the engine's logit mask) for a subset: a token-id union grammar
+/// The sampler constrains tokens to it ([`crate::apply_constraint`], called from
+/// the engine's logit mask) for a subset: a token-id union grammar
 /// (`root ::= id(N) | …`), a single-literal grammar (`root ::= "…"`), and a JSON object
 /// (a brace/string prefix scan). `json_schema` is refused — the schema would not be
 /// enforced — and so is any grammar outside the subset ([`grammar_supported`]), which
 /// would decode unconstrained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputConstraint {
+pub enum OutputConstraint {
     Free,
     JsonObject,
     Grammar,
 }
 
-pub(super) fn parse_output_constraint(
+/// Parse the request's `response_format` and `grammar`. A format error is reported
+/// before the grammar is looked at.
+pub fn parse_output_constraint(
     response_format: Option<&Value>,
     grammar: Option<&str>,
 ) -> Result<OutputConstraint, String> {
@@ -73,7 +82,8 @@ fn parse_response_format(v: &Value) -> Result<OutputConstraint, String> {
     }
 }
 
-pub(super) fn apply_output_constraint(
+/// Apply what [`parse_output_constraint`] parsed to the sampling parameters.
+pub fn apply_output_constraint(
     params: &mut SampleParams,
     c: OutputConstraint,
     grammar: Option<&str>,
@@ -161,6 +171,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("json_schema is required"), "{err}");
+        let err = parse_output_constraint(Some(&json!({"properties": {}})), None).unwrap_err();
+        assert!(err.contains("type is required"), "{err}");
         let err = parse_output_constraint(Some(&json!(1)), None).unwrap_err();
         assert!(err.contains("object"), "{err}");
     }
@@ -176,8 +188,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.contains("json_schema"), "{err}");
-        assert!(err.contains("not enforced"), "{err}");
+        assert_eq!(err, JSON_SCHEMA_UNSUPPORTED);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::chat::{builtin_prompt, ChatMessage, ChatPrompt, ChatTemplate};
+use crate::output_constraint::{apply_output_constraint, parse_output_constraint};
 use crate::prompt_error::PromptError;
 use crate::sample::{RequestSeed, SampleParams};
 use crate::tools::{apply_tools, prepend_tools_block, OfferedTools, ParsedToolCall, ToolSpec};
@@ -22,11 +23,6 @@ pub use turn::{ChatTurn, Step};
 
 /// Sampling temperature when the request omits it (same as `bfi serve`).
 pub const DEFAULT_TEMPERATURE: f32 = 0.8;
-
-/// Why every host refuses a `json_schema` response format: the schema is never
-/// enforced, so accepting it would silently decode plain text.
-pub const JSON_SCHEMA_UNSUPPORTED: &str =
-    "unsupported response_format.type 'json_schema': schemas are not enforced yet";
 
 /// One OpenAI / Anthropic-style message as clients send it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -188,6 +184,10 @@ pub struct ChatRequest {
     pub tool_choice: Option<Value>,
     #[serde(default)]
     pub response_format: Option<Value>,
+    /// llama.cpp / Ollama GBNF. Only the subset the sampler enforces is accepted
+    /// ([`crate::output_constraint::parse_output_constraint`]).
+    #[serde(default)]
+    pub grammar: Option<String>,
     /// `{ "draftLen": n }`: speculative decoding with the loaded draft model (bfi-engine
     /// reads it; absent / 0 = plain decode).
     #[serde(default)]
@@ -233,16 +233,10 @@ impl ChatRequest {
             seed: RequestSeed::or_fresh(self.seed.as_ref())?,
             ..SampleParams::default()
         };
-        if let Some(rf) = &self.response_format {
-            match rf.get("type").and_then(Value::as_str).unwrap_or("text") {
-                "text" => {}
-                "json_object" => params.json_object = true,
-                // The schema would never be enforced, so accepting it would silently
-                // decode plain text: refuse instead.
-                "json_schema" => return Err(JSON_SCHEMA_UNSUPPORTED.into()),
-                other => return Err(format!("unsupported response_format.type '{other}'; expected text or json_object")),
-            }
-        }
+        // The shared parser: `json_schema` and out-of-subset grammars are refused here,
+        // before tools or the prompt, so no host decodes a constraint it does not enforce.
+        let constraint = parse_output_constraint(self.response_format.as_ref(), self.grammar.as_deref())?;
+        apply_output_constraint(&mut params, constraint, self.grammar.as_deref());
         let (tools, tools_on) = apply_tools(&mut params, self.tools.as_ref(), self.tool_choice.as_ref())?;
         let stop = parse_stop(self.stop.as_ref())?;
         let ChatPrompt { text: prompt, warning: template_warning, folded } = self.render(template.into(), &tools, tools_on, &params).map_err(|e| e.to_string())?;

@@ -20,7 +20,7 @@ impl ReplyPrefix {
     pub(crate) fn new(p: &SampleParams) -> Option<Self> {
         let tool = ToolName::new(&p.tool_choice, &p.tool_names);
         let json = (p.json_object || tool.is_some()).then_some(JsonObject::Blank);
-        let literal = p.grammar.as_deref().and_then(parse_literal_root).map(|l| Some(Rest::of(l)));
+        let literal = p.grammar.as_deref().and_then(parse_literal_root).map(|l| Some(Rest::of(&l)));
         (json.is_some() || literal.is_some()).then_some(Self { json, tool, literal })
     }
 

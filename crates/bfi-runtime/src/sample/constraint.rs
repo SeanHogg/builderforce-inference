@@ -161,14 +161,14 @@ pub(super) fn parse_id_union(g: &str) -> Option<HashSet<u32>> {
     }
 }
 
-/// `root ::= "hello"` — character-literal (no escapes besides the closing quote). Only
-/// whitespace may follow the closing quote: an alternative (`"a" | "b"`) or trailing
-/// junk is not one literal and must never be enforced as its first one.
-pub(super) fn parse_literal_root(g: &str) -> Option<&str> {
+/// `root ::= "hello"` — one character-literal, parsed as the JSON string it is: the
+/// escapes `\"`, `\\`, `\n`, `\r`, `\t` and `\uXXXX` decode to their bytes. Only
+/// whitespace may follow the closing quote: an alternative (`"a" | "b"`), trailing junk
+/// or an unterminated string is not one literal and must never be enforced as its
+/// first one.
+pub(super) fn parse_literal_root(g: &str) -> Option<String> {
     let rest = strip_root(g)?;
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    rest[end + 1..].trim().is_empty().then_some(&rest[..end])
+    serde_json::from_str(rest.trim_end()).ok()
 }
 
 fn strip_root(g: &str) -> Option<&str> {

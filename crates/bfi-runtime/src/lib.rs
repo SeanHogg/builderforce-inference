@@ -13,6 +13,7 @@ mod fit;
 mod jinja_compat;
 mod json_scan;
 pub mod openai;
+pub mod output_constraint;
 mod prompt_error;
 mod sample;
 // The model store is the filesystem (`~/.builderforce/models`); browsers have none.
@@ -75,7 +76,8 @@ pub use store::{
     InstalledModel, Resolved, StoreRefusal, StoreScan, Unresolved, BASE_MISSING_HINT,
 };
 pub use tokenize::{mark_cut, EmbedInput, EmbedRefusal, Tokenizer};
-pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage, JSON_SCHEMA_UNSUPPORTED};
+pub use openai::{content_text, to_chat_messages, ChatPlan, ChatRequest, ChatTurn, IncomingMessage};
+pub use output_constraint::{apply_output_constraint, parse_output_constraint, OutputConstraint, JSON_SCHEMA_UNSUPPORTED};
 pub use tools::{
     apply_tools, parse_tool_calls, parse_tool_choice, parse_tool_specs, prepend_tools_block,
     tools_system_block, OfferedTools, ParsedToolCall, ToolChoice, ToolSpec,

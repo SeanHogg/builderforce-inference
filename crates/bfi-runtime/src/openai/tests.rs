@@ -167,6 +167,34 @@ fn regression_json_schema_is_refused_before_planning() {
 }
 
 #[test]
+fn plan_honors_grammar_and_string_response_formats() {
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"grammar":"root ::= \"hi\"","temperature":0}"#);
+    assert_eq!(p.params.grammar.as_deref(), Some("root ::= \"hi\""));
+    // String forms, exactly as the server accepts them.
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":"json"}"#);
+    assert!(p.params.json_object);
+    let p = plan(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":"text"}"#);
+    assert!(!p.params.json_object);
+    assert!(p.params.grammar.is_none());
+}
+
+#[test]
+fn plan_rejects_typeless_format_and_unsupported_grammar() {
+    let err = ChatRequest::from_json(
+        r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"json_schema":{"name":"out"}}}"#,
+    )
+    .unwrap()
+    .plan(None)
+    .unwrap_err();
+    assert!(err.contains("type is required"), "{err}");
+    for g in ["root ::= object", "root ::= [a-z]+"] {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"grammar":"{g}"}}"#);
+        let err = ChatRequest::from_json(&body).unwrap().plan(None).unwrap_err();
+        assert!(err.contains("unsupported grammar"), "{g}: {err}");
+    }
+}
+
+#[test]
 fn plan_uses_chatml_fallback_for_unrenderable_chatml_template() {
     let req = ChatRequest::from_json(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
     let p = req.plan(Some("<|im_start|>{{ broken( }}")).unwrap();

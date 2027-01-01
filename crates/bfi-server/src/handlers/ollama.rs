@@ -3,20 +3,25 @@
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::Json;
-use bfi_runtime::{to_chat_messages, SampleParams};
+use bfi_runtime::{apply_output_constraint, parse_output_constraint, to_chat_messages, SampleParams};
 
 use super::requests::{ollama_params, OllamaChatRequest, OllamaGenerateRequest};
-use super::{answer, Answer};
+use super::{answer, Answer, ApiError};
 use crate::streaming::{ollama_body, OllamaApi, Prompt, Wire};
 use crate::AppState;
 
 pub async fn api_chat(State(state): State<AppState>, Json(req): Json<OllamaChatRequest>) -> Answer {
+    let constraint = parse_output_constraint(req.format.as_ref(), None).map_err(ApiError::BadRequest)?;
+    let mut params = ollama_params(&req.options)?;
+    apply_output_constraint(&mut params, constraint, None);
     let prompt = Prompt::Chat(to_chat_messages(&req.messages));
-    ollama(&state, &req.model, prompt, ollama_params(&req.options)?, req.stream, OllamaApi::Chat).await
+    ollama(&state, &req.model, prompt, params, req.stream, OllamaApi::Chat).await
 }
 
 pub async fn api_generate(State(state): State<AppState>, Json(req): Json<OllamaGenerateRequest>) -> Answer {
-    let params = ollama_params(&req.options)?;
+    let constraint = parse_output_constraint(req.format.as_ref(), None).map_err(ApiError::BadRequest)?;
+    let mut params = ollama_params(&req.options)?;
+    apply_output_constraint(&mut params, constraint, None);
     ollama(&state, &req.model, Prompt::Raw(req.prompt), params, req.stream, OllamaApi::Generate).await
 }
 

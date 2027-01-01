@@ -199,6 +199,39 @@ fn regression_a_literal_with_an_alternative_or_trailing_junk_is_not_enforced_as_
 }
 
 #[test]
+fn regression_literal_escapes_decode_to_their_bytes() {
+    // regression: hand slicing enforced the raw text, so `\n` was backslash + 'n' and
+    // `\"` ended the literal early. The literal is the JSON string it is written as.
+    let lit = |g: &str| constraint::parse_literal_root(g);
+    assert_eq!(lit(r#"root ::= "yes\n""#).as_deref(), Some("yes\n"));
+    assert_eq!(lit(r#"root ::= "a\"b""#).as_deref(), Some("a\"b"));
+    assert_eq!(lit(r#"root ::= "a\\b""#).as_deref(), Some("a\\b"));
+    assert_eq!(lit(r#"root ::= "\t\r\n""#).as_deref(), Some("\t\r\n"));
+    assert_eq!(lit("root ::= \"caf\\u00e9\"").as_deref(), Some("caf\u{e9}"));
+    assert_eq!(lit(r#"root ::= "café""#).as_deref(), Some("café"));
+    assert_eq!(lit(r#"root ::= "yes"  "#).as_deref(), Some("yes"), "trailing whitespace still allowed");
+    assert_eq!(lit(r#"root ::= """#).as_deref(), Some(""));
+    for g in [r#"root ::= "yes" | "no""#, r#"root ::= "yes" junk"#, r#"root ::= "yes"#, r#"root ::= "a\x""#] {
+        assert_eq!(lit(g), None, "{g:?}");
+    }
+}
+
+#[test]
+fn regression_an_escaped_literal_is_enforced_as_the_decoded_bytes() {
+    // `root ::= "yes\n"` requires a real newline, never backslash + 'n'.
+    let p = SampleParams { grammar: Some(r#"root ::= "yes\n""#.into()), ..SampleParams::default() };
+    let mut so_far = ReplyPrefix::new(&p).expect("the literal constrains");
+    for piece in ["y", "e", "s"] {
+        assert!(so_far.allows(piece), "{piece:?}");
+        so_far.push(piece);
+    }
+    assert!(so_far.allows("\n"), "the decoded newline");
+    assert!(!so_far.allows("\\"), "never the raw backslash");
+    so_far.push("\n");
+    assert!(so_far.complete());
+}
+
+#[test]
 fn token_pieces_is_decode_of_each_id() {
     let tok = Tokenizer::from_parts(vec!["a".into(), "<0xC3>".into(), "\u{e9}".into()], vec![]);
     let pieces = token_pieces(&tok);

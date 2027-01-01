@@ -22,27 +22,38 @@ async fn request(app: axum::Router, method: &str, uri: &str, body: &str) -> (Sta
 #[tokio::test]
 async fn pull_and_delete_are_501_and_leave_the_store_untouched() {
     // regression: the routes answered a scripted success and nothing proved the store
-    // was untouched. Here the server reads the store this env points at.
+    // was untouched. Here the server scans the store this env points at, with one
+    // installed model in it.
     let store = tempfile::tempdir().unwrap();
+    let file = store.path().join("org--m").join("Q4_pull_delete_test.gguf");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = b"GGUF pull/delete must never touch these bytes".to_vec();
+    std::fs::write(&file, &bytes).unwrap();
     std::env::set_var("BFI_MODELS_DIR", store.path());
     let app = bfi_server::router(bfi_server::AppState::new(bfi_server::ServerConfig::default()));
+
     let (status, v) = request(app.clone(), "GET", "/api/tags", "").await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["models"], json!([]), "the server scans the temp store: {v}");
+    let models = v["models"].as_array().expect("models");
+    assert_eq!(models.len(), 1, "the server scans the temp store: {v}");
+    let name = models[0]["name"].as_str().expect("a model name").to_string();
 
-    for (method, uri, body) in [
-        ("POST", "/api/pull", r#"{"model":"x"}"#),
-        ("POST", "/api/pull", r#"{"model":"x","stream":true}"#),
-        ("POST", "/api/pull", r#"{"model":"x","stream":false}"#),
-        ("DELETE", "/api/delete", r#"{"model":"x"}"#),
-    ] {
-        let (status, v) = request(app.clone(), method, uri, body).await;
+    let mut bodies = vec![
+        ("POST", "/api/pull", r#"{"model":"x"}"#.to_string()),
+        ("POST", "/api/pull", r#"{"model":"x","stream":true}"#.to_string()),
+        ("POST", "/api/pull", r#"{"model":"x","stream":false}"#.to_string()),
+    ];
+    // The delete names the model the store actually has.
+    bodies.push(("DELETE", "/api/delete", json!({ "model": name }).to_string()));
+    for (method, uri, body) in bodies {
+        let (status, v) = request(app.clone(), method, uri, &body).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {uri} {body}: {v}");
         assert!(v["error"].as_str().unwrap().contains("not implemented"), "{method} {uri} {body}: {v}");
     }
     std::env::remove_var("BFI_MODELS_DIR");
-    assert!(
-        store.path().read_dir().unwrap().next().is_none(),
-        "the refusals create nothing in the store"
-    );
+
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "the refused delete left the model file untouched");
+    let mut entries = store.path().read_dir().unwrap();
+    assert_eq!(entries.next().unwrap().unwrap().file_name(), "org--m");
+    assert!(entries.next().is_none(), "the refusals created nothing else in the store");
 }

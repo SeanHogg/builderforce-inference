@@ -4,11 +4,10 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bfi_runtime::openai::{completion_value, tool_calls_value};
-use bfi_runtime::{content_text, mark_cut, to_chat_messages, OfferedTools};
+use bfi_runtime::{apply_output_constraint, content_text, mark_cut, parse_output_constraint, to_chat_messages, OfferedTools};
 use serde_json::{json, Value};
 
 use super::{answer, chat_answer, tool_calls, Answer, ApiError, Chat, ChatWriters};
-use super::constraint::{apply_output_constraint, parse_output_constraint};
 use super::engine::embed_texts;
 use super::requests::{sample_params, ChatCompletionRequest, CompletionRequest, EmbeddingsRequest};
 use crate::streaming::{
@@ -49,8 +48,11 @@ pub async fn v1_completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Answer {
+    let constraint =
+        parse_output_constraint(req.response_format.as_ref(), req.grammar.as_deref()).map_err(ApiError::BadRequest)?;
     let prompt = Prompt::Raw(content_text(&req.prompt));
-    let params = sample_params(req.max_tokens, req.temperature, req.seed.as_ref())?;
+    let mut params = sample_params(req.max_tokens, req.temperature, req.seed.as_ref())?;
+    apply_output_constraint(&mut params, constraint, req.grammar.as_deref());
     answer(&state, &req.model, prompt, params, req.stream, Wire::OpenAiCompletion, |g| {
         Json(completion_envelope(&g.name, &g.text, Some(g.usage.finish.as_str()), Some(g.usage))).into_response()
     })

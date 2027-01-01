@@ -35,8 +35,7 @@ impl Case {
         for fields in [&self.request, &more] {
             request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         }
-        let mut plan = ChatRequest::from_json(&request.to_string()).unwrap().plan(None).unwrap();
-        plan.params.grammar = request["grammar"].as_str().map(String::from);
+        let plan = ChatRequest::from_json(&request.to_string()).unwrap().plan(None).unwrap();
         let tok = Tokenizer::from_parts(VOCAB.map(String::from).to_vec(), vec![]);
         (tok, ChatTurn::new(&plan, &[H], 100, "c".into(), 0).unwrap())
     }
