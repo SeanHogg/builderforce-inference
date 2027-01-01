@@ -45,6 +45,8 @@ pub fn run(model: &str, prompt: Option<&str>, flags: &EngineFlags, metrics_json:
     }
     let mut engine = Engine::load_with(path, opts).map_err(|e| load_error(path, e))?;
     report_device("bfi", &engine);
+    // Only --metrics-json above consumes GPU timestamp queries.
+    engine.set_device_metering(false);
     let mut out = io::stdout().lock();
     match prompt {
         Some(said) => say(&mut engine, &mut talk, said, &mut out),

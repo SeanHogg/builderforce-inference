@@ -138,6 +138,17 @@ fn a_model_without_a_batched_verify_refuses_the_lookup() {
 }
 
 #[test]
+fn disabling_metering_preserves_output_and_clears_prior_usage() {
+    let mut e = engine(false, None);
+    let expected = e.generate("bcdeb", greedy(4)).unwrap();
+    e.set_device_metering(false);
+    assert_eq!(e.generate("bcdeb", greedy(4)).unwrap(), expected);
+    assert_eq!(e.last_device_usage(), DeviceUsage { gpu_busy_ms: None, gpu_peak_bytes: None });
+    e.set_device_metering(true);
+    assert_eq!(e.generate("bcdeb", greedy(4)).unwrap(), expected);
+}
+
+#[test]
 fn the_cpu_measures_nothing_and_says_so() {
     let mut e = engine(false, None);
     e.generate("bcdeb", greedy(4)).unwrap();

@@ -74,6 +74,7 @@ pub(super) struct Placement {
     report: DeviceReport,
     meter: Option<Meter>,
     last: DeviceUsage,
+    measure_usage: bool,
     /// Only for a GPU that a measurement chose: the model can move to the CPU.
     on_loss: Option<OnLoss>,
     /// Where its experts are, if it has some.
@@ -171,7 +172,7 @@ fn resident(file: &GgufFile, device: &str, adapter: Option<Arc<LoraAdapter>>) ->
         features: Vec::new(),
     };
     let meter = Some(model.meter());
-    let placement = Placement { report, meter, last: DeviceUsage::default(), on_loss: None, experts: None, conversation: None };
+    let placement = Placement { report, meter, last: DeviceUsage::default(), measure_usage: true, on_loss: None, experts: None, conversation: None };
     Ok(Placed { model: Box::new(model), extra_bytes, placement, backend: None })
 }
 
@@ -211,7 +212,7 @@ impl Placement {
     /// On the host-tensor backend called `name`.
     pub(super) fn host(name: &str) -> Self {
         let report = DeviceReport { device: name.into(), adapter: None, reason: None, features: Vec::new() };
-        Self { report, meter: None, last: DeviceUsage::default(), on_loss: None, experts: None, conversation: None }
+        Self { report, meter: None, last: DeviceUsage::default(), measure_usage: true, on_loss: None, experts: None, conversation: None }
     }
 }
 
@@ -245,6 +246,12 @@ impl Engine {
     /// Of experts read from disk, those in memory now.
     pub fn weight_bytes(&self) -> u64 {
         self.experts().map_or(self.weight_bytes, |experts| experts.weights_held(self.weight_bytes))
+    }
+
+    /// Disable per-request GPU profiling when the caller consumes no device metrics.
+    /// Device loss detection and backend selection remain active.
+    pub fn set_device_metering(&mut self, enabled: bool) {
+        self.placement.measure_usage = enabled;
     }
 
     /// What the last generate call took of the GPU, one that failed included.
@@ -292,7 +299,7 @@ impl Engine {
     /// `Gpu::busy_scope` asks for: while one is open CubeCL's poll thread
     /// keeps a core busy, and a call computes on the GPU, not on that core.
     pub(super) fn measured<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
-        let request = self.placement.meter.as_ref().map(Meter::start);
+        let request = self.placement.meter.as_ref().filter(|_| self.placement.measure_usage).map(Meter::start);
         let out = call(self);
         self.placement.last = request.map_or_else(DeviceUsage::default, |request| {
             let (busy, gpu_peak_bytes) = request.finish();

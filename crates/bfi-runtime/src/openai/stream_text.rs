@@ -77,7 +77,15 @@ impl StreamText {
                 }
             }
         }
-        self.tail = rest.to_vec();
+        // The undecoded suffix is at most three bytes. Keep the token buffer
+        // allocated even when the entire piece decoded successfully.
+        let pending = rest.len();
+        if pending != 0 {
+            let start = bytes.len() - pending;
+            bytes.copy_within(start.., 0);
+        }
+        bytes.truncate(pending);
+        self.tail = bytes;
         self.tail_text_len = 0;
         if !self.tail.is_empty() {
             self.text.push('\u{FFFD}');
@@ -107,6 +115,20 @@ mod tests {
 
     fn byte(b: u8) -> u32 {
         3 + b as u32
+    }
+
+    #[test]
+    fn reuses_token_storage_across_ascii_and_split_utf8() {
+        let t = tok();
+        let mut s = StreamText::default();
+        s.tail.reserve(16);
+        let allocation = s.tail.as_ptr();
+        for id in [0, byte(0xC3), byte(0xA9), 1] {
+            s.push(&t, id);
+            assert_eq!(s.tail.as_ptr(), allocation);
+        }
+        assert_eq!(s.as_str(), "aéb");
+        assert!(s.tail.is_empty());
     }
 
     #[test]
