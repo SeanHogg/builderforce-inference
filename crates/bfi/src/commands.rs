@@ -30,8 +30,9 @@ pub fn dispatch(cmd: Commands) -> Result<()> {
             port,
             auth,
             models_dir,
+            allow_model_writes,
             engine,
-        } => cmd_serve(port, auth, models_dir, &engine),
+        } => cmd_serve(port, auth, models_dir, allow_model_writes, &engine),
         Commands::Ps { port } => crate::ps::run(port),
         Commands::Fit { model, ctx, json, draft_model } => cmd_fit(&model, ctx, json, draft_model.as_deref()),
         Commands::Rm { model } => cmd_rm(&model),
@@ -128,17 +129,29 @@ pub(crate) fn report_device(who: &str, engine: &Engine) {
     }
 }
 
-fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, flags: &EngineFlags) -> Result<()> {
+fn cmd_serve(port: u16, auth: bool, models_dir: Option<PathBuf>, allow_model_writes: bool, flags: &EngineFlags) -> Result<()> {
     let engine = serve_options(flags)?;
-    if let Some(dir) = models_dir {
-        std::env::set_var("BFI_MODELS_DIR", &dir);
+    if allow_model_writes && !auth {
+        bail!("bfi serve --allow-model-writes requires --auth: /api/pull and /api/delete change the store, and must not be open");
+    }
+    if let Some(dir) = &models_dir {
+        std::env::set_var("BFI_MODELS_DIR", dir);
     }
     let api_key = if auth {
         Some(api_key_for_auth())
     } else {
         None
     };
-    let cfg = ServerConfig { host: "127.0.0.1".into(), port, api_key, model_path: None, engine };
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port,
+        api_key,
+        model_path: None,
+        engine,
+        allow_model_writes,
+        models_dir,
+        hf_endpoint: None,
+    };
     let rt = tokio::runtime::Runtime::new().context("tokio runtime")?;
     // Printed after bind: the requested port may be taken (Ollama on 11434) and walked past.
     rt.block_on(bfi_server::serve_with_ready(cfg, |addr, d| {

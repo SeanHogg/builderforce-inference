@@ -4,6 +4,7 @@
 mod anthropic;
 mod device;
 mod engine;
+mod manage;
 mod models;
 mod ollama;
 mod openai;
@@ -22,7 +23,10 @@ use crate::AppState;
 
 pub use self::anthropic::v1_messages;
 pub(crate) use self::engine::{now_secs, with_loaded, ApiError, Source};
-pub use self::models::{api_delete, api_ps, api_pull, api_show, api_tags, v1_models};
+#[cfg(test)]
+pub(crate) use self::engine::{installed_in, LoadGuard};
+pub use self::manage::{api_delete, api_pull};
+pub use self::models::{api_ps, api_show, api_tags, v1_models};
 pub use self::ollama::{api_chat, api_generate};
 pub use self::openai::{v1_chat_completions, v1_completions, v1_embeddings};
 

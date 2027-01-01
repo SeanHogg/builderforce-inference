@@ -131,14 +131,15 @@ pub(super) struct OllamaOptions {
 /// Ollama's `seed` for "a random one", its default.
 const OLLAMA_RANDOM_SEED: i128 = -1;
 
-/// `/api/show`, `/api/pull`, `/api/delete`: a model by `model` or `name` (any other
-/// field a client sends, like Ollama's `stream`, is ignored — pull/delete refuse it all).
+/// `/api/show`, `/api/pull`, `/api/delete`: a model by `model` or `name`. Pull's `stream`
+/// (Ollama's default: on) asks for the NDJSON progress; every other field is ignored.
 #[derive(Debug, Deserialize)]
 pub struct ModelNameRequest {
     #[serde(default)]
     model: String,
     #[serde(default)]
     name: String,
+    stream: Option<bool>,
 }
 
 impl ModelNameRequest {
@@ -148,6 +149,11 @@ impl ModelNameRequest {
         } else {
             &self.name
         }
+    }
+
+    /// Whether a pull streams its progress (NDJSON); Ollama's default is that it does.
+    pub(super) fn wants_stream(&self) -> bool {
+        self.stream.unwrap_or(true)
     }
 }
 

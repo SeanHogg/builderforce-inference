@@ -162,7 +162,7 @@ have the same name, `bfi ls` shows the path of each and which one `bfi run name`
 ```sh
 bfi pull <repo[:quant]|alias>            # resumable Hugging Face download, sha256-verified
 bfi run <model> [prompt] [--metrics-json] [--raw] # terminal chat; one-shot with a prompt
-bfi serve [--port N] [--auth] [--models-dir DIR]
+bfi serve [--port N] [--auth] [--models-dir DIR] [--allow-model-writes]
 bfi ps [--port N]                        # loaded models, device and why, memory, last tok/s
 bfi fit <model> [--ctx N] [--json] [--draft-model M]
 bfi ls                                   # installed models, tenant models with provenance
@@ -272,6 +272,21 @@ Every generating response reports its serve timings, from the same clock as
 `bfi serve` listens on loopback only. With `--auth`, every route but `/health` needs a key, sent as
 `Authorization: Bearer <key>` or `x-api-key: <key>`: set `BFI_API_KEY` to choose it, or `bfi serve --auth`
 prints a generated one (it is also the `token` in `bfi.json`).
+
+`POST /api/pull` and `DELETE /api/delete` change the store, so by default they answer 403. They work when the
+server starts with `--allow-model-writes` (or `BFI_ALLOW_MODEL_WRITES=1`) AND `--auth`, loopback only — the
+server refuses to bind otherwise. A pull resolves the repo's GGUF on the Hub (or `HF_ENDPOINT`), refuses files
+whose size the Hub did not report and anything over a 256 GiB total cap, and downloads with the CLI's resumable,
+sha256-checking code (`crates/bfi-store`), atomically published. Streaming pulls answer NDJSON
+(`pulling manifest`, then `downloading` lines with real `total`/`completed`, then `success`, or one `error`
+line); the success payload carries `verified: true|false` — false when the Hub offered no digest to check the
+bytes against, so unverified bytes are never called verified. One pull or delete runs at a time (a second is
+409); a delete is 409 while a model is loaded or still loading, or when the model is a tenant base with
+adapters over it (delete those first), and 404 when the model is not installed. A client that leaves stops its
+pull: the download never finishes detached, what it fetched stays as a resumable partial, and the next pull
+goes on from it. Every Hub request has an overall deadline of one hour — the whole body read included, so a
+stalled socket ends the pull instead of pinning the write slot (`BFI_HF_TIMEOUT_MS`, in milliseconds, tunes
+it); it is an overall deadline, not an inactivity one, so a big model on a slow link is never cut.
 
 ## Layout
 

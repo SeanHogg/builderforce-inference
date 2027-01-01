@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -21,7 +22,7 @@ mod handlers;
 mod net;
 mod streaming;
 
-pub use config::{apply_engine_env, mint_token, resolve_host, ServerConfig};
+pub use config::{apply_engine_env, check_model_writes, is_loopback_host, mint_token, resolve_host, ServerConfig};
 pub use discovery::{
     discovery_path, publish_discovery, publish_discovery_to, read, withdraw_discovery, Discovery,
     DiscoveryGuard,
@@ -70,9 +71,23 @@ pub(crate) struct Inner {
     /// names none still means.
     pub made_room: Mutex<Option<String>>,
     pub api_key: Option<String>,
+    /// The configured bind host; the write routes re-check it is loopback
+    /// ([`is_loopback_host`]) for an AppState built without [`serve`]'s bind-time check.
+    pub host: String,
     pub model_path: Option<PathBuf>,
     /// Passed to every `Engine::load_with`.
     pub engine_options: EngineOptions,
+    /// `--allow-model-writes`: the pull/delete routes may change the store (with an API key).
+    pub allow_model_writes: bool,
+    /// The configured store; `None` is the default (`BFI_MODELS_DIR`, else the per-user one).
+    pub models_dir: Option<PathBuf>,
+    /// The endpoint pulls resolve against; `None` reads `HF_ENDPOINT`, else the Hub.
+    pub hf_endpoint: Option<String>,
+    /// One store mutation at a time (`/api/pull`, `/api/delete`): a second is a 409.
+    pub write_active: AtomicBool,
+    /// Model loads in flight (the `LoadGuard` of `handlers::engine`): a delete is a 409
+    /// while one runs, never racing the publish.
+    pub load_in_flight: AtomicUsize,
 }
 
 impl Inner {
@@ -119,14 +134,25 @@ impl AppState {
                 published: RwLock::new(None),
                 made_room: Mutex::new(None),
                 api_key: cfg.api_key,
+                host: cfg.host,
                 model_path: cfg.model_path,
                 engine_options: cfg.engine,
+                allow_model_writes: cfg.allow_model_writes,
+                models_dir: cfg.models_dir,
+                hf_endpoint: cfg.hf_endpoint,
+                write_active: AtomicBool::new(false),
+                load_in_flight: AtomicUsize::new(0),
             }),
         }
     }
 
     pub(crate) fn api_key(&self) -> Option<&str> {
         self.inner.api_key.as_deref()
+    }
+
+    /// The store this server serves and manages: the configured one, else the default.
+    pub(crate) fn store_dir(&self) -> PathBuf {
+        self.inner.models_dir.clone().unwrap_or_else(bfi_runtime::models_dir)
     }
 }
 
@@ -159,6 +185,8 @@ pub(crate) async fn serve_at(
     // Found out at the first load instead, a client would only see "no model loaded".
     bfi_runtime::check_backend_env()?;
     bfi_runtime::check_expert_memory_env()?;
+    // Writes misconfigured (no key, or off loopback) fail here, never after a client was served.
+    check_model_writes(&cfg)?;
     let host = resolve_host(None, &cfg.host);
     let (listener, addr) = bind_next_free(&host, cfg.port).await?;
     let token = cfg.api_key.clone().unwrap_or_default();

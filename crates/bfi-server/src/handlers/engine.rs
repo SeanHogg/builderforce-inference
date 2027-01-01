@@ -34,11 +34,17 @@ const CLIENT_CLOSED_REQUEST: u16 = 499;
 pub(crate) enum ApiError {
     /// The request itself is wrong (400).
     BadRequest(String),
+    /// The route exists but its operation is not enabled, or its policy refuses the
+    /// request (403): model writes without `--allow-model-writes`, a pull over the size cap.
+    Forbidden(String),
     /// What the request names does not exist (404).
     NotFound(String),
-    /// The route exists but its operation is not implemented yet (501): the request is
-    /// refused, never answered with a faked success.
-    NotImplemented(String),
+    /// The request clashes with what the server is doing or holding (409): a second store
+    /// mutation while one runs, a delete while a model is loaded or a base has adapters.
+    Conflict(String),
+    /// The upstream the request needed failed it (502): the Hub's answer, or bytes that
+    /// failed their check.
+    Upstream(String),
     NoModel,
     /// The model names a LoRA adapter that cannot be applied over its base (422):
     /// `adapter_refused: <refusal>`, the message `bfi-engine` gives the same refusal.
@@ -64,8 +70,10 @@ impl ApiError {
         match self {
             ApiError::NoModel => "no model loaded".into(),
             ApiError::BadRequest(msg)
+            | ApiError::Forbidden(msg)
             | ApiError::NotFound(msg)
-            | ApiError::NotImplemented(msg)
+            | ApiError::Conflict(msg)
+            | ApiError::Upstream(msg)
             | ApiError::AdapterRefused(msg)
             | ApiError::EmbeddingRefused(msg)
             | ApiError::BaseMissing(msg)
@@ -78,8 +86,10 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
-            ApiError::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
             ApiError::NoModel | ApiError::BaseMissing(_) | ApiError::NoMemory(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::AdapterRefused(_) | ApiError::EmbeddingRefused(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::Generate(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -112,6 +122,24 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Held while a model load runs ([`with_loaded`], around `ensure_loaded` alone): a delete
+/// answers 409 for its duration instead of racing the publish. It is dropped the moment the
+/// load returns — success or error — and never spans the generation that follows.
+pub(crate) struct LoadGuard(Arc<Inner>);
+
+impl LoadGuard {
+    pub(crate) fn begin(inner: &Arc<Inner>) -> Self {
+        inner.load_in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        self.0.load_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Run `f` on the loaded engine (loading `model` first when needed), holding the engine
 /// for its duration. `gone` is asked once the engine is free, before any load or prefill:
 /// a request whose client has left by then does nothing.
@@ -125,8 +153,11 @@ pub(crate) fn with_loaded<T>(
     if gone() {
         return Err(ApiError::ClientGone);
     }
-    ensure_loaded(&mut slot, &state.inner, model)?;
-    let loaded = slot.as_mut().ok_or(ApiError::NoModel)?;
+    let loaded = {
+        let _loading = LoadGuard::begin(&state.inner);
+        ensure_loaded(&mut slot, &state.inner, model)?;
+        slot.as_mut().ok_or(ApiError::NoModel)?
+    };
     let answer = f(loaded);
     state.inner.publish_usage(loaded);
     answer
@@ -209,7 +240,8 @@ pub(super) async fn generate(
 }
 
 pub(crate) fn ensure_loaded(slot: &mut Option<Loaded>, inner: &Inner, model: &str) -> Result<(), ApiError> {
-    ensure_loaded_from(slot, inner, model, resolve_model)
+    let store = inner.models_dir.clone();
+    ensure_loaded_from(slot, inner, model, move |name, options| resolve_model(name, options, store.as_deref()))
 }
 
 /// [`ensure_loaded`] from the store that `resolve` looks in.
@@ -251,17 +283,20 @@ fn load_error(path: &std::path::Path, e: &anyhow::Error) -> ApiError {
 /// What a name resolves to: its GGUF, the options it loads under, and what it resolved by.
 type ToLoad = (PathBuf, EngineOptions, freshness::Origin);
 
-/// The GGUF `name` loads and the options it loads under, from the store's one scan. A scan
-/// that fails is written to the server log (as [`load_error`] does) and reads as empty.
-fn resolve_model(name: &str, options: &EngineOptions) -> Result<ToLoad, ApiError> {
-    let scan = scan_store(&models_dir()).unwrap_or_else(|e| {
-        eprintln!("bfi serve: scan {}: {e:#}", models_dir().display());
+/// The GGUF `name` loads and the options it loads under, from the one scan of the server's
+/// store (`store` when configured, else the default). A scan that fails is written to the
+/// server log (as [`load_error`] does) and reads as empty.
+fn resolve_model(name: &str, options: &EngineOptions, store: Option<&Path>) -> Result<ToLoad, ApiError> {
+    let store = store.map(Path::to_path_buf).unwrap_or_else(models_dir);
+    let scan = scan_store(&store).unwrap_or_else(|e| {
+        eprintln!("bfi serve: scan {}: {e:#}", store.display());
         StoreScan::default()
     });
-    resolve_in(&scan, name, options)
+    resolve_in_at(&scan, &store, name, options)
 }
 
-/// [`resolve_in_at`] in the store, [`models_dir`].
+/// [`resolve_in_at`] in the default store, [`models_dir`].
+#[cfg(test)]
 fn resolve_in(scan: &StoreScan, name: &str, options: &EngineOptions) -> Result<ToLoad, ApiError> {
     resolve_in_at(scan, &models_dir(), name, options)
 }
@@ -342,14 +377,9 @@ fn refused_model(refusal: &StoreRefusal) -> ApiError {
     }
 }
 
-/// The store's models ([`installed_in`] the store, [`models_dir`]).
-pub(super) fn installed() -> Vec<InstalledModel> {
-    installed_in(&models_dir())
-}
-
 /// The models of the store at `dir`; a scan that fails is written to the server log and
 /// lists nothing.
-pub(super) fn installed_in(dir: &Path) -> Vec<InstalledModel> {
+pub(crate) fn installed_in(dir: &Path) -> Vec<InstalledModel> {
     list_models_in(dir).unwrap_or_else(|e| {
         eprintln!("bfi serve: scan {}: {e:#}", dir.display());
         Vec::new()

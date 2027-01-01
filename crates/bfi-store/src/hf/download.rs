@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bfi_runtime::digest::{digest_file, DigestAlg, Digester};
 
 use super::range::{check_partial, length_past_end};
-use super::{apply_auth, RemoteFile};
+use super::{apply_auth, Cancel, RemoteFile};
 
 /// How much of a body one read takes.
 const READ_BYTES: usize = 64 * 1024;
@@ -23,14 +23,22 @@ const PARTIAL_SHA_DIGITS: usize = 16;
 /// Resumable download into `dest`. Uses a partial file + `Range`, and verifies the length
 /// and the sha256 when they are known.
 pub fn download_resumable(remote: &RemoteFile, dest: &Path) -> Result<PathBuf> {
+    download_resumable_cancelling(remote, dest, &Cancel::new())
+}
+
+/// [`download_resumable`] that stops when `cancel` says: checked before the request, on
+/// every read of the body, and before the file is given its name. What it downloaded by
+/// then stays as the partial the next pull resumes; the file is never half-published.
+pub(super) fn download_resumable_cancelling(remote: &RemoteFile, dest: &Path, cancel: &Cancel) -> Result<PathBuf> {
     create_folder_of(dest)?;
     let _running = lock(dest)?;
+    cancel.check()?;
     // Asked under the lock: a pull that just ended may have put it there.
     if is_present(remote, dest)? {
         eprintln!("already present {}", dest.display());
         return Ok(dest.to_path_buf());
     }
-    fetched(remote, dest)?.promote(dest, remote.sha256.as_deref())?;
+    fetched(remote, dest, cancel)?.promote(dest, remote.sha256.as_deref(), cancel)?;
     Ok(dest.to_path_buf())
 }
 
@@ -43,11 +51,11 @@ pub(super) fn create_folder_of(dest: &Path) -> Result<()> {
 
 /// The whole of `remote`, not yet checked, in the partial of `dest`; under the lock of the
 /// pull. What an earlier pull left there is gone on from.
-pub(super) fn fetched(remote: &RemoteFile, dest: &Path) -> Result<Partial> {
+pub(super) fn fetched(remote: &RemoteFile, dest: &Path, cancel: &Cancel) -> Result<Partial> {
     // What is already on disk is hashed before the request, so the server never waits on it.
     let mut partial = Partial::open(partial_path(remote, dest), remote.size)?;
     if partial.held == 0 || !partial.is_whole(remote) {
-        partial.fetch(remote)?;
+        partial.fetch(remote, cancel)?;
     }
     Ok(partial)
 }
@@ -164,8 +172,8 @@ impl Partial {
         req.call().map_err(Box::new)
     }
 
-    /// Download the rest of `remote`.
-    fn fetch(&mut self, remote: &RemoteFile) -> Result<()> {
+    /// Download the rest of `remote`, stopping at the next read once `cancel` says.
+    fn fetch(&mut self, remote: &RemoteFile, cancel: &Cancel) -> Result<()> {
         let mut reply = self.ask(remote);
         // Nothing of the file is behind what is held. That is all of the file when the server
         // says it is that long and the listing says nothing of it; a listed size or sha256 has
@@ -193,7 +201,7 @@ impl Partial {
         } else if self.held > 0 {
             check_partial(&resp, self.held).with_context(|| format!("resume {}", remote.url))?;
         }
-        self.receive(resp.into_reader(), remote.size).with_context(|| format!("download {}", remote.url))?;
+        self.receive(resp.into_reader(), remote.size, cancel).with_context(|| format!("download {}", remote.url))?;
         // A body cut short stays as the partial the next pull resumes; it is not corrupt.
         if let Some(total) = remote.size.filter(|total| self.held != *total) {
             bail!("download {} ended at {} of {total} bytes; pull again to resume it", remote.url, self.held);
@@ -202,18 +210,21 @@ impl Partial {
     }
 
     /// Write `body` behind what is held, hashing it. One that goes past `total` is refused
-    /// where it does, and not read on.
-    fn receive(&mut self, mut body: impl Read, total: Option<u64>) -> Result<()> {
+    /// where it does, and not read on. Once `cancel` says stop, what arrived after it is
+    /// not kept: the partial holds only bytes from before the stop.
+    fn receive(&mut self, mut body: impl Read, total: Option<u64>, cancel: &Cancel) -> Result<()> {
         self.file.set_len(self.held)?;
         self.file.seek(SeekFrom::Start(self.held))?;
         let mut buf = [0u8; READ_BYTES];
         loop {
+            cancel.check()?;
             let n = match body.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             };
+            cancel.check()?;
             let held = self.held + n as u64;
             if let Some(total) = total.filter(|total| held > *total) {
                 bail!("the server sent more than the file's {total} bytes");
@@ -229,10 +240,13 @@ impl Partial {
         Ok(())
     }
 
-    /// Give the finished file its name, `dest`, when it is the file wanted ([`Self::checked`]).
-    /// The rename replaces an older `dest`, which stays as it is when anything here fails.
-    fn promote(self, dest: &Path, want: Option<&str>) -> Result<()> {
-        rename(&self.checked(dest, want)?, dest)
+    /// Give the finished file its name, `dest`, when it is the file wanted ([`Self::checked`])
+    /// and nobody cancelled: a cancel that lands as the download ends never publishes. The
+    /// rename replaces an older `dest`, which stays as it is when anything here fails.
+    fn promote(self, dest: &Path, want: Option<&str>, cancel: &Cancel) -> Result<()> {
+        let checked = self.checked(dest, want)?;
+        cancel.check()?;
+        rename(&checked, dest)
     }
 
     /// Close the finished file, on disk for certain, when it is the file wanted as `dest`:

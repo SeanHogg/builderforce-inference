@@ -52,10 +52,15 @@ struct TreePage {
 }
 
 /// Every file in `repo` (all tree pages, `Link: rel="next"` followed to the end), with its
-/// size and LFS sha256 when the Hub knows them.
+/// size and LFS sha256 when the Hub knows them. The endpoint of [`hf_endpoint`].
 pub fn list_repo_files(repo: &str) -> Result<Vec<RemoteFile>> {
-    let endpoint = hf_endpoint();
-    collect_tree(&endpoint, repo, |url| {
+    list_repo_files_at(&hf_endpoint(), repo)
+}
+
+/// [`list_repo_files`] against `endpoint` (a mirror, or a test's own server), so no caller
+/// needs the process-global `HF_ENDPOINT`.
+pub fn list_repo_files_at(endpoint: &str, repo: &str) -> Result<Vec<RemoteFile>> {
+    collect_tree(endpoint, repo, |url| {
         let resp = apply_auth(ureq::get(url)).call().map_err(|e| hf_err(repo, e))?;
         let next = next_link_of(&resp.all("link")).map_err(|e| anyhow!("Hugging Face tree for {repo}: {e}"))?;
         let entries: Vec<HfEntry> = resp.into_json().context("HF tree JSON")?;

@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p bf-index -p bf-context --no-default-features
-      - run: cargo test -p bfi-server -p bfi-runtime -p bfi
+      - run: cargo test -p bfi-server -p bfi-runtime -p bfi -p bfi-store
         env:
           BF_MANIFEST_GOLDEN: ${{ github.workspace }}/.parity/Builderforce.ai/packages/model-artifact/test-fixtures/manifest-golden.json
       - run: cargo test -p bf-home -p bfi-models -p bfi-engine --no-fail-fast

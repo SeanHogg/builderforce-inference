@@ -162,3 +162,80 @@ fn regression_a_remote_estimate_has_the_weights_of_every_part() {
     assert_eq!(header.weight_bytes().unwrap(), 20);
     assert_eq!(server.ranges().len(), 2);
 }
+
+#[test]
+fn a_reporting_pull_names_every_file_once_and_a_failed_one_none_of_the_rest() {
+    let parts = model();
+    // A fresh pull reports both parts, each once.
+    let store = tempfile::tempdir().unwrap();
+    let server = TestServer::replying(parts.map(|part| ("200 OK", part)).into());
+    let mut reported = Vec::new();
+    pull_into_reporting(store.path(), &spec(), &remote(&server.url, parts), |file| reported.push(file.path.clone())).unwrap();
+    assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
+
+    // One that stops on the second part reports the first alone; the pull that goes on
+    // reports each again as it is confirmed (the first from its partial, never asked for).
+    let store = tempfile::tempdir().unwrap();
+    let server = TestServer::replying(vec![("200 OK", parts[0]), ("200 OK", &parts[1][..10])]);
+    let mut reported = Vec::new();
+    let outcome = pull_into_reporting(store.path(), &spec(), &remote(&server.url, parts), |file| reported.push(file.path.clone()));
+    assert!(format!("{:#}", outcome.unwrap_err()).contains("pull again to resume it"));
+    assert_eq!(reported, [format!("Q4/{FIRST}")], "{reported:?}");
+    let resumed = TestServer::replying(vec![("200 OK", parts[1])]);
+    let mut reported = Vec::new();
+    pull_into_reporting(store.path(), &spec(), &remote(&resumed.url, parts), |file| reported.push(file.path.clone())).unwrap();
+    assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
+    assert_eq!(resumed.ranges().len(), 1, "the second part alone was asked for");
+}
+
+#[test]
+fn a_reporting_pull_of_a_present_model_reports_every_file() {
+    let store = tempfile::tempdir().unwrap();
+    let parts = model();
+    let server = TestServer::replying(parts.map(|part| ("200 OK", part)).into());
+    pull_into(store.path(), &spec(), &remote(&server.url, parts)).unwrap();
+    let mut reported = Vec::new();
+    // No server listens now: every file is confirmed from the store.
+    pull_into_reporting(store.path(), &spec(), &remote("http://127.0.0.1:1/never-asked", parts), |file| reported.push(file.path.clone())).unwrap();
+    assert_eq!(reported, [format!("Q4/{FIRST}"), format!("Q4/{SECOND}")]);
+}
+
+#[test]
+fn a_pull_cancelled_as_its_last_part_lands_publishes_nothing_and_the_next_pull_resumes_it() {
+    let store = tempfile::tempdir().unwrap();
+    let parts = model();
+    let server = TestServer::replying(parts.map(|part| ("200 OK", part)).into());
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let mut reported = Vec::new();
+    let outcome = pull_into_cancelling(store.path(), &spec(), &remote(&server.url, parts), &cancel, |file| {
+        reported.push(file.path.clone());
+        if reported.len() == 2 {
+            // Too late to keep the bytes out — never too late to keep the model unpublished.
+            stop.cancel();
+        }
+    });
+    assert!(format!("{:#}", outcome.unwrap_err()).contains("cancelled"));
+    assert_eq!(reported.len(), 2, "every byte arrived and checked before the stop");
+    assert_eq!(listed(store.path()), (vec![], 0), "nothing published");
+
+    // Both checked parts wait as partials: a pull with no server to ask resumes and publishes.
+    let path = pull_into(store.path(), &spec(), &remote("http://127.0.0.1:1/never-asked", parts)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), parts[0]);
+    assert_eq!(fs::read(path.with_file_name(SECOND)).unwrap(), parts[1]);
+    assert_eq!(listed(store.path()), (vec!["m".to_string()], 0));
+}
+
+#[test]
+fn a_pull_cancelled_before_it_starts_never_asks_and_stores_nothing() {
+    let store = tempfile::tempdir().unwrap();
+    let parts = model();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    // No server listens: a request would fail, and none is made.
+    let outcome = pull_into_cancelling(store.path(), &spec(), &remote("http://127.0.0.1:1/never-asked", parts), &cancel, |_| {});
+    assert!(format!("{:#}", outcome.unwrap_err()).contains("cancelled"));
+    assert_eq!(listed(store.path()), (vec![], 0));
+    let first_partial = partial_path(&remote("", parts)[0], &dest_path(store.path(), &spec(), FIRST));
+    assert!(!first_partial.exists(), "no partial was started");
+}

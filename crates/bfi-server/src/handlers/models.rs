@@ -1,5 +1,5 @@
-//! The model list and management routes: `/v1/models`, `/api/tags`, `/api/ps`,
-//! `/api/show`, `/api/pull`, `/api/delete`.
+//! The model list routes: `/v1/models`, `/api/tags`, `/api/ps`, `/api/show`. The routes
+//! that change the store (`/api/pull`, `/api/delete`) are [`super::manage`].
 
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -8,13 +8,13 @@ use bfi_runtime::InstalledModel;
 use serde_json::{json, Value};
 
 use super::device::device_into;
-use super::engine::installed;
+use super::engine::installed_in;
 use super::requests::ModelNameRequest;
 use super::{Answer, ApiError};
 use crate::{AppState, Published};
 
-pub async fn v1_models() -> Json<Value> {
-    v1_models_of(installed).await
+pub async fn v1_models(State(state): State<AppState>) -> Json<Value> {
+    v1_models_of(move || installed_in(&state.store_dir())).await
 }
 
 /// `/v1/models` over the store `scan` lists ([`scan_off_runtime`]); the route scans the
@@ -50,8 +50,8 @@ fn v1_model_entry(m: &InstalledModel) -> Value {
     entry
 }
 
-pub async fn api_tags() -> Json<Value> {
-    api_tags_of(installed).await
+pub async fn api_tags(State(state): State<AppState>) -> Json<Value> {
+    api_tags_of(move || installed_in(&state.store_dir())).await
 }
 
 /// `/api/tags` over the store `scan` lists, as [`v1_models_of`].
@@ -96,7 +96,7 @@ fn ps_model_entry(m: &Published) -> Value {
 }
 
 /// The model a management request names; it must name one.
-fn required_name(req: &ModelNameRequest) -> Result<String, ApiError> {
+pub(super) fn required_name(req: &ModelNameRequest) -> Result<String, ApiError> {
     let name = req.model_name();
     if name.is_empty() {
         return Err(ApiError::BadRequest("model is required".into()));
@@ -104,8 +104,8 @@ fn required_name(req: &ModelNameRequest) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
-pub async fn api_show(Json(req): Json<ModelNameRequest>) -> Answer {
-    show_of(installed, required_name(&req)?).await
+pub async fn api_show(State(state): State<AppState>, Json(req): Json<ModelNameRequest>) -> Answer {
+    show_of(move || installed_in(&state.store_dir()), required_name(&req)?).await
 }
 
 /// `/api/show` of the model `name` in the store `scan` lists, as [`v1_models_of`]. The scan
@@ -154,19 +154,6 @@ fn context_length_entry(header: &bfi_gguf::ModelHeader) -> Option<(String, u64)>
     let arch = header.architecture()?;
     let value = header.arch_u64("context_length")?;
     Some((format!("{arch}.context_length"), value))
-}
-
-pub async fn api_pull(Json(req): Json<ModelNameRequest>) -> Answer {
-    let name = required_name(&req)?;
-    // Downloads are owned by the CLI / later tickets: refuse, whatever `stream` asks for —
-    // never a scripted NDJSON progress that ends in a faked "success".
-    Err(ApiError::NotImplemented(format!("pull of model '{name}' is not implemented")))
-}
-
-pub async fn api_delete(Json(req): Json<ModelNameRequest>) -> Answer {
-    let name = required_name(&req)?;
-    // Store mutation is owned by the CLI / later tickets: refuse rather than fake success.
-    Err(ApiError::NotImplemented(format!("delete of model '{name}' is not implemented")))
 }
 
 #[cfg(test)]

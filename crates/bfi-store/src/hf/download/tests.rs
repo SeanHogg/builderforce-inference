@@ -194,11 +194,11 @@ fn regression_a_partial_that_grew_after_it_was_measured_is_never_promoted_as_som
     let file = open();
     foreign(b"from another writer");
     let mut partial = Partial::hashed(path.clone(), file, 10).unwrap();
-    partial.receive(&BODY[10..], Some(33)).unwrap();
+    partial.receive(&BODY[10..], Some(33), &Cancel::new()).unwrap();
     assert_eq!(fs::read(&path).unwrap(), BODY);
     // Grown after it: the hash is right for the bytes received, the file is not.
     foreign(b"!");
-    let err = format!("{:#}", partial.promote(&dest, Some(&sha(BODY))).unwrap_err());
+    let err = format!("{:#}", partial.promote(&dest, Some(&sha(BODY)), &Cancel::new()).unwrap_err());
     assert!(err.contains("is 34 bytes, 33 were downloaded"), "{err}");
     assert!(!dest.exists());
     // Shrunk while it was measured.
@@ -209,14 +209,14 @@ fn regression_a_partial_that_grew_after_it_was_measured_is_never_promoted_as_som
 fn a_finished_download_replaces_an_older_file_and_a_failed_rename_leaves_it() {
     let (dir, dest, path) = started(BODY);
     fs::write(&dest, b"older").unwrap();
-    Partial::open(path.clone(), Some(33)).unwrap().promote(&dest, None).unwrap();
+    Partial::open(path.clone(), Some(33)).unwrap().promote(&dest, None, &Cancel::new()).unwrap();
     assert_eq!(fs::read(&dest).unwrap(), BODY);
     // Nothing renames a file over a folder with something in it.
     let folder = dir.path().join("folder.gguf");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("kept"), b"kept").unwrap();
     fs::write(&path, BODY).unwrap();
-    assert!(Partial::open(path.clone(), Some(33)).unwrap().promote(&folder, None).is_err());
+    assert!(Partial::open(path.clone(), Some(33)).unwrap().promote(&folder, None, &Cancel::new()).is_err());
     assert_eq!(fs::read(folder.join("kept")).unwrap(), b"kept");
     assert_eq!(fs::read(&path).unwrap(), BODY, "and the download, for the next pull");
 }
@@ -245,4 +245,32 @@ fn a_present_file_is_its_size_and_its_hash() {
     assert!(!is_present(&listed(whole, Some(sha(b"other"))), &dest).unwrap());
     assert!(!is_present(&listed(Some(1), None), &dest).unwrap());
     assert!(!is_present(&listed(None, None), &dest).unwrap(), "an unknown size is fetched");
+}
+
+#[test]
+fn a_cancelled_download_never_asks_and_never_promotes() {
+    let (_dir, dest, partial) = started(b"");
+    let cancel = Cancel::new();
+    cancel.cancel();
+    // No server listens: a request would fail, and none is made.
+    let err = error(download_resumable_cancelling(&remote("http://127.0.0.1:1/never-asked"), &dest, &cancel));
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(!dest.exists() && !partial.exists(), "nothing was downloaded or published");
+}
+
+#[test]
+fn a_download_cancelled_as_it_ends_keeps_the_checked_partial_unpublished() {
+    let (_dir, dest, partial) = started(b"");
+    let server = TestServer::replying(vec![WHOLE]);
+    let cancel = Cancel::new();
+    let whole = fetched(&remote(&server.url), &dest, &cancel).unwrap();
+    cancel.cancel();
+    // Every byte is down and checked; the cancel still keeps the file's name from it.
+    let err = error(whole.promote(&dest, Some(&sha(BODY)), &cancel).map(|()| dest.clone()));
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(!dest.exists(), "never published");
+    assert_eq!(fs::read(&partial).unwrap(), BODY, "the checked partial stays for the next pull");
+    // Which goes on from it: no server listens, and the file is published from the partial.
+    assert_eq!(download_resumable(&remote("http://127.0.0.1:1/never-asked"), &dest).unwrap(), dest);
+    assert_eq!(fs::read(&dest).unwrap(), BODY);
 }

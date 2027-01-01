@@ -39,6 +39,12 @@ pub(super) fn serve(tokenizer: &[(&str, MetaValue)]) -> (AppState, tempfile::Tem
     (AppState::new(ServerConfig { model_path: Some(path), ..ServerConfig::default() }), dir)
 }
 
+/// The toy's GGUF bytes with the metadata `tokenizer`, for a fixture that serves it (a pull
+/// stores them, a load reads them).
+pub(super) fn bytes(tokenizer: &[(&str, MetaValue)]) -> Vec<u8> {
+    gguf(tokenizer)
+}
+
 fn gguf(tokenizer: &[(&str, MetaValue)]) -> Vec<u8> {
     let sizes = [
         ("block_count", 1),

@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use self::wire::{
     anthropic_envelope, anthropic_message_end, anthropic_message_start, chat_chunk, chat_id_created, completion_envelope,
-    content_block_start, content_block_stop, ndjson, ollama_body, sse, sse_done, OllamaApi, Timings, Usage, Wire,
+    content_block_start, content_block_stop, ollama_body, sse, sse_done, OllamaApi, Timings, Usage, Wire,
 };
 use crate::engine_port::stop_if;
 use crate::handlers::{with_loaded, ApiError};

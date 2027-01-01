@@ -308,8 +308,10 @@ fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
 fn every_error_is_its_message_in_json_with_its_status() {
     for (e, status) in [
         (ApiError::BadRequest("model is required".into()), StatusCode::BAD_REQUEST),
+        (ApiError::Forbidden("model writes are disabled".into()), StatusCode::FORBIDDEN),
         (ApiError::NotFound("model 'x' not found".into()), StatusCode::NOT_FOUND),
-        (ApiError::NotImplemented("pull of model 'x' is not implemented".into()), StatusCode::NOT_IMPLEMENTED),
+        (ApiError::Conflict("a model write is already running".into()), StatusCode::CONFLICT),
+        (ApiError::Upstream("Hugging Face HTTP 404 for org/m".into()), StatusCode::BAD_GATEWAY),
         (ApiError::NoModel, StatusCode::SERVICE_UNAVAILABLE),
         (ApiError::Generate("boom".into()), StatusCode::INTERNAL_SERVER_ERROR),
         (ApiError::ClientGone, StatusCode::from_u16(499).unwrap()),

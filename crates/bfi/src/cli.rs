@@ -88,6 +88,10 @@ pub enum Commands {
         /// Model store directory (also set as `BFI_MODELS_DIR`).
         #[arg(long)]
         models_dir: Option<PathBuf>,
+        /// Let `/api/pull` and `/api/delete` change the store (also `BFI_ALLOW_MODEL_WRITES`).
+        /// Requires `--auth`, and binds loopback only: without it the routes answer 403.
+        #[arg(long)]
+        allow_model_writes: bool,
         #[command(flatten)]
         engine: EngineFlags,
     },
@@ -285,17 +289,26 @@ mod tests {
             parse(&["bfi", "import-ollama"]).cmd,
             Commands::ImportOllama { .. }
         ));
-        match parse(&["bfi", "serve", "--port", "9", "--auth", "--models-dir", "/tmp/m"]).cmd {
+        match parse(&["bfi", "serve", "--port", "9", "--auth", "--models-dir", "/tmp/m", "--allow-model-writes"]).cmd {
             Commands::Serve {
                 port,
                 auth,
                 models_dir,
+                allow_model_writes,
                 engine,
             } => {
                 assert_eq!(port, 9);
                 assert!(auth);
                 assert_eq!(models_dir.unwrap(), PathBuf::from("/tmp/m"));
+                assert!(allow_model_writes);
                 assert!(!engine.spec_lookup, "speculative decoding is opt-in");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["bfi", "serve"]).cmd {
+            Commands::Serve { allow_model_writes, auth, .. } => {
+                assert!(!allow_model_writes, "writes are opt-in");
+                assert!(!auth);
             }
             other => panic!("{other:?}"),
         }

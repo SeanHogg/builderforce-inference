@@ -1,7 +1,7 @@
 //! Hugging Face resolve. The resumable, hashed download of a file is [`download`], and of a
 //! model in one file or several [`parts`]; reading part of a remote file is [`range`]; the
 //! repo listing (tree pages and their types) is [`tree`]; `Link` header paging and its
-//! origin check are [`link`].
+//! origin check are [`link`]; stopping a pull from outside it is [`Cancel`].
 
 use std::collections::HashMap;
 use std::io;
@@ -11,6 +11,7 @@ use anyhow::{anyhow, Context, Result};
 use bfi_gguf::{ModelHeader, PartName, HEADER_HINT_BYTES};
 use bfi_runtime::AliasMap;
 
+mod cancel;
 mod download;
 mod link;
 mod parts;
@@ -19,10 +20,11 @@ mod range;
 mod test_server;
 mod tree;
 
+pub use cancel::Cancel;
 pub use download::download_resumable;
-pub use parts::pull_into;
+pub use parts::{pull_into, pull_into_cancelling, pull_into_reporting};
 pub(crate) use range::ranged_reader;
-pub use tree::{list_repo_files, RemoteFile};
+pub use tree::{list_repo_files, list_repo_files_at, RemoteFile};
 
 const UA: &str = concat!("bfi/", env!("CARGO_PKG_VERSION"));
 
@@ -86,11 +88,25 @@ pub fn hf_token() -> Option<String> {
 }
 
 fn apply_auth(mut req: ureq::Request) -> ureq::Request {
-    req = req.set("User-Agent", UA);
+    req = req.set("User-Agent", UA).timeout(hf_timeout());
     if let Some(token) = hf_token() {
         req = req.set("Authorization", &format!("Bearer {token}"));
     }
     req
+}
+
+/// The overall deadline of one Hub request, response-body reads included (ureq's
+/// `Request::timeout`): one hour, so a stalled socket ends the pull — a server pull
+/// answers 502 and frees its write slot — while a big model on a slow link still fits. It
+/// is NOT an inactivity deadline: a download making progress is never cut by it.
+/// `BFI_HF_TIMEOUT_MS` (positive milliseconds) overrides it, for tuning and tests.
+fn hf_timeout() -> std::time::Duration {
+    std::env::var("BFI_HF_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(std::time::Duration::from_secs(3600))
 }
 
 /// Pick a GGUF in the repo matching `quant` (case-insensitive substring); the first part of
@@ -129,9 +145,17 @@ fn hf_err(repo: &str, e: ureq::Error) -> anyhow::Error {
     }
 }
 
-/// Every file of the model `spec` names, the first one first.
+/// Every file of the model `spec` names, the first one first. The endpoint of
+/// [`hf_endpoint`].
 pub fn resolve_remote(spec: &ModelSpec) -> Result<Vec<RemoteFile>> {
-    let files = list_repo_files(&spec.repo)?;
+    resolve_remote_at(None, spec)
+}
+
+/// [`resolve_remote`] against `endpoint` when given (a mirror, or a test's own server), so
+/// no caller needs the process-global `HF_ENDPOINT`.
+pub fn resolve_remote_at(endpoint: Option<&str>, spec: &ModelSpec) -> Result<Vec<RemoteFile>> {
+    let endpoint = endpoint.map(str::to_string).unwrap_or_else(hf_endpoint);
+    let files = list_repo_files_at(&endpoint, &spec.repo)?;
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let picked = match_quant_file(&paths, spec.quant.as_deref())
         .ok_or_else(|| {

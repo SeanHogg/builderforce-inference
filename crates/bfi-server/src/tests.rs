@@ -8,6 +8,7 @@ mod answer_ends;
 mod chat;
 mod constraints;
 mod embed_cuts;
+mod manage;
 mod refused_prompts;
 mod timings;
 mod toy_model;
@@ -69,6 +70,23 @@ async fn health_ok() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["status"], "ok");
     assert_eq!(v["engine"], "bfi");
+}
+
+#[test]
+fn model_writes_need_flag_and_key_and_loopback() {
+    let no_key = ServerConfig { allow_model_writes: true, ..ServerConfig::default() };
+    let err = check_model_writes(&no_key).unwrap_err().to_string();
+    assert!(err.contains("--auth"), "{err}");
+    let wide = ServerConfig { allow_model_writes: true, api_key: Some("k".into()), host: "0.0.0.0".into(), ..ServerConfig::default() };
+    let err = check_model_writes(&wide).unwrap_err().to_string();
+    assert!(err.contains("loopback"), "{err}");
+    let ok = ServerConfig { allow_model_writes: true, api_key: Some("k".into()), ..ServerConfig::default() };
+    assert!(check_model_writes(&ok).is_ok());
+    assert!(check_model_writes(&ServerConfig::default()).is_ok(), "writes off: nothing to check");
+    for (host, want) in [("localhost", true), ("127.0.0.2", true), ("::1", true), ("0.0.0.0", false), ("192.168.1.2", false)] {
+        assert_eq!(is_loopback_host(host), want, "{host}");
+    }
+    assert!(!ServerConfig::default().allow_model_writes, "writes are opt-in");
 }
 
 #[tokio::test]
@@ -185,9 +203,9 @@ async fn api_version_shape() {
 }
 
 #[tokio::test]
-async fn pull_is_a_501_json_error_whatever_stream_asks() {
-    // regression: the route answered a scripted NDJSON stream ending in "success";
-    // nothing was pulled.
+async fn pull_is_a_403_json_error_whatever_stream_asks() {
+    // Writes exist but are disabled by default: the route is a 403, never a scripted
+    // NDJSON stream ending in "success" (that was the regression), and nothing is pulled.
     let app = router(AppState::new(ServerConfig::default()));
     for body in [r#"{"model":"x"}"#, r#"{"model":"x","stream":true}"#, r#"{"model":"x","stream":false}"#] {
         let res = send(app.clone(), "POST", "/api/pull", body, None).await;
@@ -199,8 +217,8 @@ async fn pull_is_a_501_json_error_whatever_stream_asks() {
             .to_string();
         assert!(ctype.starts_with("application/json"), "no NDJSON/SSE headers: {ctype}");
         let (status, v) = body_json(res).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
-        assert!(v["error"].as_str().unwrap().contains("not implemented"), "{body}: {v}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(v["error"].as_str().unwrap().contains("--allow-model-writes"), "{body}: {v}");
     }
     // The model name is still validated first.
     let res = send(app, "POST", "/api/pull", r#"{}"#, None).await;
@@ -208,12 +226,12 @@ async fn pull_is_a_501_json_error_whatever_stream_asks() {
 }
 
 #[tokio::test]
-async fn delete_is_a_501_json_error_and_show_still_404s() {
+async fn delete_is_a_403_json_error_and_show_still_404s() {
     let app = router(AppState::new(ServerConfig::default()));
     let del = send(app.clone(), "DELETE", "/api/delete", r#"{"model":"x"}"#, None).await;
     let (status, v) = body_json(del).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert!(v["error"].as_str().unwrap().contains("not implemented"), "{v}");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().unwrap().contains("--allow-model-writes"), "{v}");
     let res = send(app.clone(), "DELETE", "/api/delete", r#"{}"#, None).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "the model name is still validated first");
     let show = send(app, "POST", "/api/show", r#"{"model":"missing"}"#, None).await;
@@ -229,11 +247,11 @@ async fn pull_and_delete_stay_behind_the_router_auth() {
     let denied = send(app.clone(), "POST", "/api/pull", r#"{"model":"x"}"#, None).await;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     let ok = send(app.clone(), "POST", "/api/pull", r#"{"model":"x"}"#, Some("secret")).await;
-    assert_eq!(ok.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ok.status(), StatusCode::FORBIDDEN, "the key alone never enables a write");
     let denied = send(app.clone(), "DELETE", "/api/delete", r#"{"model":"x"}"#, None).await;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     let ok = send(app, "DELETE", "/api/delete", r#"{"model":"x"}"#, Some("secret")).await;
-    assert_eq!(ok.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ok.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -280,7 +298,7 @@ async fn route_table_is_not_404() {
     for (method, uri, body) in routes {
         let res = send(app.clone(), method, uri, body, None).await;
         // POST /api/show is a real route; Ollama returns 404 when the
-        // named model is not installed (see `delete_is_a_501_json_error_and_show_still_404s`).
+        // named model is not installed (see `delete_is_a_403_json_error_and_show_still_404s`).
         if method == "POST" && uri == "/api/show" {
             assert_ne!(
                 res.status(),

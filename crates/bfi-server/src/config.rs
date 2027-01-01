@@ -20,6 +20,16 @@ pub struct ServerConfig {
     pub model_path: Option<PathBuf>,
     /// Options every loaded engine gets: prefix-cache byte budget, speculative decode.
     pub engine: EngineOptions,
+    /// `/api/pull` and `/api/delete` may change the store. Real writes require this AND an
+    /// API key AND a loopback bind, checked before bind ([`check_model_writes`]); without it
+    /// the routes answer 403.
+    pub allow_model_writes: bool,
+    /// The store the server serves and manages; `None` is the default store
+    /// (`BFI_MODELS_DIR`, else `~/.builderforce/models`).
+    pub models_dir: Option<PathBuf>,
+    /// The Hugging Face endpoint pulls resolve against; `None` reads `HF_ENDPOINT`, else
+    /// the Hub.
+    pub hf_endpoint: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -30,12 +40,16 @@ impl Default for ServerConfig {
             api_key: None,
             model_path: None,
             engine: EngineOptions::default(),
+            allow_model_writes: false,
+            models_dir: None,
+            hf_endpoint: None,
         }
     }
 }
 
 impl ServerConfig {
-    /// `BFI_HOST` overrides the bind host when set and non-empty.
+    /// `BFI_HOST` overrides the bind host when set and non-empty; `BFI_ALLOW_MODEL_WRITES`
+    /// (`1|true|on`) is `--allow-model-writes`.
     pub fn apply_env(&mut self) {
         let env = std::env::var("BFI_HOST").ok();
         self.host = resolve_host(env.as_deref(), &self.host);
@@ -44,6 +58,9 @@ impl ServerConfig {
             std::env::var("BFI_PREFIX_CACHE_MB").ok().as_deref(),
             std::env::var("BFI_SPEC_LOOKUP").ok().as_deref(),
         );
+        if matches!(std::env::var("BFI_ALLOW_MODEL_WRITES").ok().as_deref().map(str::trim), Some("1" | "true" | "on")) {
+            self.allow_model_writes = true;
+        }
     }
 
     /// Enable `--auth`: mint a token when none is configured.
@@ -53,6 +70,31 @@ impl ServerConfig {
         }
         self
     }
+}
+
+/// Model writes need the explicit opt-in, an API key and a loopback bind, so a plain
+/// `bfi serve` never changes the store over HTTP. Checked before the server binds; the
+/// routes check the flag and the key again ([`crate::handlers`]), for an AppState built
+/// without [`serve`].
+pub fn check_model_writes(cfg: &ServerConfig) -> anyhow::Result<()> {
+    if !cfg.allow_model_writes {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        cfg.api_key.is_some(),
+        "--allow-model-writes requires --auth: /api/pull and /api/delete change the store, and must not be open"
+    );
+    anyhow::ensure!(
+        is_loopback_host(&cfg.host),
+        "--allow-model-writes binds loopback only, not {}: /api/pull and /api/delete change the store",
+        cfg.host
+    );
+    Ok(())
+}
+
+/// Whether `host` binds loopback only: `localhost`, or a loopback IP.
+pub fn is_loopback_host(host: &str) -> bool {
+    host.trim().eq_ignore_ascii_case("localhost") || host.trim().parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// `BFI_PREFIX_CACHE_MB=<n>` sets the prefix-cache budget; `BFI_SPEC_LOOKUP=1|true|on`
