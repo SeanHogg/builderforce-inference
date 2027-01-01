@@ -5,12 +5,14 @@
 //!
 //! Every figure is the one `load` plans with (`CpuSink::start`): the weights as they are held
 //! (`bfi_models::weight_memory`), the F32 growth of a merged LoRA adapter's targets
-//! (`LoraAdapter::extra_bytes`), the K/V cache and recurrent state of the served context
+//! (`LoraAdapter::extra_bytes`) and the adapter itself while it merges (`LoraAdapter::held_bytes`),
+//! the K/V cache and recurrent state of the served context
 //! (`SequenceShape::cpu_served_context` / `cpu_memory_bytes`), the working set and, for a model
 //! with experts or only recurrent layers, what a step holds beside it
 //! ([`crate::load_host::step_bytes`]), the draft a load expects (`Room`), and where the experts
-//! go (`bfi_runtime::place_experts` over the same setting, room and limits). Nothing is computed
-//! twice: a host that has this report needs no rule of its own for any of it.
+//! go (`bfi_runtime::place_experts` over the same setting and room, on the host's budget as a
+//! FIXED machine — the report outlives the moment's free memory, so none of it decides).
+//! Nothing is computed twice: a host that has this report needs no rule of its own for any of it.
 //!
 //! The report is the CPU backend's plan: `device` says so. It says NOTHING of a GPU allocation —
 //! whether the same file fits a graphics device's buffers is a question this header read does
@@ -23,7 +25,7 @@ use std::path::Path;
 
 use bfi_models::kv_plan::{kv_bytes_per_token_as, CPU_WORKING_SET_BYTES};
 use bfi_models::{check_header, sequence_shape, weight_memory, ExpertSizes, LoraAdapter};
-use bfi_runtime::{place_experts, ExpertMemory, HostPlan, Place};
+use bfi_runtime::{place_experts, ExpertMemory, HostPlan, Limits, Place};
 use serde_json::{json, Value};
 
 use crate::errors::{classify, error, EngineError, Kind};
@@ -69,6 +71,12 @@ impl AdapterRead {
     fn merge_bytes(&self, header: &bfi_gguf::ModelHeader) -> u64 {
         self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header))
     }
+
+    /// The adapter itself, held while it merges (the merge peak counts it): the parsed tensors
+    /// where they were read, else the file's bytes — what the load holds of it either way.
+    fn held_bytes(&self) -> u64 {
+        self.adapter.as_ref().map_or(self.file_bytes, |a| a.held_bytes())
+    }
 }
 
 /// The fit report of the model file at `path` (`BfiFitReport`), for a CPU load on this host with
@@ -88,10 +96,11 @@ pub fn fit(path: &str, opts: &LoadOptions, profile: &HostProfile) -> Result<Valu
     let mut unknowns = Vec::new();
     let adapter = AdapterRead::of(opts, header, &mut unknowns)?;
     let merged = adapter.as_ref().map_or(0, |a| a.merge_bytes(header));
+    let adapter_held = adapter.as_ref().map_or(0, AdapterRead::held_bytes);
     let weights_base = weight_memory(header).map_err(failed)?;
     let weights = weights_base.saturating_add(merged);
     let sizes = ExpertSizes::of(header).map_err(failed)?;
-    let mut need = shape.cpu_memory_bytes(weights, planned, kv);
+    let mut need = shape.cpu_memory_bytes(weights, planned, kv).saturating_add(adapter_held);
     let mut step = 0;
     if sizes.is_some() || shape.kv.n_layer == 0 {
         step = step_bytes(header, opts, kv, planned)?;
@@ -104,12 +113,14 @@ pub fn fit(path: &str, opts: &LoadOptions, profile: &HostProfile) -> Result<Valu
     // A context of 0 is the load's own refusal: the recurrent state alone is over the K/V budget.
     let mut detail = (planned == 0).then(|| format!("{} bytes of recurrent state exceed kvBudgetBytes ({budget})", shape.recurrent_bytes));
 
-    // Where the experts go, by the rule and the machine the load goes by.
+    // Where the experts go, by the rule and the machine the load goes by — the machine FIXED to
+    // the host's own budget: a report is cached by the file and the options, so it cannot carry
+    // a snapshot of what was free this moment, and `paged_room` over it never exceeds `cap`.
     let mut held = need;
     let mut placement = None;
     if let Some(sizes) = &sizes {
         let setting = experts::setting(opts)?;
-        let plan = HostPlan { load: need, planned: room.planned_beside(), cap, limits: experts::process::limits() };
+        let plan = HostPlan { load: need, planned: room.planned_beside(), cap, limits: fixed_limits(cap) };
         match place_experts(setting, sizes, plan) {
             Ok(Place::Memory) => placement = Some(("memory", None)),
             Ok(Place::Disk(bytes)) => {
@@ -127,7 +138,10 @@ pub fn fit(path: &str, opts: &LoadOptions, profile: &HostProfile) -> Result<Valu
     }
 
     let need_total = held.saturating_add(draft);
-    let fits = detail.is_none() && need_total <= cap;
+    // A model whose experts are read from disk may hold more than the cap: the paged share is
+    // given back under pressure, and the load admits it. Anything else must fit the cap.
+    let paged = matches!(placement, Some(("disk", _)));
+    let fits = detail.is_none() && (paged || need_total <= cap);
     if detail.is_none() && !fits {
         detail = Some(format!("{need_total} bytes of weights, K/V and working set are over this host's {cap} for the CPU backend"));
     }
@@ -175,6 +189,14 @@ pub fn fit(path: &str, opts: &LoadOptions, profile: &HostProfile) -> Result<Valu
         report["detail"] = json!(why);
     }
     Ok(report)
+}
+
+/// The machine a report plans for: the host's own `cap`, asked of nobody. A report is cached by
+/// the file and the options, so what is free this moment (`Limits::now`) must not decide the
+/// experts' placement — a busy machine's snapshot would misjudge every later read of the cache.
+/// With `exact: false`, `Limits::paged_room` is capped: the experts' budget never exceeds `cap`.
+fn fixed_limits(cap: u64) -> Limits {
+    Limits { total: u64::MAX, budget: cap, available: Some(u64::MAX), exact: false }
 }
 
 /// The K/V cache type as the load options spell it.

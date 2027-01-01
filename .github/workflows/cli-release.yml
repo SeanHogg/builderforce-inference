@@ -26,11 +26,13 @@
 #   gh workflow run cli-release.yml --ref <branch> -f dry_run=true
 #
 # Matched-performance gate: between `tag` and `publish`, the `bench-gate` job calls
-# bench-engines.yml with gate=true to bench the release commit against the previous bfi-v* tag
-# (one runner, interleaved rounds) and fails on a proven >5% decode regression
-# (docs/bench/release-gate.md). It runs in dry runs too, so the published path is the rehearsed
-# one and `publish` never has a skipped need. It runs nowhere else: this workflow is
-# release-only, so no ordinary push pays for a bench.
+# bench-engines.yml with gate=true to bench the release commit against the last PUBLISHED bfi-v*
+# release (one runner, interleaved rounds) and fails on a proven >5% decode/pp regression or on
+# evidence that cannot clear it (docs/bench/release-gate.md). It runs in dry runs too, so the
+# published path is the rehearsed one and `publish` never has a skipped need. It runs nowhere
+# else: this workflow is release-only, so no ordinary push pays for a bench. Dispatching with
+# gate_override_reason set overrides a blocking gate result — recorded with reason, actor and run
+# metadata in the bench artifact (gate-override.json), never silently.
 name: CLI release
 
 on:
@@ -46,6 +48,11 @@ on:
         description: 'Build and upload Actions artifacts only; create no release'
         type: boolean
         default: false
+      gate_override_reason:
+        description: 'Non-empty: a blocking release-gate result (regression/invalid/insufficient) is overridden — recorded with reason, actor and run metadata in the bench artifact'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -173,20 +180,25 @@ jobs:
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-      # The gate's baseline: the bfi-v* tag before this one (version sort; YYYY.M.D compares
-      # numerically per component). Without one (the first release) the gate gets this commit as
-      # both sides and reports no-baseline rather than a regression.
-      - name: Resolve the previous release tag (the gate's baseline)
+      # The gate's baseline: the last PUBLISHED bfi-v* release before this one (version sort;
+      # YYYY.M.D compares numerically per component) — a tag whose release stayed a draft or was
+      # never published (a failed release leaves its tag) is not a baseline. Without one (the
+      # first release) the gate gets this commit as both sides and reports no-baseline.
+      - name: Resolve the previous published release (the gate's baseline)
         id: prev
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           current="${{ steps.t.outputs.tag }}"
+          gh release list --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName' > published-tags
           # --merged HEAD: only releases this commit descends from, so re-releasing an older tag
-          # compares it against the tag before IT, not against a newer release.
-          prev=$(git tag -l 'bfi-v*' --sort=-v:refname --merged HEAD | grep -vx "$current" | head -1 || true)
+          # compares it against the release before IT, not against a newer one.
+          prev=$(git tag -l 'bfi-v*' --sort=-v:refname --merged HEAD | grep -vx "$current" | grep -xFf published-tags | head -1 || true)
           if [[ -z "$prev" ]]; then
-            echo "::warning::no bfi-v* tag before ${current}: the release gate has no baseline and will report no-baseline"
+            echo "::warning::no published bfi-v* release before ${current}: the release gate has no baseline and will report no-baseline"
             echo "tag=" >> "$GITHUB_OUTPUT"
             echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
           else
@@ -343,11 +355,13 @@ jobs:
           path: THIRD_PARTY_NOTICES
           if-no-files-found: error
 
-  # Matched-performance release gate: the candidate (this commit) against the previous bfi-v*
-  # tag, benched by bench-engines.yml on one runner per arch with interleaved rounds and judged
-  # by bench/release-gate.mjs (docs/bench/release-gate.md). A proven >5% decode regression fails
-  # the called workflow, which fails this job, which stops publish. Runs in dry runs too: publish
-  # needs it, and a skipped need would skip the dry run's artifact upload.
+  # Matched-performance release gate: the candidate (this commit) against the previous PUBLISHED
+  # bfi-v* release, benched by bench-engines.yml on one runner per arch with interleaved rounds
+  # and judged by bench/release-gate.mjs (docs/bench/release-gate.md). A proven >5% decode/pp
+  # regression — or evidence that cannot clear the gate (invalid, insufficient) — fails the called
+  # workflow, which fails this job, which stops publish, unless gate_override_reason recorded an
+  # explicit override. Runs in dry runs too: publish needs it, and a skipped need would skip the
+  # dry run's artifact upload.
   bench-gate:
     needs: tag
     uses: ./.github/workflows/bench-engines.yml
@@ -357,6 +371,7 @@ jobs:
       engines: true
       profile: false
       gate: true
+      gate_override_reason: ${{ inputs.gate_override_reason || '' }}
 
   # Collects every leg's binaries, writes SHA256SUMS, and (unless dry_run) attaches everything
   # and publishes the release as a normal, non-draft, NOT-latest release.

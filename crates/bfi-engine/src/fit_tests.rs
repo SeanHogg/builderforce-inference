@@ -11,7 +11,6 @@ use bfi_models::{sequence_shape, ExpertSizes, LoraAdapter};
 
 use super::*;
 use crate::errors::Kind;
-use crate::experts::process::{on, INEXACT};
 use crate::test_support::block_on;
 use crate::test_support::header_fixture::{self, moe_gguf};
 use crate::{ByteSource, Device, Loaded};
@@ -139,17 +138,35 @@ fn an_adapter_is_the_base_weights_and_the_f32_merge_growth() {
 
     let told = report(&file, &json!({ "loraAdapter": { "dir": dir.path().to_str().unwrap() } })).unwrap();
     let header = ModelHeader::from_bytes(&bytes).unwrap();
-    let growth = LoraAdapter::from_dir(dir.path()).unwrap().extra_bytes(&header);
+    let adapter = LoraAdapter::from_dir(dir.path()).unwrap();
+    let growth = adapter.extra_bytes(&header);
     assert!(growth > 0, "a packed target merged as f32 grows");
+    // The adapter itself — A[1,128] and B[128,1] as f32 — is held while it merges.
+    let held = adapter.held_bytes();
+    assert_eq!(held, (128 + 128) * 4);
     assert_eq!(told["breakdown"]["loraMergeBytes"].as_u64().unwrap(), growth, "the load's own merge figure");
     assert_eq!(told["breakdown"]["loraAdapterBytes"].as_u64().unwrap(), safetensors.len() as u64);
     assert_eq!(told["unknowns"], json!([]), "the adapter was read: nothing is unknown");
+
+    // The merge peak over the base alone is the f32 growth PLUS the held adapter.
+    let plain = report(&file, &json!({})).unwrap();
+    assert_eq!(
+        told["needBytes"].as_u64().unwrap() - plain["needBytes"].as_u64().unwrap(),
+        growth + held,
+        "the adapter's own weights are counted in the merge peak, not only the growth"
+    );
 
     // The whole is what a load with the adapter admits.
     let options = json!({ "loraAdapter": { "totalBytes": safetensors.len(), "config": { "r": 1 } } });
     let mut source = Streams::of(&[&safetensors, &bytes]);
     let takes = load_from(&mut source, u64::MAX, &options).unwrap().takes;
     assert_eq!(told["needBytes"].as_u64().unwrap(), takes);
+
+    // Admission counts the held adapter too: the boundary turns exactly at `takes`.
+    let mut enough = Streams::of(&[&safetensors, &bytes]);
+    assert!(load_from(&mut enough, takes, &options).is_ok());
+    let mut short = Streams::of(&[&safetensors, &bytes]);
+    assert!(load_from(&mut short, takes - 1, &options).is_err(), "a byte short of the merge peak is refused");
 
     // A stream-declared adapter counts its file bytes and names the growth it could not read.
     let declared = report(&file, &json!({ "loraAdapter": { "totalBytes": safetensors.len(), "config": { "r": 1 } } })).unwrap();
@@ -209,17 +226,20 @@ fn a_model_with_experts_reports_where_they_go() {
     assert!(resident["fits"].as_bool().unwrap());
     assert_eq!(resident["experts"]["totalBytes"].as_u64().unwrap(), sizes.total_bytes);
 
-    // One byte short: the experts are read from disk, through what the room leaves them.
-    let paged = on(INEXACT, || report_cap(&file, takes - 1, &json!({}))).unwrap();
+    // One byte short: the experts are read from disk, through what the room leaves them. The
+    // report plans against the host's budget as a fixed machine (no snapshot of the moment's
+    // free memory), so a paged model's stated need never exceeds the budget it planned against.
+    let paged = report_cap(&file, takes - 1, &json!({})).unwrap();
     assert_eq!(paged["experts"]["placement"], json!("disk"));
     let budget = paged["experts"]["budgetBytes"].as_u64().unwrap();
     assert!((sizes.min_budget..sizes.memory_bytes).contains(&budget), "{budget}");
     let need = sizes.others(takes) + budget;
     assert_eq!(paged["needBytes"].as_u64().unwrap(), need);
-    assert!(need <= takes - 1 && paged["fits"].as_bool().unwrap());
+    assert!(paged["fits"].as_bool().unwrap(), "a model the load admits by paging is not reported unfit");
+    assert!(need <= paged["budgetBytes"].as_u64().unwrap(), "{paged}");
 
     // Below the least the experts run in: refused in the load's words.
-    let refused = on(INEXACT, || report_cap(&file, sizes.least(takes) - 1, &json!({}))).unwrap();
+    let refused = report_cap(&file, sizes.least(takes) - 1, &json!({})).unwrap();
     assert_eq!(refused["experts"]["placement"], json!("refused"));
     assert!(!refused["fits"].as_bool().unwrap());
     assert!(refused["detail"].as_str().unwrap().starts_with("cpu_memory_exceeded: "), "{refused}");

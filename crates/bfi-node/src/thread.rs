@@ -67,6 +67,20 @@ pub fn emit(events: &Events, kind: &str, payload: String) {
     send(&events.0.sink, kind, payload);
 }
 
+/// `asker` gets `done` with `work`'s payload, or `error` with its message — the work on a
+/// thread of its own named `name` (a header is read from disk: neither the JS thread nor one
+/// of libuv's few). A spawn failure answers the same `error` either read used.
+pub fn report_on_thread(name: String, asker: Events, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    let unread = asker.clone();
+    let spawned = std::thread::Builder::new().name(name).spawn(move || match work() {
+        Ok(json) => emit(&asker, "done", json),
+        Err(why) => emit(&asker, "error", why),
+    });
+    if let Err(e) = spawned {
+        emit(&unread, "error", error(Kind::Engine, format!("could not start reading the model's file: {e}")).to_string());
+    }
+}
+
 pub enum Command {
     Load {
         total_bytes: f64,

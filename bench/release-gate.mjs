@@ -5,23 +5,27 @@
 // X (candidate) regresses against Y (baseline) on a model only when the matched evidence supports it:
 // one job and one runner (a single results.json with one threads/pp/tg and the SHA256-pinned model
 // files), both engines measured in the same interleaved rounds, at least MIN_SAMPLES clean samples a
-// side, a median decode drop STRICTLY over the threshold (5%: exactly 5% is not a regression) and
-// separated ranges (the candidate's best sample is below the baseline's worst). A median drop over
-// the threshold with overlapping ranges is 'noisy', too few clean samples is 'insufficient', broken
-// or mismatched evidence is 'invalid', and identical A/B revisions is 'no-baseline': none of those
-// is a regression, and each is reported as itself.
+// side, a median drop STRICTLY over the threshold (5%: exactly 5% is not a regression) and a
+// repeatable drop — either separated ranges (the candidate's best sample is below the baseline's
+// worst) or every paired round (candidate and baseline of the same interleaved round) strictly
+// slower. The paired rule keeps one anomalously good run from hiding a consistent drop; rounds that
+// disagree are genuinely inconclusive. Both decode (tg128_lb when both sides have it — like-for-like,
+// no sampling — else tg128) and prompt processing (pp512) are gated, with the same bar.
 //
-// Decode metric: tg128_lb when both sides have it (like-for-like, no sampling in the window), else
-// tg128. Exit codes: 0 pass / no-baseline / noisy / insufficient, 1 regression, 2 invalid.
+// Statuses: a median drop over the threshold without repeatability is 'noisy'; too few clean samples
+// — every candidate run failing included — is 'insufficient'; broken or mismatched evidence is
+// 'invalid'; identical A/B revisions is 'no-baseline'. None of those is a regression, and each is
+// reported as itself. Exit codes: 0 pass / no-baseline / noisy, 1 regression, 2 invalid,
+// 3 insufficient. Anything but pass, no-baseline and noisy fails closed.
 //
 // Usage:
 //   node bench/release-gate.mjs --results bench-out/results.json --x bfi_b --y bfi_a [--out bench-out] [--threshold 0.05] [--min-samples 3]
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const DEFAULT_THRESHOLD = 0.05; // a median decode drop must be strictly over this
+export const DEFAULT_THRESHOLD = 0.05; // a median drop must be strictly over this
 export const DEFAULT_MIN_SAMPLES = 3; // clean samples a side, the floor engines-bench verdicts use
-export const EXIT = { pass: 0, 'no-baseline': 0, noisy: 0, insufficient: 0, regression: 1, invalid: 2 };
+export const EXIT = { pass: 0, 'no-baseline': 0, noisy: 0, regression: 1, invalid: 2, insufficient: 3 };
 const ORDER = ['pass', 'insufficient', 'noisy', 'regression']; // a cell's severity, low to high
 
 export function parseArgs(argv) {
@@ -44,18 +48,22 @@ export function parseArgs(argv) {
 
 const bad = (reason) => ({ status: 'invalid', reason, cells: [] });
 
-/// One cell: X's and Y's decode stats (`{ n, median, min, max }`) of one model. The bar is a median
-/// drop strictly over `threshold` AND ranges that do not touch (X's best below Y's worst).
-export function cellGate(xs, ys, { threshold = DEFAULT_THRESHOLD, minSamples = DEFAULT_MIN_SAMPLES } = {}) {
+/// One cell: X's and Y's stats (`{ n, median, min, max }`) of one model and metric, plus `pairs`:
+/// the clean samples of rounds BOTH sides measured. The bar is a median drop strictly over
+/// `threshold` AND repeatable — ranges that do not touch (X's best below Y's worst) or every paired
+/// round strictly slower; the rounds are interleaved, so a pair shares the machine's moment.
+export function cellGate(xs, ys, { threshold = DEFAULT_THRESHOLD, minSamples = DEFAULT_MIN_SAMPLES, pairs = [] } = {}) {
   if (!xs || !ys) return { status: 'invalid', reason: 'a side has no cell' };
   if (xs.n < minSamples || ys.n < minSamples) return { status: 'insufficient', reason: `${xs.n} vs ${ys.n} clean samples, fewer than ${minSamples}` };
   if (![xs.median, ys.median, xs.min, xs.max, ys.min, ys.max].every(Number.isFinite) || xs.median <= 0 || ys.median <= 0)
     return { status: 'invalid', reason: `a non-finite or non-positive median (${xs.median} vs ${ys.median})` };
   const drop = (ys.median - xs.median) / ys.median;
   const separated = xs.max < ys.min;
-  const base = { drop, separated, x: xs, y: ys };
-  if (drop > threshold && separated) return { status: 'regression', reason: `median ${pct(drop)} slower and the ranges do not touch`, ...base };
-  if (drop > threshold) return { status: 'noisy', reason: `median ${pct(drop)} slower but the ranges overlap`, ...base };
+  const paired = pairs.length >= minSamples && pairs.every((p) => p.x < p.y);
+  const repeat = separated ? (paired ? 'ranges+rounds' : 'ranges') : paired ? 'rounds' : null;
+  const base = { drop, separated, paired, pairs, x: xs, y: ys };
+  if (drop > threshold && repeat) return { status: 'regression', reason: `median ${pct(drop)} slower, repeatable by ${repeat}`, ...base };
+  if (drop > threshold) return { status: 'noisy', reason: `median ${pct(drop)} slower but the rounds disagree`, ...base };
   return { status: 'pass', reason: `median ${pct(drop)}`, ...base };
 }
 
@@ -72,9 +80,31 @@ function roundsOf(samples, model, engine) {
   return rounds;
 }
 
-/// The gate over a whole report: `{ status, reason, cells }`. Statuses by severity: 'invalid'
-/// (the evidence is broken: nothing can be claimed), 'regression' (a cell proven), 'noisy',
-/// 'insufficient', 'pass'; 'no-baseline' when X and Y are the same revision.
+/// A sample's clean value for `metric`, or null: failed and other-load-excluded runs are out, and
+/// a short run's tg128 is out (its pp and tg128_lb still count, as buildReport counts them).
+function cleanValue(r, metric) {
+  if (r.failed || r.flagged_loaded) return null;
+  if (metric === 'tg128' && r.short_tg) return null;
+  const v = metric === 'pp512' ? r.pp : metric === 'tg128_lb' ? (r.tg_lb ?? r.tg) : r.tg;
+  return Number.isFinite(v) ? v : null;
+}
+
+/// `{ round, x, y }` for every round where BOTH engines have a clean sample of `metric`.
+export function pairRounds(samples, model, x, y, metric) {
+  const at = (engine) => new Map(samples.filter((r) => r.model === model && r.engine === engine).map((r) => [r.round, cleanValue(r, metric)]));
+  const [mx, my] = [at(x), at(y)];
+  const pairs = [];
+  for (const [round, xv] of mx) {
+    const yv = my.get(round);
+    if (Number.isFinite(xv) && Number.isFinite(yv)) pairs.push({ round, x: xv, y: yv });
+  }
+  return pairs.sort((a, b) => a.round - b.round);
+}
+
+/// The gate over a whole report: `{ status, reason, cells }` with one cell per (model, metric),
+/// decode and pp512. Statuses by severity: 'invalid' (the evidence is broken: nothing can be
+/// claimed), 'regression' (a cell proven), 'noisy', 'insufficient', 'pass'; 'no-baseline' when X
+/// and Y are the same revision.
 export function evaluateGate(report, x, y, { threshold = DEFAULT_THRESHOLD, minSamples = null } = {}) {
   if (!report || typeof report !== 'object') return bad('no report');
   const { meta, models, engines, cells, samples } = report;
@@ -101,12 +131,13 @@ export function evaluateGate(report, x, y, { threshold = DEFAULT_THRESHOLD, minS
     const [cx, cy] = [cells[model]?.[x], cells[model]?.[y]];
     if (!cx || !cy) return bad(`${model}: a side has no cell`);
     // Like-for-like decode when both sides have it (two bfi builds), else the engine-path tg128.
-    const metric = cx.tg128_lb?.n && cy.tg128_lb?.n ? 'tg128_lb' : 'tg128';
-    out.push({ model, metric, ...cellGate(cx[metric], cy[metric], { threshold, minSamples: min }) });
+    const decode = cx.tg128_lb?.n && cy.tg128_lb?.n ? 'tg128_lb' : 'tg128';
+    for (const metric of [decode, 'pp512'])
+      out.push({ model, metric, ...cellGate(cx[metric], cy[metric], { threshold, minSamples: min, pairs: pairRounds(samples, model, x, y, metric) }) });
   }
   if (out.some((c) => c.status === 'invalid')) return { status: 'invalid', reason: out.find((c) => c.status === 'invalid').reason, cells: out };
   const worst = out.reduce((a, c) => (ORDER.indexOf(c.status) > ORDER.indexOf(a) ? c.status : a), 'pass');
-  const reason = worst === 'pass' ? `no decode regression over ${pct(threshold).slice(1)} in any model` : out.find((c) => c.status === worst).reason;
+  const reason = worst === 'pass' ? `no decode or pp drop over ${pct(threshold).slice(1)} in any model` : out.find((c) => c.status === worst).reason;
   return { status: worst, reason, cells: out };
 }
 
@@ -117,16 +148,16 @@ export function toMarkdown(g, x, y, threshold) {
   L.push(`# Release gate: ${x} vs ${y} (generated)`, '');
   L.push(`**${g.status}** — ${g.reason}`, '');
   if (g.cells.length) {
-    L.push('| Model | metric | n (X/Y) | Y median | X median | X min-max | Y min-max | drop | verdict |', '|---|---|---|---|---|---|---|---|---|');
+    L.push('| Model | metric | n (X/Y) | Y median | X median | drop | repeatable | verdict |', '|---|---|---|---|---|---|---|---|');
     for (const c of g.cells) {
-      const cell = (s) => (s ? `${f2(s.median)} | ${f2(s.min)}-${f2(s.max)}` : 'n/a | n/a');
-      L.push(`| ${c.model} | ${c.metric} | ${c.x?.n ?? 0}/${c.y?.n ?? 0} | ${c.y ? f2(c.y.median) : 'n/a'} | ${c.x ? f2(c.x.median) : 'n/a'} | ${c.x ? `${f2(c.x.min)}-${f2(c.x.max)}` : 'n/a'} | ${c.y ? `${f2(c.y.min)}-${f2(c.y.max)}` : 'n/a'} | ${Number.isFinite(c.drop) ? pct(c.drop) : 'n/a'} | ${c.status} |`);
+      const how = [c.separated ? 'ranges' : '', c.paired ? 'rounds' : ''].filter(Boolean).join('+') || 'no';
+      L.push(`| ${c.model} | ${c.metric} | ${c.x?.n ?? 0}/${c.y?.n ?? 0} | ${f2(c.y?.median)} | ${f2(c.x?.median)} | ${Number.isFinite(c.drop) ? pct(c.drop) : 'n/a'} | ${how} | ${c.status} |`);
     }
     L.push('');
   }
   L.push(
-    `Criterion (docs/bench/release-gate.md): a regression only when, per model, both sides have clean samples from the same interleaved rounds of one job, the median decode drop is strictly over ${(100 * threshold).toFixed(0)}% and the ranges do not touch (X max < Y min). ` +
-      'A drop over the threshold with overlapping ranges is noisy, too few clean samples is insufficient, broken evidence is invalid, identical revisions are no-baseline; none of those is a regression.',
+    `Criterion (docs/bench/release-gate.md): a regression only when, per model and metric (decode and pp512), both sides have clean samples from the same interleaved rounds of one job, the median drop is strictly over ${(100 * threshold).toFixed(0)}% and the drop is repeatable (X max < Y min, or every paired round strictly slower). ` +
+      'A drop over the threshold without repeatability is noisy, too few clean samples is insufficient (fails closed), broken evidence is invalid, identical revisions are no-baseline; none of those is a regression.',
     '',
   );
   return L.join('\n');
@@ -149,7 +180,7 @@ async function main() {
     writeFileSync(join(o.out, 'gate.json'), JSON.stringify({ x: o.x, y: o.y, threshold: o.threshold, ...g }, null, 2));
     writeFileSync(join(o.out, 'gate.md'), md);
   }
-  if (g.status === 'regression' || g.status === 'invalid') console.error(`::error::release gate ${g.status}: ${g.reason}`);
+  if (EXIT[g.status] !== 0) console.error(`::error::release gate ${g.status}: ${g.reason}`);
   else if (g.status !== 'pass') console.error(`::warning::release gate ${g.status}: ${g.reason}`);
   process.exit(EXIT[g.status]);
 }

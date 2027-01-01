@@ -316,6 +316,45 @@ async fn regression_a_generation_reports_the_engine_wait_and_the_prompt_split() 
     assert!(timings.run.total_secs >= timings.run.decode_secs, "totalMs covers the whole call");
 }
 
+/// Long enough to measure, far short of PATIENCE.
+const QUEUE_HOLD: std::time::Duration = std::time::Duration::from_millis(30);
+
+#[tokio::test]
+async fn regression_queue_ms_is_the_measured_wait_for_a_held_engine_never_a_default_0() {
+    let state = serving_engine(Scripted::saying(&["Hel", "lo"], 7));
+    // A helper thread holds the engine (no non-Send guard across an await) until told.
+    let (holding, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let _guard = state.inner.engine.lock();
+            holding.send(()).unwrap();
+            let _ = release_rx.recv();
+        })
+    };
+    held_rx.recv_timeout(PATIENCE).expect("the engine is held");
+    let request = tokio::spawn({
+        let state = state.clone();
+        async move { generate(&state, "", Prompt::Raw("x".into()), SampleParams::default()).await }
+    });
+    // The request is parked on the held engine: keep it waiting a measurable while.
+    tokio::time::sleep(QUEUE_HOLD).await;
+    release.send(()).unwrap();
+    let answer = request.await.expect("the request ran").expect("a generation");
+    holder.join().unwrap();
+    let timings = answer.usage.timings.expect("timed");
+    let queue_ms = timings.queue_ms.expect("the wait for the engine is measured");
+    assert!(queue_ms > 0.0, "the request waited on a held engine: {queue_ms}");
+    // The clock starts once the engine is held, so the queue is NOT part of totalMs: the
+    // scripted engine answers in well under the hold, so its total is the smaller one.
+    let total_ms = timings.run.total_secs * 1e3;
+    assert!(total_ms < queue_ms, "queueMs is the wait before the call, separate from totalMs: queue {queue_ms}, total {total_ms}");
+    let json = timings.json();
+    assert!(json["queueMs"].as_f64().unwrap() > 0.0, "the served timings say so too: {json}");
+    assert!(json["totalMs"].as_f64().unwrap() < json["queueMs"].as_f64().unwrap(), "{json}");
+}
+
 #[test]
 fn every_error_is_its_message_in_json_with_its_status() {
     for (e, status) in [

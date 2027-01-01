@@ -170,6 +170,13 @@ impl LoraAdapter {
         self.extra_bytes_as(header, 4)
     }
 
+    /// The adapter's own tensors as they are held while it merges (its pairs, f32): the merge
+    /// peak keeps the whole adapter beside the base it streams into, so a load's admission and a
+    /// fit's plan count it on top of [`extra_bytes`](Self::extra_bytes)' growth.
+    pub fn held_bytes(&self) -> u64 {
+        self.pairs.values().map(|(_, pair)| (pair.a.len() + pair.b.len()) as u64 * 4).sum()
+    }
+
     /// Extra bytes the merged targets take over `header`'s packed tensors when each merged
     /// weight is `bytes_per_weight` bytes (4 on the CPU, 2 for an F16 GPU upload).
     pub fn extra_bytes_as(&self, header: &ModelHeader, bytes_per_weight: u64) -> u64 {

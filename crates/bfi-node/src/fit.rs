@@ -7,18 +7,11 @@ use bfi_core::panic_message;
 use bfi_engine::{error, Kind, LoadOptions};
 
 use crate::support;
-use crate::thread::{emit, Events};
+use crate::thread::{report_on_thread, Events};
 
 /// `asker` gets `done` with the report's JSON (`BfiFitReport`), or `error`.
 pub fn ask(path: String, options: LoadOptions, asker: Events) {
-    let unread = asker.clone();
-    let read = std::thread::Builder::new().name("bfi-fit".into()).spawn(move || match report(&path, &options) {
-        Ok(json) => emit(&asker, "done", json),
-        Err(why) => emit(&asker, "error", why),
-    });
-    if let Err(e) = read {
-        emit(&unread, "error", error(Kind::Engine, format!("could not start reading the model's file: {e}")).to_string());
-    }
+    report_on_thread("bfi-fit".into(), asker, move || report(&path, &options));
 }
 
 fn report(path: &str, options: &LoadOptions) -> Result<String, String> {

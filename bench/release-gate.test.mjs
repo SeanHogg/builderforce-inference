@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildReport } from './engines-bench.mjs';
-import { cellGate, evaluateGate, parseArgs, EXIT, DEFAULT_THRESHOLD, DEFAULT_MIN_SAMPLES } from './release-gate.mjs';
+import { cellGate, evaluateGate, parseArgs, pairRounds, EXIT, DEFAULT_THRESHOLD, DEFAULT_MIN_SAMPLES } from './release-gate.mjs';
 
 const s = (engine, round, tg, extra = {}) => ({ round, model: 'm', engine, pp: 100, tg, failed: false, flagged_loaded: false, pre_load_pct: 0, ...extra });
 /// A results.json as engines-bench.mjs writes it: one job, one thread count, pinned model hashes.
@@ -11,36 +11,69 @@ const report = (samples, { models = ['m'], engines = ['bfi_a', 'bfi_b'], meta = 
 /// Three interleaved rounds a side: baseline ys, candidate xs.
 const pair = (ys, xs) => [...ys.map((v, i) => s('bfi_a', i + 1, v)), ...xs.map((v, i) => s('bfi_b', i + 1, v))];
 
-test('constants: the bar is a strict 5% over 3 clean samples, and only regression/invalid fail', () => {
+test('constants: the bar is a strict 5% over 3 clean samples; insufficient fails closed', () => {
   assert.equal(DEFAULT_THRESHOLD, 0.05);
   assert.equal(DEFAULT_MIN_SAMPLES, 3);
-  assert.deepEqual(EXIT, { pass: 0, 'no-baseline': 0, noisy: 0, insufficient: 0, regression: 1, invalid: 2 });
+  assert.deepEqual(EXIT, { pass: 0, 'no-baseline': 0, noisy: 0, regression: 1, invalid: 2, insufficient: 3 });
+  assert.ok(EXIT.insufficient !== 0 && EXIT.regression !== 0 && EXIT.invalid !== 0, 'everything but pass/no-baseline/noisy fails closed');
 });
 
 test('gate boundaries: 5.1% separated regresses, 4.9% separated passes', () => {
   const regressed = evaluateGate(report(pair([99, 100, 101], [94.4, 94.9, 95.4])), 'bfi_b', 'bfi_a');
   assert.equal(regressed.status, 'regression');
-  assert.equal(regressed.cells[0].drop, (100 - 94.9) / 100);
-  assert.equal(regressed.cells[0].separated, true);
+  const cell = regressed.cells.find((c) => c.metric === 'tg128');
+  assert.equal(cell.drop, (100 - 94.9) / 100);
+  assert.equal(cell.separated, true);
   const ok = evaluateGate(report(pair([99, 100, 101], [94.6, 95.1, 95.6])), 'bfi_b', 'bfi_a');
   assert.equal(ok.status, 'pass');
-  assert.equal(ok.cells[0].separated, true, 'ranges separated, but the drop is under the bar');
+  assert.equal(ok.cells.find((c) => c.metric === 'tg128').separated, true, 'ranges separated, but the drop is under the bar');
 });
 
 test('5% exact is not a regression (the bar is strict)', () => {
   const g = evaluateGate(report(pair([99, 100, 101], [94.5, 95, 95.5])), 'bfi_b', 'bfi_a');
-  assert.equal(g.cells[0].drop, 0.05);
+  assert.equal(g.cells.find((c) => c.metric === 'tg128').drop, 0.05);
   assert.equal(g.status, 'pass');
   // ...and it is one over a lower bar.
   assert.equal(evaluateGate(report(pair([99, 100, 101], [94.5, 95, 95.5])), 'bfi_b', 'bfi_a', { threshold: 0.04 }).status, 'regression');
 });
 
-test('noise: a >5% median drop with overlapping ranges is noisy, never a regression', () => {
-  const g = evaluateGate(report(pair([99, 100, 101], [88, 94, 100])), 'bfi_b', 'bfi_a');
-  assert.equal(g.cells[0].drop, 0.06);
-  assert.equal(g.cells[0].separated, false, 'X max 100 reaches Y min 99');
+test('noise: a >5% median drop with disagreeing rounds is noisy, never a regression', () => {
+  // round 1 the candidate is FASTER (100 vs 99), rounds 2-3 slower: genuinely inconclusive.
+  const g = evaluateGate(report(pair([99, 100, 101], [100, 94, 88])), 'bfi_b', 'bfi_a');
+  const cell = g.cells.find((c) => c.metric === 'tg128');
+  assert.equal(cell.drop, 0.06);
+  assert.equal(cell.separated, false, 'X max 100 reaches Y min 99');
+  assert.equal(cell.paired, false, 'round 1 went the other way');
   assert.equal(g.status, 'noisy');
-  assert.equal(EXIT[g.status], 0, 'noise is reported, it does not block');
+  assert.equal(EXIT[g.status], 0, 'genuinely inconclusive data is reported, it does not block');
+});
+
+test('one anomalously good run does not hide a 40% pp drop: every paired round decides', () => {
+  const both = (engine, round, pp, tg) => ({ round, model: 'm', engine, pp, tg, failed: false, flagged_loaded: false, pre_load_pct: 0 });
+  const samples = [
+    both('bfi_a', 1, 99, 50), both('bfi_a', 2, 100, 50), both('bfi_a', 3, 101, 50),
+    both('bfi_b', 1, 60, 50), both('bfi_b', 2, 60, 50), both('bfi_b', 3, 100.5, 50),
+  ];
+  const g = evaluateGate(report(samples), 'bfi_b', 'bfi_a');
+  assert.equal(g.status, 'regression');
+  const pp = g.cells.find((c) => c.metric === 'pp512');
+  assert.equal(pp.drop, 0.4);
+  assert.equal(pp.separated, false, 'the one good run (100.5) reaches the baseline range');
+  assert.equal(pp.paired, true, 'but every interleaved round was slower');
+  assert.equal(pp.status, 'regression');
+  assert.equal(g.cells.find((c) => c.metric === 'tg128').status, 'pass', 'decode is unaffected');
+});
+
+test('pp512 is gated with the same bar as decode, in both directions', () => {
+  const both = (engine, round, pp, tg) => ({ round, model: 'm', engine, pp, tg, failed: false, flagged_loaded: false, pre_load_pct: 0 });
+  const mk = (pps) => [
+    ...[99, 100, 101].map((pp, i) => both('bfi_a', i + 1, pp, 50)),
+    ...pps.map((pp, i) => both('bfi_b', i + 1, pp, 50)),
+  ];
+  // separated ranges on pp, decode flat
+  assert.equal(evaluateGate(report(mk([94, 94.9, 95])), 'bfi_b', 'bfi_a').cells.find((c) => c.metric === 'pp512').status, 'regression');
+  // under the bar on pp
+  assert.equal(evaluateGate(report(mk([95.6, 96, 96.4])), 'bfi_b', 'bfi_a').cells.find((c) => c.metric === 'pp512').status, 'pass');
 });
 
 test('invalid rows: failed and loaded runs are excluded, and what is left can be insufficient', () => {
@@ -51,9 +84,20 @@ test('invalid rows: failed and loaded runs are excluded, and what is left can be
   ];
   const g = evaluateGate(report(samples), 'bfi_b', 'bfi_a');
   assert.equal(g.status, 'insufficient');
-  assert.equal(EXIT[g.status], 0, 'too few clean samples is reported, not called a regression');
+  assert.notEqual(EXIT[g.status], 0, 'too few clean samples fails closed, it is not called a regression');
   // The same 80 as a clean sample would have been a regression: the exclusion is what is tested.
   assert.equal(evaluateGate(report(pair([99, 100, 101], [80, 94, 95])), 'bfi_b', 'bfi_a').status, 'regression');
+});
+
+test('insufficient fails closed when every candidate run fails', () => {
+  const samples = [
+    ...[99, 100, 101].map((v, i) => s('bfi_a', i + 1, v)),
+    ...[1, 2, 3].map((r) => s('bfi_b', r, null, { pp: null, failed: true })),
+  ];
+  const g = evaluateGate(report(samples), 'bfi_b', 'bfi_a');
+  assert.equal(g.status, 'insufficient');
+  assert.ok(g.cells.every((c) => c.status === 'insufficient'));
+  assert.notEqual(EXIT[g.status], 0, 'a candidate that never ran cannot release');
 });
 
 test('invalid: broken or mismatched evidence is invalid, never a regression', () => {
@@ -99,7 +143,22 @@ test('the decode metric is tg128_lb when both sides have it, else tg128', () => 
   assert.equal(evaluateGate(oneSide, 'bfi_b', 'bfi_a').cells[0].metric, 'tg128');
 });
 
-test('severity: a proven regression in any one model decides, then noisy, then insufficient', () => {
+test('pairRounds pairs only rounds where both sides are clean, in the sample metric', () => {
+  const samples = [
+    s('bfi_a', 1, 100), s('bfi_a', 2, 101), s('bfi_a', 3, 99),
+    s('bfi_b', 1, 90), s('bfi_b', 2, null, { failed: true, pp: null }), s('bfi_b', 3, 91),
+  ];
+  assert.deepEqual(pairRounds(samples, 'm', 'bfi_b', 'bfi_a', 'tg128'), [
+    { round: 1, x: 90, y: 100 },
+    { round: 3, x: 91, y: 99 },
+  ]);
+  // pp of the failed run is out too; tg128 of a short run is out but its pp is in.
+  const short = [s('bfi_a', 1, 100), s('bfi_b', 1, 90, { short_tg: true })];
+  assert.deepEqual(pairRounds(short, 'm', 'bfi_b', 'bfi_a', 'tg128'), []);
+  assert.equal(pairRounds(short, 'm', 'bfi_b', 'bfi_a', 'pp512').length, 1);
+});
+
+test('severity: a proven regression in any one cell decides, then noisy, then insufficient', () => {
   const two = (bs, xs) => [...bs.map((v, i) => ({ ...s('bfi_a', i + 1, v), model: 'fast' })), ...xs.map((v, i) => ({ ...s('bfi_b', i + 1, v), model: 'fast' }))];
   const models = ['fast', 'slow'];
   const mk = (fastB, slowB) =>
@@ -112,7 +171,7 @@ test('severity: a proven regression in any one model decides, then noisy, then i
       { models },
     );
   assert.equal(evaluateGate(mk([99, 100, 101], [44.4, 44.9, 45.4]), 'bfi_b', 'bfi_a').status, 'regression', 'slow regresses');
-  assert.equal(evaluateGate(mk([88, 94, 100], [49, 50, 51]), 'bfi_b', 'bfi_a').status, 'noisy', 'fast is noisy');
+  assert.equal(evaluateGate(mk([100, 94, 88], [49, 50, 51]), 'bfi_b', 'bfi_a').status, 'noisy', 'fast is noisy: round 1 went the other way');
   assert.equal(evaluateGate(mk([99, 100, 101], [49, 50, 51]), 'bfi_b', 'bfi_a').status, 'pass');
 });
 

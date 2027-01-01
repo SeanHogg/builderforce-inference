@@ -118,11 +118,12 @@ impl CpuSink {
             let why = format!("{} bytes of recurrent state exceed kvBudgetBytes ({})", shape.recurrent_bytes, self.kv_budget);
             return Err(error(Kind::CpuMemoryExceeded, why));
         }
-        // Merged adapter targets are held as f32, not packed.
-        let merged = self.adapter.as_ref().map_or(0, |a| a.extra_bytes(header));
+        // Merged adapter targets are held as f32, not packed; the adapter itself is held while
+        // it merges, so the peak counts it too.
+        let (merged, held) = self.adapter.as_ref().map_or((0, 0), |a| (a.extra_bytes(header), a.held_bytes()));
         let weights = weight_memory(header).map_err(failed)? + merged;
         let sizes = ExpertSizes::of(header).map_err(failed)?;
-        let mut need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype);
+        let mut need = shape.cpu_memory_bytes(weights, planned, self.kv_dtype).saturating_add(held);
         if sizes.is_some() || shape.kv.n_layer == 0 {
             need = need.saturating_add(step_bytes(header, &self.opts, self.kv_dtype, planned)?);
         }
