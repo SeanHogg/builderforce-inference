@@ -1,5 +1,6 @@
 import { accessSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { welcomeSources } from './welcome.mjs';
 import { PRODUCT_NAME } from './lib.mjs';
 
 export function assertDesktopProduct(product) {
@@ -21,6 +22,11 @@ export function brandWorkbench(root, logo) {
       !read(welcome + '/common/gettingStartedContent.ts').includes('command:builderforce.newAiProject')) {
     throw new Error('Expected the BuilderForce starter without the sign-in overlay');
   }
+  const content = welcome + '/common/gettingStartedContent.ts';
+  const page = welcome + '/browser/gettingStarted.ts';
+  const sources = welcomeSources(read(content), read(page));
+  writeFileSync(join(workbench, content), sources.content);
+  writeFileSync(join(workbench, page), sources.page);
   const paths = ['media/code-icon.svg', ...['dark', 'light', 'hcDark', 'hcLight'].map(
     theme => 'parts/editor/media/letterpress-' + theme + '.svg')];
   for (const path of paths) {

@@ -12,6 +12,7 @@ import {
   appRootPath, BFI_DIR, bfiBinaryName, builtinExtensionsPath, gulpTask, installerName, mergeProduct,
 } from './lib.mjs';
 import { copyNotices } from '../../scripts/notices.mjs';
+import { assertWelcomeCommands } from './welcome.mjs';
 import { brandWorkbench } from './branding.mjs';
 import { makeDmg } from './make-dmg.mjs';
 
@@ -124,6 +125,7 @@ function installVsix(vsix, extensionId, { platform, arch }) {
     const manifest = readJson(join(tmp, 'extension', 'package.json'));
     const actualId = `${manifest.publisher}.${manifest.name}`;
     if (actualId !== extensionId) throw new Error(`Expected ${extensionId}, received ${actualId}`);
+    if (extensionId === 'builderforce.builderforce-ai') assertWelcomeCommands(manifest);
     const extensionsDir = join(BUILD, ...builtinExtensionsPath(platform, arch));
     if (!existsSync(extensionsDir)) throw new Error(`Packaged app has no built-in extensions folder: ${extensionsDir}`);
     const dest = join(extensionsDir, extensionId);
