@@ -159,6 +159,39 @@ Known limits:
 
 ### P1 — Establish reproducible evidence and complete evaluation
 
+**Review of 2027-01-01.** P1 is not complete. Reviewed by reading: engine commit `a8ace8e` (not pushed, so CI has not compiled it) and Builderforce.ai `d47201de9` with the edits up to `56d42a11d`. Nothing below is fixed yet.
+
+Must fix, evaluation and promotion (items 3 and 4, on `main`):
+
+- **A model that lost is still promoted.** `decidePromotion` (`promotionGate.ts`) promotes any scored first evaluation and never reads the record's `decision`. Refuse `does-not-beat-controls`.
+- **The server accepts a record that contradicts itself.** Recompute the decision from the arms with one function shared in `model-artifact`. Require engine, rows and scores to equal the summary's, and digest, seed and ratio to equal the dataset manifest's (`recordClientEval.ts`).
+- **Arms are scored on different rows.** Each averages only the rows it answered, so 49 failures and one right answer score 1.0 (`localEvaluator.ts`). Compare the rows every arm answered; a candidate failure blocks a win.
+- **A missing retrieval arm counts as beaten.** The base score stands in for it. That is not a win.
+- **One row can decide.** Share the server's limits (10 rows, 0.02) and store the limits used.
+- **An evaluation cannot be cancelled, and two can run at once.** Pass an `AbortSignal`, stop when the panel closes, allow one run.
+
+Must fix, fit plan (item 5). The vendored add-on has no `fit`, so the old estimate still decides everywhere:
+
+- **Adapters never get a plan.** `fileOf(adapter)` returns the base's file, so `fitReports.ts` looks for the adapter in the base's folder. The test's fake store hides this; test through `withTenantAdapters`.
+- **Expert models that load are reported as not fitting.** `Limits::paged_room` may exceed the cap, but `fit.rs` and `reportedCpuFit` then compare the total with that cap.
+- **One low memory reading is kept until the file changes.** Decide from fixed limits and do not cache expert placement.
+- **`packages/bfi-node/index.d.ts` declares `fit` before the add-on has it.** Vendor all files together from an interface 5 build.
+
+Must fix, release gate (items 1 and 2):
+
+- **It passes when every candidate run fails.** `insufficient` exits 0 (`bench/release-gate.mjs`). Fail closed.
+
+Should fix:
+
+- Gate: a 40% drop passes as `noisy` after one good run; prompt reading is not gated; a rejected tag becomes the next baseline; llama.cpp builds and downloads can block a release; there is no recorded override; a queued gate can be cancelled by another bench run.
+- Evaluation: the overlap check misses reworded answers and letter case; the record can name another base than the one that ran; reasoning mode is not pinned; the record accepts unknown keys and any size; list reads fetch whole records; no check that a second loaded model fits.
+- Fit: the adapter's own weights are missing from the merge peak; a definite engine refusal falls back to "fits"; `bfi-node` `fit.rs` and `expert_sizes.rs` are near copies (duplicate check 0 → 2; Builderforce.ai 0 → 0).
+- Metrics: the `queueMs` tests would pass if it were always 0.
+
+Not started or not found: item 7, the Qwen3.8-27B baseline; the template, context, sampling, budget and power fields of item 1; confirming winners on a second unseen split (item 3); GPU memory and the comparison with observed memory (item 5); active sequences, expert hit rate, I/O stalls and cancellation latency (item 6).
+
+Sound: queue and total time, token counts, no prompts in telemetry, tenant isolation, the migration and its deploy order, and the dense-model memory figures.
+
 1. Pin model/artifact revision, hash, quantization, template, engine/backend build, hardware, context, sampling, reasoning/tool budgets, and power settings in each run manifest.
 2. Compare identical weights and token IDs in interleaved same-job runs. Separate load, shader compilation, cold prefill, warm reuse, and decode. Report medians, spread, rejected samples, and hardware.
 3. Use held-out repositories checked for training overlap. Set pass limits before evaluation. Compare base, retrieval, adapter, and combined models on paired tasks and confirm winners on unseen cases.
