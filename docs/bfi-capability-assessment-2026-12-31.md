@@ -159,38 +159,34 @@ Known limits:
 
 ### P1 — Establish reproducible evidence and complete evaluation
 
-**Review of 2027-01-01.** P1 is not complete. Reviewed by reading: engine commit `a8ace8e` (not pushed, so CI has not compiled it) and Builderforce.ai `d47201de9` with the edits up to `56d42a11d`. Nothing below is fixed yet.
+**Second review of 2027-01-01.** P1 is not complete. Reviewed by reading: engine commit `8e12b08` (on `main`) and Builderforce.ai `130d614a3` (not pushed). This list replaces the first review's; what is not named here as open was fixed.
 
-Must fix, evaluation and promotion (items 3 and 4, on `main`):
+Must fix, engine:
 
-- **A model that lost is still promoted.** `decidePromotion` (`promotionGate.ts`) promotes any scored first evaluation and never reads the record's `decision`. Refuse `does-not-beat-controls`.
-- **The server accepts a record that contradicts itself.** Recompute the decision from the arms with one function shared in `model-artifact`. Require engine, rows and scores to equal the summary's, and digest, seed and ratio to equal the dataset manifest's (`recordClientEval.ts`).
-- **Arms are scored on different rows.** Each averages only the rows it answered, so 49 failures and one right answer score 1.0 (`localEvaluator.ts`). Compare the rows every arm answered; a candidate failure blocks a win.
-- **A missing retrieval arm counts as beaten.** The base score stands in for it. That is not a win.
-- **One row can decide.** Share the server's limits (10 rows, 0.02) and store the limits used.
-- **An evaluation cannot be cancelled, and two can run at once.** Pass an `AbortSignal`, stop when the panel closes, allow one run.
+- **`main` is red.** `an_adapter_is_the_base_weights_and_the_f32_merge_growth` is wrong, not the code. The toy's `TYPE_Q4_K` leaves the 128-wide `attn_q` as F32, so the growth is rightly 0: use `TYPE_Q8_0`. Then `Streams::next_chunk` must return `None` once between files, or the adapter stream reads on into the GGUF. Fix both (`fit_tests.rs`).
+- **The release gate still passes a 40% drop if the new build wins one round.** `cellGate` needs every pair slower, so baseline `[99,100,101,100,100]` against `[60,60,60,60,102]` is `noisy` and exits 0. Accept a clear majority of slower rounds, or block `noisy` above a larger drop and use the recorded override.
 
-Must fix, fit plan (item 5). The vendored add-on has no `fit`, so the old estimate still decides everywhere:
+Must fix, evaluation and promotion:
 
-- **Adapters never get a plan.** `fileOf(adapter)` returns the base's file, so `fitReports.ts` looks for the adapter in the base's folder. The test's fake store hides this; test through `withTenantAdapters`.
-- **Expert models that load are reported as not fitting.** `Limits::paged_room` may exceed the cap, but `fit.rs` and `reportedCpuFit` then compare the total with that cap.
-- **One low memory reading is kept until the file changes.** Decide from fixed limits and do not cache expert placement.
-- **`packages/bfi-node/index.d.ts` declares `fit` before the add-on has it.** Vendor all files together from an interface 5 build.
-
-Must fix, release gate (items 1 and 2):
-
-- **It passes when every candidate run fails.** `insufficient` exits 0 (`bench/release-gate.mjs`). Fail closed.
+- **Routing still serves a model that lost.** `promotedArtifactIds` reads `latestForMany`, which no longer selects `record`, so the veto in `decidePromotion` never fires for routing or the artifact list. Store the server's recomputed decision at insert and read it there. The changed `latestForMany` test fixes the fault in place.
+- **Every evaluation with a base is refused.** `localEvaluator.ts` needs fit plans, and the vendored add-on has no `fit`. The check is also wrong: it adds base and candidate, but each arm unloads before the next loads. Need the larger of the two plus what the chat engine holds, follow the plan's own `fits`, and define what happens without `fit`.
+- **The server rejects the evaluator's own honest results.** The record counts all held-out rows and paired scores; the summary counts answered rows and unpaired scores. One failed row gives a 400, so the loss is never stored. Test the evaluator's output through `recordClientEval`.
+- **A model can still be promoted without beating a control.** This happens when the base fails to load (`no-control`), or when an evaluation without a record follows a recorded loss. Tell "no base exists" from "the base did not run", and keep a loss until a newer record wins.
+- **One shared row can still decide.** The 10-row limit checks each arm's own rows. Check `pairedRows`.
+- **A second request removes the cancel.** It shares the first run's `AbortController`, gets `busy`, and clears it, so closing the panel stops nothing (`modelStudioPanel.ts`). The 30-minute webview timeout followed by a retry does the same.
+- **`packages/bfi-node/index.d.ts` still declares `fit`, which the add-on lacks.** `SOURCE.json` names engine commit `a094dd9`, whose file has no `fit`. Restore that file and its hash, or vendor everything from one interface 5 build.
 
 Should fix:
 
-- Gate: a 40% drop passes as `noisy` after one good run; prompt reading is not gated; a rejected tag becomes the next baseline; llama.cpp builds and downloads can block a release; there is no recorded override; a queued gate can be cancelled by another bench run.
-- Evaluation: the overlap check misses reworded answers and letter case; the record can name another base than the one that ran; reasoning mode is not pinned; the record accepts unknown keys and any size; list reads fetch whole records; no check that a second loaded model fits.
-- Fit: the adapter's own weights are missing from the merge peak; a definite engine refusal falls back to "fits"; `bfi-node` `fit.rs` and `expert_sizes.rs` are near copies (duplicate check 0 → 2; Builderforce.ai 0 → 0).
-- Metrics: the `queueMs` tests would pass if it were always 0.
+- Fit: with a draft, the adapter's bytes are counted twice (`Room::new` needs `weights + adapter_held`), and `paged ||` can answer `fits: true` with `needBytes` over `budgetBytes`. `held_bytes` is about half the real figure for reordered Llama-style adapters and for F16 adapters given without a folder.
+- Gate: a failed llama.cpp or ik_llama.cpp download or build, or the prompt-length step after the gate, still blocks a release, and the override cannot help. Run only the two bfi builds when `gate` is on. Two gate runs from `main` can still cancel each other. Nothing tests the workflow changes.
+- Evaluation: reasoning mode is not pinned; reworded answers pass the overlap check; `rowScores` are not checked against the summary; unknown keys inside `decisionLimits` and `generation` are accepted; a record with a base arm may leave out the base's id; cancelling waits for a load to finish; without an add-on the refusal names memory, not the missing engine.
+- Fit plans in the extension: a definite engine refusal (a rejected `fit`) still becomes "no plan", and the estimate can say "fits".
+- Size and reuse: `localEvaluator.ts` is now 580 lines and needs splitting. The 10-row and 0.02 limits exist twice. The extension version was not bumped.
+
+Fixed since the first review: the gate blocks when every candidate run fails, covers prompt reading, compares only with published releases and records overrides; expert models are planned on a fixed machine; adapters use their own folder; a missing retrieval arm is not a win; the `queueMs` tests can fail; `bfi-node` shares one report helper (read, not measured again).
 
 Not started or not found: item 7, the Qwen3.8-27B baseline; the template, context, sampling, budget and power fields of item 1; confirming winners on a second unseen split (item 3); GPU memory and the comparison with observed memory (item 5); active sequences, expert hit rate, I/O stalls and cancellation latency (item 6).
-
-Sound: queue and total time, token counts, no prompts in telemetry, tenant isolation, the migration and its deploy order, and the dense-model memory figures.
 
 1. Pin model/artifact revision, hash, quantization, template, engine/backend build, hardware, context, sampling, reasoning/tool budgets, and power settings in each run manifest.
 2. Compare identical weights and token IDs in interleaved same-job runs. Separate load, shader compilation, cold prefill, warm reuse, and decode. Report medians, spread, rejected samples, and hardware.
