@@ -9,6 +9,7 @@
 //!   `modelPath` (native), `load_file` reads the weights from the file instead.
 //! - [`experts`]: a mixture-of-experts model's experts, in memory or read from that file.
 //!   `expert_sizes` (native) says what they take before a load.
+//! - [`fit`] (native): the load's own memory plan of a model file, before a host downloads it.
 //! - [`adapter`]: `loraAdapter`, a PEFT LoRA adapter merged into the model at load.
 //! - [`runner`] + [`chat`]: OpenAI `chat.completions` → `bfi_runtime::openai` turn →
 //!   chunk JSON.
@@ -32,6 +33,8 @@ mod errors;
 mod expert_sizes;
 mod experts;
 mod fallback;
+#[cfg(not(target_arch = "wasm32"))]
+mod fit;
 mod host;
 #[cfg(feature = "webgpu")]
 mod load_auto;
@@ -58,6 +61,8 @@ pub use errors::{classify, error, EngineError, Kind};
 #[cfg(not(target_arch = "wasm32"))]
 pub use expert_sizes::expert_sizes;
 pub use fallback::Fallback;
+#[cfg(not(target_arch = "wasm32"))]
+pub use fit::fit;
 pub use host::{Host, HostProfile};
 pub use load_options::{KvDtype, LoadOptions, DEFAULT_PREFIX_CACHE_BYTES, WASM_MAX_PREFIX_CACHE_BYTES};
 pub use loader::{Loaded, ModelInfo};

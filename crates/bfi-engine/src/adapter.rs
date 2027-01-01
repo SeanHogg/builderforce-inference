@@ -28,6 +28,10 @@ pub struct LoraSpec {
     /// The base architecture the adapter was trained for (an `ArtifactManifest`'s
     /// `architecture`), checked against the GGUF.
     pub architecture: Option<String>,
+    /// `dir`: the folder the adapter's files are read from (`adapter_config.json` and
+    /// `adapter_model.safetensors`), where a host asks what a load takes without streaming
+    /// the adapter ([`crate::fit`]). A `load` takes the bytes of its stream and has none.
+    pub dir: Option<String>,
 }
 
 impl LoraSpec {
@@ -38,6 +42,7 @@ impl LoraSpec {
             total_bytes: spec.get("totalBytes").and_then(Value::as_f64).unwrap_or(0.0),
             config: spec.get("config").cloned().unwrap_or(Value::Null),
             architecture: spec.get("architecture").and_then(Value::as_str).map(str::to_string),
+            dir: spec.get("dir").and_then(Value::as_str).map(str::to_string),
         })
     }
 }
@@ -176,7 +181,7 @@ mod tests {
     }
 
     fn spec(total: f64, config: Value) -> LoraSpec {
-        LoraSpec { total_bytes: total, config, architecture: Some("qwen3".into()) }
+        LoraSpec { total_bytes: total, config, architecture: Some("qwen3".into()), dir: None }
     }
 
     #[test]
@@ -185,7 +190,15 @@ mod tests {
             "loraAdapter": { "totalBytes": 64, "config": { "r": 1 }, "architecture": "qwen35" }
         })))
         .unwrap();
-        assert_eq!(s, LoraSpec { total_bytes: 64.0, config: json!({ "r": 1 }), architecture: Some("qwen35".into()) });
+        assert_eq!(
+            s,
+            LoraSpec { total_bytes: 64.0, config: json!({ "r": 1 }), architecture: Some("qwen35".into()), dir: None }
+        );
+        assert_eq!(
+            LoraSpec::from_options(Some(&json!({ "loraAdapter": { "dir": "/models/a1" } }))).unwrap().dir,
+            Some("/models/a1".into()),
+            "the folder a fit reads the adapter from"
+        );
         assert_eq!(LoraSpec::from_options(Some(&json!({ "kvDtype": "f32" }))), None, "absent = no adapter");
         assert_eq!(LoraSpec::from_options(Some(&json!({ "loraAdapter": null }))), None);
         assert_eq!(LoraSpec::from_options(None), None);

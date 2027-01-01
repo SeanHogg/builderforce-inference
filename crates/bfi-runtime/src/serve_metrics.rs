@@ -7,6 +7,15 @@
 //!
 //! The keys are the ones `@builderforce/model-artifact`'s `OWN_MODEL_STAGES` requires for
 //! the `serve` stage; a host posts the object as the span's `attributes` unchanged.
+//!
+//! Beyond the required keys, and only where they are measured, the object carries:
+//! `totalMs` (the whole generation call, start to end), `queueMs` (the wait for the
+//! engine before work started — left out when nothing measured it, as `firstTokenMs` is
+//! when nothing was generated), `forwardedPromptTokens` / `cachedPromptTokens` (the
+//! prompt's split; they sum to `promptTokens`), and the held-memory keys: `heldBytes`,
+//! the engine's full held memory ([`Engine::held_bytes`]: weights + prefix cache + draft),
+//! and `draftBytes`, the draft's share of it. `residentBytes` keeps its meaning: weights
+//! + prefix cache.
 
 use std::path::Path;
 use std::time::Instant;
@@ -66,12 +75,19 @@ impl GenerationClock {
         self.last = Some(now);
     }
 
+    /// Prompt tokens forwarded between the clock's start and `forwarded_after` (the rest
+    /// of the prompt came from the prefix cache: [`Engine::forwarded_tokens`] counts
+    /// prefill forwards, not decode steps).
+    pub fn forwarded(&self, forwarded_after: u64) -> u64 {
+        forwarded_after.saturating_sub(self.forwarded_before)
+    }
+
     /// Stop: the generation read `prompt_tokens`, made `generated` (of which `unforwarded`
     /// were never forwarded: [`Engine::last_unforwarded_tokens`]), and the engine has
     /// forwarded `forwarded_after` prompt tokens in all.
     pub fn stop(&self, prompt_tokens: usize, generated: usize, unforwarded: usize, forwarded_after: u64) -> GenerationTiming {
         let marks = Marks { start: self.start, first: self.first, last: self.last, end: Instant::now() };
-        let mut timing = GenerationTiming::of(marks, prompt_tokens, generated, forwarded_after.saturating_sub(self.forwarded_before));
+        let mut timing = GenerationTiming::of(marks, prompt_tokens, generated, self.forwarded(forwarded_after));
         timing.unforwarded = unforwarded;
         timing
     }
@@ -174,6 +190,9 @@ pub struct TimedGeneration {
     pub text: String,
     pub timing: GenerationTiming,
     pub device: RunDevice,
+    /// Prompt tokens the engine forwarded (prefix-cache misses): the rest of
+    /// `timing.prompt_tokens` came from the prefix cache.
+    pub forwarded_prompt_tokens: u64,
 }
 
 /// One generation on [`GenerationClock`], every token marked.
@@ -190,14 +209,15 @@ pub fn timed_generate_marked(engine: &mut Engine, prompt: &str, params: SamplePa
         on_token();
         std::ops::ControlFlow::Continue(())
     })?;
+    let forwarded_after = engine.forwarded_tokens();
     let timing = clock.stop(
         engine.last_prompt_tokens(),
         engine.last_generated_tokens(),
         engine.last_unforwarded_tokens(),
-        engine.forwarded_tokens(),
+        forwarded_after,
     );
     let device = RunDevice::new(engine.device_report(), engine.last_device_usage());
-    Ok(TimedGeneration { text, timing, device })
+    Ok(TimedGeneration { text, timing, device, forwarded_prompt_tokens: clock.forwarded(forwarded_after) })
 }
 
 /// The `own_model.serve` attributes of one load + generation.
@@ -206,42 +226,84 @@ pub struct ServeMetrics {
     pub load_ms: f64,
     pub first_token_ms: Option<f64>,
     pub decode_tokens_per_sec: f64,
+    /// The whole generation call, start to end.
+    pub total_ms: f64,
     /// Weights as held (merged adapter targets at f32) plus the prefix cache.
     pub resident_bytes: u64,
+    /// The engine's full held memory ([`Engine::held_bytes`]): weights + prefix cache + draft.
+    pub held_bytes: u64,
+    /// The draft model's held memory: `held_bytes` beyond `resident_bytes`.
+    pub draft_bytes: u64,
     pub cache_hit: bool,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// Prompt tokens the engine forwarded; the rest came from the prefix cache
+    /// ([`Self::cached_prompt_tokens`]). `None` when nothing counted them: the split keys
+    /// are left out of the JSON then, never guessed.
+    pub forwarded_prompt_tokens: Option<u64>,
+    /// The wait for the engine before work started (never the load or the decode);
+    /// `None` when nothing measured it — left out of the JSON then, like `firstTokenMs`.
+    pub queue_ms: Option<f64>,
     pub device: RunDevice,
 }
 
 impl ServeMetrics {
     pub fn of(load_ms: f64, engine: &Engine, run: &TimedGeneration) -> Self {
         let resident_bytes = engine.weight_bytes() + engine.prefix_cache_bytes() as u64;
-        Self::timed(load_ms, &run.timing, run.device, resident_bytes)
+        let held_bytes = engine.held_bytes();
+        let mut metrics = Self::timed(load_ms, &run.timing, run.device, resident_bytes, Some(run.forwarded_prompt_tokens), None);
+        // Engine::held_bytes is weights + prefix cache + draft: what is held beyond the
+        // resident bytes is the draft's.
+        metrics.held_bytes = held_bytes;
+        metrics.draft_bytes = held_bytes.saturating_sub(resident_bytes);
+        metrics
     }
 
-    fn timed(load_ms: f64, run: &GenerationTiming, device: RunDevice, resident_bytes: u64) -> Self {
+    fn timed(
+        load_ms: f64,
+        run: &GenerationTiming,
+        device: RunDevice,
+        resident_bytes: u64,
+        forwarded_prompt_tokens: Option<u64>,
+        queue_ms: Option<f64>,
+    ) -> Self {
         Self {
             load_ms,
             first_token_ms: run.first_token_ms,
             decode_tokens_per_sec: run.decode_tokens_per_sec(),
+            total_ms: ms(run.total_secs),
             resident_bytes,
+            held_bytes: resident_bytes,
+            draft_bytes: 0,
             cache_hit: run.cache_hit,
             prompt_tokens: run.prompt_tokens,
             completion_tokens: run.generated,
+            forwarded_prompt_tokens,
+            queue_ms,
             device,
         }
     }
 
-    /// One JSON object: the required keys, `promptTokens` / `completionTokens`, the device
-    /// keys, then `extra` (e.g. `model`, bench rates). `firstTokenMs` is left out when nothing
-    /// was generated, so a span sink lists it as missing rather than record a made-up time.
+    /// Prompt tokens served from the prefix cache: the prompt less what was forwarded.
+    /// `forwardedPromptTokens` + `cachedPromptTokens` is `prompt_tokens`; `None` when the
+    /// forwarded count was not measured.
+    pub fn cached_prompt_tokens(&self) -> Option<usize> {
+        self.forwarded_prompt_tokens.map(|forwarded| self.prompt_tokens.saturating_sub(forwarded as usize))
+    }
+
+    /// One JSON object: the required keys, `totalMs`, `promptTokens` / `completionTokens`
+    /// with the forwarded/cached split, the held-memory keys, the device keys, then
+    /// `extra` (e.g. `model`, bench rates). `firstTokenMs` is left out when nothing was
+    /// generated, `queueMs` when no wait was measured, so a span sink lists them as
+    /// missing rather than record a made-up time.
     pub fn to_json(&self, extra: &[(&str, Value)]) -> Value {
         let mut out = Map::new();
         out.insert("engine".into(), json!(SERVE_ENGINE));
         out.insert("host".into(), json!(SERVE_HOST));
         self.insert_timing(&mut out);
         out.insert("residentBytes".into(), json!(self.resident_bytes));
+        out.insert("heldBytes".into(), json!(self.held_bytes));
+        out.insert("draftBytes".into(), json!(self.draft_bytes));
         for (key, value) in extra {
             out.insert((*key).to_string(), value.clone());
         }
@@ -249,27 +311,51 @@ impl ServeMetrics {
     }
 
     /// The timing and device keys both the `own_model.serve` object and a served `timings`
-    /// carry. `firstTokenMs` is left out when nothing was generated.
+    /// carry. `firstTokenMs` is left out when nothing was generated, `queueMs` when no
+    /// wait was measured, and the forwarded/cached split when it was not counted.
     fn insert_timing(&self, out: &mut Map<String, Value>) {
         out.insert("loadMs".into(), json!(round3(self.load_ms)));
         if let Some(t) = self.first_token_ms {
             out.insert("firstTokenMs".into(), json!(round3(t)));
         }
         out.insert("decodeTokensPerSec".into(), json!(round3(self.decode_tokens_per_sec)));
+        out.insert("totalMs".into(), json!(round3(self.total_ms)));
+        if let Some(q) = self.queue_ms {
+            out.insert("queueMs".into(), json!(round3(q)));
+        }
         out.insert("cacheHit".into(), json!(self.cache_hit));
         out.insert("promptTokens".into(), json!(self.prompt_tokens));
         out.insert("completionTokens".into(), json!(self.completion_tokens));
+        if let (Some(forwarded), Some(cached)) = (self.forwarded_prompt_tokens, self.cached_prompt_tokens()) {
+            out.insert("forwardedPromptTokens".into(), json!(forwarded));
+            out.insert("cachedPromptTokens".into(), json!(cached));
+        }
         self.device.insert_into(out);
     }
 }
 
 /// The `timings` object `bfi serve` puts on a response: `loadMs` (0 when the model was
-/// already resident), `firstTokenMs`, `decodeTokensPerSec`, `promptTokens`,
+/// already resident), `firstTokenMs`, `decodeTokensPerSec`, `totalMs`, `promptTokens`,
 /// `completionTokens`, `cacheHit`, `device`, `gpuBusyMs`, `gpuPeakBytes` — the same keys and
-/// rounding as [`ServeMetrics::to_json`].
+/// rounding as [`ServeMetrics::to_json`]. The server adds `queueMs` and the
+/// forwarded/cached prompt split through [`served_timings_json`].
 pub fn timings_json(load_ms: f64, run: &GenerationTiming, device: RunDevice) -> Value {
+    served_timings_json(load_ms, run, device, None, None)
+}
+
+/// [`timings_json`], with the measures only the server has: `queue_ms`, the wait for the
+/// engine before work started (`None` leaves `queueMs` out), and
+/// `forwarded_prompt_tokens` (`Some` gives `forwardedPromptTokens` / `cachedPromptTokens`,
+/// which sum to `promptTokens`).
+pub fn served_timings_json(
+    load_ms: f64,
+    run: &GenerationTiming,
+    device: RunDevice,
+    queue_ms: Option<f64>,
+    forwarded_prompt_tokens: Option<u64>,
+) -> Value {
     let mut out = Map::new();
-    ServeMetrics::timed(load_ms, run, device, 0).insert_timing(&mut out);
+    ServeMetrics::timed(load_ms, run, device, 0, forwarded_prompt_tokens, queue_ms).insert_timing(&mut out);
     Value::Object(out)
 }
 

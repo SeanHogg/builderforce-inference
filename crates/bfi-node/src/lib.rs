@@ -9,15 +9,17 @@
 //!   CPU backend (its pool sized by `bfi_core::init_global_pool`).
 //! - [`probe`]: one such probe at a time, off libuv's few threads, for every worker.
 //! - [`expert_sizes`](mod@expert_sizes): what a model file's experts take, before a load.
+//! - [`fit`]: the load's own memory plan of a model file, before a host downloads it.
 //! - [`host`]: the engine thread's clock, executor and the pushed-chunk byte source.
 //!
 //! The JS face is `index.js` — the `BfiEngine` class with `bfi-web`'s contract
 //! (`create` / `support` / `contextFor` / `load(ReadableStream, …)` / `chat` / `unload`) and
-//! `expertSizes`, which reads a file and so is not in `bfi-web`, built over this low-level
-//! surface: every command answers through its own `(kind, payload)` event function, and `load`
-//! pulls the stream through `pushChunk`.
+//! `expertSizes` and `fit`, which read files and so are not in `bfi-web`, built over this
+//! low-level surface: every command answers through its own `(kind, payload)` event function,
+//! and `load` pulls the stream through `pushChunk`.
 
 mod expert_sizes;
+mod fit;
 #[cfg(feature = "test-hooks")]
 mod hooks;
 mod host;
@@ -54,7 +56,7 @@ fn events(f: &JsFunction) -> napi::Result<Events> {
 /// What this addon exports, numbered: `index.js` refuses an addon with another number, so the
 /// two are never mixed. 1 is every addon without it.
 #[napi]
-pub const INTERFACE: u32 = 4;
+pub const INTERFACE: u32 = 5;
 
 /// The capability record. `onEvent` gets `done` with its JSON (`BfiSupport`), or `error`.
 #[napi(js_name = "support")]
@@ -79,6 +81,16 @@ fn load_options(json: &str) -> LoadOptions {
 pub fn expert_sizes_json(path: String, options_json: Option<String>, on_event: JsFunction) -> napi::Result<()> {
     let options = options_json.as_deref().map(load_options).unwrap_or_default();
     expert_sizes::ask(path, options, events(&on_event)?);
+    Ok(())
+}
+
+/// The load's own memory plan of the model file at `path` (`BfiFitReport`), from its header, in
+/// a CPU load with these options (`null` = none). `onEvent` gets `done` with the JSON, or
+/// `error`.
+#[napi(js_name = "fit")]
+pub fn fit_json(path: String, options_json: Option<String>, on_event: JsFunction) -> napi::Result<()> {
+    let options = options_json.as_deref().map(load_options).unwrap_or_default();
+    fit::ask(path, options, events(&on_event)?);
     Ok(())
 }
 

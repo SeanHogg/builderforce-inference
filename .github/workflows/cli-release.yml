@@ -24,6 +24,13 @@
 # branch other than main it is the only kind of run:
 #
 #   gh workflow run cli-release.yml --ref <branch> -f dry_run=true
+#
+# Matched-performance gate: between `tag` and `publish`, the `bench-gate` job calls
+# bench-engines.yml with gate=true to bench the release commit against the previous bfi-v* tag
+# (one runner, interleaved rounds) and fails on a proven >5% decode regression
+# (docs/bench/release-gate.md). It runs in dry runs too, so the published path is the rehearsed
+# one and `publish` never has a skipped need. It runs nowhere else: this workflow is
+# release-only, so no ordinary push pays for a bench.
 name: CLI release
 
 on:
@@ -110,8 +117,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Test the engines-bench scripts (bench-engines.yml runs them), the npm publish script, the publish rules and the notices
-        run: node --test bench/engines-bench.test.mjs bench/decode-profile.test.mjs bench/prefill-lengths.test.mjs bench/paired-rule.test.mjs bench/paired-draw.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
+      - name: Test the engines-bench scripts (bench-engines.yml runs them), the release gate, the npm publish script, the publish rules and the notices
+        run: node --test bench/engines-bench.test.mjs bench/release-gate.test.mjs bench/decode-profile.test.mjs bench/prefill-lengths.test.mjs bench/paired-rule.test.mjs bench/paired-draw.test.mjs scripts/npm-publish.test.mjs scripts/notices.test.mjs scripts/publish-workflows.test.mjs scripts/crate-notices.test.mjs scripts/crate-texts.test.mjs scripts/rust-std-notices.test.mjs
       - name: Check the crate notices
         uses: ./.github/actions/crate-notices
       - name: Verify the native experience binding against the memory engine
@@ -138,8 +145,13 @@ jobs:
     outputs:
       tag: ${{ steps.t.outputs.tag }}
       version: ${{ steps.t.outputs.version }}
+      prev_tag: ${{ steps.prev.outputs.tag }}
+      prev_sha: ${{ steps.prev.outputs.sha }}
     steps:
+      # fetch-depth 0: the previous bfi-v* tag (the release gate's baseline) must resolve here.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: t
         shell: bash
         env:
@@ -161,6 +173,28 @@ jobs:
           fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+      # The gate's baseline: the bfi-v* tag before this one (version sort; YYYY.M.D compares
+      # numerically per component). Without one (the first release) the gate gets this commit as
+      # both sides and reports no-baseline rather than a regression.
+      - name: Resolve the previous release tag (the gate's baseline)
+        id: prev
+        shell: bash
+        run: |
+          set -euo pipefail
+          current="${{ steps.t.outputs.tag }}"
+          # --merged HEAD: only releases this commit descends from, so re-releasing an older tag
+          # compares it against the tag before IT, not against a newer release.
+          prev=$(git tag -l 'bfi-v*' --sort=-v:refname --merged HEAD | grep -vx "$current" | head -1 || true)
+          if [[ -z "$prev" ]]; then
+            echo "::warning::no bfi-v* tag before ${current}: the release gate has no baseline and will report no-baseline"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            sha=$(git rev-parse --verify "${prev}^{commit}")
+            echo "baseline: ${prev} (${sha})"
+            echo "tag=${prev}" >> "$GITHUB_OUTPUT"
+            echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create the draft release
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -309,10 +343,25 @@ jobs:
           path: THIRD_PARTY_NOTICES
           if-no-files-found: error
 
+  # Matched-performance release gate: the candidate (this commit) against the previous bfi-v*
+  # tag, benched by bench-engines.yml on one runner per arch with interleaved rounds and judged
+  # by bench/release-gate.mjs (docs/bench/release-gate.md). A proven >5% decode regression fails
+  # the called workflow, which fails this job, which stops publish. Runs in dry runs too: publish
+  # needs it, and a skipped need would skip the dry run's artifact upload.
+  bench-gate:
+    needs: tag
+    uses: ./.github/workflows/bench-engines.yml
+    with:
+      bfi_a: ${{ needs.tag.outputs.prev_sha }}
+      bfi_b: ${{ github.sha }}
+      engines: true
+      profile: false
+      gate: true
+
   # Collects every leg's binaries, writes SHA256SUMS, and (unless dry_run) attaches everything
   # and publishes the release as a normal, non-draft, NOT-latest release.
   publish:
-    needs: [tag, cli]
+    needs: [tag, cli, bench-gate]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

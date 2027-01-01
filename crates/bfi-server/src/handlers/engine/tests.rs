@@ -304,6 +304,18 @@ fn regression_a_failed_generation_leaves_the_load_time_for_the_next_one() {
     assert_eq!(loaded.unreported_load_ms, 0.0);
 }
 
+#[tokio::test]
+async fn regression_a_generation_reports_the_engine_wait_and_the_prompt_split() {
+    let state = serving_engine(Scripted { cached_prompt_tokens: 5, ..Scripted::saying(&["Hel", "lo"], 7) });
+    let answer = generate(&state, "", Prompt::Raw("x".into()), SampleParams::default()).await.expect("a generation");
+    let timings = answer.usage.timings.expect("timed");
+    let queue_ms = timings.queue_ms.expect("the wait for the engine is measured, even at ~0");
+    assert!(queue_ms >= 0.0, "{queue_ms}");
+    assert_eq!(timings.forwarded_prompt_tokens, Some(2), "5 of 7 prompt tokens came from the prefix cache");
+    assert_eq!(timings.run.prompt_tokens, 7, "forwarded + cached = promptTokens");
+    assert!(timings.run.total_secs >= timings.run.decode_secs, "totalMs covers the whole call");
+}
+
 #[test]
 fn every_error_is_its_message_in_json_with_its_status() {
     for (e, status) in [

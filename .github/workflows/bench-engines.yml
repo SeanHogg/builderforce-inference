@@ -15,6 +15,12 @@
 # run time, there is no target-cpu=native in cli-release.yml either). The shipped build adds
 # `--features webgpu`. This one leaves the GPU engine out, so results stay comparable with
 # earlier runs and commits; it measures the CPU, which is also the shipped build's default.
+# Release gate: with gate=true (cli-release.yml calls this workflow with it; a manual dispatch
+# leaves it off), bench/release-gate.mjs reads the results.json of THIS job — same runner, same
+# thread count, same SHA256-pinned model files, both bfi builds measured in the same interleaved
+# rounds — and fails the job only on a proven decode regression of bfi B against bfi A: per model,
+# a median tg drop strictly over 5% with ranges that do not touch. Noisy, insufficient, invalid
+# and no-baseline evidence is reported as itself and is not a regression (docs/bench/release-gate.md).
 name: Bench engines (bfi vs llama.cpp vs ik_llama.cpp)
 
 on:
@@ -54,6 +60,54 @@ on:
         type: boolean
         required: false
         default: true
+      gate:
+        description: 'Release gate: after the bench, fail on a proven >5% decode regression of bfi B vs bfi A (bench/release-gate.mjs; off by hand)'
+        type: boolean
+        required: false
+        default: false
+  # cli-release.yml calls this for its matched-performance gate. GitHub Actions has no YAML
+  # anchors, so the shared inputs are repeated; the defaults are the dispatch ones, except that a
+  # caller that does not ask gets no decode profile (the gate needs only the engines bench).
+  workflow_call:
+    inputs:
+      bfi_a:
+        description: 'bfi commit A (baseline), any rev git can resolve in this repo'
+        required: true
+        type: string
+      bfi_b:
+        description: 'bfi commit B (candidate), any rev git can resolve in this repo'
+        required: true
+        type: string
+      rounds:
+        description: 'Samples per cell (rounds)'
+        required: false
+        type: string
+        default: '5'
+      llama_tag:
+        description: 'llama.cpp release tag (prebuilt asset and source build)'
+        required: false
+        type: string
+        default: 'b13628'
+      ik_sha:
+        description: 'ik_llama.cpp commit'
+        required: false
+        type: string
+        default: '4b410dc16a0a1a2857d2744f7e29f3e4a2145273'
+      engines:
+        description: 'Run the three-engine bench'
+        type: boolean
+        required: false
+        default: true
+      profile:
+        description: 'Run the per-op decode profile'
+        type: boolean
+        required: false
+        default: false
+      gate:
+        description: 'Release gate: after the bench, fail on a proven >5% decode regression of bfi B vs bfi A'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -90,6 +144,12 @@ jobs:
         if: ${{ !inputs.engines && !inputs.profile }}
         run: |
           echo "::error::engines and profile are both false: nothing to run. Set at least one to true."
+          exit 1
+
+      - name: Fail fast when the gate is on without the bench
+        if: ${{ inputs.gate && !inputs.engines }}
+        run: |
+          echo "::error::gate is true but engines is false: the gate reads the engines bench's results.json. Set engines to true."
           exit 1
 
       - uses: actions/checkout@v4
@@ -284,6 +344,16 @@ jobs:
             --meta "bfi_build=cargo build --release -p bfi (no RUSTFLAGS), $(rustc --version)" \
             --meta "models_sha256=$(tr '\n' ';' < models.sha256 | sed 's#models/##g')"
 
+      # The release gate (docs/bench/release-gate.md): bfi B against bfi A on the results.json of
+      # this same job — matched models, threads, rounds and machine by construction. Exits 1 on a
+      # proven regression, 2 on broken evidence (both fail the job); noisy, insufficient and
+      # no-baseline are warnings in the log, never a regression.
+      - name: Release gate (bfi B vs bfi A decode, >5% with separated ranges)
+        if: ${{ inputs.gate && inputs.engines }}
+        run: |
+          set -euo pipefail
+          node repo/bench/release-gate.mjs --results bench-out/results.json --x bfi_b --y bfi_a --out bench-out
+
       # A prefill's fixed costs (weight repack, buffers) weigh more on a short prompt: pp at three
       # lengths, with each run's peak memory and bfi's load time and retained bytes.
       - name: Prompt processing at 128, 512 and 2048 tokens, peak memory, load time
@@ -365,6 +435,7 @@ jobs:
       - name: Job summary
         if: always()
         run: |
+          if [ -f bench-out/gate.md ]; then cat bench-out/gate.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f bench-out/results.md ]; then cat bench-out/results.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f bench-out/lengths.md ]; then cat bench-out/lengths.md >> "$GITHUB_STEP_SUMMARY"; fi
           if [ -f profile-out/index.md ]; then cat profile-out/index.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -379,6 +450,8 @@ jobs:
             bench-out/results.md
             bench-out/lengths.json
             bench-out/lengths.md
+            bench-out/gate.json
+            bench-out/gate.md
             models.sha256
 
       - uses: actions/upload-artifact@v4

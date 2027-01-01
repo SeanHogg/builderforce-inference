@@ -18,7 +18,7 @@ function addonFileName(platform = process.platform, arch = process.arch) {
 
 /** The addon interface this file calls: the `INTERFACE` of `src/lib.rs`. Both change together,
  *  when what the addon exports is no longer that of the last released build with this number. */
-const INTERFACE = 4;
+const INTERFACE = 5;
 
 /** `{ BfiEngine }` over the addon at `addonPath` (default: next to this file). Throws an
  *  Error with `code` 'addon_mismatch' when that addon is from another build and has another
@@ -119,6 +119,16 @@ function engineClass(native) {
     static async expertSizes(path, options) {
       const wire = options ? JSON.stringify(options) : null;
       return JSON.parse(await answerOf((onEvent) => native.expertSizes(path, wire, onEvent)));
+    }
+
+    /** The load's own memory plan of the model file at `path` (`BfiFitReport`), from its header:
+     *  weights (a `loraAdapter` with a `dir` merged in, its F32 growth counted), K/V cache and
+     *  recurrent state, working set, a `draftModel`, and where the experts go (`expertMemory`).
+     *  `options` are those `load` will get. The CPU backend's plan (`device`): it says nothing of
+     *  a GPU allocation. Opens no device and loads nothing. */
+    static async fit(path, options) {
+      const wire = options ? JSON.stringify(options) : null;
+      return JSON.parse(await answerOf((onEvent) => native.fit(path, wire, onEvent)));
     }
 
     /** The context `load` will serve for a shape (`BfiContextShape`). */

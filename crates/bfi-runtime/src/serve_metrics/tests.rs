@@ -5,10 +5,15 @@ fn metrics(first: Option<f64>) -> ServeMetrics {
         load_ms: 12.34567,
         first_token_ms: first,
         decode_tokens_per_sec: 41.5,
+        total_ms: 250.0,
         resident_bytes: 4096,
+        held_bytes: 5120,
+        draft_bytes: 1024,
         cache_hit: true,
         prompt_tokens: 7,
         completion_tokens: 3,
+        forwarded_prompt_tokens: Some(5),
+        queue_ms: None,
         device: RunDevice::default(),
     }
 }
@@ -23,11 +28,14 @@ fn the_json_carries_every_required_serve_key() {
         v,
         json!({
             "engine": "bfi", "host": "bfi", "loadMs": 12.346, "firstTokenMs": 80.0,
-            "decodeTokensPerSec": 41.5, "residentBytes": 4096, "cacheHit": true,
-            "promptTokens": 7, "completionTokens": 3, "model": "m",
+            "decodeTokensPerSec": 41.5, "totalMs": 250.0, "residentBytes": 4096,
+            "heldBytes": 5120, "draftBytes": 1024, "cacheHit": true,
+            "promptTokens": 7, "completionTokens": 3,
+            "forwardedPromptTokens": 5, "cachedPromptTokens": 2, "model": "m",
             "device": null, "gpuBusyMs": null, "gpuPeakBytes": null
         })
     );
+    assert!(v.get("queueMs").is_none(), "no wait was measured: {v}");
 }
 
 #[test]
@@ -99,13 +107,71 @@ fn served_timings_carry_the_serve_timing_keys() {
     assert_eq!(
         timings_json(0.0, &run, RunDevice::default()),
         json!({
-            "loadMs": 0.0, "firstTokenMs": 80.0, "decodeTokensPerSec": 60.0,
+            "loadMs": 0.0, "firstTokenMs": 80.0, "decodeTokensPerSec": 60.0, "totalMs": 130.0,
             "cacheHit": true, "promptTokens": 7, "completionTokens": 3,
             "device": null, "gpuBusyMs": null, "gpuPeakBytes": null
         })
     );
     let none = timings_json(12.0, &GenerationTiming { first_token_ms: None, ..run }, RunDevice::default());
     assert!(none.get("firstTokenMs").is_none(), "{none}");
+}
+
+#[test]
+fn regression_forwarded_and_cached_prompt_tokens_sum_to_the_prompt() {
+    let run = GenerationTiming { prompt_tokens: 7, generated: 3, first_token_ms: Some(80.0), decode_secs: 0.05, total_secs: 0.13, cache_hit: false, unforwarded: 0 };
+    // No cache hit: every prompt token was forwarded.
+    let v = served_timings_json(0.0, &run, RunDevice::default(), Some(1.25), Some(7));
+    assert_eq!(
+        (&v["forwardedPromptTokens"], &v["cachedPromptTokens"], &v["promptTokens"], &v["cacheHit"]),
+        (&json!(7), &json!(0), &json!(7), &json!(false)),
+        "{v}"
+    );
+    assert_eq!(v["queueMs"], 1.25, "{v}");
+    // A partial hit: 5 of 7 prompt tokens came from the prefix cache.
+    let v = served_timings_json(0.0, &GenerationTiming { cache_hit: true, ..run }, RunDevice::default(), None, Some(2));
+    assert_eq!((&v["forwardedPromptTokens"], &v["cachedPromptTokens"], &v["cacheHit"]), (&json!(2), &json!(5), &json!(true)), "{v}");
+    assert_eq!(
+        v["forwardedPromptTokens"].as_u64().unwrap() + v["cachedPromptTokens"].as_u64().unwrap(),
+        v["promptTokens"].as_u64().unwrap(),
+        "{v}"
+    );
+    assert!(v.get("queueMs").is_none(), "an unmeasured wait is left out: {v}");
+}
+
+#[test]
+fn regression_the_prompt_split_is_left_out_when_the_forwarded_count_was_not_measured() {
+    let run = GenerationTiming { prompt_tokens: 7, generated: 3, first_token_ms: Some(80.0), decode_secs: 0.05, total_secs: 0.13, cache_hit: true, unforwarded: 0 };
+    let v = served_timings_json(0.0, &run, RunDevice::default(), Some(0.5), None);
+    assert!(v.get("forwardedPromptTokens").is_none() && v.get("cachedPromptTokens").is_none(), "{v}");
+    assert_eq!(metrics(None).cached_prompt_tokens(), Some(2), "7 prompt tokens, 5 forwarded");
+    assert_eq!(ServeMetrics { forwarded_prompt_tokens: None, ..metrics(None) }.cached_prompt_tokens(), None);
+}
+
+#[test]
+fn regression_held_and_draft_bytes_follow_the_engines_held_memory_definition() {
+    // No draft: all held memory is resident, draftBytes 0.
+    let without = ServeMetrics { held_bytes: 4096, draft_bytes: 0, ..metrics(None) };
+    let v = without.to_json(&[]);
+    assert_eq!((&v["residentBytes"], &v["heldBytes"], &v["draftBytes"]), (&json!(4096), &json!(4096), &json!(0)), "{v}");
+    // A draft present: it holds its weights and K/V beside the resident bytes.
+    let with = ServeMetrics { held_bytes: 4096 + 1024, draft_bytes: 1024, ..without };
+    let v = with.to_json(&[]);
+    assert_eq!((&v["residentBytes"], &v["heldBytes"], &v["draftBytes"]), (&json!(4096), &json!(5120), &json!(1024)), "{v}");
+}
+
+#[test]
+fn regression_total_ms_covers_the_whole_call_and_the_clock_stays_the_one_clock() {
+    let run = GenerationTiming { prompt_tokens: 7, generated: 3, first_token_ms: Some(80.0), decode_secs: 0.05, total_secs: 0.13, cache_hit: true, unforwarded: 0 };
+    let v = served_timings_json(2.5, &run, RunDevice::default(), Some(1.0), Some(7));
+    let total_ms = v["totalMs"].as_f64().unwrap();
+    assert_eq!(total_ms, 130.0, "prefill + decode + the work after the loop: {v}");
+    assert!(v["firstTokenMs"].as_f64().unwrap() <= total_ms, "the first token is inside the call: {v}");
+    assert!(v["queueMs"].as_f64().unwrap() <= v["loadMs"].as_f64().unwrap() + total_ms, "the queue is before, not inside, the work: {v}");
+    // The clock measures in seconds; totalMs is that measure, nothing re-timed.
+    let m = metrics(Some(80.0));
+    assert_eq!(m.to_json(&[])["totalMs"], 250.0);
+    let none = GenerationTiming { first_token_ms: None, total_secs: 0.5, ..run };
+    assert_eq!(timings_json(0.0, &none, RunDevice::default())["totalMs"], 500.0, "an empty generation still ran the whole call");
 }
 
 #[test]

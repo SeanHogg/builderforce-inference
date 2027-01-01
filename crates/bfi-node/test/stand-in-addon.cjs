@@ -33,4 +33,13 @@ const expertSizes = (path, options, onEvent) => {
   sizedWith.push(options);
   setImmediate(onEvent, ...sizes.get(path));
 };
-module.exports = { INTERFACE: 4, probes, support, engines, createEngine, sizes, sizedWith, expertSizes };
+
+/** What `fit` answers for a path: `[kind, payload]`. */
+const fits = new Map();
+/** The options of each `fit`, as they arrived. */
+const fitWith = [];
+const fit = (path, options, onEvent) => {
+  fitWith.push(options);
+  setImmediate(onEvent, ...fits.get(path));
+};
+module.exports = { INTERFACE: 5, probes, support, engines, createEngine, sizes, sizedWith, expertSizes, fits, fitWith, fit };

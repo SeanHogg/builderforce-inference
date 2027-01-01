@@ -15,16 +15,17 @@ use bfi_runtime::{format_bytes, place_experts, ExpertMemory, HostPlan, Limits, M
 use crate::errors::{classify, error, EngineError, Kind};
 use crate::load_options::LoadOptions;
 
-/// What this process says, where `load` is not told.
+/// What this process says, where `load` is not told. `pub(crate)` for [`crate::fit`], which
+/// places experts by the same rule.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-mod process {
+pub(crate) mod process {
     use bfi_runtime::{ExpertMemory, Limits};
 
-    pub(super) fn setting() -> anyhow::Result<ExpertMemory> {
+    pub(crate) fn setting() -> anyhow::Result<ExpertMemory> {
         ExpertMemory::from_env()
     }
 
-    pub(super) fn limits() -> Limits {
+    pub(crate) fn limits() -> Limits {
         Limits::now()
     }
 
@@ -66,11 +67,11 @@ pub(crate) mod process {
         pub(crate) static AVAILABLE: Arc<AtomicU64> = Arc::new(AtomicU64::new(u64::MAX));
     }
 
-    pub(super) fn setting() -> anyhow::Result<ExpertMemory> {
+    pub(crate) fn setting() -> anyhow::Result<ExpertMemory> {
         Ok(ExpertMemory::Auto)
     }
 
-    pub(super) fn limits() -> Limits {
+    pub(crate) fn limits() -> Limits {
         LIMITS.get()
     }
 
@@ -81,7 +82,7 @@ pub(crate) mod process {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn setting(opts: &LoadOptions) -> Result<ExpertMemory, EngineError> {
+pub(crate) fn setting(opts: &LoadOptions) -> Result<ExpertMemory, EngineError> {
     match opts.asked_expert_memory()? {
         Some(asked) => Ok(asked),
         None => process::setting().map_err(|e| classify(Kind::LoadFailed, &e)),
@@ -181,6 +182,22 @@ impl Room {
         Self { need, cap, cache, cache_asked, draft }
     }
 
+    /// What a load expects beside the model itself: its draft, and its prefix cache when one was
+    /// asked for (the default size is a limit that nobody chose). The placement of the experts is
+    /// planned with this much spoken for ([`place_experts`]'s `planned`), by `from_file` and by
+    /// [`crate::fit`] alike.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn planned_beside(&self) -> u64 {
+        self.draft.saturating_add(if self.cache_asked { self.cache } else { 0 })
+    }
+
+    /// What a draft model is expected to take (its file and what the model takes beside its
+    /// weights): nothing without one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn draft(&self) -> u64 {
+        self.draft
+    }
+
     /// Every expert in memory.
     pub(crate) fn resident(self, sizes: &ExpertSizes) -> Settled {
         let experts = Experts::Resident { file_bytes: sizes.total_bytes, token_bytes: sizes.token_bytes };
@@ -248,7 +265,7 @@ pub(crate) fn from_file(
     };
     let setting = setting(opts)?;
     // A draft that finds no room is refused later, and the model runs without it.
-    let planned = room.draft.saturating_add(if room.cache_asked { room.cache } else { 0 });
+    let planned = room.planned_beside();
     let limits = process::limits();
     let plan = HostPlan { load: room.need, planned, cap: room.cap, limits };
     let Place::Disk(bytes) = place_experts(setting, sizes, plan).map_err(refused)? else {
@@ -266,7 +283,7 @@ pub(crate) fn from_file(
 
 /// The refusal in the words of a host whose settings are options of `load`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refused(why: MemoryRefusal) -> EngineError {
+pub(crate) fn refused(why: MemoryRefusal) -> EngineError {
     let said = match why {
         MemoryRefusal::NotEvenPaged { needs, may_take } => format!(
             "the model does not fit, not even with its experts read from disk: that needs {}, and it may take {} now; \

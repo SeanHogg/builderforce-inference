@@ -148,7 +148,11 @@ const KNOWN_ACTIONS = [
   'actions/checkout', 'actions/download-artifact', 'actions/setup-node', 'actions/upload-artifact', 'dtolnay/rust-toolchain',
   'Swatinem/rust-cache', './.github/actions/crate-notices', './.github/actions/macos-signing', './.github/actions/windows-signing',
 ];
-const unknownActions = (text) => [...text.matchAll(/^\s*(?:- )?uses: *['"]?([^\s'"@]+)/gm)].map((m) => m[1]).filter((action) => !KNOWN_ACTIONS.includes(action));
+/** Reusable workflows of this repository a workflow may call (cli-release.yml's bench gate). Not
+ * actions: the `action.yml` check below does not apply; each is checked to publish nothing. */
+const KNOWN_CALLS = ['./.github/workflows/bench-engines.yml'];
+const unknownActions = (text) =>
+  [...text.matchAll(/^\s*(?:- )?uses: *['"]?([^\s'"@]+)/gm)].map((m) => m[1]).filter((action) => !KNOWN_ACTIONS.includes(action) && !KNOWN_CALLS.includes(action));
 
 /** What a `gh` command may be without a guard: one that only reads. */
 const GH_READS = /^gh (release (view|download|list)\b|api\b(?!.*\s(-X|--method|-f|-F|--field|--raw-field|--input)\b))/;
@@ -188,6 +192,10 @@ test('the actions of this repository publish nothing', () => {
     assert.equal(releases(text), false, action);
     assert.deepEqual(unknownActions(text), [], action);
   }
+});
+
+test('the reusable workflows this repository calls publish nothing', () => {
+  for (const call of KNOWN_CALLS) assert.equal(releases(workflowText(call.split('/').pop())), false, call);
 });
 
 for (const { file, dry, tag, gate, jobs: releasing, conditions = {} } of RELEASES) {

@@ -128,14 +128,17 @@ impl IntoResponse for ApiError {
 
 /// Run `f` on the loaded engine (loading `model` first when needed), holding the engine
 /// for its duration. `gone` is asked once the engine is free, before any load or prefill:
-/// a request whose client has left by then does nothing.
+/// a request whose client has left by then does nothing. The wait for the engine is
+/// recorded ([`spans::EngineWait`]) for the generation to report as `queueMs`.
 pub(crate) fn with_loaded<T>(
     state: &AppState,
     model: &str,
     gone: impl FnOnce() -> bool,
     f: impl FnOnce(&mut Loaded) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
+    let waiting = std::time::Instant::now();
     let mut slot = state.inner.engine.lock();
+    let _wait = spans::EngineWait::acquired(waiting);
     if gone() {
         return Err(ApiError::ClientGone);
     }

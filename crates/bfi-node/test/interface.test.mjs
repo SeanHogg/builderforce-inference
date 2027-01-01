@@ -16,7 +16,7 @@ test('an addon of another build is refused by name, with what to do', () => {
       const file = join(dir, `${name}.cjs`);
       writeFileSync(file, `module.exports = ${exported};`);
       assert.throws(() => loadBfiNode(file), (e) => {
-        assert.ok(e.message.startsWith(`engine_error: ${file} has addon interface ${found}, but index.js needs 4`), e.message);
+        assert.ok(e.message.startsWith(`engine_error: ${file} has addon interface ${found}, but index.js needs 5`), e.message);
         assert.equal(e.code, 'addon_mismatch');
         assert.match(e.message, /Install both from the same build/);
         return true;
