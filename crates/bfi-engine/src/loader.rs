@@ -244,18 +244,23 @@ pub async fn load(
     mut opts: LoadOptions,
 ) -> Result<Loaded, EngineError> {
     opts.check()?;
-    let adapter = match opts.lora_adapter.take() {
-        Some(spec) => Some(crate::adapter::read(&spec, source, on_progress).await?),
-        None => None,
+    let (adapter, first) = match opts.lora_adapter.take() {
+        Some(spec) => {
+            let (adapter, first) = crate::adapter::read(&spec, source, on_progress).await?;
+            (Some(adapter), first)
+        }
+        None => (None, None),
     };
+    // A chunk read past the adapter's end is the base's first: it leads the base's stream.
+    let mut source = crate::adapter::Prefixed::new(first, source);
     let draft = opts.draft_model;
     let draft_opts = opts.for_draft();
-    let mut loaded = load_one(device, profile, source, total_bytes, on_progress, opts, adapter.clone()).await?;
+    let mut loaded = load_one(device, profile, &mut source, total_bytes, on_progress, opts, adapter.clone()).await?;
     loaded.lora = adapter.as_deref().map(LoraSummary::of);
     if let Some(spec) = draft {
         let beside = device.for_draft(loaded.model.backend());
         let room = loaded.beside(profile, &spec);
-        match load_one(&beside, &room, source, spec.total_bytes, on_progress, draft_opts, None).await {
+        match load_one(&beside, &room, &mut source, spec.total_bytes, on_progress, draft_opts, None).await {
             Ok(draft) => loaded.attach_draft(draft),
             Err(e) => loaded.draft_status = Some(DraftStatus::Refused(e)),
         }

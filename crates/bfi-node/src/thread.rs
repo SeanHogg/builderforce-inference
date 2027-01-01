@@ -81,6 +81,15 @@ pub fn report_on_thread(name: String, asker: Events, work: impl FnOnce() -> Resu
     }
 }
 
+/// `work` (a header read from disk, on a `report_on_thread` thread) with its panic caught:
+/// the answer is `work`'s, a panic the `engine_error:` either file read gives
+/// (`reading {path} panicked: …`), either error as its string.
+pub fn catch_read<T>(path: &str, work: impl FnOnce() -> Result<T, EngineError>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|panic| Err(error(Kind::Engine, format!("reading {path} panicked: {}", panic_message(&*panic)))))
+        .map_err(|e| e.to_string())
+}
+
 pub enum Command {
     Load {
         total_bytes: f64,

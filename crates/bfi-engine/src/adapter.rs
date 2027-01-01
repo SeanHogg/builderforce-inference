@@ -91,16 +91,23 @@ pub const MAX_ADAPTER_BYTES: u64 = 2 << 30;
 const INITIAL_ADAPTER_CAPACITY: usize = 16 << 20;
 
 /// Read the adapter's safetensors (the first stream on `source`) and build the adapter.
+///
+/// Reading stops once the declared `totalBytes` arrived: what follows is the base's, never
+/// the adapter's. The adapter stream's own end marker, when the host sends one, is taken
+/// (it is the adapter stream's; the base's read must start at the base). A chunk there
+/// instead — a host that does not mark stream ends — is the base's first: returned with the
+/// adapter, for [`Prefixed`] to hand the base's read ahead of the rest of the stream.
 pub(crate) async fn read(
     spec: &LoraSpec,
     source: &mut impl ByteSource,
     on_progress: &mut dyn FnMut(f64, f64),
-) -> Result<Arc<LoraAdapter>, EngineError> {
+) -> Result<(Arc<LoraAdapter>, Option<Vec<u8>>), EngineError> {
     let total = declared_bytes(spec.total_bytes)?;
     let refused = |e: bfi_models::LoraError| error(Kind::AdapterRefused, e);
     let config = LoraConfig::from_value(&spec.config).map_err(refused)?;
     let mut bytes = Vec::with_capacity(total.min(INITIAL_ADAPTER_CAPACITY));
-    while let Some(chunk) = source.next_chunk().await? {
+    while bytes.len() < total {
+        let Some(chunk) = source.next_chunk().await? else { break };
         if bytes.len() + chunk.len() > total {
             return Err(error(
                 Kind::LoadFailed,
@@ -117,11 +124,45 @@ pub(crate) async fn read(
             format!("the adapter stream ended at {} of {} bytes", bytes.len(), spec.total_bytes),
         ));
     }
+    let first = source.next_chunk().await?;
     let adapter = LoraAdapter::from_parts(config, &bytes).map_err(refused)?;
-    Ok(Arc::new(match &spec.architecture {
+    let adapter = Arc::new(match &spec.architecture {
         Some(arch) => adapter.with_architecture(arch.clone()),
         None => adapter,
-    }))
+    });
+    Ok((adapter, first))
+}
+
+/// The stream as the base's read gets it after an adapter: the chunk the adapter's read took
+/// past its end — a host that did not mark the adapter stream's end had the base's first
+/// chunk there — before all that `inner` still has.
+pub(crate) struct Prefixed<'s, S: ByteSource + ?Sized> {
+    first: Option<Vec<u8>>,
+    inner: &'s mut S,
+}
+
+impl<'s, S: ByteSource + ?Sized> Prefixed<'s, S> {
+    pub(crate) fn new(first: Option<Vec<u8>>, inner: &'s mut S) -> Self {
+        Self { first, inner }
+    }
+}
+
+impl<S: ByteSource + ?Sized> ByteSource for Prefixed<'_, S> {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        match self.first.take() {
+            Some(chunk) => Ok(Some(chunk)),
+            None => self.inner.next_chunk().await,
+        }
+    }
+
+    async fn skip_rest(&mut self) -> Result<(), EngineError> {
+        self.first = None;
+        self.inner.skip_rest().await
+    }
+
+    fn still_wanted(&self) -> Result<(), EngineError> {
+        self.inner.still_wanted()
+    }
 }
 
 /// The capacity the adapter buffer grows to so `needed` bytes fit: doubling (amortised
@@ -217,19 +258,37 @@ mod tests {
         let bytes = safetensors();
         let mut source = Streams(vec![Some(bytes.clone()), None, Some(vec![9, 9])]);
         let mut seen = Vec::new();
-        let adapter = block_on(read(&spec(bytes.len() as f64, json!({ "r": 1, "lora_alpha": 2 })), &mut source, &mut |l, t| seen.push((l, t))))
+        let (adapter, first) = block_on(read(&spec(bytes.len() as f64, json!({ "r": 1, "lora_alpha": 2 })), &mut source, &mut |l, t| seen.push((l, t))))
             .unwrap();
         assert_eq!(LoraSummary::of(&adapter), LoraSummary { targets: 1, rank: 1, scale: 2.0 });
         assert_eq!(LoraSummary::of(&adapter).to_json(), json!({ "targets": 1, "rank": 1, "scale": 2.0 }));
         assert_eq!(seen, vec![(bytes.len() as f64, bytes.len() as f64)]);
+        assert_eq!(first, None, "the adapter stream's own end marker is the read's, taken");
         assert_eq!(source.0, vec![Some(vec![9, 9])], "the base GGUF's stream is left for the base");
+    }
+
+    #[test]
+    fn regression_exact_adapter_bytes_stop_the_read_and_the_base_stays_the_loads() {
+        let bytes = safetensors();
+        // No end marker between the adapter's bytes and the base's (a host that does not mark
+        // stream ends): the read stops at the declared bytes. Once it read on and refused the
+        // base's first chunk as "the adapter stream runs past its declared bytes".
+        let mut source = Streams(vec![Some(bytes.clone()), Some(vec![9, 9])]);
+        let (adapter, first) = block_on(read(&spec(bytes.len() as f64, json!({ "r": 1 })), &mut source, &mut |_, _| {})).unwrap();
+        assert_eq!(LoraSummary::of(&adapter).targets, 1);
+        assert_eq!(first, Some(vec![9, 9]), "the base's first chunk is kept for the base's read");
+        assert!(source.0.is_empty(), "nothing past it was touched");
+        // Through `Prefixed` the base's read sees the base whole: its first chunk, then the rest.
+        let mut prefixed = Prefixed::new(first, &mut source);
+        assert_eq!(block_on(prefixed.next_chunk()).unwrap(), Some(vec![9, 9]));
+        assert_eq!(block_on(prefixed.next_chunk()).unwrap(), None);
     }
 
     #[test]
     fn a_bad_adapter_request_is_refused_not_dropped() {
         let bytes = safetensors();
         let run = |s: LoraSpec, stream: Vec<u8>| block_on(read(&s, &mut Streams(vec![Some(stream), None]), &mut |_, _| {}));
-        let refused = |r: Result<Arc<LoraAdapter>, EngineError>| r.err().unwrap();
+        let refused = |r: Result<(Arc<LoraAdapter>, Option<Vec<u8>>), EngineError>| r.err().unwrap();
         assert_eq!(refused(run(spec(0.0, json!({ "r": 1 })), bytes.clone())).kind, Kind::AdapterRefused);
         assert_eq!(refused(run(spec(bytes.len() as f64, json!({ "r": 1, "use_dora": true })), bytes.clone())).kind, Kind::AdapterRefused);
         assert_eq!(refused(run(spec(bytes.len() as f64, json!({ "r": 2 })), bytes.clone())).kind, Kind::AdapterRefused, "rank mismatch");

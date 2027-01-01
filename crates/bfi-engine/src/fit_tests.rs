@@ -130,9 +130,12 @@ fn an_adapter_is_the_base_weights_and_the_f32_merge_growth() {
     let file = OnDisk::new(&bytes);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("adapter_config.json"), json!({ "r": 1 }).to_string()).unwrap();
+    // The toy packs a matrix only when its rows are whole Q4_K blocks: the 256-wide down
+    // projections are packed, the 128-wide q/k/v stay F32 — and a target held F32 merged as
+    // f32 grows nothing. The packed target is `mlp.down_proj` (`blk.0.ffn_down.weight`).
     let safetensors = write_f32_tensors(&[
-        ("model.layers.0.self_attn.q_proj.lora_A.weight", vec![1, 128], vec![0.1; 128]),
-        ("model.layers.0.self_attn.q_proj.lora_B.weight", vec![128, 1], vec![0.1; 128]),
+        ("model.layers.0.mlp.down_proj.lora_A.weight", vec![1, 256], vec![0.1; 256]),
+        ("model.layers.0.mlp.down_proj.lora_B.weight", vec![128, 1], vec![0.1; 128]),
     ]);
     std::fs::write(dir.path().join("adapter_model.safetensors"), &safetensors).unwrap();
 
@@ -141,9 +144,9 @@ fn an_adapter_is_the_base_weights_and_the_f32_merge_growth() {
     let adapter = LoraAdapter::from_dir(dir.path()).unwrap();
     let growth = adapter.extra_bytes(&header);
     assert!(growth > 0, "a packed target merged as f32 grows");
-    // The adapter itself — A[1,128] and B[128,1] as f32 — is held while it merges.
+    // The adapter itself — A[1,256] and B[128,1] as f32 — is held while it merges.
     let held = adapter.held_bytes();
-    assert_eq!(held, (128 + 128) * 4);
+    assert_eq!(held, (256 + 128) * 4);
     assert_eq!(told["breakdown"]["loraMergeBytes"].as_u64().unwrap(), growth, "the load's own merge figure");
     assert_eq!(told["breakdown"]["loraAdapterBytes"].as_u64().unwrap(), safetensors.len() as u64);
     assert_eq!(told["unknowns"], json!([]), "the adapter was read: nothing is unknown");
