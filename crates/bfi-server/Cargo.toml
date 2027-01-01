@@ -11,6 +11,7 @@ default = []
 webgpu = ["bfi-runtime/webgpu"]
 
 [dependencies]
+bfi-store = { path = "../bfi-store" }
 bfi-runtime = { path = "../bfi-runtime" }
 bf-home = { path = "../bf-home" }
 bfi-gguf = { path = "../bfi-gguf" }

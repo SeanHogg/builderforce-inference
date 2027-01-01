@@ -397,6 +397,7 @@ dependencies = [
  "bfi-gguf",
  "bfi-runtime",
  "bfi-server",
+ "bfi-store",
  "clap",
  "hex",
  "serde",
@@ -521,6 +522,7 @@ dependencies = [
  "bf-home",
  "bfi-gguf",
  "bfi-runtime",
+ "bfi-store",
  "futures-core",
  "http-body-util",
  "parking_lot",
@@ -531,6 +533,18 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+]
+
+[[package]]
+name = "bfi-store"
+version = "2026.12.35"
+dependencies = [
+ "anyhow",
+ "bfi-gguf",
+ "bfi-runtime",
+ "serde",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

@@ -25,6 +25,7 @@ webgpu = ["bfi-server/webgpu", "bfi-runtime/webgpu"]
 
 [dependencies]
 bfi-server = { path = "../bfi-server" }
+bfi-store = { path = "../bfi-store" }
 bfi-runtime = { path = "../bfi-runtime" }
 bfi-gguf = { path = "../bfi-gguf" }
 bfi-core = { path = "../bfi-core" }

@@ -44,7 +44,7 @@ fn is_named(file: &Path, name: &str) -> bool {
 /// The `bfi ls` rows of the models in `scan`, in their order. One whose name may mean another
 /// model too has its path, which `bfi run` and `bfi rm` take, and says when it is the one that
 /// its name runs: asked of the resolution `bfi run` uses, never guessed from the order.
-pub(crate) fn ls_lines(scan: &StoreScan) -> Vec<String> {
+pub fn ls_lines(scan: &StoreScan) -> Vec<String> {
     let named = Named::all(scan);
     let row = |m: &StoreEntry| {
         let line = ls_line(m);

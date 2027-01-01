@@ -76,7 +76,7 @@ fn cmd_pull(spec_raw: &str) -> Result<()> {
     if hf::looks_like_path(&spec.repo) {
         bail!("pull expects a Hugging Face repo[:quant] or alias, got {}", spec.repo);
     }
-    let path = hf::pull_into(&models_dir(), &spec, &hf::resolve_remote(&spec)?)?;
+    let path = hf::pull_into_store(&models_dir(), &spec)?;
     println!("pulled {}", path.display());
     Ok(())
 }

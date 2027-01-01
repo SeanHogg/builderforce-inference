@@ -6,7 +6,7 @@ use bfi_runtime::scan_store;
 use super::super::test_server::{Reply, TestServer};
 use super::super::match_quant_file;
 use super::*;
-use crate::store::{list_store, remove_from_store};
+use crate::{list_store, remove_from_store};
 
 const FIRST: &str = "m-00001-of-00002.gguf";
 const SECOND: &str = "m-00002-of-00002.gguf";
@@ -158,7 +158,7 @@ fn regression_a_remote_estimate_has_the_weights_of_every_part() {
     // regression: `bfi fit` sized the picked file alone.
     let parts = model();
     let server = TestServer::replying(parts.map(|part| ("200 OK", part)).into());
-    let header = crate::fit::header_from_remote(&remote(&server.url, parts)).unwrap();
+    let header = crate::hf::header_from_remote(&remote(&server.url, parts)).unwrap();
     assert_eq!(header.weight_bytes().unwrap(), 20);
     assert_eq!(server.ranges().len(), 2);
 }

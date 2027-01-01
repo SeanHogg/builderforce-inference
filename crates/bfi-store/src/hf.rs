@@ -3,10 +3,12 @@
 //! repo listing (tree pages and their types) is [`tree`]; `Link` header paging and its
 //! origin check are [`link`].
 
+use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
-use bfi_gguf::PartName;
+use anyhow::{anyhow, Context, Result};
+use bfi_gguf::{ModelHeader, PartName, HEADER_HINT_BYTES};
 use bfi_runtime::AliasMap;
 
 mod download;
@@ -140,6 +142,27 @@ pub fn resolve_remote(spec: &ModelSpec) -> Result<Vec<RemoteFile>> {
             )
         })?;
     parts::all_files(picked, files, &spec.repo)
+}
+
+/// The one complete pull: the model `spec` names resolved ([`resolve_remote`]) and pulled
+/// into `models_dir` ([`pull_into`]). The path the model is opened by.
+pub fn pull_into_store(models_dir: &Path, spec: &ModelSpec) -> Result<PathBuf> {
+    pull_into(models_dir, spec, &resolve_remote(spec)?)
+}
+
+/// The header alone, by HTTP ranges of [`HEADER_HINT_BYTES`], so a fit estimate works before
+/// a pull. It is that of all `files`, one model's ([`resolve_remote`]).
+pub fn header_from_remote(files: &[RemoteFile]) -> Result<ModelHeader> {
+    let read = |file: &RemoteFile| ModelHeader::from_reader(ranged_reader(&file.url, file.size, HEADER_HINT_BYTES));
+    let first = files.first().context("the model has no files")?;
+    let by_path: HashMap<&Path, &RemoteFile> = files.iter().map(|file| (Path::new(&file.path), file)).collect();
+    let part = |path: &Path| match by_path.get(path) {
+        Some(file) => read(file),
+        None => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+    };
+    read(first)
+        .and_then(|header| header.with_parts(Path::new(&first.path), part))
+        .with_context(|| format!("GGUF header from {}", first.url))
 }
 
 #[cfg(test)]

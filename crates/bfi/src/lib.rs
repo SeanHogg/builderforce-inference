@@ -9,7 +9,6 @@ pub mod bench_kernel;
 pub mod cli;
 pub mod commands;
 pub mod fit;
-pub mod hf;
 pub mod licenses;
 pub mod ollama;
 pub mod ps;
@@ -18,6 +17,8 @@ pub mod store;
 mod tune;
 pub mod verify;
 
+/// Hugging Face resolve and download: [`bfi_store`]'s, re-exported.
+pub use bfi_store::hf;
 pub use cli::{Cli, Commands};
 
 use anyhow::Result;

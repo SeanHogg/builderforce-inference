@@ -1,0 +1,20 @@
+[package]
+name = "bfi-store"
+description = "Model store operations shared by the bfi CLI and server: Hugging Face resolve and download, store listing and removal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bfi-runtime = { path = "../bfi-runtime" }
+bfi-gguf = { path = "../bfi-gguf" }
+anyhow.workspace = true
+serde.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

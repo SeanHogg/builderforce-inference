@@ -286,6 +286,7 @@ prints a generated one (it is also the `token` in `bfi.json`).
 | `crates/bfi-node` | The Node addon, `@seanhogg/bfi-node` |
 | `crates/bfi-web` | The browser build, `@seanhogg/bfi-web` |
 | `crates/bfi-server` | OpenAI / Anthropic / Ollama HTTP API |
+| `crates/bfi-store` | Model store operations shared by the CLI and server: Hugging Face resolve and resumable hashed download, store listing and removal |
 | `crates/bfi` | CLI: `pull`, `run`, `serve`, `ps`, `fit`, `ls`, `rm`, `bench`, `bench-agent`, `bench-kernel`, `tune`, `import-ollama` |
 | `crates/bf-context` | Loopback context service used by BuilderForce Desktop and the Builderforce extension |
 | `crates/bf-teach` | `bf-teach-helper`: records a program's UI actions and replays them, over JSON lines on stdin/stdout (Windows and macOS) |

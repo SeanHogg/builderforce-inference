@@ -103,7 +103,7 @@ fn regression_ls_tells_models_of_one_name_apart_and_says_which_one_runs() {
         // The path as the store has it, which is what `bfi rm` and `bfi run` take.
         assert_eq!(told[0].1, format!("{}  (bfi run bfi_ls_twin loads this one)", told[0].0.display()));
         assert_eq!(told[1].1, told[1].0.display().to_string());
-        assert_eq!(resolve_in_store(store.path(), "bfi_ls_twin").unwrap().path, first);
+        assert_eq!(scan_store(store.path()).unwrap().resolve("bfi_ls_twin").unwrap().path, first);
         assert_eq!(remove_from_store(store.path(), &told[1].1).unwrap(), second);
         assert_eq!(told_apart(&store), [(first, String::new())], "one of its name again");
     }
