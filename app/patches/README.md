@@ -30,7 +30,7 @@ terms prompt when absent. The Windows installer check launches a fresh profile t
 startup failures that inspecting the packaged files cannot detect.
 
 `009-network-guard.patch` calls the network guard (`../overlay/src/vs/platform/networkGuard`) from upstream: at
-startup in the main process, in the bootstrap of every utility process, in front of both session request listeners
+startup in the main process, in the bootstrap of every utility process, in front of every session request listener
 and around the shared process's Electron requests. The patch holds only those calls; the code is in the overlay.
 
 `006-keep-user-data-folder.patch` keeps user data in the `Synapse` folder. Upstream names the

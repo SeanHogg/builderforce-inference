@@ -74,6 +74,26 @@ diff --git a/src/vs/platform/browserView/electron-main/browserSession.ts b/src/v
  			let uri: URI;
  			try {
  				uri = URI.parse(details.url, true);
+diff --git a/src/vs/platform/webContentExtractor/electron-main/webPageLoader.ts b/src/vs/platform/webContentExtractor/electron-main/webPageLoader.ts
+--- a/src/vs/platform/webContentExtractor/electron-main/webPageLoader.ts
++++ b/src/vs/platform/webContentExtractor/electron-main/webPageLoader.ts
+@@ -14,6 +14,7 @@
+ import { localize } from '../../../nls.js';
+ import { ILogService } from '../../log/common/log.js';
+ import { IAgentNetworkFilterService } from '../../networkFilter/common/networkFilterService.js';
++import { guardSession } from '../../networkGuard/electron-main/sessionGuard.js';
+ import { IWebContentExtractorOptions, WebContentExtractResult } from '../common/webContentExtractor.js';
+ import { AXNode, convertAXTreeToMarkdown } from './cdpAccessibilityDomain.js';
+ 
+@@ -96,7 +97,7 @@
+ 			.on('will-redirect', this.onRedirect.bind(this))
+ 			.on('select-client-certificate', (event) => event.preventDefault());
+ 
+-		this._window.webContents.session.webRequest.onBeforeRequest(
++		guardSession(this._window.webContents.session,
+ 			this.onBeforeRequest.bind(this));
+ 
+ 		this._window.webContents.session.webRequest.onBeforeSendHeaders(
 diff --git a/src/vs/code/electron-main/app.ts b/src/vs/code/electron-main/app.ts
 --- a/src/vs/code/electron-main/app.ts
 +++ b/src/vs/code/electron-main/app.ts
