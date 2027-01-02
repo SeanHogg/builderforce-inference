@@ -10,6 +10,44 @@ BuilderForce Desktop.exe directly and uses its embedded BuilderForce logo. Clear
 or pass `/MERGETASKS=!desktopicon` for unattended installs. Setup remembers earlier choices.
 The first-run Welcome page offers **New Project from Starter** without a Copilot login.
 
+## Browser and network protection
+
+The browser is upstream's own (`workbench.action.browser.open`; tabs, history, find, permissions). BuilderForce puts a
+network guard in front of it and of the rest of the app: a connection that leaves this computer is refused unless
+its host is approved.
+
+| `security.network.access` | Reaches |
+|---|---|
+| `approved` (default) | This computer and `security.network.approvedHosts` (default: BuilderForce only) |
+| `local` | This computer only |
+| `open` | Everything |
+
+When `builderforce.inferenceMode` is `local-only`, the person's approvals are suspended: only this computer and
+BuilderForce (needed for sign-in) are reachable. Both settings are application-scoped, so a folder cannot change them.
+
+The status bar shows the state. A blocked page or extension request asks once whether to approve the host. What a page
+loads from other hosts is only listed, under **Review Blocked Connections**. The list holds hosts, never addresses,
+stays in the user data folder and is emptied at each start.
+
+| Traffic | Where it is checked |
+|---|---|
+| Workbench, webviews, browser pages (http, https, WebSocket, service workers) | `sessionGuard.ts`, on every Electron session |
+| Extensions, and the main and utility processes | `networkGuard.ts`, on Node's sockets and `fetch` |
+| Extension gallery and downloads (Electron `net` in the shared process) | `guardRawRequest`, on each request and redirect |
+
+Without a readable policy, only this computer is reachable. An extension that talks to a model provider, and a model
+download from Hugging Face, need their hosts approved. The address bar does not search until a search engine is chosen.
+
+Not covered, so this is **not** a replacement for an operating system firewall:
+
+- Programs that run as their own process: terminal commands, Git, language servers, MCP servers and `bfi`.
+- Worker threads of an extension, and an extension that sets out to evade the guard. Extensions have the person's rights.
+- Extension requests sent with Node's `http` through a proxy: the guard sees the proxy, so approving the proxy approves them.
+- WebRTC in a webview while access is `approved`. Browser pages cannot open direct UDP connections, and in `local` nothing can.
+
+Tests: `scripts/network-guard.test.mjs` (rules and real sockets) and `scripts/session-guard.electron.mjs` (a real Electron
+session). `.github/workflows/desktop-guard.yml` runs them and type-checks the patched upstream on each change to `app/`.
+
 ## Files
 
 | Path | Purpose |
@@ -17,6 +55,7 @@ The first-run Welcome page offers **New Project from Starter** without a Copilot
 | `upstream.json` | The pinned upstream tag (`vscodeTag`). Confirm the tag exists and still matches the extension's `chatSessionsProvider` proposal before the first CI build. |
 | `product.json` | Merged over upstream's `product.json`: names, ids, `synapse:` URL scheme, Open VSX gallery (`serviceUrl`, `itemUrl`, `resourceUrlTemplate`; `controlUrl`/`latestUrlTemplate` are deliberately omitted, as their Open VSX values are unconfirmed), enabled API proposals. Upstream's `builtInExtensions` (the JS debugger) are kept. No Microsoft telemetry keys. The `{{GUID}` win32 ids are Inno Setup escaped braces: keep that form. |
 | `patches/` | Minimal `*.patch` files applied with `git apply`, in order. See `patches/README.md`. |
+| `overlay/` | BuilderForce's own source files, copied into the upstream checkout before the patches (`scripts/overlay.mjs`). Put new code here and keep the patch to the lines that call it. |
 | `icons/` | BuilderForce Desktop icons (`icon.ico`, `icon.icns`, `icon.png`, sized PNGs), copied over upstream's `resources/*/code.*`. |
 | `scripts/lib.mjs` | Pure helpers: `mergeProduct`, `installerName`, `gulpTask`, `appRootPath`, the bundled-`bfi` paths. |
 | `scripts/lib.test.mjs`, `scripts/bundle.test.mjs` | `node:test` tests for the helpers (`node --test app/scripts`). |
@@ -43,7 +82,7 @@ node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.12.23 \
   --bfi target/release/bfi.exe
 ```
 
-The build runs in stages (`--stage fetch|package|installer|all`, default `all`) so CI can sign in between:
+The build runs in stages (`--stage fetch|patch|package|installer|all`, default `all`) so CI can sign in between:
 
 1. `fetch`: clone upstream at `vscodeTag` (or reuse a checkout already at it), so CI can read its `.nvmrc`.
 2. `package`: write the merged `product.json` (a `null` value deletes an upstream key, an array replaces), apply the patches, copy the

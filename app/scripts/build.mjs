@@ -2,7 +2,7 @@
 // Builds BuilderForce Desktop for one platform from the pinned Code-OSS tag. See app/README.md.
 //   node app/scripts/build.mjs --platform win32 --arch x64 --version 2026.11.27 \
 //        --builderforce-vsix <path> --spawn-vsix <path> --bfi <path to the built bfi binary>
-//        [--stage fetch|package|installer|all]
+//        [--stage fetch|patch|package|installer|all]
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,11 +17,12 @@ import { copyNotices } from '../../scripts/notices.mjs';
 import { assertWelcomeCommands } from './welcome.mjs';
 import { brandWorkbench } from './branding.mjs';
 import { makeDmg } from './make-dmg.mjs';
+import { applyOverlay, assertSessionsGuarded } from './overlay.mjs';
 
-// Stages: `fetch` (clone upstream, so CI can read its .nvmrc), `package` (up to the packaged app with the
+// Stages: `fetch` (clone upstream, so CI can read its .nvmrc), `patch` (the source with our changes, for desktop-guard.yml), `package` (up to the packaged app with the
 // built-in extensions in it), `installer` (upstream installer tasks / the .dmg), `all` (the default).
 // CI signs the packaged app between `package` and `installer`.
-const STAGES = ['fetch', 'package', 'installer', 'all'];
+const STAGES = ['fetch', 'patch', 'package', 'installer', 'all'];
 
 const APP = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BUILD = resolve(process.env.SYNAPSE_BUILD_DIR || join(APP, '.build'));
@@ -82,6 +83,7 @@ function writeProduct() {
 function applyPatches() {
   const dir = join(APP, 'patches');
   for (const p of readdirSync(dir).filter((f) => f.endsWith('.patch')).sort()) run('git', ['apply', '--whitespace=nowarn', join(dir, p)]);
+  assertSessionsGuarded(SRC);
 }
 
 /** Step 4: our icons over upstream's (standard resources paths). */
@@ -216,16 +218,22 @@ function collectOutputs({ platform, arch, version }) {
   });
 }
 
+/** Steps 2 to 4: the upstream source with everything BuilderForce changes in it. */
+function prepareSource(platform) {
+  writeProduct();
+  applyOverlay(SRC);
+  applyPatches();
+  copyIcons(platform);
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const ctx = { platform: opts.platform, arch: opts.arch, version: opts.version };
   gulpTask(ctx.platform, ctx.arch); // fail fast on an unsupported target
   const { stage } = opts;
-  if (stage === 'fetch' || stage === 'package' || stage === 'all') fetchUpstream(readJson(join(APP, 'upstream.json')).vscodeTag);
+  if (stage !== 'installer') fetchUpstream(readJson(join(APP, 'upstream.json')).vscodeTag);
+  if (stage === 'patch' || stage === 'package' || stage === 'all') prepareSource(ctx.platform);
   if (stage === 'package' || stage === 'all') {
-    writeProduct();
-    applyPatches();
-    copyIcons(ctx.platform);
     buildApp(ctx);
     installVsix(opts['builderforce-vsix'], 'builderforce.builderforce-ai', ctx);
     installVsix(opts['spawn-vsix'], 'builderforce.spawn', ctx);

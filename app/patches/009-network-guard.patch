@@ -1,0 +1,144 @@
+diff --git a/src/bootstrap-fork.ts b/src/bootstrap-fork.ts
+--- a/src/bootstrap-fork.ts
++++ b/src/bootstrap-fork.ts
+@@ -7,6 +7,7 @@
+ import { removeGlobalNodeJsModuleLookupPaths, devInjectNodeModuleLookupPath } from './bootstrap-node.js';
+ import { bootstrapESM } from './bootstrap-esm.js';
+ import { enableNodeCompileCache, getNodeCompileCacheKindForUtilityProcess } from './vs/base/node/nodeCompileCache.js';
++import { installNetworkGuard } from './vs/platform/networkGuard/node/networkGuard.js';
+ 
+ performance.mark('code/fork/start');
+ 
+@@ -204,6 +205,9 @@
+ 
+ //#endregion
+ 
++// BuilderForce: before any other code can open a connection
++installNetworkGuard();
++
+ // Crash reporter
+ configureCrashReporter();
+ 
+diff --git a/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts b/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
+--- a/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
++++ b/src/vs/platform/utilityProcess/electron-main/utilityProcess.ts
+@@ -18,6 +18,7 @@
+ import { deepClone } from '../../../base/common/objects.js';
+ import { isWindows } from '../../../base/common/platform.js';
+ import { isUNCAccessRestrictionsDisabled, getUNCHostAllowlist } from '../../../base/node/unc.js';
++import { NETWORK_GUARD_ENV } from '../../networkGuard/node/networkGuard.js';
+ 
+ export interface IUtilityProcessConfiguration {
+ 
+@@ -282,6 +283,7 @@
+ 			env['VSCODE_PARENT_PID'] = String(configuration.parentLifecycleBound);
+ 		}
+ 		env['VSCODE_CRASH_REPORTER_PROCESS_TYPE'] = configuration.type;
++		env[NETWORK_GUARD_ENV] = process.env[NETWORK_GUARD_ENV] ?? '';
+ 		if (isWindows) {
+ 			if (isUNCAccessRestrictionsDisabled()) {
+ 				env['NODE_DISABLE_UNC_ACCESS_CHECKS'] = '1';
+diff --git a/src/vs/platform/request/electron-utility/requestService.ts b/src/vs/platform/request/electron-utility/requestService.ts
+--- a/src/vs/platform/request/electron-utility/requestService.ts
++++ b/src/vs/platform/request/electron-utility/requestService.ts
+@@ -10,10 +10,11 @@
+ import { IConfigurationService } from '../../configuration/common/configuration.js';
+ import { INativeEnvironmentService } from '../../environment/common/environment.js';
+ import { ILogService } from '../../log/common/log.js';
++import { guardRawRequest } from '../../networkGuard/node/networkGuard.js';
+ 
+ function getRawRequest(options: IRequestOptions): IRawRequestFunction {
+ 	// eslint-disable-next-line local/code-no-any-casts
+-	return net.request as any as IRawRequestFunction;
++	return guardRawRequest(net.request as any) as any as IRawRequestFunction;
+ }
+ 
+ export class RequestService extends NodeRequestService {
+diff --git a/src/vs/platform/browserView/electron-main/browserSession.ts b/src/vs/platform/browserView/electron-main/browserSession.ts
+--- a/src/vs/platform/browserView/electron-main/browserSession.ts
++++ b/src/vs/platform/browserView/electron-main/browserSession.ts
+@@ -20,6 +20,7 @@
+ import { IInstantiationService } from '../../instantiation/common/instantiation.js';
+ import { localize } from '../../../nls.js';
+ import { IAgentNetworkFilterService } from '../../networkFilter/common/networkFilterService.js';
++import { guardSession } from '../../networkGuard/electron-main/sessionGuard.js';
+ 
+ /**
+  * Holds an Electron session along with its storage scope and unique browser
+@@ -317,7 +318,7 @@
+ 			return;
+ 		}
+ 		this._networkFilterEnabled = enabled;
+-		this.electronSession.webRequest.onBeforeRequest(enabled ? (details, callback) => {
++		guardSession(this.electronSession, enabled ? (details, callback) => {
+ 			let uri: URI;
+ 			try {
+ 				uri = URI.parse(details.url, true);
+diff --git a/src/vs/code/electron-main/app.ts b/src/vs/code/electron-main/app.ts
+--- a/src/vs/code/electron-main/app.ts
++++ b/src/vs/code/electron-main/app.ts
+@@ -150,6 +150,8 @@
+ import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
+ import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
+ import { AgentNetworkFilterService, IAgentNetworkFilterService } from '../../platform/networkFilter/common/networkFilterService.js';
++import { NetworkGuardSetting, resolveNetworkPolicy } from '../../platform/networkGuard/common/networkPolicy.js';
++import { guardSession, startNetworkGuard } from '../../platform/networkGuard/electron-main/sessionGuard.js';
+ import { ITerminalSandboxService, NullTerminalSandboxService } from '../../platform/sandbox/common/terminalSandboxService.js';
+ import ErrorTelemetry from '../../platform/telemetry/electron-main/errorTelemetry.js';
+ import { IProtocolMainService } from '../../platform/protocol/electron-main/protocol.js';
+@@ -239,6 +241,14 @@
+ 	) {
+ 		super();
+ 
++		startNetworkGuard(this.environmentMainService.userDataPath, {
++			read: () => resolveNetworkPolicy({
++				access: this.configurationService.getValue(NetworkGuardSetting.Access),
++				approvedHosts: this.configurationService.getValue(NetworkGuardSetting.ApprovedHosts),
++				inferenceMode: this.configurationService.getValue(NetworkGuardSetting.InferenceMode)
++			}),
++			onDidChange: listener => this._register(this.configurationService.onDidChangeConfiguration(listener))
++		});
+ 		this.configureSession();
+ 		this.registerListeners();
+ 	}
+@@ -421,7 +431,7 @@
+ 			return false;
+ 		};
+ 
+-		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
++		guardSession(session.defaultSession, (details, callback) => {
+ 			const uri = URI.parse(details.url);
+ 			if (uri.scheme === Schemas.vscodeWebview) {
+ 				if (!isAllowedWebviewRequest(uri, details)) {
+diff --git a/src/vs/workbench/api/node/proxyResolver.ts b/src/vs/workbench/api/node/proxyResolver.ts
+--- a/src/vs/workbench/api/node/proxyResolver.ts
++++ b/src/vs/workbench/api/node/proxyResolver.ts
+@@ -19,6 +19,7 @@
+ import type * as tlsType from 'tls';
+ import { lookupKerberosAuthorization } from '../../../platform/request/node/requestService.js';
+ import * as proxyAgent from '@vscode/proxy-agent';
++import { isNetworkGuardInstalled } from '../../../platform/networkGuard/node/networkGuard.js';
+ 
+ const require = createRequire(import.meta.url);
+ const http = require('http');
+@@ -174,7 +175,8 @@
+ 		// eslint-disable-next-line local/code-no-any-casts
+ 		(globalThis as any).__vscodeCreateFetchPatch = createPatchedFetch;
+ 		let useElectronFetch = false;
+-		if (!initData.remote.isRemote) {
++		// Electron's fetch opens no Node socket here, so the network guard would not see it.
++		if (!initData.remote.isRemote && !isNetworkGuardInstalled()) {
+ 			useElectronFetch = configProvider.getConfiguration('http').get<boolean>('electronFetch', useElectronFetchDefault);
+ 			disposables.add(configProvider.onDidChangeConfiguration(e => {
+ 				if (e.affectsConfiguration('http.electronFetch')) {
+diff --git a/src/vs/workbench/workbench.desktop.main.ts b/src/vs/workbench/workbench.desktop.main.ts
+--- a/src/vs/workbench/workbench.desktop.main.ts
++++ b/src/vs/workbench/workbench.desktop.main.ts
+@@ -174,6 +174,7 @@
+ 
+ // Browser
+ import './contrib/browserView/electron-browser/browserView.contribution.js';
++import './contrib/networkGuard/electron-browser/networkGuard.contribution.js';
+ 
+ // Splash
+ import './contrib/splash/electron-browser/splash.contribution.js';

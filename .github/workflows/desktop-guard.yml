@@ -1,0 +1,88 @@
+# Checks BuilderForce Desktop's network guard and browser on each change to app/, without building installers:
+# the rules and Node's sockets, the patched upstream's types, and a real Electron session.
+# The installers are built by synapse.yml.
+name: Desktop guard
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - '.github/workflows/desktop-guard.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - '.github/workflows/desktop-guard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Sockets, file replacement and pipe paths differ on Windows.
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test the guard and the build scripts
+        shell: bash
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap app/scripts/*.test.mjs | tee "$RUNNER_TEMP/tests.txt" || {
+            grep -A 12 '^ *not ok' "$RUNNER_TEMP/tests.txt" | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+
+  upstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SYNAPSE_BUILD_DIR: app/.build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and patch upstream
+        run: |
+          node app/scripts/build.mjs --stage fetch --platform linux --arch x64 --version 0.0.0
+          node app/scripts/build.mjs --stage patch --platform linux --arch x64 --version 0.0.0
+      - name: Read the pinned Node version
+        id: node
+        run: printf 'version=%s\n' "$(tr -d '\r\n' < app/.build/vscode/.nvmrc)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - name: Install upstream's packages without building native modules
+        working-directory: app/.build/vscode
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Fetch Electron and its types
+        working-directory: app/.build/vscode
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npm ci --prefix build --ignore-scripts --no-audit --no-fund
+          npm run electron
+      - name: Check the types
+        working-directory: app/.build/vscode
+        run: |
+          set -o pipefail
+          NODE_OPTIONS=--max-old-space-size=8192 npm run typecheck-client | tee "$RUNNER_TEMP/types.txt" || {
+            grep 'error TS' "$RUNNER_TEMP/types.txt" | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+      - name: Run the session guard in Electron
+        run: |
+          set -euo pipefail
+          npx --prefix app/.build/vscode esbuild app/overlay/src/vs/platform/networkGuard/electron-main/sessionGuard.ts \
+            --bundle --platform=node --format=esm --external:electron --outfile="$RUNNER_TEMP/sessionGuard.mjs"
+          electron=$(find app/.build/vscode/.build/electron -maxdepth 1 -type f -name synapse)
+          timeout 120 xvfb-run -a "$electron" --no-sandbox app/scripts/session-guard.electron.mjs "$RUNNER_TEMP/sessionGuard.mjs"
