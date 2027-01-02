@@ -70,16 +70,19 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           npm ci --prefix build --ignore-scripts --no-audit --no-fund
+          node build/npm/electronTypes.ts
           npm run electron
       - name: Check the types
         working-directory: app/.build/vscode
         run: |
           set -o pipefail
           NODE_OPTIONS=--max-old-space-size=8192 npm run typecheck-client | tee "$RUNNER_TEMP/types.txt" || {
-            grep 'error TS' "$RUNNER_TEMP/types.txt" | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            # One annotation: GitHub keeps only ten for each step.
+            echo "::error::$(grep 'error TS' "$RUNNER_TEMP/types.txt" | head -30 | sed 's/%/%25/g; s/$/%0A/' | tr -d '\r\n')"
             exit 1
           }
       - name: Run the session guard in Electron
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           npx --prefix app/.build/vscode esbuild app/overlay/src/vs/platform/networkGuard/electron-main/sessionGuard.ts \
